@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- The package requires Python 3.12 or later. The Pixi development environment
+  and CI stay on Python 3.13.
+
 ## [0.7.2] — 2026-12-01
 
 ### Fixed

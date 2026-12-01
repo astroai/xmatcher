@@ -1,6 +1,6 @@
 # Installation
 
-`xmatcher` needs Python 3.13 or later. Its core dependencies are installed
+`xmatcher` needs Python 3.12 or later. Its core dependencies are installed
 automatically:
 
 | Package | Used for |
