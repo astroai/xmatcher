@@ -1,6 +1,6 @@
 # xmatcher Python API reference
 
-This page covers the stable public surface of xmatcher 0.7.1, including the names in
+This page covers the public API of xmatcher 0.7.2, including the names in
 `xmatcher.__all__`, plus the modules named in their own sections below
 (`xmatcher.convert`, `xmatcher.mirror`, `xmatcher.association`). Any other
 module or name is internal.
@@ -222,8 +222,8 @@ def union_match(
 ) -> pl.DataFrame | pl.LazyFrame | None
 ```
 
-Builds a union catalogue with full outer joins (`join_type` defaults to
-`"1or2"`). Rows found in one catalogue only keep their own coordinates and
+Builds a union catalogue with full outer joins (`join_type="1or2"` or
+`"all"`). Rows found in one catalogue only keep their own coordinates and
 columns; the other catalogues' columns are null. The `_src_cats` column lists
 the contributing catalogues (`"1+2+3"`).
 
@@ -238,8 +238,8 @@ the contributing catalogues (`"1+2+3"`).
   measured per-source uncertainty and epoch-motion halos, so planning may read
   additional partitions.
 - `engine="ray"` with a full-outer join, a `.hats` or `vos:` output, a
-  `sky`/`skyerr`/`skyellipse` matcher, no in-memory frames and no scoring
-  options is also routed to `ray-union`. Otherwise `engine="ray"` distributes
+  `sky`/`skyerr`/`skyellipse` matcher, and compatible inputs and options
+  is also routed to `ray-union`. Otherwise `engine="ray"` distributes
   only the pairwise candidate search; inputs are materialized and the result
   is collected on the coordinator.
 - The pairwise native HATS path materializes both catalogues for adaptive,

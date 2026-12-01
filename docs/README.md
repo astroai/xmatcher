@@ -70,6 +70,8 @@ flowchart LR
 
 ## Release notes and reports
 
+- [0.7.2](archive/release-0.7.2.md) for HATS matching, union reliability,
+  and resume performance.
 - [0.7.1](archive/release-0.7.1.md) for the CLI, shared HATS setup, and
   distributed matching fixes.
 - [0.7.0](archive/release-0.7.0.md): torchsky matching engine, catalogue

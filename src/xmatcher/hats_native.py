@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -103,29 +104,45 @@ def list_hats_pixels(root: Path) -> list[tuple[int, int, Path]]:
 
 
 def _load_pixel_path(path: Path) -> pl.DataFrame:
-    if path.is_file():
-        return pl.read_parquet(path)
-    files = sorted(path.glob("*.parquet"))
+    files = _pixel_parquet_files(path)
     if not files:
         return pl.DataFrame()
     return pl.read_parquet(files)
 
 
+def _pixel_parquet_files(path: Path) -> list[Path]:
+    return [path] if path.is_file() else sorted(path.glob("*.parquet"))
+
+
+def _empty_hats_frame(root: Path) -> pl.DataFrame:
+    """Read a zero-partition catalogue's schema and reject missing data."""
+    advertised_rows = _read_properties(root).get("hats_nrows")
+    if advertised_rows is not None and int(advertised_rows) > 0:
+        raise CrossMatchError(f"Catalogue '{root}' is missing its HATS data partitions.")
+    for base in (root / "dataset", root):
+        metadata = base / "_common_metadata"
+        if metadata.is_file():
+            return pl.DataFrame(schema=pl.read_parquet_schema(metadata))
+    return pl.DataFrame()
+
+
+def _pixel_schema(root: Path, pixels: Sequence[tuple[int, int, Path]]) -> pl.Schema:
+    for _, _, path in pixels:
+        if files := _pixel_parquet_files(path):
+            return pl.Schema(pl.read_parquet_schema(files[0]))
+    return _empty_hats_frame(root).schema
+
+
 def load_hats_all(src: CatalogueSource) -> pl.DataFrame:
     """Materialize an entire HATS catalogue (outer-join / small-catalog path)."""
     root = _hats_root(src)
-    frames = [_load_pixel_path(p) for _, _, p in list_hats_pixels(root)]
-    frames = [f for f in frames if f is not None]
-    if not frames:
-        advertised_rows = _read_properties(root).get("hats_nrows")
-        if advertised_rows is not None and int(advertised_rows) > 0:
-            raise CrossMatchError(f"Catalogue '{src.name}' is missing its HATS data partitions.")
-        for base in (root / "dataset", root):
-            metadata = base / "_common_metadata"
-            if metadata.is_file():
-                return pl.DataFrame(schema=pl.read_parquet_schema(metadata))
-        return pl.DataFrame()
-    return pl.concat(frames, how="diagonal_relaxed")
+    return _load_hats_pixels(root, list_hats_pixels(root))
+
+
+def _load_hats_pixels(root: Path, pixels: Sequence[tuple[int, int, Path]]) -> pl.DataFrame:
+    frames = [_load_pixel_path(path) for _, _, path in pixels]
+    frames = [frame for frame in frames if frame.width]
+    return pl.concat(frames, how="diagonal_relaxed") if frames else _empty_hats_frame(root)
 
 
 def _healpix_neighbors(order: int, center_pix: int, *, radius_arcsec: float = 0.0) -> list[int]:
@@ -166,28 +183,14 @@ def margin_pixels(
     ]
 
 
-def _frame_source(base: CatalogueSource, df: pl.DataFrame, name: str) -> CatalogueSource:
-    ra = base.ra_column or "ra"
-    dec = base.dec_column or "dec"
-    return CatalogueSource(
-        name=name,
+def _frame_source(base: CatalogueSource, df: pl.DataFrame) -> CatalogueSource:
+    return replace(
+        base,
         is_local=True,
-        ra_column=ra,
-        dec_column=dec,
-        id_column=base.id_column,
-        ra_err_column=base.ra_err_column,
-        dec_err_column=base.dec_err_column,
-        corr_column=base.corr_column,
-        astrometric_covariance_columns=base.astrometric_covariance_columns,
-        pos_err_units=base.pos_err_units,
-        default_pos_error_arcsec=base.default_pos_error_arcsec,
-        epoch=base.epoch,
-        epoch_column=base.epoch_column,
-        pm_ra_column=base.pm_ra_column,
-        pm_dec_column=base.pm_dec_column,
-        parallax_column=base.parallax_column,
-        radial_velocity_column=base.radial_velocity_column,
-        frame=base.frame,
+        ra_column=base.ra_column or "ra",
+        dec_column=base.dec_column or "dec",
+        access_method=None,
+        path=None,
         _frame=df.lazy(),
     )
 
@@ -203,14 +206,8 @@ def _match_frames(
     *,
     worker_task: bool = False,
 ) -> pl.DataFrame:
-    lsrc = _frame_source(left_src, left_df, left_src.name)
-    rsrc = _frame_source(right_src, right_df, right_src.name)
-    if left_src.access_method == "hats":
-        ra, dec = _ra_dec_columns(left_src, _hats_root(left_src))
-        lsrc.ra_column, lsrc.dec_column = ra, dec
-    if right_src.access_method == "hats":
-        ra, dec = _ra_dec_columns(right_src, _hats_root(right_src))
-        rsrc.ra_column, rsrc.dec_column = ra, dec
+    lsrc = _frame_source(left_src, left_df)
+    rsrc = _frame_source(right_src, right_df)
     if worker_task:
         eng = "fast" if engine in {"auto", "ray"} else engine
     else:
@@ -241,23 +238,22 @@ def _pixel_task_payload(
     spec: MatchSpec,
     right_suffix: str,
     engine: str = "fast",
-    right_empty_schema: dict[str, pl.DataType] | None = None,
-) -> pl.DataFrame | None:
+    right_empty_schema: pl.Schema | None = None,
+) -> pl.DataFrame:
     left_df = _load_pixel_path(Path(left_path))
     if right_hats:
-        eff_radius = float(spec.radius_arcsec)
-        marg = margin_pixels(order, pix, eff_radius, list(right_index))
+        marg = (
+            _healpix_neighbors(order, pix, radius_arcsec=spec.radius_arcsec) if right_index else []
+        )
         frames = [_load_pixel_path(Path(right_index[p])) for p in marg if p in right_index]
         frames = [f for f in frames if f.height > 0]
         if frames:
             right_df = pl.concat(frames, how="diagonal_relaxed")
-        elif right_empty_schema:
-            right_df = pl.DataFrame(schema=right_empty_schema)
         else:
-            right_df = pl.DataFrame()
+            right_df = pl.DataFrame(schema=right_empty_schema)
     else:
         right_df = right_payload
-    part = _match_frames(
+    return _match_frames(
         src1,
         src2,
         left_df,
@@ -267,7 +263,6 @@ def _pixel_task_payload(
         right_suffix,
         worker_task=True,
     )
-    return part
 
 
 def hats_native_crossmatch(
@@ -287,6 +282,16 @@ def hats_native_crossmatch(
         raise CrossMatchError("hats_native_crossmatch requires at least one HATS source")
 
     eng = (engine or "fast").strip().lower()
+    left_root = _hats_root(src1) if left_hats else None
+    right_root = _hats_root(src2) if right_hats else None
+    left_pixels = list_hats_pixels(left_root) if left_root is not None else []
+    right_pixels = list_hats_pixels(right_root) if right_root is not None else []
+    if left_root is not None:
+        ra, dec = _ra_dec_columns(src1, left_root)
+        src1 = replace(src1, ra_column=ra, dec_column=dec)
+    if right_root is not None:
+        ra, dec = _ra_dec_columns(src2, right_root)
+        src2 = replace(src2, ra_column=ra, dec_column=dec)
 
     needs_global_population = (
         spec.matcher in ("lr", "ml", "xgb", "auf", "macauff")
@@ -294,24 +299,23 @@ def hats_native_crossmatch(
         or spec.probabilistic
         or bool(spec.extra_distance_cols)
         or spec.target_epoch is not None
+        or any(
+            _read_properties(root).get("hats_ordering", "NESTED").upper() == "RING"
+            for root in (left_root, right_root)
+            if root is not None
+        )
     )
     if left_hats and right_hats:
-        orders = {
-            order for src in (src1, src2) for order, _, _ in list_hats_pixels(_hats_root(src))
-        }
-        ring_ordered = any(
-            _read_properties(_hats_root(src)).get("hats_ordering", "NESTED").upper() == "RING"
-            for src in (src1, src2)
-        )
+        orders = {order for order, _, _ in left_pixels} | {order for order, _, _ in right_pixels}
         # ponytail: the pixel fast path needs one common NESTED order and a
         # fixed angular radius. Global matching is O(N) memory for adaptive
         # tiling/uncertainty; upgrade to interval-based margins with measured
         # right-side uncertainty bounds before partitioning those cases.
-        needs_global_population |= (
-            len(orders) != 1 or ring_ordered or spec.matcher in ("skyerr", "skyellipse")
-        )
+        needs_global_population |= len(orders) > 1 or spec.matcher in ("skyerr", "skyellipse")
     can_partition_left = (
-        left_hats and spec.join_type in ("1and2", "all1", "1not2") and not needs_global_population
+        left_root is not None
+        and spec.join_type in ("1and2", "all1", "1not2")
+        and not needs_global_population
     )
 
     if not can_partition_left:
@@ -322,13 +326,13 @@ def hats_native_crossmatch(
             eng,
         )
         left_df = (
-            load_hats_all(src1)
-            if left_hats
+            _load_hats_pixels(left_root, left_pixels)
+            if left_root is not None
             else (local_lf1 if local_lf1 is not None else src1.lazy()).collect()
         )
         right_df = (
-            load_hats_all(src2)
-            if right_hats
+            _load_hats_pixels(right_root, right_pixels)
+            if right_root is not None
             else (local_lf2 if local_lf2 is not None else src2.lazy()).collect()
         )
         return _match_frames(
@@ -342,28 +346,19 @@ def hats_native_crossmatch(
             worker_task=False,
         )
 
-    left_root = _hats_root(src1)
-    left_pixels = list_hats_pixels(left_root)
-    if not left_pixels:
-        return pl.DataFrame()
-
-    right_index: dict[int, Path] = {}
+    assert left_root is not None
+    left_inventory = left_pixels
     right_all = None
-    right_empty_schema: dict[str, pl.DataType] | None = None
-    if right_hats:
-        right_root = _hats_root(src2)
-        for _order, pix, path in list_hats_pixels(right_root):
-            right_index[int(pix)] = path
-            if right_empty_schema is None:
-                sample_df = _load_pixel_path(path)
-                right_empty_schema = dict(sample_df.schema)
+    right_empty_schema = None
+    if right_root is not None:
+        right_empty_schema = _pixel_schema(right_root, right_pixels)
     else:
-        right_all = (local_lf2 if local_lf2 is not None else src2.lazy()).collect()
+        right_lf = local_lf2 if local_lf2 is not None else src2.lazy()
+        right_all = right_lf.collect() if left_pixels else right_lf.limit(0).collect()
         # Pruning drops left pixels with no right source nearby: only an inner
         # join may lose those rows, and the needed-pixel set is computed at a
         # single order, so a mixed-order left tree is not pruned.  (Target-epoch
         # matches take the global path above, so positions here do not move.)
-        ts_hp = _torchsky.require("sphere.healpix", "HATS pruning")
         if (
             spec.join_type == "1and2"
             and right_all.height > 0
@@ -371,8 +366,9 @@ def hats_native_crossmatch(
         ):
             import torch  # noqa: PLC0415 - a dependency of torchsky
 
+            ts_hp = _torchsky.require("sphere.healpix", "HATS pruning")
             order0 = left_pixels[0][0]
-            ra2_c, dec2_c = _ra_dec_columns(src2, left_root)
+            ra2_c, dec2_c = src2.ra_column or "ra", src2.dec_column or "dec"
             if ra2_c in right_all.columns and dec2_c in right_all.columns:
                 coords = right_all.select(
                     pl.col(ra2_c).cast(pl.Float64), pl.col(dec2_c).cast(pl.Float64)
@@ -395,8 +391,19 @@ def hats_native_crossmatch(
                     )
                 left_pixels = [p for p in left_pixels if p[1] in needed]
 
-    results: list[pl.DataFrame] = []
-    right_idx_str = {k: str(v) for k, v in right_index.items()}
+    if not left_pixels:
+        return _match_frames(
+            src1,
+            src2,
+            pl.DataFrame(schema=_pixel_schema(left_root, left_inventory)),
+            right_all.head(0) if right_all is not None else pl.DataFrame(schema=right_empty_schema),
+            spec,
+            eng,
+            right_suffix,
+            worker_task=True,
+        )
+
+    right_idx_str = {pix: str(path) for _, pix, path in right_pixels}
 
     if eng == "ray":
         owns_ray = False
@@ -409,14 +416,16 @@ def hats_native_crossmatch(
                 _init_ray(ray_mod, engine="ray", fallback_policy=spec.fallback_policy)
                 owns_ray = True
             remote_fn: Any = ray_mod.remote(_pixel_task_payload)
+            right_index_ref = ray_mod.put(right_idx_str)
+            right_frame_ref = ray_mod.put(right_all)
             futures = [
                 remote_fn.remote(
                     order,
                     pix,
                     str(path),
-                    right_idx_str,
+                    right_index_ref,
                     right_hats,
-                    right_all,
+                    right_frame_ref,
                     src1,
                     src2,
                     spec,
@@ -426,12 +435,7 @@ def hats_native_crossmatch(
                 )
                 for order, pix, path in left_pixels
             ]
-            for part in ray_mod.get(futures):
-                if part is not None:
-                    results.append(part)
-            if results:
-                return pl.concat(results, how="diagonal_relaxed")
-            return pl.DataFrame()
+            return pl.concat(ray_mod.get(futures), how="diagonal_relaxed")
         except Exception as exc:
             if spec.fallback_policy == "error":
                 raise CrossMatchError(
@@ -443,8 +447,8 @@ def hats_native_crossmatch(
                 # Stop only the cluster this call started.
                 ray_mod.shutdown()
 
-    for order, pix, path in left_pixels:
-        part = _pixel_task_payload(
+    results = [
+        _pixel_task_payload(
             order,
             pix,
             str(path),
@@ -458,9 +462,6 @@ def hats_native_crossmatch(
             eng,
             right_empty_schema,
         )
-        if part is not None:
-            results.append(part)
-
-    if not results:
-        return pl.DataFrame()
+        for order, pix, path in left_pixels
+    ]
     return pl.concat(results, how="diagonal_relaxed")

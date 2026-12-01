@@ -342,6 +342,20 @@ def test_write_hats_output_is_a_strictly_valid_hats_catalogue(
     assert not (out / "dataset" / "partition_info.csv").exists()
 
 
+def test_replace_hats_output_removes_old_pixels_and_keeps_payload(tmp_path, caplog) -> None:
+    from xmatcher.hats_export import scan_hats
+    from xmatcher.io_utils import write_hats
+
+    out = tmp_path / "out.hats"
+    write_hats(pl.DataFrame({"ra": [20.0], "dec": [0.0]}), out)
+    replacement = pl.DataFrame({"ra": [200.0], "dec": [0.0], "_mask": ["measurement"]})
+
+    write_hats(replacement, out)
+
+    _assert_conformant(out, 1, caplog)
+    assert scan_hats(out).collect().equals(replacement)
+
+
 def test_write_hats_of_an_empty_frame_keeps_its_schema(tmp_path: Path) -> None:
     from xmatcher.io_utils import write_hats
 

@@ -156,6 +156,27 @@ def test_forced_spill_two_catalogue_union_matches_eager_tags(tmp_path):
     assert set(expected["_src_cats"]) == {"1+2", "1", "2"}
 
 
+def test_outer_spill_preserves_colliding_right_payload_names(tmp_path):
+    p1, p2 = _catalogues(tmp_path)
+    right = pl.read_parquet(p2).with_columns(
+        pl.when(pl.col("id") == 23).then(200.0).otherwise(pl.col("ra")).alias("ra"),
+        pl.lit("native").alias("ra_2"),
+    )
+    right.write_parquet(p2)
+    out = tmp_path / "out.parquet"
+    cm = CrossMatch()
+
+    expected = cm.crossmatch(p1, p2, join_type="1or2", engine="fast")
+    cm.crossmatch(
+        p1, p2, out, join_type="1or2", engine="fast", memory_budget_bytes=4096, partition_order=2
+    )
+
+    assert expected.filter(pl.col("id").is_null()).select("ra_2", "ra_2_2").rows() == [
+        (200.0, "native")
+    ]
+    assert pl.read_parquet(out).equals(expected)
+
+
 @pytest.mark.parametrize("empty_side", ["left", "right"])
 def test_forced_spill_outer_preserves_nonempty_side(tmp_path, empty_side):
     padding = "e" * 1200

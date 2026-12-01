@@ -33,8 +33,10 @@ from .ray_union import (
     _catalogue_schema,
     _hats_dir,
     _list_partitions,
+    _local_partition_fingerprint,
     _parquet_row_count,
     _read_hats_properties,
+    _validate_partition_inventory,
     _write_hats_tree,
 )
 from .sources import CatalogueSource
@@ -299,6 +301,8 @@ def project_hats(
     parts = _list_partitions(rel, storage)
     if not parts:
         raise CrossMatchError(f"catalogue '{source.name}' has no HATS partitions")
+    props = _read_hats_properties(storage, rel)
+    _validate_partition_inventory(rel, storage, parts, props, source=source.name)
     schema = _catalogue_schema(storage, parts[0].rel)
     if not schema:
         raise CrossMatchError(f"catalogue '{source.name}': cannot read its HATS schema")
@@ -310,11 +314,10 @@ def project_hats(
         out_res = out.resolve()
         if out_res.is_relative_to(in_res) or in_res.is_relative_to(out_res):
             raise CrossMatchError("project-hats output must not overlap its input")
-    _prepare_output(
-        out,
-        {"source": str(input_path or root), "columns": selected},
-        resume=resume,
-    )
+    fingerprint: dict[str, Any] = {"source": str(input_path or root), "columns": selected}
+    if isinstance(storage, LocalStorage):
+        fingerprint["input_files"] = _local_partition_fingerprint(storage.root, parts)
+    _prepare_output(out, fingerprint, resume=resume)
     dataset = out / "dataset"
     dataset.mkdir(parents=True, exist_ok=True)
 
@@ -324,6 +327,8 @@ def project_hats(
         dest = dataset / rel_out
         if resume and dest.exists():
             count = _parquet_row_count(dest)
+            if part.est_rows is not None and count != part.est_rows:
+                raise CrossMatchError(f"project-hats resume row count differs from input: {dest}")
         else:
             frame = _read_projected(storage, part.rel, selected)
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -343,7 +348,6 @@ def project_hats(
         if progress_cb and (i + 1 == len(parts) or (i + 1) % 100 == 0):
             progress_cb(f"project-hats: {i + 1}/{len(parts)} partitions")
 
-    props = _read_hats_properties(storage, rel)
     stats = _write_hats_tree(out, info_rows, _projected_props(props, selected, source=source))
     logger.info("project-hats: wrote %d rows x %d columns to %s", stats["rows"], len(selected), out)
     return {"rows": stats["rows"], "columns": selected, "partitions": stats["partitions"]}

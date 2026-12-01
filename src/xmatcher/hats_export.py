@@ -24,7 +24,7 @@ from typing import Any
 import polars as pl
 
 from .exceptions import CrossMatchError, InputError
-from .hats_native import _hats_root, list_hats_pixels
+from .hats_native import _empty_hats_frame, _hats_root, _pixel_parquet_files, list_hats_pixels
 from .io_utils import write_frame
 from .sources import CatalogueSource
 
@@ -37,14 +37,7 @@ _EXPORT_SUFFIXES = {".parquet", ".fits", ".fit"}
 
 def hats_partition_parquet_paths(root: Path) -> list[Path]:
     """Return every leaf Parquet file under a HATS catalogue root."""
-    files: list[Path] = []
-    for _, _, path in list_hats_pixels(root):
-        if path.is_file() and path.suffix == ".parquet":
-            files.append(path)
-            continue
-        if path.is_dir():
-            files.extend(sorted(path.glob("*.parquet")))
-    return files
+    return [file for _, _, path in list_hats_pixels(root) for file in _pixel_parquet_files(path)]
 
 
 def scan_hats(
@@ -73,7 +66,7 @@ def scan_hats(
 
     lf = pl.scan_parquet(files)
     if columns is not None:
-        selected = _validate_columns(files[0], columns, source=source.name)
+        selected = _validate_columns(lf.collect_schema(), columns, source=source.name)
         lf = lf.select(selected)
     return lf
 
@@ -118,11 +111,12 @@ def export_hats(
             "output": str(out),
         }
 
-    if columns is not None:
-        selected = _validate_columns(files[0], columns, source=source.name)
-    else:
-        schema_names = pl.scan_parquet(files[0]).collect_schema().names()
-        selected = [n for n in schema_names if keep_healpix29 or n != HEALPIX29]
+    schema = pl.read_parquet_schema(files[0])
+    selected = (
+        _validate_columns(schema, columns, source=source.name)
+        if columns is not None
+        else [name for name in schema if keep_healpix29 or name != HEALPIX29]
+    )
 
     if suffix == ".parquet":
         write_frame(pl.scan_parquet(files).select(selected), out)
@@ -163,8 +157,9 @@ def _as_hats_source(src: CatalogueSource | str | Path) -> CatalogueSource:
     )
 
 
-def _validate_columns(sample: Path, columns: Sequence[str], *, source: str) -> list[str]:
-    schema = set(pl.scan_parquet(sample).collect_schema().names())
+def _validate_columns(
+    schema: pl.Schema | dict[str, pl.DataType], columns: Sequence[str], *, source: str
+) -> list[str]:
     ordered: list[str] = []
     seen: set[str] = set()
     for column in columns:
@@ -184,31 +179,10 @@ def _validate_columns(sample: Path, columns: Sequence[str], *, source: str) -> l
 
 def _empty_hats_lazy(root: Path, *, columns: Sequence[str] | None) -> pl.LazyFrame:
     """Schema-only LazyFrame when a tree has no Npix data partitions."""
-    for base in (root / "dataset", root):
-        metadata = base / "_common_metadata"
-        if metadata.is_file():
-            schema = pl.read_parquet_schema(metadata)
-            names = list(schema.keys())
-            if columns is not None:
-                selected = []
-                seen: set[str] = set()
-                for column in columns:
-                    name = column.strip()
-                    if not name or name in seen:
-                        continue
-                    if name not in schema:
-                        raise CrossMatchError(f"column '{name}' is not in the HATS schema")
-                    seen.add(name)
-                    selected.append(name)
-                if not selected:
-                    raise CrossMatchError("export-hats needs at least one column")
-                names = selected
-            return pl.DataFrame(schema={n: schema[n] for n in names}).lazy()
-    if columns:
-        raise CrossMatchError(
-            "export-hats cannot project columns from an empty HATS tree with no schema metadata"
-        )
-    return pl.DataFrame().lazy()
+    frame = _empty_hats_frame(root).lazy()
+    if columns is not None:
+        frame = frame.select(_validate_columns(frame.collect_schema(), columns, source=root.name))
+    return frame
 
 
 __all__ = ["export_hats", "hats_partition_parquet_paths", "scan_hats"]

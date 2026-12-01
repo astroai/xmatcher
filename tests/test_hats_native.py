@@ -5,7 +5,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from xmatcher import CatalogueSource, MatchSpec, hats_native, mirror
+from xmatcher import CatalogueSource, CrossMatch, MatchSpec, hats_native, mirror
 from xmatcher.exceptions import CrossMatchError
 
 
@@ -249,6 +249,42 @@ def test_empty_native_hats_retains_schema_through_full_outer_match(tmp_path: Pat
     assert result.height == 1
     assert {"id", "ra", "dec", "id_2", "ra_2", "dec_2"} <= set(result.columns)
     assert result["id_2"].null_count() == 1
+
+
+@pytest.mark.parametrize("left_rows", [0, 1], ids=["empty-left", "all-pixels-pruned"])
+def test_hats_inner_no_matches_has_the_same_schema(tmp_path: Path, left_rows: int) -> None:
+    left = pl.DataFrame({"ra": [20.0], "dec": [0.0], "id": [7]})
+    right = pl.DataFrame({"ra": [200.0], "dec": [0.0], "id": [9]})
+    root = tmp_path / "left.hats"
+    mirror._write_hats_native(left.head(left_rows), root, ra_column="ra", dec_column="dec")
+    matcher = CrossMatch()
+
+    result = matcher.crossmatch(root, right, engine="fast")
+    expected = matcher.crossmatch(left.head(left_rows), right, engine="fast")
+
+    assert result.is_empty()
+    assert result.schema == expected.schema
+
+
+def test_ring_hats_inner_match_with_local_frame(tmp_path: Path) -> None:
+    import cdshealpix
+    import numpy as np
+    from astropy.coordinates import Latitude, Longitude
+
+    order = 4
+    ra, dec = 20.0, 5.0
+    nested = cdshealpix.lonlat_to_healpix(
+        Longitude([ra], unit="deg"), Latitude([dec], unit="deg"), order
+    )
+    ring = int(cdshealpix.to_ring(nested, np.uint64(order))[0])
+    assert ring not in hats_native.margin_pixels(order, int(nested[0]), 1.0, [ring])
+    root = _write_hats(tmp_path / "ring.hats", [{"ra": ra, "dec": dec, "id": 7}], order, ring)
+    with (root / "properties").open("a") as properties:
+        properties.write("hats_ordering=RING\n")
+
+    result = CrossMatch().crossmatch(root, pl.DataFrame({"ra": [ra], "dec": [dec]}), engine="fast")
+
+    assert result["id"].to_list() == [7]
 
 
 def test_margin_pixels_includes_healpix_neighbors():

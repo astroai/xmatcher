@@ -202,6 +202,19 @@ def test_union_plan_rejects_missing_partitions_for_nonempty_hats(tmp_path: Path)
         )
 
 
+def test_union_plan_rejects_partially_missing_hats(tmp_path: Path) -> None:
+    frame = pl.DataFrame({"ra": [45.0, 200.0], "dec": [0.0, 0.0], "id": ["a0", "a1"]})
+    left = _tiled_catalogue(tmp_path / "left", "left", frame, threshold=1)
+    right = _tiled_catalogue(tmp_path / "right", "right", frame, threshold=1)
+    pixels = hats_native.list_hats_pixels(tmp_path / "left")
+    assert len(pixels) == 2
+    pixels[0][2].unlink()
+    with pytest.raises(CrossMatchError, match="inventory disagrees"):
+        ray_union.ray_union_match(
+            [left, right], sep_arcsec=1.0, output_file=str(tmp_path / "union")
+        )
+
+
 def test_ray_union_3catalogue_vs_oracle(tmp_path: Path) -> None:
     """3-catalogue union: multi-edge seps, A-star sets, B-rest {2,3} combos
     vs a sequential 3-way oracle.  Regression: non-hub centre chunks with a
@@ -672,6 +685,20 @@ def test_max_tuples_cap_full_product_under_cap_and_sep_cut() -> None:
     assert len(seps) == 10, seps
     expected = 0.00002 * np.arange(10) * 3600.0  # includes the exact zero-distance match
     assert np.allclose(np.sort(seps), expected, atol=0.01), (np.sort(seps), expected)
+
+    with pytest.raises(CrossMatchError, match="would omit 30 eligible source"):
+        ray_union._block_combos(
+            centre[0],
+            centre[1],
+            np.array([0], dtype=np.int64),
+            [(ra, dec)],
+            chord,
+            max_tuples=10,
+            centre_label=1,
+            cat_labels=[2],
+            block_label="test chunk",
+            require_source_coverage=True,
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -1299,7 +1326,18 @@ def test_ray_union_output_is_a_strictly_valid_hats_catalogue(tmp_path: Path) -> 
 
     assert is_valid_catalog(out, strict=True)
     rows = hats.read_hats(out).catalog_info.total_rows
-    assert rows == _read_output(out).height
+    union = _read_output(out)
+    assert rows == union.height
+    assert union["_healpix_29"].null_count() == 0
+    expected_index = matchers._pixellate(
+        ray_union._cdshealpix(),
+        union["_union_ra"].to_numpy(),
+        union["_union_dec"].to_numpy(),
+        29,
+        label="expected union routing",
+    )
+    np.testing.assert_array_equal(union["_healpix_29"].to_numpy(), expected_index)
+    assert "hats_col_healpix=_healpix_29" in (out / "properties").read_text()
     assert pds.parquet_dataset(str(out / "dataset" / "_metadata")).count_rows() == rows
     assert pds.dataset(str(out / "dataset"), format="parquet").count_rows() == rows
 

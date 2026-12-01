@@ -1,8 +1,7 @@
 [workspace]
 name = "xmatcher"
 channels = ["conda-forge"]
-# macOS 14+: torchfits (a torchsky and xmatcher dependency) publishes no older
-# group), publishes no older macOS wheels.
+# torchfits publishes macOS wheels for macOS 14 and later.
 platforms = [{ name = "osx-arm64-macos-14-0", platform = "osx-arm64", macos = "14.0" }, "linux-64"]
 
 [tasks]

@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.7.2] — 2026-12-01
+
+### Fixed
+
+- HATS inputs respect ID joins and per-catalogue astrometric overrides. Empty and
+  spatially disjoint inner matches keep their column schemas. RING inputs use
+  the global HATS path when paired with a flat table.
+- Local HATS unions use the sequential path by default. Sequential unions
+  require a full-outer row selection, and proper motions are applied once per
+  source in a positional chain. Sequential ID joins use each catalogue's key.
+- Pairwise and spill matching preserve right-side measurement columns when
+  a column name already contains the join suffix.
+- Replacing a local HATS output replaces its partition tree, including old
+  pixels that the new result does not cover.
+- Ray unions validate input partitions, fail if the combination cap would
+  omit an eligible detection, and compute the output HEALPix index from the
+  joined position. Resumed Ray runs and local projections detect changes to
+  individual input Parquet files.
+
+### Performance
+
+- Native HATS pixel tasks share the right-hand input or partition index and
+  read the sample schema from its footer.
+- Ray union writes chunks and assembles HATS partitions in bounded batches.
+  Secondary-only tasks reuse candidate trees and checkpoint zero-row results.
+
 ### Removed
 
 - Site-specific ops scripts and docs for shared-platform sessions (env helpers,

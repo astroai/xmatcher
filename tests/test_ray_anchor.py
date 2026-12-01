@@ -636,7 +636,7 @@ def test_prefetch_est_rows_reads_every_footer(mixed_order_trees: Path) -> None:
     survey = plan.surveys[0]
     storage = open_storage(survey.root)
     for part in survey.partitions:
-        part.est_rows = 0
+        part.est_rows = None
     _prefetch_est_rows([(p, storage) for p in survey.partitions], 100_000, threads=4)
     assert [p.est_rows for p in survey.partitions] == [
         _footer_row_count(storage, p.rel) for p in survey.partitions

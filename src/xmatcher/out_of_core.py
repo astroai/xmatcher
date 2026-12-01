@@ -24,6 +24,7 @@ from .matchers import (
     _apply_proper_motion,
     _astrometric_covariance_mas,
     _pos_sigma_arcsec,
+    _right_column_renames,
     _validate_coordinate_frames,
     sky_match,
 )
@@ -827,7 +828,8 @@ def _outer_result(
     _write_unmatched(left_dir, left_ids_dir, left_only_dir, _LEFT_ROW)
 
     left_columns = set(left_lf.collect_schema().names()) | {_LEFT_ROW, _ZONE}
-    right_rename = {name: f"{name}{right_suffix}" for name in left_columns}
+    right_columns = set(right_lf.collect_schema().names()) | {_RIGHT_ROW, _ZONE}
+    right_rename = _right_column_renames(left_columns, right_columns, right_suffix)
     _write_unmatched(
         right_dir,
         right_ids_dir,
@@ -847,8 +849,7 @@ def _outer_result(
         .with_columns(pl.lit(None, dtype=pl.Int64).alias(_ZONE))
         .head(0)
     )
-    overlaps = set(empty_right.collect_schema().names()) & set(right_rename)
-    empty_right = empty_right.rename({name: right_rename[name] for name in overlaps})
+    empty_right = empty_right.rename(right_rename)
     parts = [
         matched.with_columns(pl.lit(0, dtype=pl.Int8).alias(_RESULT_GROUP)),
         _scan_or_empty(left_only_dir, empty_left).with_columns(

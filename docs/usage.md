@@ -697,6 +697,10 @@ result = cm.crossmatch(
 )
 ```
 
+This also works with local or mirrored HATS inputs. For a sequential ID join,
+give each input its own key using `id_column_1`, `id_column_2`, `id_column_3`,
+and so on. Each step joins on catalogue 1's key.
+
 ### Sequential multi-catalogue chains (`crossmatch_multi`)
 
 `crossmatch_multi` matches catalogue 1 with 2, then the result with 3, and so
@@ -724,7 +728,10 @@ every step, so every source of every catalogue appears in the output. A
 `_src_cats` column records which catalogues contributed to each row
 (`"1+2"`, `"1+2+3"`, `"3"`), and `sep_arcsec` holds the latest pairwise
 separation. This runs in memory; for full-sky unions use
-[`ray-union`](#distributed-full-sky-union-ray-union).
+[`ray-union`](#distributed-full-sky-union-ray-union). For three or more
+inputs, sequential epoch alignment supports plain sky matching with measured
+motion. Use Ray union for uncertainty-aware matching at a common epoch.
+With two or more local HATS inputs, the default is the sequential path.
 
 ```bash
 xmatcher match survey1.parquet survey2.csv survey3.fits --union -o master.hats
@@ -839,8 +846,16 @@ The output uses a coherent NESTED partition tree. Input measurements are
 preserved, and `_union_ra` / `_union_dec` provide non-null routing coordinates
 from the lowest-indexed catalogue member in each output row; these columns are
 additional to input columns and are the output tree's declared spatial columns.
+The output's order-29 index is computed from those routing coordinates. Any
+input index is kept under a catalogue suffix.
 `_src_cats` records the contributing catalogues and `sep_arcsec` the
 separation of the closest edge used.
+
+Ray union enumerates combinations of eligible counterparts, including partial
+combinations. A native detection may appear in several rows. Use `--matches all`
+or leave match selection unset. If the combination cap would remove every
+occurrence of an eligible detection from a centre's rows, the run fails and
+reports the cap and affected catalogue.
 
 ```bash
 xmatcher sync gaia allwise twomass
@@ -855,11 +870,10 @@ Tuning options: `--task-rows` (target rows per Ray chunk, default 2,000,000),
 `--retries` (driver-level reruns after a failure; finished chunks are skipped),
 and `--no-sync` (require existing mirrors instead of syncing).
 
-Resume state is tied to source identity and metadata. Change the inputs or
-configuration and start a new output directory rather than expecting an old
-partial run to be reused. For a local end-to-end synthetic smoke, run a small
-`xmatcher match` against generated catalogues and verify every synthetic
-singleton ID in the output.
+Resume state records the matching options and input partitions. A rerun with
+the same fingerprint reuses completed chunks, including empty ones. Use a
+different output directory to keep the previous result when inputs or matching
+options change.
 
 ### Gaia-anchored master (`ray-anchor`)
 

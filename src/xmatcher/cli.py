@@ -814,7 +814,6 @@ def _build_params(args) -> dict:
         radius_arcsec=args.radius_arcsec,
         matcher=args.matcher or "sky",
         max_error=args.max_error,
-        find=args.find,
         engine=args.engine,
         id_join=args.id_join,
         id_column_1=args.id_column_1,
@@ -863,6 +862,8 @@ def _build_params(args) -> dict:
         min_free_gb=getattr(args, "min_free_gb", None),
         fallback_policy=getattr(args, "fallback_policy", None),
     )
+    if args.find is not None:
+        params["find"] = args.find
     # Without an explicit row selection each operation keeps its own default
     # (inner for pairwise/multi matches, full outer for --union).
     if args.join_type is not None:
@@ -1082,9 +1083,8 @@ def _build_match_subparser() -> argparse.ArgumentParser:
         "--find",
         dest="find",
         choices=["best", "all"],
-        default="best",
         help="Keep the best-ranked eligible match or all eligible matches. "
-        "The ranking depends on the match method.",
+        "Default: best for pair matching; ray-union enumerates combinations.",
     )
     g_pairs.add_argument(
         "--post-match-filter",

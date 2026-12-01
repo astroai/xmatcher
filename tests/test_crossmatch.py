@@ -759,6 +759,33 @@ def test_union_match_three_catalogue(union_frames):
     assert "1+2+3" in src_cats, f"Expected '1+2+3' in _src_cats, got {set(src_cats)}"
 
 
+def test_union_aligns_accumulated_positions_only_once():
+    def catalogue(name, offset):
+        return pl.DataFrame({"id": [name], "ra": [45 + offset / 3600], "dec": [0.0]})
+
+    moving = catalogue("a", 0).with_columns(pl.lit(100.0).alias("pmra"), pl.lit(0.0).alias("pmdec"))
+    result = CrossMatch().union_match(
+        [moving, catalogue("b", 2), catalogue("c", 2)],
+        engine="fast",
+        fallback_policy="error",
+        radius_arcsec=0.5,
+        target_epoch=2020.0,
+        epoch_1=2000.0,
+        pm_ra_column_1="pmra",
+        pm_dec_column_1="pmdec",
+    )
+    assert isinstance(result, pl.DataFrame)
+    assert result["_src_cats"].to_list() == ["1+2+3"]
+    assert result["_accum_ra"][0] == pytest.approx(45 + 2 / 3600, abs=1e-10)
+
+
+def test_ray_union_rejects_explicit_best_selection(union_frames, tmp_path):
+    with pytest.raises(CrossMatchError, match="does not support --matches best"):
+        CrossMatch().union_match(
+            list(union_frames), output_file=tmp_path / "out.hats", engine="ray-union", find="best"
+        )
+
+
 def test_union_match_output_file(union_frames, tmp_path):
     """union_match should stream to output file and return None."""
     a, b, _ = union_frames
