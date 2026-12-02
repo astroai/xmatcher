@@ -82,10 +82,34 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  linux-py312:
+    # The oldest supported Python (requires-python), with the same offline gate.
+    name: Ubuntu 24.04 / Python 3.12
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PYTHONNOUSERSITE: "1"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install the locked Pixi environment
+        uses: prefix-dev/setup-pixi@d3f436a425481402e6a95a1d1fc10331c708cd9e # v0.10.2
+        with:
+          pixi-version: v0.82.0
+          environments: py312
+          run-install: true
+          locked: true
+          cache: true
+          cache-write: ${{ github.event_name == 'push' && github.ref_name == 'main' }}
+
+      - name: Run lint, type checks, and offline tests on Python 3.12
+        run: pixi run -e py312 ci-local
+
   release:
     name: Publish GitHub release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [linux]
+    needs: [linux, linux-py312]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -108,7 +132,7 @@ jobs:
   pypi:
     name: Publish package to PyPI
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, release]
+    needs: [linux, linux-py312, release]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment:

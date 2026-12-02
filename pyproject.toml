@@ -41,9 +41,9 @@ dependencies = [
 # VizieR and CDS XMatch remote service backends.
 cds = ["astroquery>=0.4.11"]
 # HATS / HiPSCat catalogue support.
-hats = ["hats>=0.7", "cdshealpix>=0.8"]
+hats = ["hats<0.12,>=0.7", "cdshealpix>=0.8"]
 # Native HATS+Ray pixel matcher.
-hats-ray = ["hats>=0.7", "ray>=2.50", "cdshealpix>=0.8"]
+hats-ray = ["hats<0.12,>=0.7", "ray>=2.50", "cdshealpix>=0.8"]
 # Ray distributed engine (parallel HEALPix pixel-batch matching).
 ray = ["ray>=2.50", "cdshealpix>=0.8"]
 # Machine-learning and gradient-boosted probabilistic matchers.
@@ -52,7 +52,7 @@ ml = ["scikit-learn", "xgboost", "lightgbm", "joblib"]
 all = [
     "astroquery>=0.4.11",
     "cdshealpix>=0.8",
-    "hats>=0.7",
+    "hats<0.12,>=0.7",
     "ray>=2.50",
     "scikit-learn",
     "xgboost",

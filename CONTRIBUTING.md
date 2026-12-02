@@ -71,7 +71,7 @@ pixi run test
 
 torchsky is a core dependency, so the default environment runs every torchsky path (matching, association statistics, epoch Jacobians, HEALPix). Pixi installs the torchsky wheel from PyPI next to the environment's conda-forge CPU PyTorch.
 
-The offline `ci-local` gate does not establish that optional integrations, remote services, credentials, or every Python version work. Run the relevant integration checks separately when changing those paths. The checked Pixi environment uses Python 3.13.
+The offline `ci-local` gate does not establish that optional integrations, remote services, credentials, or every Python version work. Run the relevant integration checks separately when changing those paths. The default Pixi environment uses Python 3.13; `pixi run -e py312 ci-local` runs the same gate on Python 3.12, the oldest supported version.
 
 ## Releases
 

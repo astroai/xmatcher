@@ -1,7 +1,14 @@
 # xmatcher 0.7.2
 
 This patch release fixes matching, output, and resume behavior in the existing
-engines.
+engines, and lowers the required Python to 3.12.
+
+## Python
+
+- xmatcher installs on Python 3.12 or later (was 3.13), the floor of its
+  torchsky dependency. CI runs the release gate on Python 3.12 and 3.13.
+- The HATS extras require hats below 0.12: hats 0.12 reads only
+  `hats.properties` and cannot open catalogues written with `properties`.
 
 ## Matching
 
