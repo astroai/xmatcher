@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "xmatcher"
-version = "0.7.1"
+version = "0.7.2"
 description = "High-performance, format-agnostic astronomical catalogue crossmatching and multi-survey union toolkit."
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [
@@ -18,7 +18,9 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Astronomy",
 ]
 
@@ -40,9 +42,9 @@ dependencies = [
 # VizieR and CDS XMatch remote service backends.
 cds = ["astroquery>=0.4.11"]
 # HATS / HiPSCat catalogue support.
-hats = ["hats>=0.7", "cdshealpix>=0.8"]
+hats = ["hats<0.12,>=0.7", "cdshealpix>=0.8"]
 # Native HATS+Ray pixel matcher.
-hats-ray = ["hats>=0.7", "ray>=2.50", "cdshealpix>=0.8"]
+hats-ray = ["hats<0.12,>=0.7", "ray>=2.50", "cdshealpix>=0.8"]
 # Ray distributed engine (parallel HEALPix pixel-batch matching).
 ray = ["ray>=2.50", "cdshealpix>=0.8"]
 # Machine-learning and gradient-boosted probabilistic matchers.
@@ -51,7 +53,7 @@ ml = ["scikit-learn", "xgboost", "lightgbm", "joblib"]
 all = [
     "astroquery>=0.4.11",
     "cdshealpix>=0.8",
-    "hats>=0.7",
+    "hats<0.12,>=0.7",
     "ray>=2.50",
     "scikit-learn",
     "xgboost",
@@ -76,7 +78,7 @@ Issues = "https://github.com/astroai/xmatcher/issues"
 # --- Tool specific configuration (e.g. for linters/formatters) ---
 [tool.ruff]
 line-length = 100
-target-version = "py313"
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "SIM", "UP"]
@@ -88,7 +90,7 @@ ignore = [
 ]
 
 [tool.mypy]
-python_version = "3.13"
+python_version = "3.12"
 explicit_package_bases = true
 ignore_missing_imports = true
 check_untyped_defs = false

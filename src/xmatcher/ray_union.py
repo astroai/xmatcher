@@ -70,6 +70,7 @@ import polars as pl
 
 from . import matchers
 from .exceptions import CrossMatchError
+from .hats_native import _pixel_parquet_files
 from .sources import CatalogueSource
 from .storage import LocalStorage, Storage, open_storage
 
@@ -82,7 +83,8 @@ DEFAULT_MAX_TUPLES = 10_000
 _BYTES_PER_ROW = 64.0
 _HUB_BLOCK = 50_000  # centre rows per distance batch
 _STATE_NAME = "resume.state"
-_FIXED_COLS = {"sep_arcsec", "_src_cats", "_union_ra", "_union_dec"}
+_HEALPIX_INDEX = "_healpix_29"
+_FIXED_COLS = {"sep_arcsec", "_src_cats", "_union_ra", "_union_dec", _HEALPIX_INDEX}
 
 _LAST_PLAN: UnionPlan | None = None
 """Most recently built :class:`UnionPlan` (inspected by tests / ``doctor``)."""
@@ -104,7 +106,7 @@ class PartitionPlan:
     order: int  # HEALPix order (depth)
     pix: int  # nested pixel index at that order
     rel: str  # storage-relative path of the partition parquet file
-    est_rows: int = 0  # footer row count when cheap, else hats_threshold
+    est_rows: int | None = None  # footer row count when cheap, else hats_threshold
 
 
 @dataclass
@@ -151,6 +153,10 @@ class RestPlan:
     cand_idx: dict[int, list[int]] = field(default_factory=dict)
     # partner catalogues k > cat whose partitions intersect the cone around
     # this partition's pixel: the only places a rest row can have a mate.
+
+    @property
+    def key(self) -> str:
+        return f"rest-{self.cat}-{self.part_idx:05d}"
 
 
 @dataclass
@@ -238,7 +244,7 @@ def _footer_row_count(storage: Storage, rel: str) -> int | None:
             import pyarrow.parquet as pq  # noqa: PLC0415
 
             path = Path(storage.root) / rel
-            files = sorted(path.glob("*.parquet")) if path.is_dir() else [path]
+            files = _pixel_parquet_files(path)
             if not files:
                 return None
             return int(sum(pq.read_metadata(f).num_rows for f in files))
@@ -304,6 +310,85 @@ def _list_partitions(rel: str, storage: Storage) -> list[PartitionPlan]:
     return out
 
 
+def _declared_pixels(rel: str, storage: Storage) -> set[tuple[int, int]] | None:
+    for name in (
+        "dataset/partition_info.parquet",
+        "partition_info.parquet",
+        "partition_info.csv",
+        "dataset/partition_info.csv",
+    ):
+        path = f"{rel}/{name}" if rel else name
+        if not storage.exists(path):
+            continue
+        if name.endswith(".parquet"):
+            info = storage.read_parquet(path)
+        elif isinstance(storage, LocalStorage):
+            info = pl.read_csv(Path(storage.root) / path)
+        else:
+            with tempfile.TemporaryDirectory(prefix="xmatcher-partitions-") as scratch:
+                local = Path(scratch) / "partition_info.csv"
+                storage.stage_in(path, local)
+                info = pl.read_csv(local)
+        if not {"Norder", "Npix"} <= set(info.columns):
+            raise CrossMatchError(f"Invalid HATS partition inventory: {path}")
+        pixels = info.select(pl.col("Norder", "Npix").cast(pl.Int64)).rows()
+        unique = set(pixels)
+        if len(unique) != len(pixels) or any(order is None or pix is None for order, pix in pixels):
+            raise CrossMatchError(f"Duplicate or null pixel in HATS partition inventory: {path}")
+        return unique
+    return None
+
+
+def _validate_partition_inventory(
+    rel: str,
+    storage: Storage,
+    parts: Sequence[PartitionPlan],
+    props: dict[str, str],
+    *,
+    source: str,
+) -> None:
+    declared = _declared_pixels(rel, storage)
+    on_disk = {(part.order, part.pix) for part in parts}
+    if not parts and (props.get("hats_nrows") != "0" or declared != set()):
+        raise CrossMatchError(f"Catalogue '{source}' has no HATS partitions under {rel!r}.")
+    if len(on_disk) != len(parts):
+        raise CrossMatchError(f"Catalogue '{source}' has duplicate HATS partitions.")
+    total = 0
+    if isinstance(storage, LocalStorage):
+        for part in parts:
+            count = _footer_row_count(storage, part.rel)
+            if count is None:
+                raise CrossMatchError(
+                    f"Catalogue '{source}': cannot read Parquet footer {part.rel}"
+                )
+            part.est_rows = count
+            total += count
+    if declared is not None:
+        missing = declared - on_disk
+        # A source can have placeholder files for empty sky pixels. Accept
+        # extra local partitions only when their footers show they have no rows.
+        unlisted = {
+            (part.order, part.pix)
+            for part in parts
+            if (part.order, part.pix) not in declared and part.est_rows != 0
+        }
+        if missing or unlisted:
+            raise CrossMatchError(
+                f"Catalogue '{source}' HATS partition inventory disagrees with its files "
+                f"({len(missing)} missing, {len(unlisted)} unlisted)."
+            )
+    advertised = props.get("hats_nrows")
+    if (
+        isinstance(storage, LocalStorage)
+        and advertised is not None
+        and advertised.isdecimal()
+        and total != int(advertised)
+    ):
+        raise CrossMatchError(
+            f"Catalogue '{source}' advertises {advertised} HATS rows, but its files contain {total}."
+        )
+
+
 def _hats_dir(pix: int) -> int:
     """HATS/HiPS ``Dir=`` directory number for a nested pixel.
 
@@ -324,7 +409,7 @@ def _catalogue_schema(storage: Storage, rel: str) -> dict[str, pl.DataType]:
 
 
 def _est_rows(part: PartitionPlan, storage: Storage, fallback: int) -> int:
-    if part.est_rows:
+    if part.est_rows is not None:
         return part.est_rows
     count = _footer_row_count(storage, part.rel)
     part.est_rows = count if count is not None else fallback
@@ -426,30 +511,7 @@ def build_union_plan(
         storage = open_storage(root)
         parts = _list_partitions(rel, storage)
         props = _read_hats_properties(storage, rel)
-        if not parts:
-            empty_info = False
-            for name in (
-                "dataset/partition_info.parquet",
-                "partition_info.parquet",
-                "partition_info.csv",
-                "dataset/partition_info.csv",
-            ):
-                info_rel = f"{rel}/{name}" if rel else name
-                if not storage.exists(info_rel):
-                    continue
-                if name.endswith(".parquet"):
-                    info = storage.read_parquet(info_rel)
-                else:
-                    with tempfile.TemporaryDirectory(prefix="xmatcher-empty-") as scratch:
-                        local = Path(scratch) / "partition_info.csv"
-                        storage.stage_in(info_rel, local)
-                        info = pl.read_csv(local)
-                empty_info = info.height == 0 and {"Norder", "Npix"} <= set(info.columns)
-                break
-            if props.get("hats_nrows") != "0" or not empty_info:
-                raise CrossMatchError(
-                    f"Catalogue '{src.name}' has no HATS partitions under {root!r}/{rel!r}."
-                )
+        _validate_partition_inventory(rel, storage, parts, props, source=src.name)
         # RING-ordered copies (remote mirrors preserve the source's own
         # hats_ordering property) are converted to NESTED in the plan
         # geometry: every downstream pixel computation (_pixel_center_deg,
@@ -551,7 +613,7 @@ def build_union_plan(
             )
         )
 
-    all_cols += ["sep_arcsec", "_src_cats", "_union_ra", "_union_dec"]
+    all_cols += ["sep_arcsec", "_src_cats", "_union_ra", "_union_dec", _HEALPIX_INDEX]
     eff_arcsec = float(sep_arcsec)
     max_motion_deg = 0.0
     if matcher != "sky" or target_epoch is not None:
@@ -1025,6 +1087,7 @@ def _block_combos(
     max_block_rows: int | None = None,
     block_label: str = "",
     pool_leads: Sequence[np.ndarray | None] | None = None,
+    require_source_coverage: bool = False,
 ) -> tuple[dict[int, np.ndarray], np.ndarray, list[str], np.ndarray]:
     """Enumerate star-shaped row sets for one block of centre rows.
 
@@ -1204,6 +1267,16 @@ def _block_combos(
                     if neighbor not in visited:
                         visited.add(neighbor)
                         heapq.heappush(frontier, state(neighbor))
+            if require_source_coverage:
+                for k, (candidates, _) in enumerate(nbrs):
+                    retained = {combo[k] for combo in ordered if combo[k] >= 0}
+                    if len(retained) != candidates.size:
+                        raise CrossMatchError(
+                            f"{block_label}: --max-combinations-per-source={max_tuples} "
+                            f"would omit {candidates.size - len(retained)} eligible source(s) "
+                            f"from catalogue {cat_labels[k]}; increase the cap or "
+                            "reduce the angular radius."
+                        )
 
         for combo in ordered:
             centre_out.append(int(centre_row[bi]))
@@ -1286,6 +1359,7 @@ def _empty_union(plan: UnionPlan) -> pl.DataFrame:
     schema.update(
         sep_arcsec=pl.Float64, _src_cats=pl.String, _union_ra=pl.Float64, _union_dec=pl.Float64
     )
+    schema[_HEALPIX_INDEX] = pl.Int64
     return pl.DataFrame(schema=schema)
 
 
@@ -1330,59 +1404,79 @@ def _run_chunk(plan: UnionPlan, chunk: ChunkPlan) -> dict[str, Any]:
     block_row_budget = max(
         1, int(plan.chunk_memory_gb * 1024**3 / _output_row_bytes(plan.catalogues))
     )
-    blocks: list[pl.DataFrame] = []
-    for b0 in range(0, n, _HUB_BLOCK):
-        b1 = min(b0 + _HUB_BLOCK, n)
-        block_centre_err: Any = None
-        if centre_err is not None:
-            if plan.matcher == "skyerr":
-                block_centre_err = centre_err[b0:b1]
-            elif plan.matcher == "skyellipse":
-                block_centre_err = (
-                    centre_err[0][b0:b1],
-                    centre_err[1][b0:b1],
-                    centre_err[2][b0:b1],
-                )
-        cat_sel, seps, srcs, centre_ids = _block_combos(
-            centre_ra[b0:b1],
-            centre_dec[b0:b1],
-            np.arange(b0, b1, dtype=np.int64),
-            pools,
-            sep_chord,
-            plan.max_tuples,
-            centre_label=chunk.center + 1,
-            cat_labels=labels,
-            centre_cat=chunk.center,
-            drop_singles=drop_singles,
-            matcher=plan.matcher,
-            max_error=plan.max_error,
-            centre_err=block_centre_err,
-            pool_errs=pool_errs,
-            max_block_rows=block_row_budget,
-            block_label=f"chunk {chunk.key} rows {b0}-{b1}",
-            pool_leads=pool_leads,
-        )
-        if not len(seps):
-            continue
-        sel_global = {partner_globals[kk]: cat_sel[kk] for kk in range(len(partner_globals))}
-        blocks.append(
-            _assemble_block(
+
+    def match_blocks() -> Iterable[pl.DataFrame]:
+        for b0 in range(0, n, _HUB_BLOCK):
+            b1 = min(b0 + _HUB_BLOCK, n)
+            block_centre_err: Any = None
+            if centre_err is not None:
+                if plan.matcher == "skyerr":
+                    block_centre_err = centre_err[b0:b1]
+                elif plan.matcher == "skyellipse":
+                    block_centre_err = (
+                        centre_err[0][b0:b1],
+                        centre_err[1][b0:b1],
+                        centre_err[2][b0:b1],
+                    )
+            cat_sel, seps, srcs, centre_ids = _block_combos(
+                centre_ra[b0:b1],
+                centre_dec[b0:b1],
+                np.arange(b0, b1, dtype=np.int64),
+                pools,
+                sep_chord,
+                plan.max_tuples,
+                centre_label=chunk.center + 1,
+                cat_labels=labels,
+                centre_cat=chunk.center,
+                drop_singles=drop_singles,
+                matcher=plan.matcher,
+                max_error=plan.max_error,
+                centre_err=block_centre_err,
+                pool_errs=pool_errs,
+                max_block_rows=block_row_budget,
+                block_label=f"chunk {chunk.key} rows {b0}-{b1}",
+                pool_leads=pool_leads,
+                require_source_coverage=True,
+            )
+            if not len(seps):
+                continue
+            sel_global = {partner_globals[kk]: cat_sel[kk] for kk in range(len(partner_globals))}
+            yield _assemble_block(
                 plan, chunk.center, centre_frame, cat_frames, sel_global, seps, srcs, centre_ids
             )
-        )
 
-    table = pl.concat(blocks, how="diagonal_relaxed") if blocks else _empty_union(plan)
+    import pyarrow.parquet as pq  # noqa: PLC0415
+
     dest = Path(plan.out_dir) / "chunks" / f"{chunk.key}.parquet"
     dest.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write_parquet(table, dest)
-    return {"key": chunk.key, "rows": table.height}
+    rows = 0
+    with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".chunk-") as scratch:
+        staged = Path(scratch) / dest.name
+        blocks = iter(match_blocks())
+        first = next(blocks, None)
+        if first is None:
+            _empty_union(plan).write_parquet(staged)
+        else:
+            first_table = first.to_arrow()
+            with pq.ParquetWriter(staged, first_table.schema, compression="zstd") as writer:
+                writer.write_table(first_table)
+                rows = first_table.num_rows
+                del first_table, first
+                for block in blocks:
+                    writer.write_table(block.to_arrow())
+                    rows += block.height
+        os.replace(staged, dest)
+    return {"key": chunk.key, "rows": rows}
 
 
-def _atomic_write_parquet(table: pl.DataFrame, dest: Path) -> None:
+def _atomic_write_parquet(table: pl.DataFrame | pl.LazyFrame, dest: Path) -> None:
     """Write ``table`` to ``dest`` via a temp file + rename (crash-safe resume)."""
     tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
     try:
-        table.write_parquet(tmp)
+        if isinstance(table, pl.LazyFrame):
+            table.sink_parquet(tmp)
+        else:
+            table.write_parquet(tmp)
         os.replace(tmp, dest)
     finally:
         tmp.unlink(missing_ok=True)
@@ -1407,12 +1501,13 @@ def _run_rest(plan: UnionPlan, rest: RestPlan) -> dict[str, Any]:
     m = frame.height
     dest_root = Path(plan.out_dir) / "chunks"
     dest_root.mkdir(parents=True, exist_ok=True)
-    dest = dest_root / f"rest-{rest.cat}-{rest.part_idx:05d}.parquet"
+    dest = dest_root / f"{rest.key}.parquet"
     if not m:
-        return {"key": f"rest-{rest.cat}-{rest.part_idx:05d}", "rows": 0}
+        _atomic_write_parquet(_empty_union(plan), dest)
+        return {"key": rest.key, "rows": 0}
 
-    ra_full = frame[cat.ra].to_numpy() if m else np.zeros(0, dtype=float)
-    dec_full = frame[cat.dec].to_numpy() if m else np.zeros(0, dtype=float)
+    ra_full = frame[cat.ra].to_numpy()
+    dec_full = frame[cat.dec].to_numpy()
 
     partner_globals = sorted(rest.cand_idx)
     pools: list[tuple[np.ndarray, np.ndarray]] = []
@@ -1432,37 +1527,43 @@ def _run_rest(plan: UnionPlan, rest: RestPlan) -> dict[str, Any]:
     from scipy.spatial import cKDTree  # noqa: PLC0415
 
     keep = np.ones(m, dtype=bool)
-    for b0 in range(0, m, _HUB_BLOCK):
-        b1 = min(b0 + _HUB_BLOCK, m)
-        h_xyz = matchers._radec_to_xyz(ra_full[b0:b1], dec_full[b0:b1])
-        for pk, (ra, dec) in enumerate(pools):
-            if not len(ra):
+    for pk, (ra, dec) in enumerate(pools):
+        if not len(ra):
+            continue
+        p_xyz = matchers._radec_to_xyz(ra, dec)
+        tree = cKDTree(p_xyz)
+        for b0 in range(0, m, _HUB_BLOCK):
+            b1 = min(b0 + _HUB_BLOCK, m)
+            active = np.flatnonzero(keep[b0:b1]) + b0
+            if not active.size:
                 continue
-            p_xyz = matchers._radec_to_xyz(ra, dec)
-            tree = cKDTree(p_xyz)
+            h_xyz = matchers._radec_to_xyz(ra_full[active], dec_full[active])
             hits = tree.query_ball_point(h_xyz, sep_chord)
-            for i, hs in enumerate(hits):
-                if not hs or not keep[b0 + i]:
+            for i, (row, hs) in enumerate(zip(active, hits, strict=True)):
+                if not hs:
                     continue
                 idx = np.asarray(hs, dtype=np.int64)
                 seps_k = matchers._chord_to_arcsec(np.linalg.norm(p_xyz[idx] - h_xyz[i], axis=1))
                 if _pair_keep(
                     plan.matcher,
                     plan.max_error,
-                    float(ra_full[b0 + i]),
-                    float(dec_full[b0 + i]),
-                    _err_row(centre_err, plan.matcher, b0 + i),
+                    float(ra_full[row]),
+                    float(dec_full[row]),
+                    _err_row(centre_err, plan.matcher, row),
                     ra,
                     dec,
                     pool_errs[pk],
                     idx,
                     seps_k,
                 ).any():
-                    keep[b0 + i] = False
+                    keep[row] = False
+        if not keep.any():
+            break
 
     kept_ids = np.flatnonzero(keep)
     if not len(kept_ids):
-        return {"key": f"rest-{rest.cat}-{rest.part_idx:05d}", "rows": 0}
+        _atomic_write_parquet(_empty_union(plan), dest)
+        return {"key": rest.key, "rows": 0}
     sub = _gather_rows(frame, kept_ids)
     table = _assemble_block(
         plan,
@@ -1475,13 +1576,13 @@ def _run_rest(plan: UnionPlan, rest: RestPlan) -> dict[str, Any]:
         np.arange(sub.height, dtype=np.int64),
     )
     _atomic_write_parquet(table, dest)
-    return {"key": f"rest-{rest.cat}-{rest.part_idx:05d}", "rows": table.height}
+    return {"key": rest.key, "rows": table.height}
 
 
 def _hub_router(
     hub_parts: Sequence[PartitionPlan], max_hub_order: int
-) -> Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]:
-    """Return ``route(ra, dec) -> (hub partition index, outside pixel)``.
+) -> Callable[[np.ndarray], tuple[np.ndarray, np.ndarray]]:
+    """Route an order-29 NESTED index to a hub partition or an outside pixel.
 
     ``outside pixel`` is the row's pixel at ``max_hub_order`` when no hub
     partition contains it (``-1`` otherwise); hub index ``-1`` marks rows
@@ -1499,18 +1600,11 @@ def _hub_router(
         sort = np.argsort(pix, kind="stable")
         tables.append((2 * (max_hub_order - order), pix[sort], idx[sort]))
 
-    def route(ra: np.ndarray, dec: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        if not len(ra):
+    def route(index: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if not len(index):
             return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
-        import cdshealpix  # noqa: PLC0415
-        from astropy.coordinates import Latitude, Longitude  # noqa: PLC0415
-
-        npix = cdshealpix.nested.lonlat_to_healpix(
-            Longitude(ra, unit="deg"),
-            Latitude(dec, unit="deg"),
-            np.full(len(ra), max_hub_order, dtype=np.uint64),
-        ).astype(np.int64)
-        hub_idx = np.full(len(ra), -1, dtype=np.int64)
+        npix = index >> (2 * (29 - max_hub_order))
+        hub_idx = np.full(len(index), -1, dtype=np.int64)
         for shift, pix, idx in tables:
             anc = npix >> shift
             pos = np.minimum(np.searchsorted(pix, anc), len(pix) - 1)
@@ -1602,6 +1696,8 @@ def _read_hub_props(plan: UnionPlan) -> dict[str, str]:
         pass
     out["hats_col_ra"] = "_union_ra"
     out["hats_col_dec"] = "_union_dec"
+    out["hats_col_healpix"] = _HEALPIX_INDEX
+    out["hats_col_healpix_order"] = "29"
     out["hats_ordering"] = "NESTED"
     out.setdefault("hats_nested", "True")
     out.setdefault("obs_collection", hub.name)
@@ -1743,6 +1839,10 @@ def _assemble(plan: UnionPlan) -> dict[str, Any]:
     The chunk parquets are kept: they are the resume points.
     """
     out = Path(plan.out_dir)
+    keys = [chunk.key for chunk in plan.chunks] + [rest.key for rest in plan.rest]
+    files = [out / "chunks" / f"{key}.parquet" for key in keys]
+    if missing := next((path for path in files if not path.is_file()), None):
+        raise CrossMatchError(f"Missing completed union chunk: {missing}")
     dataset = out / "dataset"
     dataset.mkdir(parents=True, exist_ok=True)
     staging = out / "chunks" / ".assemble"
@@ -1762,35 +1862,39 @@ def _assemble(plan: UnionPlan) -> dict[str, Any]:
     )
     max_hub_order = max(p.order for p in hub_parts)
     route = _hub_router(hub_parts, max_hub_order)
-    files = [out / "chunks" / f"{chunk.key}.parquet" for chunk in plan.chunks]
-    files += [out / "chunks" / f"rest-{rest.cat}-{rest.part_idx:05d}.parquet" for rest in plan.rest]
+    healpix = _cdshealpix()
     for src in files:
-        if not src.exists():
-            continue
-        frame = pl.read_parquet(src)
-        # Every emitted row uses its lowest-indexed member's coordinates.
-        # Route all chunks (including moved sources and secondary-only rows)
-        # through the hub tiling; copying each input's tile creates overlapping
-        # parent/child output pixels and null advertised coordinate columns.
-        hub_idx, outside_pix = route(
-            frame["_union_ra"].cast(pl.Float64).to_numpy(),
-            frame["_union_dec"].cast(pl.Float64).to_numpy(),
-        )
-        for key, sub in (
-            frame.with_columns(pl.Series("_hub", hub_idx))
-            .partition_by("_hub", as_dict=True)
-            .items()
+        for frame in pl.scan_parquet(src).collect_batches(
+            chunk_size=_HUB_BLOCK, engine="streaming"
         ):
-            if int(key[0]) >= 0:
-                part = hub_parts[int(key[0])]
-                stage(part.order, part.pix, sub.drop("_hub"))
-        for key, sub in (
-            frame.with_columns(pl.Series("_out", outside_pix))
-            .partition_by("_out", as_dict=True)
-            .items()
-        ):
-            if int(key[0]) >= 0:
-                stage(max_hub_order, int(key[0]), sub.drop("_out"))
+            # Every emitted row uses its lowest-indexed member's coordinates.
+            # Route all chunks (including moved sources and secondary-only rows)
+            # through the hub tiling; copying each input's tile creates overlapping
+            # parent/child output pixels and null advertised coordinate columns.
+            spatial_index = matchers._pixellate(
+                healpix,
+                frame["_union_ra"].cast(pl.Float64).to_numpy(),
+                frame["_union_dec"].cast(pl.Float64).to_numpy(),
+                29,
+                label="union output",
+            )
+            frame = frame.with_columns(pl.Series(_HEALPIX_INDEX, spatial_index))
+            hub_idx, outside_pix = route(spatial_index)
+            for key, sub in (
+                frame.with_columns(pl.Series("_hub", hub_idx))
+                .partition_by("_hub", as_dict=True)
+                .items()
+            ):
+                if int(key[0]) >= 0:
+                    part = hub_parts[int(key[0])]
+                    stage(part.order, part.pix, sub.drop("_hub"))
+            for key, sub in (
+                frame.with_columns(pl.Series("_out", outside_pix))
+                .partition_by("_out", as_dict=True)
+                .items()
+            ):
+                if int(key[0]) >= 0:
+                    stage(max_hub_order, int(key[0]), sub.drop("_out"))
 
     if not pieces:
         # A zero-row catalogue still carries a readable schema and HATS metadata.
@@ -1807,18 +1911,15 @@ def _assemble(plan: UnionPlan) -> dict[str, Any]:
             os.replace(paths[0], dest)
             rows = _parquet_row_count(dest)
         else:
-            # ``vertical_relaxed``: a chunk that matched no row of a catalogue
-            # contributes all-null columns (Null dtype when the input schema
-            # was unreadable, e.g. a vos: cache root).
-            frame = pl.concat([pl.read_parquet(p) for p in paths], how="vertical_relaxed")
-            frame = frame.select(
-                [
-                    pl.col(c).cast(dtype) if c in frame.columns else pl.lit(None, dtype).alias(c)
+            frames = [
+                pl.scan_parquet(path).select(
+                    pl.col(c).cast(dtype) if c in schemas[path] else pl.lit(None, dtype).alias(c)
                     for c, dtype in target.items()
-                ]
-            )
-            _atomic_write_parquet(frame, dest)
-            rows = frame.height
+                )
+                for path in paths
+            ]
+            _atomic_write_parquet(pl.concat(frames), dest)
+            rows = _parquet_row_count(dest)
         info.append(
             {
                 "Norder": order,
@@ -1884,25 +1985,44 @@ def _append_event(out: Path, event: str, **fields: Any) -> None:
         pass
 
 
+def _local_partition_fingerprint(
+    root: Path, partitions: Sequence[PartitionPlan]
+) -> list[dict[str, Any]]:
+    files: list[dict[str, Any]] = []
+    for part in partitions:
+        paths = _pixel_parquet_files(root / part.rel)
+        if not paths:
+            raise CrossMatchError(f"Missing HATS partition files: {root / part.rel}")
+        for path in paths:
+            stat = path.stat()
+            files.append(
+                {
+                    "root": str(root),
+                    "rel": path.relative_to(root).as_posix(),
+                    "size": stat.st_size,
+                    "mtime_ns": stat.st_mtime_ns,
+                }
+            )
+    return files
+
+
 def _input_fingerprint(catalogues: Sequence[CataloguePlan]) -> list[dict[str, Any]]:
     """Local stat freshness; content digests for roots without reliable mtimes."""
     files = []
     for cat in catalogues:
         storage = open_storage(cat.root)
+        if isinstance(storage, LocalStorage):
+            files.extend(_local_partition_fingerprint(storage.root, cat.partitions))
+            continue
         for part in cat.partitions:
-            entry: dict[str, Any] = {"root": cat.root, "rel": part.rel}
-            if isinstance(storage, LocalStorage):
-                stat = (Path(storage.root) / part.rel).stat()
-                entry.update(size=stat.st_size, mtime_ns=stat.st_mtime_ns)
-            else:
-                # Remote stores lack a revision/mtime contract. Read each file
-                # once for freshness instead of silently reusing stale chunks.
-                with tempfile.TemporaryDirectory(prefix="xmatcher-fingerprint-") as directory:
-                    local = Path(directory) / "partition.parquet"
-                    storage.stage_in(part.rel, local)
-                    with local.open("rb") as stream:
-                        entry["sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
-            files.append(entry)
+            # Remote stores lack a revision/mtime contract. Read each file
+            # once for freshness instead of silently reusing stale chunks.
+            with tempfile.TemporaryDirectory(prefix="xmatcher-fingerprint-") as directory:
+                local = Path(directory) / "partition.parquet"
+                storage.stage_in(part.rel, local)
+                with local.open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            files.append({"root": cat.root, "rel": part.rel, "sha256": digest})
     return files
 
 
@@ -1994,7 +2114,7 @@ def ray_union_match(
         # chunks.  est_rows depends on --hats-threshold for remote roots.
         "sep_arcsec": sep_arcsec,
         "max_tuples": max_tuples,
-        "plan_version": 4,
+        "plan_version": 6,
         "fallback_policy": fallback_policy,
         "inputs": [
             {
@@ -2066,10 +2186,9 @@ def ray_union_match(
                 key_of[fref] = chunk.key
                 todo.append(fref)
         for rest in plan.rest:
-            fname = f"rest-{rest.cat}-{rest.part_idx:05d}.parquet"
-            if not (out / "chunks" / fname).exists():
+            if not (out / "chunks" / f"{rest.key}.parquet").exists():
                 fref = rest_fn.remote(plan_ref, rest)
-                key_of[fref] = fname.removesuffix(".parquet")
+                key_of[fref] = rest.key
                 todo.append(fref)
         total = len(todo)
         if progress_cb:

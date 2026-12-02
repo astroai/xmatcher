@@ -6,6 +6,7 @@ import polars as pl
 import pytest
 
 from xmatcher import CrossMatch, hats_native, io_utils
+from xmatcher.exceptions import CrossMatchError
 
 
 @pytest.fixture
@@ -42,6 +43,71 @@ def test_resolve_source_hats_dir_with_overrides(cm, tmp_path):
     assert src.ra_column == "raj2000"
     assert src.dec_column == "dej2000"
     assert src.id_column == "source_id"
+
+
+def test_hats_id_join_uses_keys_instead_of_positions(cm, tmp_path):
+    left = pl.DataFrame({"ra": [20.0], "dec": [0.0], "left_id": [7]})
+    right = pl.DataFrame({"ra": [20.0, 200.0], "dec": [0.0, 0.0], "right_id": [9, 7]})
+    root = tmp_path / "left.hats"
+    io_utils.write_hats(left, root)
+
+    result = cm.crossmatch(root, right, id_join=True, id_column_1="left_id", id_column_2="right_id")
+
+    assert result.select("left_id", "ra_2").rows() == [(7, 200.0)]
+    assert "sep_arcsec" not in result.columns
+
+
+def test_multi_id_join_uses_third_catalogue_key(cm, tmp_path):
+    left = pl.DataFrame({"left_id": [7]})
+    second = pl.DataFrame({"second_id": [7], "flux": [2.0]})
+    third = pl.DataFrame({"ra": [200.0], "dec": [0.0], "third_id": [7], "flux": [3.0]})
+    root = tmp_path / "third.hats"
+    io_utils.write_hats(third, root)
+
+    result = cm.crossmatch_multi(
+        [left, second, root],
+        id_join=True,
+        id_column_1="left_id",
+        id_column_2="second_id",
+        id_column_3="third_id",
+    )
+
+    assert result.select("left_id", "flux", "flux_3").rows() == [(7, 2.0, 3.0)]
+
+
+def test_local_hats_union_uses_sequential_default(cm, tmp_path):
+    left, right = tmp_path / "left.hats", tmp_path / "right.hats"
+    io_utils.write_hats(pl.DataFrame({"ra": [20.0], "dec": [0.0]}), left)
+    io_utils.write_hats(pl.DataFrame({"ra": [200.0], "dec": [0.0]}), right)
+
+    result = cm.union_match([left, right])
+
+    assert set(result["_src_cats"]) == {"1", "2"}
+    with pytest.raises(CrossMatchError, match="full-outer join types"):
+        cm.union_match([left, right], join_type="1and2")
+
+
+def test_hats_match_uses_declared_errors_and_units(cm, tmp_path):
+    left = pl.DataFrame({"ra": [20.0], "dec": [0.0], "sigma": [1.0]})
+    right = left.with_columns(pl.col("ra") + 0.0001)
+    root = tmp_path / "left.hats"
+    io_utils.write_hats(left, root)
+
+    result = cm.crossmatch(
+        root,
+        right,
+        matcher="skyerr",
+        fallback_policy="error",
+        ra_err_column_1="sigma",
+        dec_err_column_1="sigma",
+        pos_err_units_1="mas",
+        ra_err_column_2="sigma",
+        dec_err_column_2="sigma",
+        pos_err_units_2="mas",
+    )
+
+    assert result.is_empty()
+    assert {"sigma", "sigma_2", "sep_arcsec"} <= set(result.columns)
 
 
 def test_crossmatch_multi_hats_at_position_3_routes_via_hats_native(cm, tmp_path):

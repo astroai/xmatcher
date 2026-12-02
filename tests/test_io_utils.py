@@ -368,16 +368,12 @@ def test_supported_suffixes_includes_hats():
 
 def test_write_hats_collects_lazy_frame(tmp_path):
     """write_hats collects a LazyFrame and writes a native HATS directory."""
+    pytest.importorskip("cdshealpix")
+    from xmatcher.hats_export import scan_hats
+
     lf = pl.LazyFrame({"ra": [10.0, 20.0], "dec": [5.0, 10.0]})
     hats_dir = tmp_path / "lazy.hats"
 
-    with (
-        mock.patch.dict("sys.modules", {"cdshealpix": mock.MagicMock()}),
-        mock.patch("xmatcher.mirror._write_hats_native") as mock_native,
-    ):
-        io_utils.write_hats(lf, hats_dir)
-        call_args, kwargs = mock_native.call_args
-        assert isinstance(call_args[0], pl.DataFrame)
-        assert call_args[1] == hats_dir
-        assert kwargs["ra_column"] == "ra"
-        assert kwargs["dec_column"] == "dec"
+    io_utils.write_hats(lf, hats_dir)
+
+    assert scan_hats(hats_dir).collect().sort("ra").equals(lf.collect())

@@ -1,8 +1,7 @@
 [workspace]
 name = "xmatcher"
 channels = ["conda-forge"]
-# macOS 14+: torchfits (a torchsky and xmatcher dependency) publishes no older
-# group), publishes no older macOS wheels.
+# torchfits publishes macOS wheels for macOS 14 and later.
 platforms = [{ name = "osx-arm64-macos-14-0", platform = "osx-arm64", macos = "14.0" }, "linux-64"]
 
 [tasks]
@@ -14,9 +13,6 @@ install-git-hooks = "bash scripts/install-git-hooks.sh"
 test = "python -m pytest"
 
 [dependencies]
-# The release runtime. An open bound re-solves to the newest CPython (3.15),
-# for which Ray publishes no wheels.
-python = "3.13.*"
 # numba (via hats) constrains numpy itself; no pin needed here
 numpy = "*"
 scipy = "*"
@@ -39,7 +35,9 @@ pytorch = { version = "2.14.*", build = "cpu_generic*" }
 xmatcher = { path = ".", editable = true }
 # HATS-native Ray union engine: always in the dev env so CI runs the new tests.
 # (Optional extras `hats` / `hats-ray` / `ray` in pyproject.toml stay for pip users.)
-hats = "*"
+# hats 0.12 reads only `hats.properties`, not the `properties` file that xmatcher
+# and earlier hats releases write.
+hats = "<0.12"
 ray = "*"
 cdshealpix = "*"
 
@@ -51,5 +49,20 @@ torchsky = ">=0.6.0"
 # Tests assert torchsky is importable instead of skipping its paths.
 XMATCHER_EXPECT_TORCHSKY = "1"
 
+# The release runtime. An open bound re-solves to the newest CPython (3.15),
+# for which Ray publishes no wheels.
+[feature.py313.dependencies]
+python = "3.13.*"
+
+# The oldest supported Python (requires-python) and the newest supported one,
+# tested in CI beside the default.
+[feature.py312.dependencies]
+python = "3.12.*"
+
+[feature.py314.dependencies]
+python = "3.14.*"
+
 [environments]
-default = { solve-group = "default" }
+default = { features = ["py313"], solve-group = "default" }
+py312 = { features = ["py312"], solve-group = "py312" }
+py314 = { features = ["py314"], solve-group = "py314" }

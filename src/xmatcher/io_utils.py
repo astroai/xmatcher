@@ -18,6 +18,9 @@ Masked values become nulls automatically.
 """
 
 import logging
+import os
+import shutil
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -309,20 +312,56 @@ def write_hats(
         frame = frame.collect()
 
     from .mirror import _write_hats_native
+    from .storage import assert_writable
 
-    _write_hats_native(
-        frame,
-        Path(output_dir),
-        ra_column=ra_column,
-        dec_column=dec_column,
-        threshold=threshold,
-    )
+    out = Path(output_dir)
+    assert_writable(out, "HATS output")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{out.name}.staged-", dir=out.parent) as directory:
+        staged = Path(directory) / out.name
+        _write_hats_native(
+            frame, staged, ra_column=ra_column, dec_column=dec_column, threshold=threshold
+        )
+        _replace_hats_output(staged, out)
     logger.info(
         "Wrote HATS catalogue to %s (%d rows, threshold=%d)",
         output_dir,
         frame.height,
         threshold,
     )
+
+
+def _replace_hats_output(staged: Path, out: Path) -> None:
+    if out.is_symlink() or (out.exists() and not out.is_dir()):
+        raise InputError(f"HATS output must be a directory: '{out}'")
+    existing = {path.name for path in out.iterdir()} if out.exists() else set()
+    if not existing:
+        os.replace(staged, out)
+        return
+    if existing != {"dataset", "properties", "partition_info.csv"} or not is_hats_dir(out):
+        raise InputError(
+            f"HATS output '{out}' contains other files. Choose a fresh output directory."
+        )
+
+    # Promote a fresh tree so the old tiling cannot leak into the new result.
+    backup = Path(tempfile.mkdtemp(prefix=f".{out.name}.previous-", dir=out.parent))
+    previous = backup / out.name
+    try:
+        os.replace(out, previous)
+        try:
+            os.replace(staged, out)
+        except BaseException:
+            try:
+                os.replace(previous, out)
+            except OSError as exc:
+                raise InputError(
+                    f"Could not restore '{out}'; previous tree is at '{previous}'."
+                ) from exc
+            raise
+        shutil.rmtree(previous)
+    finally:
+        if not previous.exists():
+            backup.rmdir()
 
 
 def _with_union_position(

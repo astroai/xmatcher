@@ -505,7 +505,7 @@ def _prefetch_est_rows(
     parts: Sequence[tuple[PartitionPlan, Any]], fallback: int, *, threads: int
 ) -> None:
     """Fill ``est_rows`` (footer row counts) of ``parts`` with a thread pool."""
-    todo = [(part, storage) for part, storage in parts if not part.est_rows]
+    todo = [(part, storage) for part, storage in parts if part.est_rows is None]
     if not todo:
         return
     if threads <= 1 or len(todo) == 1:

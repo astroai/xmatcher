@@ -158,6 +158,19 @@ def test_project_hats_resume_requires_the_same_projection(wide_hats: Path, tmp_p
         project_hats(_source(wide_hats), out, ["id"], sync=False, resume=True)
 
 
+def test_project_hats_resume_rejects_changed_input_partition(
+    wide_hats: Path, tmp_path: Path
+) -> None:
+    out = tmp_path / "narrow"
+    columns = ["id", "ra", "dec", "mag"]
+    project_hats(_source(wide_hats), out, columns, sync=False)
+    leaf = next((wide_hats / "dataset").glob("Norder=*/*/*.parquet"))
+    pl.read_parquet(leaf).with_columns(pl.col("mag") + 0.5).write_parquet(leaf)
+
+    with pytest.raises(CrossMatchError, match="does not match"):
+        project_hats(_source(wide_hats), out, columns, sync=False, resume=True)
+
+
 def test_project_hats_resume_without_state_is_an_error(tmp_path: Path) -> None:
     out = tmp_path / "occupied"
     out.mkdir()

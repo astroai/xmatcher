@@ -125,6 +125,20 @@ _SIDE_OVERRIDE_KEYS = (
     "radial_velocity_column",
     "endpoint",
 )
+_SOURCE_METADATA_KEYS = frozenset(_SIDE_OVERRIDE_KEYS) - {"endpoint"} | {
+    "release_namespace",
+    "release_metadata",
+    "photometry",
+    "property_evidence",
+}
+
+
+def _source_metadata(overrides: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in overrides.items()
+        if key in _SOURCE_METADATA_KEYS and value is not None
+    }
 
 
 def _side_overrides(params: dict[str, Any], side: int) -> dict[str, Any]:
@@ -143,7 +157,8 @@ def _side_overrides(params: dict[str, Any], side: int) -> dict[str, Any]:
 
 # Joins that keep rows without a catalogue-1 match, whose catalogue-1
 # position is therefore null.
-_JOINS_WITH_RIGHT_ONLY_ROWS = frozenset({"1or2", "all", "all2", "2not1"})
+_FULL_OUTER_JOINS = frozenset({"1or2", "all"})
+_JOINS_WITH_RIGHT_ONLY_ROWS = _FULL_OUTER_JOINS | {"all2", "2not1"}
 
 
 def _position_columns(src: CatalogueSource) -> tuple[str, str]:
@@ -189,11 +204,11 @@ def _joined_column_name(
     suffixed = f"{original}{suffix}"
     repeated = f"{suffixed}{suffix}"
     if added:
+        if original in added:
+            return original
         candidates = [name for name in added if name == suffixed or name.startswith(repeated)]
         if candidates:
             return min(candidates, key=len)
-        if original in added:
-            return original
     if suffixed in schema_names:
         return suffixed
     repeated_names = sorted(name for name in schema_names if name.startswith(repeated))
@@ -726,14 +741,7 @@ class CrossMatch:
             is_local=False,
             access_method="hats",
             access_identifier=url,
-            ra_column=overrides.get("ra_column"),
-            dec_column=overrides.get("dec_column"),
-            id_column=overrides.get("id_column"),
-            release_namespace=overrides.get("release_namespace"),
-            release_metadata=overrides.get("release_metadata", {}),
-            photometry=overrides.get("photometry", []),
-            property_evidence=overrides.get("property_evidence", []),
-            frame=overrides.get("frame", "icrs"),
+            **_source_metadata(overrides),
         )
 
     def source_from_table_id(
@@ -794,43 +802,17 @@ class CrossMatch:
         cfg["_archive_name"] = archive_name
         return self._remote_source(cfg, overrides)
 
-    def _resolve_coords(self, columns, overrides):
-        ra = overrides.get("ra_column") or find_coord_columns(columns)[0]
-        dec = overrides.get("dec_column") or find_coord_columns(columns)[1]
-        return ra, dec
-
     def _local_source(self, name, *, path=None, lf=None, overrides) -> CatalogueSource:
-        src = CatalogueSource(name=name, is_local=True, path=path)
-        if lf is not None:
-            src = src.with_frame(lf)
-            src.name = name
-        src.id_column = overrides.get("id_column")
-        src.release_namespace = overrides.get("release_namespace")
-        src.release_metadata = overrides.get("release_metadata", {})
-        src.photometry = overrides.get("photometry", [])
-        src.property_evidence = overrides.get("property_evidence", [])
-        src.ra_err_column = overrides.get("ra_err_column")
-        src.dec_err_column = overrides.get("dec_err_column")
-        src.corr_column = overrides.get("corr_column")
-        src.astrometric_covariance_columns = overrides.get("astrometric_covariance_columns")
-        src.pos_err_units = overrides.get("pos_err_units") or "arcsec"
-        src.default_pos_error_arcsec = overrides.get("default_pos_error_arcsec")
-        src.epoch = overrides.get("epoch")
-        src.epoch_column = overrides.get("epoch_column")
-        src.pm_ra_column = overrides.get("pm_ra_column")
-        src.pm_dec_column = overrides.get("pm_dec_column")
-        src.parallax_column = overrides.get("parallax_column")
-        src.radial_velocity_column = overrides.get("radial_velocity_column")
-        src.frame = overrides.get("frame", "icrs")
+        src = CatalogueSource(
+            name=name, is_local=True, path=path, _frame=lf, **_source_metadata(overrides)
+        )
         # Apply explicit overrides first; fall back to auto-detection. Note that
         # we no longer raise on missing RA/Dec here so ``id_join`` flows can
         # operate on tables without spatial columns; the hard error is now
         # emitted from :func:`xmatcher.matchers.sky_match`.
-        src.ra_column = overrides.get("ra_column")
-        src.dec_column = overrides.get("dec_column")
         if src.ra_column is None or src.dec_column is None:
             try:
-                detected_ra, detected_dec = self._resolve_coords(src.columns(), overrides)
+                detected_ra, detected_dec = find_coord_columns(src.columns())
             except Exception:
                 detected_ra, detected_dec = None, None
             if src.ra_column is None:
@@ -904,8 +886,10 @@ class CrossMatch:
             corr_column=overrides.get("corr_column") or cfg.get("corr_column"),
             astrometric_covariance_columns=overrides.get("astrometric_covariance_columns")
             or cfg.get("astrometric_covariance_columns"),
-            pos_err_units=cfg.get("pos_err_units", "arcsec"),
-            default_pos_error_arcsec=cfg.get("default_pos_error_arcsec"),
+            pos_err_units=overrides.get("pos_err_units") or cfg.get("pos_err_units", "arcsec"),
+            default_pos_error_arcsec=overrides.get(
+                "default_pos_error_arcsec", cfg.get("default_pos_error_arcsec")
+            ),
             epoch=overrides.get("epoch") if "epoch" in overrides else cfg.get("epoch"),
             epoch_column=overrides.get("epoch_column") or cfg.get("epoch_column"),
             pm_ra_column=overrides.get("pm_ra_column") or cfg.get("pm_ra_column"),
@@ -943,21 +927,7 @@ class CrossMatch:
             access_method="hats",
             access_identifier=str(path),
             path=path,
-            ra_column=overrides.get("ra_column"),
-            dec_column=overrides.get("dec_column"),
-            id_column=overrides.get("id_column"),
-            release_namespace=overrides.get("release_namespace"),
-            release_metadata=overrides.get("release_metadata", {}),
-            photometry=overrides.get("photometry", []),
-            property_evidence=overrides.get("property_evidence", []),
-            frame=overrides.get("frame", "icrs"),
-            epoch=overrides.get("epoch"),
-            epoch_column=overrides.get("epoch_column"),
-            pm_ra_column=overrides.get("pm_ra_column"),
-            pm_dec_column=overrides.get("pm_dec_column"),
-            parallax_column=overrides.get("parallax_column"),
-            radial_velocity_column=overrides.get("radial_velocity_column"),
-            astrometric_covariance_columns=overrides.get("astrometric_covariance_columns"),
+            **_source_metadata(overrides),
         )
 
     # --------------------------------------------------------------- execution
@@ -1104,9 +1074,11 @@ class CrossMatch:
         ``engine`` keeps the sequential in-process path.
         """
         check_match_params(params, method="union_match", n_catalogues=len(catalogues))
-        # Force full outer join at every pairwise step.
         union_params = dict(params)
-        union_params.setdefault("join_type", "1or2")
+        join_type = params.get("join_type")
+        if join_type is not None and join_type not in _FULL_OUTER_JOINS:
+            raise CrossMatchError("union_match supports full-outer join types '1or2'/'all' only.")
+        union_params["join_type"] = join_type or "1or2"
 
         # Full-sky unions of N remote surveys: with no region the sequential
         # path has no local footprint to download around, so route all-remote
@@ -1114,14 +1086,18 @@ class CrossMatch:
         # and needs no position. An explicit engine or any region keeps the
         # sequential in-process path.
         engine_choice = str(params.get("engine") or "auto").lower()
-        region_given = (
-            params.get("ra") is not None
-            and params.get("dec") is not None
-            and params.get("radius_deg") is not None
-        )
-        if engine_choice == "auto" and not region_given:
+        region_given = any(params.get(key) is not None for key in ("ra", "dec", "radius_deg"))
+        if engine_choice == "auto" and len(catalogues) >= 2 and not region_given:
             try:
-                all_remote = all(not self.resolve_source(cat, {}).is_local for cat in catalogues)
+                all_remote = True
+                for i, cat in enumerate(catalogues, start=1):
+                    source = self.resolve_source(cat, _side_overrides(params, i))
+                    if source.is_local or (
+                        source.access_method == "hats"
+                        and not is_remote_hats_uri(source.access_identifier)
+                    ):
+                        all_remote = False
+                        break
             except CrossMatchError:
                 all_remote = False
             if all_remote:
@@ -1540,8 +1516,6 @@ class CrossMatch:
         catalogues: list[FrameInput],
         output_file: str | Path | None,
         progress_cb: Callable[[str], None] | None = None,
-        *,
-        union_requested: bool = False,
         **params: Any,
     ) -> None:
         """Distributed N-survey full-outer join via :mod:`xmatcher.ray_union`.
@@ -1555,6 +1529,11 @@ class CrossMatch:
         """
         if output_file is None:
             raise CrossMatchError("engine='ray-union' requires an output file (-o/--output .hats).")
+        if params.get("find") not in (None, "all"):
+            raise CrossMatchError(
+                "engine='ray-union' enumerates counterpart combinations and does not "
+                "support --matches best. Use --matches all or omit --matches."
+            )
         unsupported = [
             key
             for key in (
@@ -1582,7 +1561,6 @@ class CrossMatch:
                 + ", ".join(unsupported)
                 + "; use a pairwise or sequential engine for these options."
             )
-        engine_choice = (params.get("engine") or "auto").lower()
         matcher = params.get("matcher") or "sky"
         if matcher not in ("sky", "skyerr", "skyellipse"):
             raise CrossMatchError(
@@ -1608,13 +1586,8 @@ class CrossMatch:
                     "engine='ray-union' motion alignment requires source epoch and "
                     "proper-motion metadata (or pm_prior with epoch)."
                 )
-        # engine='ray-union' *is* the union engine, so a default join type is
-        # treated as the full outer join (only an explicit non-outer choice is
-        # an error); engine='ray' needs --union/--join 1or2 to mean "union".
-        join_type = params.get("join_type") or "1and2"
-        if (union_requested or engine_choice == "ray-union") and join_type == "1and2":
-            join_type = "1or2"
-        if join_type not in ("1or2", "all"):
+        join_type = params.get("join_type") or "1or2"
+        if join_type not in _FULL_OUTER_JOINS:
             raise CrossMatchError(
                 "engine='ray-union' supports full-outer join types '1or2'/'all' only; "
                 f"got join_type='{join_type}'."
@@ -2008,7 +1981,6 @@ class CrossMatch:
                 catalogues,
                 output_file,
                 progress_cb=progress_cb,
-                union_requested=union_match,
                 **params,
             )
             return None
@@ -2018,6 +1990,9 @@ class CrossMatch:
             and output_file is not None
             and (str(output_file).endswith(".hats") or str(output_file).startswith("vos:"))
             and (params.get("matcher") or "sky") in ("sky", "skyerr", "skyellipse")
+            and params.get("find") in (None, "all")
+            and not params.get("id_join")
+            and not params.get("filter_expr")
             and not params.get("extra_distance_cols")
             and not params.get("prior_columns")
             and not params.get("probabilistic")
@@ -2027,7 +2002,6 @@ class CrossMatch:
                 catalogues,
                 output_file,
                 progress_cb=progress_cb,
-                union_requested=union_match,
                 **params,
             )
             return None
@@ -2039,6 +2013,16 @@ class CrossMatch:
             lazy=True,
             **params,
         )
+        if (
+            len(catalogues) > 2
+            and req.spec.target_epoch is not None
+            and (req.spec.matcher != "sky" or req.spec.pm_prior)
+        ):
+            raise CrossMatchError(
+                "Sequential epoch alignment for more than two catalogues supports plain "
+                "sky matching with measured motion. The accumulated row does not carry "
+                "per-member propagated uncertainties. Use ray-union for an uncertainty-aware union."
+            )
         if req.memory_budget_bytes is not None:
             if union_match and len(catalogues) == 2:
                 from .out_of_core import match_to_output, preflight_request, spill_required
@@ -2152,7 +2136,7 @@ class CrossMatch:
         first_ra, first_dec = _position_columns(first_src)
 
         # First pair.
-        accum_lf = self._dispatch(sources[0], sources[1], req)
+        accum_lf = self._dispatch(sources[0], sources[1], req, progress_cb=progress_cb)
         pair_cols = set(accum_lf.collect_schema().names())
         # The result-side names of catalogue 2's coordinate columns: only
         # suffixes when they collide with catalogue 1's names.
@@ -2226,36 +2210,19 @@ class CrossMatch:
                 first_src,
                 ra_column="_accum_ra",
                 dec_column="_accum_dec",
-                access_method=None
-                if first_src.access_method == "hats"
-                else first_src.access_method,
+                # Every member position was already processed on entry to the
+                # accumulator. Original epoch/PM fields are input measurements.
+                pm_ra_column=None,
+                pm_dec_column=None,
+                access_method=None,
+                is_local=True,
+                path=None,
+                _frame=accum_lf,
             )
-
-            if right_src.access_method == "hats":
-                from . import hats_native
-
-                accum_lf = hats_native.hats_native_crossmatch(
-                    accum_src,
-                    right_src,
-                    req.spec,
-                    engine=req.engine,
-                    local_lf1=accum_lf,
-                    right_suffix=suffix,
-                ).lazy()
-            else:
-                right_lf = right_src.lazy()
-                accum_lf = (
-                    self._local_match(
-                        accum_src,
-                        right_src,
-                        accum_lf,
-                        right_lf,
-                        req,
-                        right_suffix=suffix,
-                    )
-                    .collect()
-                    .lazy()
-                )
+            step_req = replace(req, id_column_2=right_src.id_column) if req.id_join else req
+            accum_lf = self._dispatch(
+                accum_src, right_src, step_req, right_suffix=suffix, progress_cb=progress_cb
+            )
 
             step_cols = set(accum_lf.collect_schema().names())
             step_added = step_cols - accum_cols
@@ -2656,6 +2623,13 @@ class CrossMatch:
         _validate_coordinate_frames(
             [src1, src2], target_epoch=req.spec.target_epoch, id_join=req.id_join
         )
+        if req.id_join and (src1.access_method == "hats" or src2.access_method == "hats"):
+            from .hats_export import scan_hats
+
+            if src1.access_method == "hats":
+                src1 = replace(src1.with_frame(scan_hats(src1)), access_method=None)
+            if src2.access_method == "hats":
+                src2 = replace(src2.with_frame(scan_hats(src2)), access_method=None)
         if src1.access_method == "hats" or src2.access_method == "hats":
             from . import hats_native
 
@@ -2672,7 +2646,9 @@ class CrossMatch:
             ).lazy()
 
         if src1.is_local and src2.is_local:
-            return self._local_match(src1, src2, src1.lazy(), src2.lazy(), req)
+            return self._local_match(
+                src1, src2, src1.lazy(), src2.lazy(), req, right_suffix=right_suffix
+            )
 
         if src1.is_local != src2.is_local:
             return self._local_vs_remote(src1, src2, req, progress_cb=progress_cb)

@@ -43,6 +43,7 @@ The output is a ``p_match`` column in [0, 1]. Numeric evaluation lives in
 import dataclasses
 import logging
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -263,18 +264,27 @@ def _rename_right(right: pl.DataFrame, left_cols, suffix: str = _RIGHT_SUFFIX) -
     re-matching an earlier match output (which already carries ``ra_2``) does
     not create a duplicate ``ra_2``.
     """
-    overlap = set(left_cols) & set(right.columns)
-    if not overlap:
-        return right
-    taken = set(left_cols)
+    rename = _right_column_renames(left_cols, right.columns, suffix)
+    return right.rename(rename) if rename else right
+
+
+def _right_column_renames(
+    left_columns: Iterable[str], right_columns: Iterable[str], suffix: str
+) -> dict[str, str]:
+    """Plan unique right names, including collisions caused by suffixing."""
+    taken = set(left_columns)
+    right = set(right_columns)
+    if taken.isdisjoint(right):
+        return {}
     rename: dict[str, str] = {}
-    for column in sorted(overlap):
-        candidate = f"{column}{suffix}"
+    for column in sorted(right):
+        candidate = column
         while candidate in taken:
             candidate += suffix
-        rename[column] = candidate
+        if candidate != column:
+            rename[column] = candidate
         taken.add(candidate)
-    return right.rename(rename)
+    return rename
 
 
 def _build_result(

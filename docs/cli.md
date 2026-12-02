@@ -101,11 +101,11 @@ xmatcher match [catalogues ...] [options]
 
 | Option | Default | Description |
 |---|---|---|
-| `--matches best\|all` | `best` | Keep the best-ranked eligible match or all eligible matches. The method determines the ranking. |
+| `--matches best\|all` | `best` for pairwise matching, `all` for `ray-union` | Keep the best-ranked eligible match or all eligible matches. The method determines the ranking. |
 | `--post-match-filter SQL` | none | SQL condition applied to selected matches. A rejected best match leaves the primary source without a retained counterpart. |
 | `--extra-distance-cols COLUMN:WEIGHT,...` | none | Rank eligible pairs using sky position and weighted column differences (e.g. `g:0.5,bp_rp:0.3`). |
 | `--keep-rows ROWS` | `matched` (`all-sources` with `--union`) | Select output rows after match selection. See the table below. |
-| `--union` | off | Include unmatched sources from all inputs. |
+| `--union` | off | Include unmatched sources from all inputs. Use `--keep-rows all-sources` if you set row selection explicitly. |
 | `--fof` | off | Group sources linked by chains of matches (Friends-of-Friends). Retain groups containing a source from catalogue 1. |
 | `-o FILE`, `--output FILE` | CSV on stdout | Output path (`.parquet`, `.csv`, `.fits`, `.hats`). An existing file is overwritten. |
 

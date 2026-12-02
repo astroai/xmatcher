@@ -1,7 +1,7 @@
 # xmatcher
 
 [![PyPI version](https://img.shields.io/pypi/v/xmatcher.svg?color=blue)](https://pypi.org/project/xmatcher/)
-[![Python](https://img.shields.io/badge/python-3.13+-blue.svg)](https://www.python.org/downloads/)
+[![Python](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
 [![CI](https://github.com/astroai/xmatcher/actions/workflows/ci.yml/badge.svg)](https://github.com/astroai/xmatcher/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
@@ -35,7 +35,7 @@ pip install xmatcher            # core: local matching, conversion, TAP
 pip install "xmatcher[all]"     # plus HATS, Ray, VizieR/CDS and ML backends
 ```
 
-Python 3.13 or later. torchsky ships wheels for Linux x86_64 and macOS 14+ on
+Python 3.12 or later. torchsky ships wheels for Linux x86_64 and macOS 14+ on
 Apple silicon. See the [installation guide](docs/install.md) for the optional
 extras, the Pixi developer environment and platform notes.
 

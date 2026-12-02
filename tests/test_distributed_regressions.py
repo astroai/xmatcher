@@ -608,6 +608,52 @@ def test_nonlocal_partition_fingerprint_detects_same_size_edits(tmp_path, monkey
     assert ray_union._input_fingerprint(plan.catalogues) != first
 
 
+def test_partition_fingerprint_tracks_individual_files_inside_pixel_directory(tmp_path):
+    import os
+
+    pixel = tmp_path / "Npix=4"
+    pixel.mkdir()
+    leaf = pixel / "part0.snappy.parquet"
+    leaf.write_bytes(b"first")
+    cat = ray_union.CataloguePlan(
+        "catalogue",
+        str(tmp_path),
+        "",
+        "ra",
+        "dec",
+        partitions=[ray_union.PartitionPlan(0, 4, pixel.name)],
+    )
+    first = ray_union._input_fingerprint([cat])
+    initial_stat = leaf.stat()
+    leaf.write_bytes(b"other")
+    os.utime(leaf, ns=(initial_stat.st_atime_ns, initial_stat.st_mtime_ns + 1_000_000))
+
+    assert ray_union._input_fingerprint([cat]) != first
+
+
+def test_union_rest_reuses_partner_tree_and_writes_empty_checkpoint(tmp_path, monkeypatch):
+    import scipy.spatial
+
+    frame = pl.DataFrame({"ra": [42.0, 42.0001, 42.0002], "dec": [5.0, 5.0, 5.0]})
+    sources = [_pixeled_catalogue(tmp_path / str(i), str(i), frame, 6) for i in range(2)]
+    plan = _plan(sources, tmp_path / "out")
+    rest = ray_union.RestPlan(0, 0, {1: [0]})
+    real_tree = scipy.spatial.cKDTree
+    calls = []
+
+    def count_tree(points):
+        calls.append(len(points))
+        return real_tree(points)
+
+    monkeypatch.setattr(ray_union, "_HUB_BLOCK", 1)
+    monkeypatch.setattr(scipy.spatial, "cKDTree", count_tree)
+
+    assert ray_union._run_rest(plan, rest)["rows"] == 0
+    assert calls == [3]
+    checkpoint = tmp_path / "out" / "chunks" / f"{rest.key}.parquet"
+    assert pl.read_parquet(checkpoint).schema == ray_union._empty_union(plan).schema
+
+
 def test_tap_same_service_best_uses_canonical_matcher(monkeypatch):
     from xmatcher import CrossMatch, MatchRequest, remote_tap
     from xmatcher.sources import CatalogueSource

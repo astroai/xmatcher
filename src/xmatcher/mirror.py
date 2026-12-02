@@ -1895,6 +1895,9 @@ def _write_hats_native(
     out_dir = Path(out_dir)
     dataset = out_dir / "dataset"
     dataset.mkdir(parents=True, exist_ok=True)
+    pixel_column = "_mask"
+    while pixel_column in frame.columns:
+        pixel_column += "_"
 
     def split(sub: pl.DataFrame, order: int) -> list[tuple[int, int, pl.DataFrame]]:
         lon = Longitude(sub[ra_column].cast(pl.Float64).to_numpy(), unit="deg")
@@ -1902,8 +1905,10 @@ def _write_hats_native(
         cells = cdshealpix.nested.lonlat_to_healpix(
             lon, lat, np.full(sub.height, order, dtype=np.uint64)
         )
-        parts = sub.with_columns(pl.Series("_mask", cells)).partition_by("_mask", as_dict=True)
-        return [(order, int(k[0]), psub.drop("_mask")) for k, psub in parts.items()]
+        parts = sub.with_columns(pl.Series(pixel_column, cells)).partition_by(
+            pixel_column, as_dict=True
+        )
+        return [(order, int(k[0]), psub.drop(pixel_column)) for k, psub in parts.items()]
 
     segments: list[tuple[int, int, pl.DataFrame]] = []
     if not frame.is_empty():
