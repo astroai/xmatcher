@@ -82,11 +82,18 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  linux-py312:
-    # The oldest supported Python (requires-python), with the same offline gate.
-    name: Ubuntu 24.04 / Python 3.12
+  linux-python:
+    # The oldest (requires-python) and newest supported Python, with the same
+    # offline gate as the default environment.
+    name: Ubuntu 24.04 / Python ${{ matrix.python }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { python: "3.12", env: py312 }
+          - { python: "3.14", env: py314 }
     env:
       PYTHONNOUSERSITE: "1"
     steps:
@@ -97,19 +104,19 @@ jobs:
         uses: prefix-dev/setup-pixi@d3f436a425481402e6a95a1d1fc10331c708cd9e # v0.10.2
         with:
           pixi-version: v0.82.0
-          environments: py312
+          environments: ${{ matrix.env }}
           run-install: true
           locked: true
           cache: true
           cache-write: ${{ github.event_name == 'push' && github.ref_name == 'main' }}
 
-      - name: Run lint, type checks, and offline tests on Python 3.12
-        run: pixi run -e py312 ci-local
+      - name: Run lint, type checks, and offline tests
+        run: pixi run -e ${{ matrix.env }} ci-local
 
   release:
     name: Publish GitHub release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, linux-py312]
+    needs: [linux, linux-python]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -132,7 +139,7 @@ jobs:
   pypi:
     name: Publish package to PyPI
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, linux-py312, release]
+    needs: [linux, linux-python, release]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment:

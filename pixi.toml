@@ -54,10 +54,15 @@ XMATCHER_EXPECT_TORCHSKY = "1"
 [feature.py313.dependencies]
 python = "3.13.*"
 
-# The oldest supported Python (requires-python), tested in CI beside the default.
+# The oldest supported Python (requires-python) and the newest supported one,
+# tested in CI beside the default.
 [feature.py312.dependencies]
 python = "3.12.*"
+
+[feature.py314.dependencies]
+python = "3.14.*"
 
 [environments]
 default = { features = ["py313"], solve-group = "default" }
 py312 = { features = ["py312"], solve-group = "py312" }
+py314 = { features = ["py314"], solve-group = "py314" }

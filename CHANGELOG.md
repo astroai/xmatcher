@@ -11,9 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- The package requires Python 3.12 or later (was 3.13). The `py312` Pixi
-  environment and a CI job run the release gate on Python 3.12; the default
-  environment stays on Python 3.13.
+- The package requires Python 3.12 or later (was 3.13) and supports Python
+  3.14. The `py312` and `py314` Pixi environments and CI jobs run the release
+  gate on Python 3.12 and 3.14; the default environment stays on Python 3.13.
 - The `hats`, `hats-ray` and `all` extras require hats below 0.12. hats 0.12
   reads only a `hats.properties` file, so it cannot open catalogues that carry
   `properties`, as xmatcher's writer and earlier hats releases produce them.
