@@ -201,6 +201,10 @@ class LocalStorage(Storage):
         self._check_writable()
         target = self._path(rel)
         target.parent.mkdir(parents=True, exist_ok=True)
+        if local.parent == target.parent and local.name.endswith(".part"):
+            _fsync(local)
+            os.replace(local, target)
+            return
         tmp = _tmp_path(target)
         try:
             shutil.copy2(local, tmp)

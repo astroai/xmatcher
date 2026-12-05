@@ -2157,7 +2157,7 @@ def ray_union_match(
         for sub in ("chunks", "dataset"):
             if (out / sub).exists():
                 shutil.rmtree(out / sub)
-        for name in ("properties", "partition_info.csv"):
+        for name in ("properties", "hats.properties", "partition_info.csv"):
             (out / name).unlink(missing_ok=True)
 
     if progress_cb:

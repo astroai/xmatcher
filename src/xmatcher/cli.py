@@ -304,6 +304,7 @@ SUBCOMMANDS = (
     "sync",
     "project-hats",
     "export-hats",
+    "qa-hats",
     "convert",
     "doctor",
 )
@@ -1395,6 +1396,7 @@ def _build_sync_subparser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--rate-limit",
+        "--rate-limit-rps",
         dest="rate_limit_rps",
         type=float,
         help="Requests/sec per remote host (default 1.0; 0 disables throttling).",
@@ -1412,7 +1414,16 @@ def _build_sync_subparser() -> argparse.ArgumentParser:
         "then cache.root in the configuration, then ~/.cache/xmatcher.",
     )
     parser.add_argument(
+        "-o",
+        "--output-dir",
+        dest="output_dir",
+        metavar="DIR",
+        help="Mirror a single remote HATS catalogue directly into this directory "
+        "(flat HATS tree with atomic .part downloads and clean resume).",
+    )
+    parser.add_argument(
         "--threads",
+        "--workers",
         dest="workers",
         type=int,
         default=8,
@@ -1546,6 +1557,107 @@ def _build_export_hats_subparser() -> argparse.ArgumentParser:
         dest="keep_healpix29",
         action="store_true",
         help="Keep the HATS _healpix_29 index column.",
+    )
+    _add_global_options(parser)
+    return parser
+
+
+def _build_qa_hats_subparser() -> argparse.ArgumentParser:
+    """Standalone parser for the ``qa-hats`` subcommand."""
+    parser = argparse.ArgumentParser(
+        prog="xmatcher qa-hats",
+        description=(
+            "Run the bounded-memory 6-layer Per-HATS QA suite on a local HATS v0/v1.0\n"
+            "catalogue and emit qa_report.json + QA_REPORT.md with PASS/WARN/FAIL verdicts.\n\n"
+            "Exit code is 0 for PASS/WARN and 1 if any layer reports FAIL."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  xmatcher qa-hats /arc/projects/hats/gaia/dr4 --output-dir ./qa/gaia_dr4 --expect-acl public\n"
+            "  xmatcher qa-hats /arc/projects/hats/ps1/otmo --output-dir ./qa/ps1 \\\n"
+            "      --id-cols objID --epoch-col epochMean --epoch-format mjd \\\n"
+            "      --gaia-ref /arc/projects/hats/gaia/dr4 --sample-parts 64 --ps1-ndet-audit\n"
+        ),
+    )
+    parser.add_argument(
+        "hats_path",
+        help="Path to a local HATS catalogue directory.",
+    )
+    parser.add_argument(
+        "-o",
+        "--output-dir",
+        dest="output_dir",
+        required=True,
+        metavar="DIR",
+        help="Directory where qa_report.json and QA_REPORT.md will be written.",
+    )
+    parser.add_argument(
+        "--id-cols",
+        dest="id_cols",
+        metavar="COL,...",
+        help="Comma-separated native ID column(s) for Layer 3 uniqueness checks.",
+    )
+    parser.add_argument(
+        "--phot-cols",
+        dest="phot_cols",
+        metavar="COL,...",
+        help="Comma-separated photometric columns for Layer 1 dtype and Layer 5 checks.",
+    )
+    parser.add_argument(
+        "--err-cols",
+        dest="err_cols",
+        metavar="COL,...",
+        help="Comma-separated positional/photometric error or ivar columns.",
+    )
+    parser.add_argument(
+        "--epoch-col",
+        dest="epoch_col",
+        metavar="COL",
+        help="Per-row observation epoch column for Layer 4 epoch & PM-sign checks.",
+    )
+    parser.add_argument(
+        "--epoch-format",
+        dest="epoch_format",
+        choices=("jyear", "mjd", "jd"),
+        help="Format of --epoch-col (default: auto-detect).",
+    )
+    parser.add_argument(
+        "--gaia-ref",
+        dest="gaia_ref",
+        metavar="GAIA_HATS",
+        help="Path to a local Gaia HATS reference catalogue for Layer 4 PM-sign & Layer 5 colour-locus checks.",
+    )
+    parser.add_argument(
+        "--sample-parts",
+        dest="sample_parts",
+        metavar="N",
+        type=int,
+        help="Deterministically sample N partitions for row-level Layers 2-6 (Layer 1 always audits ALL partitions).",
+    )
+    parser.add_argument(
+        "--expect-acl",
+        dest="expect_acl",
+        choices=("public", "private"),
+        help="Enforce POSIX world-access policy in Layer 6 (public: o+rX; private: o-rwx).",
+    )
+    parser.add_argument(
+        "--ps1-ndet-audit",
+        dest="ps1_ndet_audit",
+        action="store_true",
+        help="Compute the PS1 nDetections / nStackDetections finite-photometry matrix in Layer 5.",
+    )
+    parser.add_argument(
+        "--ra-col",
+        dest="ra_col",
+        metavar="COL",
+        help="Override RA column name (default: hats_col_ra from properties).",
+    )
+    parser.add_argument(
+        "--dec-col",
+        dest="dec_col",
+        metavar="COL",
+        help="Override Dec column name (default: hats_col_dec from properties).",
     )
     _add_global_options(parser)
     return parser
@@ -1878,7 +1990,7 @@ _xmatcher_endpoints=(
 {ep_array}
 )
 _xmatcher_shells=( bash zsh fish )
-_xmatcher_subcommands=( match list describe discover search adopt completion sync project-hats export-hats convert doctor )
+_xmatcher_subcommands=( match list describe discover search adopt completion sync project-hats export-hats qa-hats convert doctor )
 
 _xmatcher() {{
     local cur="" words="" cword=0 i subcmd=""
@@ -2030,7 +2142,7 @@ function _xmatcher_needs_shell
     test "$cmd" = completion
 end
 
-set -l _xmatcher_subcommands match list describe discover search adopt completion sync project-hats export-hats convert doctor
+set -l _xmatcher_subcommands match list describe discover search adopt completion sync project-hats export-hats qa-hats convert doctor
 
 {cat_lines}
 
@@ -2074,6 +2186,7 @@ def _build_top_parser() -> argparse.ArgumentParser:
         "  sync        store a local copy of remote catalogues in the HATS cache\n"
         "  project-hats  write selected columns to a new HATS catalogue\n"
         "  export-hats   write a HATS catalogue to one Parquet or FITS file\n"
+        "  qa-hats     run 6-layer bounded-memory QA on a HATS catalogue\n"
         "  convert     convert between FITS, Parquet, HATS and CSV (any direction)\n"
         "  completion  emit a shell tab-completion script (bash | zsh | fish)\n"
         "  doctor      report drift between your xmatcher.yaml and the bundled baseline\n"
@@ -2794,27 +2907,32 @@ def _run_sync_subcommand(argv: Sequence[str]) -> int:
         rate_limit = args.rate_limit_rps
         if rate_limit is None:
             rate_limit = float(cache_cfg.get("rate_limit_rps", 1.0))
+        if args.output_dir and len(args.catalogues) > 1:
+            raise CrossMatchError("--output-dir accepts a single catalogue at a time.")
         total = SyncStats()
         for name in args.catalogues:
             resolved = cm.resolve_name(name)
             cat_cfg = cm.catalogues_config.get(resolved, {})
             src = cm.resolve_source(name, {})
-            in_place = resolve_in_place(src, read_roots=read_roots, cache_root=cache_root)
-            if in_place is not None:
-                console.info(
-                    f"  {name}: served in place by the read-only "
-                    f"{in_place.read_only_origin} copy {in_place.access_identifier}; "
-                    "nothing to sync"
-                )
-                continue
+            if not args.output_dir:
+                in_place = resolve_in_place(src, read_roots=read_roots, cache_root=cache_root)
+                if in_place is not None:
+                    console.info(
+                        f"  {name}: served in place by the read-only "
+                        f"{in_place.read_only_origin} copy {in_place.access_identifier}; "
+                        "nothing to sync"
+                    )
+                    continue
             one_limit = rate_limit
             if args.rate_limit_rps is None:
                 one_limit = float((cat_cfg.get("sync") or {}).get("rate_limit_rps", rate_limit))
-            progress = Progress(f"Syncing {name} (cache: {cache_root})", enabled=console.enabled)
+            dest_label = f"dir: {args.output_dir}" if args.output_dir else f"cache: {cache_root}"
+            progress = Progress(f"Syncing {name} ({dest_label})", enabled=console.enabled)
             with progress:
                 stats = sync_catalogue(
                     src,
                     cache_root=cache_root,
+                    output_dir=args.output_dir,
                     replica_roots=roots[1:],
                     rate_limit_rps=one_limit,
                     workers=int(args.workers),
@@ -2906,6 +3024,55 @@ def _run_export_hats(argv: Sequence[str]) -> int:
         return 0
 
     return _guarded(cm, console, body)
+
+
+def _run_qa_hats(argv: Sequence[str]) -> int:
+    parser = _build_qa_hats_subparser()
+    args = parser.parse_args(list(argv))
+    setup_logging(args.verbose)
+    console = _make_console(no_color=bool(getattr(args, "no_color", False)))
+
+    def _split_csv(val: str | None) -> list[str] | None:
+        if not val:
+            return None
+        return [c.strip() for c in val.split(",") if c.strip()]
+
+    try:
+        from .qa_hats import qa_hats
+
+        report = qa_hats(
+            args.hats_path,
+            args.output_dir,
+            id_cols=_split_csv(args.id_cols),
+            phot_cols=_split_csv(args.phot_cols),
+            err_cols=_split_csv(args.err_cols),
+            epoch_col=args.epoch_col,
+            epoch_format=args.epoch_format,
+            gaia_ref=args.gaia_ref,
+            sample_parts=args.sample_parts,
+            expect_acl=args.expect_acl,
+            ps1_ndet_audit=bool(args.ps1_ndet_audit),
+            ra_col=args.ra_col,
+            dec_col=args.dec_col,
+        )
+    except (CrossMatchError, OSError, ValueError) as exc:
+        console.error(f"Error: {exc}")
+        return 2
+
+    verdict = report["overall_verdict"]
+    verdicts_str = " ".join(
+        f"L{i}={v}" for i, v in enumerate(report["layer_verdicts"].values(), start=1)
+    )
+    msg = (
+        f"qa-hats {verdict}: {verdicts_str} "
+        f"({report['runtime']['elapsed_s']:.2f}s, peak {report['runtime']['peak_rss_mb']:.1f} MiB) "
+        f"-> {args.output_dir}"
+    )
+    if verdict == "FAIL":
+        console.error(msg)
+        return 1
+    console.info(msg)
+    return 0
 
 
 def _run_convert(argv: Sequence[str]) -> int:
@@ -3547,6 +3714,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_project_hats(remaining)
     if cmd == "export-hats":
         return _run_export_hats(remaining)
+    if cmd == "qa-hats":
+        return _run_qa_hats(remaining)
     if cmd == "convert":
         return _run_convert(remaining)
     if cmd == "describe":

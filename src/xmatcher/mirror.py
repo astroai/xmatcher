@@ -81,6 +81,14 @@ _TAP_CEILING_FACTOR = 1.5
 _MANIFEST_NAME = "sync.json"
 #: Version of the HATS layout ``_write_hats_native`` produces (see there).
 _HATS_LAYOUT = 2
+#: HATS properties file names, in lookup order (HATS v0 and v1.0).
+PROPERTIES_NAMES = ("properties", "hats.properties")
+_HATS_PROPERTIES_RELS = (
+    "properties",
+    "hats.properties",
+    "dataset/properties",
+    "dataset/hats.properties",
+)
 _HATS_METADATA_NAMES = frozenset(
     {
         "properties",
@@ -89,6 +97,8 @@ _HATS_METADATA_NAMES = frozenset(
         "partition_info.parquet",
         "_common_metadata",
         "_metadata",
+        "point_map.fits",
+        "skymap.fits",
     }
 )
 _HTTP_RETRIES = 3
@@ -338,9 +348,40 @@ def _http_probe(url: str, bucket: TokenBucket) -> tuple[bool, int | None]:
         return False, None
 
 
+def _join_rel(prefix: str, rel: str) -> str:
+    prefix = prefix.strip("/")
+    rel = rel.lstrip("/")
+    return f"{prefix}/{rel}" if prefix else rel
+
+
+def _has_hats_properties(cache: Storage, prefix: str) -> bool:
+    """True when a HATS properties file (``properties`` or ``hats.properties``) exists."""
+    return any(cache.exists(_join_rel(prefix, rel)) for rel in _HATS_PROPERTIES_RELS)
+
+
+def _verify_parquet_file(path: Path, *, expected_rows: int | None = None) -> int:
+    """Verify Parquet magic/footer and optional row count; return ``num_rows``."""
+    import pyarrow.parquet as pq  # noqa: PLC0415
+
+    pf = pq.ParquetFile(path)
+    num_rows = int(pf.metadata.num_rows)
+    if num_rows < 0:
+        raise OSError(f"Parquet file {path.name} reports negative row count ({num_rows})")
+    if expected_rows is not None and num_rows != expected_rows:
+        raise OSError(f"Parquet file {path.name} has {num_rows} rows, expected {expected_rows}")
+    return num_rows
+
+
+def _verify_parquet_metadata_file(path: Path) -> None:
+    """Verify a Parquet ``_metadata`` or ``_common_metadata`` file footer."""
+    import pyarrow.parquet as pq  # noqa: PLC0415
+
+    pq.read_metadata(path)
+
+
 def _http_hats_properties(root: str, bucket: TokenBucket) -> tuple[dict[str, Any], int] | None:
     """Find parseable HATS properties, rejecting generic login/error pages."""
-    for rel in ("properties", "dataset/properties", "hats.properties"):
+    for rel in _HATS_PROPERTIES_RELS:
         try:
             body, size = _http_request(f"{root}/{rel}", bucket)
         except (urllib.error.HTTPError, urllib.error.URLError, OSError):
@@ -353,7 +394,6 @@ def _http_hats_properties(root: str, bucket: TokenBucket) -> tuple[dict[str, Any
     return None
 
 
-_HATS_PROPERTIES_RELS = ("properties", "dataset/properties", "hats.properties")
 _COLLECTION_PROPERTIES = "collection.properties"
 
 
@@ -646,17 +686,19 @@ def _http_partition_files_from_info(
                 )
             continue
         candidates = (rel,) if rel.endswith(".parquet") else (rel, f"{rel}.parquet")
+        expected_count = _as_size(row.get("count"))
         if probe_pixels:
             for candidate in candidates:
                 found, remote_size = _http_probe(f"{root}/{candidate}", bucket)
                 if found:
                     listed_size = _as_size(row.get("file_size"))
-                    files.append(
-                        {
-                            "rel": candidate,
-                            "size": remote_size if remote_size is not None else listed_size,
-                        }
-                    )
+                    entry_dict: dict[str, Any] = {
+                        "rel": candidate,
+                        "size": remote_size if remote_size is not None else listed_size,
+                    }
+                    if expected_count is not None:
+                        entry_dict["count"] = expected_count
+                    files.append(entry_dict)
                     break
             else:
                 raise OSError(
@@ -667,13 +709,14 @@ def _http_partition_files_from_info(
             # CSV listings on large trees (e.g. PS1 otmo, ~27k pixels) would spend
             # hours on HEAD probes before any GET; trust the HATS path convention.
             candidate = candidates[-1] if not rel.endswith(".parquet") else rel
-            files.append(
-                {
-                    "rel": candidate,
-                    "size": _as_size(row.get("file_size")),
-                    "generation": generation,
-                }
-            )
+            entry_dict = {
+                "rel": candidate,
+                "size": _as_size(row.get("file_size")),
+                "generation": generation,
+            }
+            if expected_count is not None:
+                entry_dict["count"] = expected_count
+            files.append(entry_dict)
 
     files.append(properties)
     metadata_files = (
@@ -685,6 +728,8 @@ def _http_partition_files_from_info(
         "dataset/_metadata",
         "_common_metadata",
         "_metadata",
+        "point_map.fits",
+        "skymap.fits",
     )
     known = {entry["rel"] for entry in files}
     for extra in metadata_files:
@@ -854,11 +899,7 @@ def _http_walk_hats(root: str, bucket: TokenBucket) -> tuple[list[dict[str, Any]
     if properties_info is None or not out:
         return [], False
     properties, row_count = properties_info
-    out = [
-        entry
-        for entry in out
-        if entry["rel"] not in ("properties", "dataset/properties", "hats.properties")
-    ]
+    out = [entry for entry in out if entry["rel"] not in _HATS_PROPERTIES_RELS]
     out.append(properties)
     has_pixels = any("Norder=" in entry["rel"] for entry in out)
     has_partition_info = any(
@@ -954,7 +995,7 @@ def _storage_hats_listing(reader: Any, ident: str) -> list[dict[str, Any]]:
             f"could not confirm HATS properties at {ident}; preserving the existing mirror"
         )
     with tempfile.TemporaryDirectory(prefix="xmatcher-hats-list-") as directory:
-        props_path = Path(directory) / "properties"
+        props_path = Path(directory) / Path(props_rel).name
         storage.stage_in(props_rel, props_path)
         row_count = _hats_property_count(props_path.read_bytes())
         if row_count is None:
@@ -1034,15 +1075,17 @@ def _storage_hats_listing(reader: Any, ident: str) -> list[dict[str, Any]]:
                 out.append({"rel": candidate, "size": size(candidate)})
             continue
         candidates = (rel,) if rel.endswith(".parquet") else (rel, f"{rel}.parquet")
+        expected_count = _as_size(row.get("count"))
         found = next((candidate for candidate in candidates if exists(candidate)), None)
         if found is not None:
             found_size = size(found)
-            out.append(
-                {
-                    "rel": found,
-                    "size": found_size if found_size >= 0 else _as_size(row.get("file_size")),
-                }
-            )
+            entry_dict: dict[str, Any] = {
+                "rel": found,
+                "size": found_size if found_size >= 0 else _as_size(row.get("file_size")),
+            }
+            if expected_count is not None:
+                entry_dict["count"] = expected_count
+            out.append(entry_dict)
             continue
         # hats-import and LSDB write multi-file pixels as
         # `Npix=N/part0.snappy.parquet`, and the IRSA/S3 exports publish no
@@ -1240,21 +1283,34 @@ def _mirror_remote_hats(
     stats: SyncStats,
     min_free_gb: float,
     endpoint: CatalogueSource | None = None,
+    target_prefix: str | None = None,
 ) -> None:
-    """Mirror every remote HATS partition file into ``cache/<name>/<version>``.
+    """Mirror every remote HATS partition file into ``cache/<name>/<version>`` (or ``target_prefix``).
 
     ``endpoint`` (fallback copy) swaps the fetching URL while ``src`` keeps
     the cache identity (name + version dir), so a mirror served by a
     different copy still lands where ``locate_mirrored(src)`` looks.
+    When ``target_prefix == ""`` (explicit ``output_dir`` sync), files land
+    directly under ``cache.root``.
     Before any transfer, a local cache must hold the listed bytes still to
     fetch plus ``min_free_gb`` GiB (see :func:`_assert_fits`).
     """
     fetch = endpoint or src
     version = _version_dir(src)
-    prefix = f"{_safe_name(src.name)}/{version}"
-    remote = _remote_hats_listing(fetch, bucket=bucket)
+    prefix = (
+        f"{_safe_name(src.name)}/{version}" if target_prefix is None else target_prefix.strip("/")
+    )
+    raw_remote = _remote_hats_listing(fetch, bucket=bucket)
+    # Deduplicate by rel so no two concurrent worker threads write the same .part file.
+    seen_rels: set[str] = set()
+    remote: list[dict[str, Any]] = []
+    for entry in raw_remote:
+        rel = entry["rel"]
+        if rel not in seen_rels:
+            seen_rels.add(rel)
+            remote.append(entry)
     failed_before = stats.failed
-    manifest_rel = f"{prefix}/{_MANIFEST_NAME}"
+    manifest_rel = _join_rel(prefix, _MANIFEST_NAME)
     manifest = _read_json(cache, manifest_rel)
     previous_fetched_at = manifest.get("fetched_at")
     downloaded_before = stats.files_downloaded
@@ -1279,26 +1335,54 @@ def _mirror_remote_hats(
     def do_fetch(entry: dict[str, Any]) -> None:
         nonlocal rewriting
         rel = entry["rel"]
-        tmpdir = Path(tempfile.mkdtemp(prefix="xmatcher-"))
-        local_tmp = tmpdir / Path(rel).name
-        cache_rel = f"{prefix}/{rel}"
-        backup = tmpdir / "previous"
+        cache_rel = _join_rel(prefix, rel)
+        tmpdir: Path | None = None
+        if isinstance(cache, LocalStorage):
+            cache._check_writable()
+            target = cache._path(cache_rel)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            local_tmp = target.parent / f".{target.name}.part"
+        else:
+            tmpdir = Path(tempfile.mkdtemp(prefix="xmatcher-"))
+            local_tmp = tmpdir / f"{Path(rel).name}.part"
+        backup: Path | None = None
         had_old = False
         backup_ready = False
         upload_started = False
         try:
+            content_length: int | None = None
             reader = _remote_reader(fetch.access_identifier or "", bucket)
             if reader is not None:
                 # vos:/s3://hf:// trees have no HTTP directory endpoint;
                 # transfer through the tree reader to a temp file, then publish.
                 reader.stage_in(rel, local_tmp)
             else:
-                _http_request(_remote_url(fetch, rel), bucket, dest=local_tmp)
-            # LocalStorage publishes each file with os.replace. VOSpace lacks
+                _, content_length = _http_request(_remote_url(fetch, rel), bucket, dest=local_tmp)
+            received = local_tmp.stat().st_size
+            if content_length is not None and received != content_length:
+                raise http.client.IncompleteRead(b"", max(0, content_length - received))
+            expected_size = entry.get("size")
+            if (
+                content_length is None
+                and isinstance(expected_size, int)
+                and expected_size >= 0
+                and received != expected_size
+            ):
+                raise OSError(
+                    f"size mismatch for {rel}: received {received} bytes, expected {expected_size}"
+                )
+            num_rows: int | None = None
+            if rel.lower().endswith(".parquet"):
+                num_rows = _verify_parquet_file(local_tmp, expected_rows=entry.get("count"))
+            elif Path(rel).name in ("_common_metadata", "_metadata"):
+                _verify_parquet_metadata_file(local_tmp)
+            # LocalStorage publishes each .part file with fsync + os.replace. VOSpace lacks
             # that guarantee, so keep one prior file beside the staged update
             # for rollback if its upload fails.
             had_old = not isinstance(cache, LocalStorage) and cache.exists(cache_rel)
             if had_old:
+                assert tmpdir is not None
+                backup = tmpdir / "previous"
                 cache.stage_in(cache_rel, backup)
                 backup_ready = True
             with lock:
@@ -1310,6 +1394,8 @@ def _mirror_remote_hats(
             cache.stage_out(local_tmp, cache_rel)
             stored = cache.size(cache_rel)
             record: dict[str, Any] = {"size": stored}
+            if num_rows is not None:
+                record["rows"] = num_rows
             if entry.get("generation"):
                 record["generation"] = entry["generation"]
             with lock:
@@ -1324,7 +1410,7 @@ def _mirror_remote_hats(
             with lock:
                 stats.failed += 1
             logger.warning("sync %s: failed to fetch %s: %s", src.name, rel, exc)
-            if backup_ready:
+            if backup_ready and backup is not None:
                 try:
                     cache.stage_out(backup, cache_rel)
                 except Exception as rollback_exc:  # noqa: BLE001
@@ -1346,24 +1432,67 @@ def _mirror_remote_hats(
                         rollback_exc,
                     )
         finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
+            local_tmp.unlink(missing_ok=True)
+            if tmpdir is not None:
+                shutil.rmtree(tmpdir, ignore_errors=True)
 
     data_todo: list[dict[str, Any]] = []
     metadata_todo: list[dict[str, Any]] = []
+    adopted_unmanifested = False
+    files_existing = manifest.setdefault("files", {})
     for entry in remote:
         rel = entry["rel"]
-        old = manifest.get("files", {}).get(rel) or {}
-        old_size = old.get("size")
+        cache_rel = _join_rel(prefix, rel)
+        old = files_existing.get(rel)
+        old_size = old.get("size") if isinstance(old, dict) else None
         new_size = entry.get("size")
         generation = entry.get("generation")
         if new_size is None and generation is not None:
             # Size-less listing (partition_info.csv): unchanged while the tree
             # generation it was downloaded under is unchanged.
-            unchanged = old.get("generation") == generation
+            unchanged = isinstance(old, dict) and old.get("generation") == generation
         else:
             unchanged = old_size == new_size
+        on_disk_ok = False
         if not force and isinstance(old_size, int) and old_size >= 0 and unchanged:
+            if isinstance(cache, LocalStorage):
+                on_disk_ok = cache.exists(cache_rel) and cache.size(cache_rel) == old_size
+            else:
+                on_disk_ok = True
+        if on_disk_ok:
             stats.files_skipped += 1
+        elif (
+            not force
+            and old is None
+            and isinstance(cache, LocalStorage)
+            and rel.lower().endswith(".parquet")
+            and Path(rel).name not in _HATS_METADATA_NAMES
+            and cache.exists(cache_rel)
+        ):
+            # Resume adoption: a partition that landed atomically before an abrupt crash
+            # (prior to the next manifest checkpoint) is verified and adopted without re-fetching.
+            disk_size = cache.size(cache_rel)
+            size_ok = (
+                (disk_size == new_size)
+                if isinstance(new_size, int) and new_size >= 0
+                else (disk_size > 0)
+            )
+            if size_ok:
+                try:
+                    num_rows = _verify_parquet_file(
+                        cache._path(cache_rel), expected_rows=entry.get("count")
+                    )
+                except Exception:  # noqa: BLE001 - corrupted file will be re-downloaded
+                    data_todo.append(entry)
+                else:
+                    rec: dict[str, Any] = {"size": disk_size, "rows": num_rows}
+                    if generation:
+                        rec["generation"] = generation
+                    files_existing[rel] = rec
+                    adopted_unmanifested = True
+                    stats.files_skipped += 1
+            else:
+                data_todo.append(entry)
         elif Path(rel).name in _HATS_METADATA_NAMES:
             metadata_todo.append(entry)
         else:
@@ -1377,7 +1506,7 @@ def _mirror_remote_hats(
             for entry in entries:
                 do_fetch(entry)
 
-    _assert_fits(cache, src, data_todo + metadata_todo, manifest.get("files", {}), min_free_gb)
+    _assert_fits(cache, src, data_todo + metadata_todo, files_existing, min_free_gb)
     if progress_cb:
         progress_cb(f"sync {src.name}: {len(data_todo) + len(metadata_todo)} file(s) to fetch")
     try:
@@ -1388,7 +1517,7 @@ def _mirror_remote_hats(
     except BaseException:
         # Interrupted (Ctrl-C, worker shutdown): keep what already landed.
         with lock:
-            if rewriting:
+            if rewriting or adopted_unmanifested:
                 checkpoint()
         raise
 
@@ -1398,7 +1527,7 @@ def _mirror_remote_hats(
         remote_rels = {entry["rel"] for entry in remote}
         for stale in sorted(set(files_manifest) - remote_rels):
             try:
-                cache.rm(f"{prefix}/{stale}")
+                cache.rm(_join_rel(prefix, stale))
             except Exception as exc:  # noqa: BLE001
                 # Keep the manifest entry so the next sync retries the removal,
                 # and still persist the files already pruned or downloaded.
@@ -1413,13 +1542,18 @@ def _mirror_remote_hats(
             manifest["fetched_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         else:
             manifest.pop("fetched_at", None)
-    elif stats.files_downloaded > downloaded_before:
+    elif stats.files_downloaded > downloaded_before or adopted_unmanifested:
         # Keep successful per-file updates discoverable after a partial sync;
         # metadata and stale-file pruning wait for a complete data phase.
         manifest["version"] = version
         manifest["source"] = src.access_identifier
         manifest.pop("fetched_at", None)
-    if stats.files_downloaded > downloaded_before or stats.failed == failed_before or pruned:
+    if (
+        stats.files_downloaded > downloaded_before
+        or stats.failed == failed_before
+        or pruned
+        or adopted_unmanifested
+    ):
         _write_json(cache, manifest_rel, manifest)
     elif rewriting and previous_fetched_at:
         # Every publication failed, so the previous complete tree still stands.
@@ -1472,14 +1606,17 @@ def _assert_fits(
 
 
 @contextlib.contextmanager
-def _sync_lock(cache: Storage, src: CatalogueSource) -> Iterator[None]:
+def _sync_lock(
+    cache: Storage, src: CatalogueSource, *, target_prefix: str | None = None
+) -> Iterator[None]:
     """Hold an exclusive per-tree lock for the whole sync of ``src``.
 
     Two concurrent syncs of one tree (a cron job and a manual run, or two
     sessions on a shared ``/arc`` cache) interleave partition writes and the
     last ``sync.json`` write wins, so a mirror can be marked complete over
     the other run's half-written files.  The lock is a ``flock`` on
-    ``<name>/.<version>.lock``, released by the kernel if the process dies.
+    ``<name>/.<version>.lock`` (or beside an explicit ``output_dir``),
+    released by the kernel if the process dies.
     VOSpace has no lock primitive, so ``vos:`` caches are not locked.
     """
     if not isinstance(cache, LocalStorage):
@@ -1487,7 +1624,14 @@ def _sync_lock(cache: Storage, src: CatalogueSource) -> Iterator[None]:
         return
     import fcntl  # noqa: PLC0415 - POSIX only, like the supported platforms
 
-    path = cache.root / _safe_name(src.name) / f".{_version_dir(src)}.lock"
+    if target_prefix == "":
+        parent = cache.root.parent
+        if parent != cache.root and os.access(parent, os.W_OK):
+            path = parent / f".{cache.root.name}.xmatcher-sync.lock"
+        else:
+            path = cache.root / ".xmatcher-sync.lock"
+    else:
+        path = cache.root / _safe_name(src.name) / f".{_version_dir(src)}.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a") as handle:
         try:
@@ -1807,7 +1951,7 @@ def _mirror_tap(
     # Layout 2: rows start from the twelve order-0 base cells (layout 1 put a
     # frame below the threshold entirely into pixel 0); rebuild older trees.
     stale_layout = manifest.get("hats_layout") != _HATS_LAYOUT
-    if changed or force or stale_layout or not cache.exists(f"{prefix}/properties"):
+    if changed or force or stale_layout or not _has_hats_properties(cache, prefix):
         page_rels = [
             page_rel(int(index), entry)
             for index, entry in sorted(
@@ -2065,6 +2209,7 @@ def _sync_with_failover(
     progress_cb: Callable[[str], None] | None,
     stats: SyncStats,
     min_free_gb: float,
+    target_prefix: str | None = None,
 ) -> None:
     """Mirror ``src``, retrying endpoint-class failures across its fallbacks.
 
@@ -2095,17 +2240,18 @@ def _sync_with_failover(
                     stats.files_skipped,
                     stats.failed,
                 )
-                _mirror_remote_hats(
-                    src,
-                    cache,
-                    bucket=bucket,
-                    force=force,
-                    workers=workers,
-                    progress_cb=progress_cb,
-                    stats=stats,
-                    min_free_gb=min_free_gb,
-                    endpoint=cand,
-                )
+                mirror_kwargs: dict[str, Any] = {
+                    "bucket": bucket,
+                    "force": force,
+                    "workers": workers,
+                    "progress_cb": progress_cb,
+                    "stats": stats,
+                    "min_free_gb": min_free_gb,
+                    "endpoint": cand,
+                }
+                if target_prefix is not None:
+                    mirror_kwargs["target_prefix"] = target_prefix
+                _mirror_remote_hats(src, cache, **mirror_kwargs)
                 d_fail = stats.failed - fa0
                 if d_fail > 0:
                     raise urllib.error.URLError(
@@ -2223,7 +2369,13 @@ def _copy_tree_files(src_storage: Storage, dst_storage: Storage, rel: str) -> No
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def _replicate_to_roots(cache: Storage, src: CatalogueSource, replica_roots: list[str]) -> None:
+def _replicate_to_roots(
+    cache: Storage,
+    src: CatalogueSource,
+    replica_roots: list[str],
+    *,
+    prefix: str | None = None,
+) -> None:
     """Best-effort copy of a synced mirror tree onto each replica root.
 
     Replicas give the union reader a surviving copy when the primary root's
@@ -2233,9 +2385,11 @@ def _replicate_to_roots(cache: Storage, src: CatalogueSource, replica_roots: lis
     """
     if not replica_roots:
         return
-    prefix = f"{_safe_name(src.name)}/{_version_dir(src)}"
-    if not cache.exists(f"{prefix}/properties") and not cache.exists(
-        f"{prefix}/dataset/partition_info.parquet"
+    rel_prefix = (
+        f"{_safe_name(src.name)}/{_version_dir(src)}" if prefix is None else prefix.strip("/")
+    )
+    if not _has_hats_properties(cache, rel_prefix) and not cache.exists(
+        _join_rel(rel_prefix, "dataset/partition_info.parquet")
     ):
         return  # nothing durable was mirrored (fresh gate / no-op)
     from .storage import read_only_root_for
@@ -2245,7 +2399,7 @@ def _replicate_to_roots(cache: Storage, src: CatalogueSource, replica_roots: lis
             logger.error("replica root %s is inside a read-only root; not replicated", root)
             continue
         try:
-            _replicate_tree(cache, open_storage(root), prefix)
+            _replicate_tree(cache, open_storage(root), rel_prefix)
             logger.info("replicated '%s' mirror to replica root %s", src.name, root)
         except Exception as exc:  # noqa: BLE001 - best-effort by contract
             logger.warning("replica root %s copy failed for '%s': %s", root, src.name, exc)
@@ -2287,6 +2441,7 @@ def sync_catalogue(
     src: CatalogueSource,
     *,
     cache_root: str | None = None,
+    output_dir: str | Path | None = None,
     replica_roots: list[str] | None = None,
     rate_limit_rps: float = 1.0,
     workers: int = 8,
@@ -2300,13 +2455,18 @@ def sync_catalogue(
     min_free_gb: float | None = None,
     read_roots: list[str] | None = None,
 ) -> SyncStats:
-    """Mirror ``src`` into the cache, incrementally. Returns :class:`SyncStats`.
+    """Mirror ``src`` into the cache (or directly into ``output_dir``), incrementally.
+
+    Returns :class:`SyncStats`.  When ``output_dir`` is provided for a remote
+    HATS source, files are mirrored directly into ``output_dir`` (no extra
+    ``<name>/<version>`` nesting) with atomic ``.part`` downloads, Content-Length
+    + Parquet footer/row-count verification, and clean resume on restart.
 
     A catalogue served in place by a verified read-only copy (a community
     tree under ``read_roots`` whose sync record matches, or one of the
-    entry's ``local_paths``; see :mod:`xmatcher.community`) is not mirrored:
-    the call returns empty stats.  The cache root and every replica root must
-    be writable; one inside a read-only root raises
+    entry's ``local_paths``; see :mod:`xmatcher.community`) is not mirrored
+    when using ``cache_root``: the call returns empty stats.  The cache root
+    and every replica root must be writable; one inside a read-only root raises
     :class:`~xmatcher.exceptions.ReadOnlyRootError` before anything is written.
 
     ``replica_roots``: after a complete sync, best-effort copies of the
@@ -2326,14 +2486,26 @@ def sync_catalogue(
     from .community import resolve_in_place
     from .storage import assert_headroom, assert_writable, default_cache_root
 
-    root = cache_root or default_cache_root()
-    assert_writable(root, "cache root")
+    target_prefix: str | None = None
+    if output_dir is not None:
+        if src.access_method != "hats" or not _is_remote_hats(src):
+            raise CrossMatchError(
+                f"output_dir is supported for remote HATS catalogues; '{src.name}' uses "
+                f"access_method={src.access_method!r}."
+            )
+        root = str(Path(output_dir).expanduser())
+        assert_writable(root, "output directory")
+        target_prefix = ""
+    else:
+        root = cache_root or default_cache_root()
+        assert_writable(root, "cache root")
     for replica in replica_roots or []:
         assert_writable(replica, "replica cache root")
     stats = SyncStats()
-    if resolve_in_place(src, read_roots=read_roots, cache_root=root) is not None:
-        return stats  # a verified read-only copy serves it in place
-    _refuse_community_self_mirror(src)
+    if output_dir is None:
+        if resolve_in_place(src, read_roots=read_roots, cache_root=root) is not None:
+            return stats  # a verified read-only copy serves it in place
+        _refuse_community_self_mirror(src)
     cache = open_storage(root)
     if src.access_method == "hats" and not _is_remote_hats(src):
         return stats  # already a local HATS catalogue
@@ -2344,18 +2516,18 @@ def sync_catalogue(
 
     min_free = _min_free_gb(min_free_gb)
     assert_headroom(root, min_free, f"cache root '{root}'")
-    with _sync_lock(cache, src):
+    with _sync_lock(cache, src, target_prefix=target_prefix):
         if fresh_after is not None and not force:
             name = _safe_name(src.name)
-            prefix = f"{name}/{_version_dir(src)}"
+            prefix = f"{name}/{_version_dir(src)}" if target_prefix is None else target_prefix
             manifest_rel = (
-                f"{prefix}/{_MANIFEST_NAME}"
+                _join_rel(prefix, _MANIFEST_NAME)
                 if src.access_method == "hats"
                 else f"{name}/raw/{_MANIFEST_NAME}"
             )
             manifest = _read_json(cache, manifest_rel)
             fetched = manifest.get("fetched_at") if manifest else None
-            if fetched and cache.exists(f"{prefix}/properties"):
+            if fetched and _has_hats_properties(cache, prefix):
                 try:
                     fetched_ts = float(
                         calendar.timegm(time.strptime(fetched, "%Y-%m-%dT%H:%M:%SZ"))
@@ -2387,8 +2559,9 @@ def sync_catalogue(
             progress_cb=progress_cb,
             stats=stats,
             min_free_gb=min_free,
+            target_prefix=target_prefix,
         )
-        if stats.failed == 0:
+        if stats.failed == 0 and output_dir is None:
             _replicate_to_roots(cache, src, list(replica_roots or []))
         return stats
 
@@ -2441,7 +2614,7 @@ def locate_mirrored(
     for root in cache_roots:
         cache = open_storage(root)
         if not (
-            cache.exists(f"{rel}/properties")
+            _has_hats_properties(cache, rel)
             or cache.exists(f"{rel}/dataset/partition_info.parquet")
         ):
             continue
@@ -2509,7 +2682,7 @@ def ensure_mirrored(
         # small frames entirely into pixel 0 and are not reused).
         rel = f"{_safe_name(src.name)}/local2-{_sha1_str(str(src.path), 8)}"
         cache = open_storage(root)
-        if force or not cache.exists(f"{rel}/properties"):
+        if force or not _has_hats_properties(cache, rel):
             frame = io_utils.scan_frame(src.path).collect()
             tmpdir = Path(tempfile.mkdtemp(prefix="xmatcher-hats-"))
             try:

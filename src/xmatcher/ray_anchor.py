@@ -1132,7 +1132,7 @@ def _clean_output(out: Path) -> None:
         path = out / name
         if path.exists():
             shutil.rmtree(path)
-    for name in ("properties", "partition_info.csv", "partition_info.parquet"):
+    for name in ("properties", "hats.properties", "partition_info.csv", "partition_info.parquet"):
         (out / name).unlink(missing_ok=True)
 
 

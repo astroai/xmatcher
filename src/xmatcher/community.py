@@ -316,21 +316,31 @@ def find_read_only_copy(
     from .mirror import _version_dir  # noqa: PLC0415 - avoid an import cycle
     from .storage import community_roots  # noqa: PLC0415
 
+    roots = community_roots() if read_roots is None else list(read_roots)
     for raw in src.local_paths or []:
         text = os.path.expandvars(os.path.expanduser(str(raw)))
         if "$" in text:
             continue
-        ok, reason = verify_tree(text, src)
-        if ok:
-            return ReadOnlyCopy(Path(text), "local_paths")
-        if Path(text).exists():
-            logger.warning("%s: local path %s is not usable (%s)", src.name, text, reason)
+        p = Path(text)
+        candidates: list[tuple[Path, str, str | None]] = []
+        if p.is_absolute():
+            candidates.append((p, "local_paths", None))
         else:
-            logger.debug("%s: local path %s does not exist", src.name, text)
+            for r in roots:
+                if not r.startswith("vos:"):
+                    candidates.append((Path(r) / p, "community", r))
+            candidates.append((p, "local_paths", None))
+        for cand, origin, root_used in candidates:
+            ok, reason = verify_tree(cand, src)
+            if ok:
+                return ReadOnlyCopy(cand, origin, root_used)
+            if cand.exists():
+                logger.warning("%s: local path %s is not usable (%s)", src.name, cand, reason)
+            else:
+                logger.debug("%s: local path %s does not exist", src.name, cand)
 
     if src.access_method != "hats" or not is_remote_hats_uri(src.access_identifier):
         return None
-    roots = community_roots() if read_roots is None else list(read_roots)
     if not roots:
         return None
     url = _norm_url(str(src.access_identifier))

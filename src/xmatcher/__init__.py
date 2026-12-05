@@ -50,6 +50,8 @@ _EXPORTS = {
     "project_hats": "hats_project",
     "export_hats": "hats_export",
     "scan_hats": "hats_export",
+    "qa_hats": "qa_hats",
+    "QAConfig": "qa_hats",
     "scan_frame": "io_utils",
     "write_frame": "io_utils",
     "astropy_table_to_polars": "io_utils",
@@ -84,6 +86,8 @@ __all__ = [
     "export_hats",
     "project_hats",
     "scan_hats",
+    "qa_hats",
+    "QAConfig",
     "scan_frame",
     "write_frame",
     "astropy_table_to_polars",
@@ -141,5 +145,6 @@ if TYPE_CHECKING:
         verify_observation_release,
         write_observation_release,
     )
+    from .qa_hats import QAConfig, qa_hats
     from .request import MatchRequest, SideOverrides
     from .sources import CatalogueSource
