@@ -489,3 +489,145 @@ def test_qa_hats_ra_zero_wrap_pm_sign_and_cross_partition_dup_ids(tmp_path: Path
     assert pm["status"] == "pass"
     assert pm["median_sep_propagated_arcsec"] < 0.05
     assert report["layers"]["layer6_usability_acl"]["cone_search_smoke"]["status"] == "ok"
+
+
+def test_qa_hats_unknown_epoch_warns_and_cli_epoch_override_passes(tmp_path: Path) -> None:
+    """Missing epoch emits L4 WARN (unknown_epoch, not FAIL); ``--epoch`` enables PM-sign PASS."""
+    gaia_dir, target_dir = _make_gaia_and_target(tmp_path, flip_pm_sign=False)
+    # Strip hats_coordinate_epoch from target hats.properties and drop epochMean from parquet files.
+    props_p = target_dir / "hats.properties"
+    props_p.write_text(
+        "\n".join(
+            ln
+            for ln in props_p.read_text().splitlines()
+            if not ln.startswith(("hats_coordinate_epoch=", "hats_epoch="))
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    for _, _, pfile in hats_native.list_hats_pixels(target_dir):
+        pl.read_parquet(pfile).drop("epochMean").write_parquet(pfile)
+
+    # Without --epoch: L4 must WARN with diagnosis == unknown_epoch (never FAIL by assuming J2000).
+    rep_warn = qa_hats(
+        target_dir,
+        tmp_path / "qa_no_ep",
+        id_cols=["objID"],
+        phot_cols=["rmag"],
+        gaia_ref=gaia_dir,
+    )
+    l4 = rep_warn["layers"]["layer4_astrometry"]
+    assert l4["verdict"] == "WARN"
+    assert l4["gaia_pm_sign_check"]["status"] == "warn"
+    assert l4["gaia_pm_sign_check"]["diagnosis"] == "unknown_epoch"
+    assert l4["gaia_pm_sign_check"]["n_high_pm_matches"] > 0
+
+    # With CLI --epoch 2005.0: L4 passes PM-sign shrinkage test!
+    out_cli = tmp_path / "qa_with_ep"
+    rc = cli.main(
+        [
+            "qa-hats",
+            str(target_dir),
+            "--output-dir",
+            str(out_cli),
+            "--id-cols",
+            "objID",
+            "--phot-cols",
+            "rmag",
+            "--epoch",
+            "2005.0",
+            "--gaia-ref",
+            str(gaia_dir),
+        ]
+    )
+    assert rc == 0
+    rep_ok = json.loads((out_cli / "qa_report.json").read_text())
+    assert rep_ok["layers"]["layer4_astrometry"]["verdict"] == "PASS"
+    assert (
+        rep_ok["layers"]["layer4_astrometry"]["gaia_pm_sign_check"]["diagnosis"]
+        == "propagation_shrinks_separation"
+    )
+
+
+def test_qa_hats_auto_phot_excludes_non_mag_and_ps1_ndet_ignores_npt(tmp_path: Path) -> None:
+    """Auto phot_cols excludes *Npt/*Std/n_obs/z_phot/flux_over_error; PS1 audit checks real mags."""
+    n = 30
+    df = pl.DataFrame(
+        {
+            "objID": np.arange(1, n + 1, dtype=np.int64),
+            "ra": np.linspace(30.0, 30.2, n),
+            "dec": np.linspace(10.0, 10.2, n),
+            "nDetections": [1] * 10 + [2] * 10 + [4] * 10,
+            "nStackDetections": [0] * 10 + [1] * 10 + [3] * 10,
+            "gMeanPSFMag": [-999.0] * 10 + [19.5] * 20,
+            "gMeanPSFMagNpt": [0] * 10 + [2] * 20,
+            "gMeanPSFMagStd": [-999.0] * 10 + [0.05] * 20,
+            "gMeanPSFMagMin": [-999.0] * 10 + [19.4] * 20,
+            "gMeanPSFMagMax": [-999.0] * 10 + [19.6] * 20,
+            "phot_g_n_obs": [99] * n,
+            "grvs_mag_nb_transits": [99] * n,
+            "phot_bp_mean_flux_over_error": [-1.0] * n,
+            "magnitude_difference": [0.1] * n,
+            "z_phot": [0.5] * n,
+            "XMIN_IMAGE": [9999.0] * n,
+            "UMJD": [float("nan")] * n,
+            "rms_epoch": [99.0] * n,
+            "Total_flux": [1.5] * n,
+        }
+    )
+    tree = _write_hats_v1(tmp_path / "ps1_auto", df, survey_id="objID", threshold=100)
+    # Run WITHOUT --phot-cols so auto-detection & --ps1-ndet-audit are exercised.
+    rep = qa_hats(tree, tmp_path / "qa_ps1_auto", id_cols=["objID"], ps1_ndet_audit=True)
+    l5 = rep["layers"]["layer5_photometry"]
+    phot_keys = set(l5["photometry"].keys())
+    assert "gMeanPSFMag" in phot_keys
+    for excluded in (
+        "gMeanPSFMagNpt",
+        "gMeanPSFMagStd",
+        "gMeanPSFMagMin",
+        "gMeanPSFMagMax",
+        "phot_g_n_obs",
+        "grvs_mag_nb_transits",
+        "magnitude_difference",
+        "z_phot",
+        "XMIN_IMAGE",
+        "UMJD",
+        "rms_epoch",
+    ):
+        assert excluded not in phot_keys
+    assert "phot_bp_mean_flux_over_error" not in l5["errors_and_ivars"]
+
+    ndet = l5["ps1_ndet_audit"]
+    assert ndet["audited_mag_columns"] == ["gMeanPSFMag"]
+    assert ndet["nDetections"]["eq_1"]["rows"] == 10
+    assert ndet["nDetections"]["eq_1"]["with_finite_phot"] == 0
+    assert ndet["nDetections"]["eq_2"]["with_finite_phot"] == 10
+    assert ndet["nDetections"]["ge_3"]["with_finite_phot"] == 10
+
+
+def test_qa_hats_legacy_properties_skips_hats_012_warn(tmp_path: Path, monkeypatch) -> None:
+    """Legacy ``properties``-only trees stay L1 PASS when hats>=0.12 fails but polars+xmatcher succeed."""
+    import hats
+
+    df = pl.DataFrame(
+        {
+            "source_id": [1, 2, 3, 4],
+            "ra": [20.0, 20.1, 20.2, 20.3],
+            "dec": [5.0, 5.1, 5.2, 5.3],
+            "gmag": [17.0, 17.5, 18.0, 18.5],
+        }
+    )
+    tree = tmp_path / "legacy_props"
+    mirror._write_hats_native(df, tree, ra_column="ra", dec_column="dec", threshold=100)
+    assert (tree / "properties").is_file()
+    assert not (tree / "hats.properties").exists()
+
+    def _fail_hats_012(_path: str):
+        raise ValueError("Failed to read HATS at location (hats 0.12 requires hats.properties)")
+
+    monkeypatch.setattr(hats, "read_hats", _fail_hats_012)
+    rep = qa_hats(tree, tmp_path / "qa_legacy")
+    l1 = rep["layers"]["layer1_structure"]
+    assert l1["verdict"] == "PASS"
+    assert l1["interop"]["hats_read_hats"]["status"] == "skipped_legacy_properties"
+    assert l1["warnings"] == []

@@ -1611,6 +1611,13 @@ def _build_qa_hats_subparser() -> argparse.ArgumentParser:
         help="Comma-separated positional/photometric error or ivar columns.",
     )
     parser.add_argument(
+        "--epoch",
+        dest="epoch",
+        metavar="JYEAR",
+        type=float,
+        help="Static catalogue coordinate epoch in Julian years (e.g. 2016.0); overrides hats_coordinate_epoch.",
+    )
+    parser.add_argument(
         "--epoch-col",
         dest="epoch_col",
         metavar="COL",
@@ -3046,6 +3053,7 @@ def _run_qa_hats(argv: Sequence[str]) -> int:
             id_cols=_split_csv(args.id_cols),
             phot_cols=_split_csv(args.phot_cols),
             err_cols=_split_csv(args.err_cols),
+            epoch=args.epoch,
             epoch_col=args.epoch_col,
             epoch_format=args.epoch_format,
             gaia_ref=args.gaia_ref,

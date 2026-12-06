@@ -146,10 +146,14 @@ _PHOT_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 _PHOT_EXCLUDE_RE = re.compile(
-    r"(?:flag|qual|sys|mask|nobs|snr|chi|bit|status|type|class|prob|origin|filter|name|id|err|sig|ivar)",
+    r"(?:flag|qual|sys|mask|nobs|n_obs|nb_transits|nb_stat_transits|npt|std|min|max|"
+    r"over_error|snr|chi|bit|status|type|class|prob|origin|filter|name|id|err|sig|ivar|"
+    r"difference|diff|z_phot|image|mjd|epoch|cov|radius|weight|chisq)",
     re.IGNORECASE,
 )
+_PS1_MAG_COL_RE = re.compile(r"^[grizy]Mean(?:PSF|Kron|Ap)Mag$")
 _ERR_NAME_RE = re.compile(r"(?:err|sig|ivar)", re.IGNORECASE)
+_ERR_EXCLUDE_RE = re.compile(r"(?:over_error)", re.IGNORECASE)
 _STRING_PHOT_SUSPECT_RE = re.compile(
     r"(?:^|_)(?:mag|flux|psfmag|kronmag|apermag|cmodel|class_star)(?:$|_)",
     re.IGNORECASE,
@@ -158,6 +162,14 @@ _STRING_PHOT_ALLOW_RE = re.compile(
     r"(?:flag|qual|sys|name|id|type|band|filter|comment|note)",
     re.IGNORECASE,
 )
+
+
+def _is_mag_column(name: str) -> bool:
+    """True when ``name`` looks like a magnitude band rather than a linear flux/count/stat."""
+    low = name.lower()
+    if "flux" in low:
+        return False
+    return not bool(_PHOT_EXCLUDE_RE.search(name))
 
 
 def _is_arrow_string_or_binary(dtype: pa.DataType) -> bool:
@@ -300,6 +312,7 @@ class QAConfig:
     id_cols: list[str] = field(default_factory=list)
     phot_cols: list[str] = field(default_factory=list)
     err_cols: list[str] = field(default_factory=list)
+    epoch: float | None = None
     epoch_col: str | None = None
     epoch_format: str | None = None  # "jyear" | "mjd" | "jd" | None (auto)
     gaia_ref: Path | None = None
@@ -662,23 +675,39 @@ def _run_layer1(
         issues.append(f"xmatcher.scan_hats failed: {exc}")
 
     # 3. lsdb.open_catalog (optional)
+    is_legacy_props_only = props_file == "properties" and not (root / "hats.properties").exists()
+    polars_and_xmatcher_ok = (
+        interop.get("polars_scan_parquet", {}).get("status") == "ok"
+        and interop.get("xmatcher", {}).get("status") == "ok"
+    )
     try:
         import lsdb  # type: ignore[import-not-found]  # noqa: PLC0415
 
+        lsdb_ver = getattr(lsdb, "__version__", "unknown")
         try:
             cat = lsdb.open_catalog(str(root))
             interop["lsdb_open_catalog"] = {
                 "status": "ok",
-                "lsdb_version": getattr(lsdb, "__version__", "unknown"),
+                "lsdb_version": lsdb_ver,
                 "n_partitions": len(getattr(cat, "get_healpix_pixels", lambda: [])()),
             }
         except Exception as exc:  # noqa: BLE001
-            interop["lsdb_open_catalog"] = {
-                "status": "fail",
-                "lsdb_version": getattr(lsdb, "__version__", "unknown"),
-                "error": str(exc),
-            }
-            warnings.append(f"lsdb.open_catalog raised: {exc}")
+            if is_legacy_props_only and polars_and_xmatcher_ok:
+                interop["lsdb_open_catalog"] = {
+                    "status": "skipped_legacy_properties",
+                    "lsdb_version": lsdb_ver,
+                    "reason": (
+                        f"installed lsdb {lsdb_ver} requires hats.properties on HATS v1.0; "
+                        f"legacy properties tree opened cleanly via polars+xmatcher ({exc})"
+                    ),
+                }
+            else:
+                interop["lsdb_open_catalog"] = {
+                    "status": "fail",
+                    "lsdb_version": lsdb_ver,
+                    "error": str(exc),
+                }
+                warnings.append(f"lsdb.open_catalog raised: {exc}")
     except ImportError:
         interop["lsdb_open_catalog"] = {"status": "skipped", "reason": "lsdb not installed"}
 
@@ -702,6 +731,15 @@ def _run_layer1(
                     "reason": (
                         f"installed hats {hats_ver} cannot read HATS v1.0 hats.properties "
                         f"without properties ({exc})"
+                    ),
+                }
+            elif is_legacy_props_only and polars_and_xmatcher_ok:
+                interop["hats_read_hats"] = {
+                    "status": "skipped_legacy_properties",
+                    "hats_version": hats_ver,
+                    "reason": (
+                        f"installed hats {hats_ver} requires hats.properties; "
+                        f"legacy properties tree opened cleanly via polars+xmatcher ({exc})"
                     ),
                 }
             else:
@@ -1271,15 +1309,33 @@ def _run_gaia_pm_check(
         t_vec = _radec_to_unit_vec(t_ra, t_dec)
         tree = cKDTree(t_vec)
 
+        unknown_epoch = target_static_epoch is None and target_epoch_col is None
+        if unknown_epoch:
+            v_unprop = _radec_to_unit_vec(g_ra, g_dec)
+            unprop_chord = 2.0 * math.sin(0.5 * math.radians(5.0 / 3600.0))
+            d_u, i_u = tree.query(v_unprop, distance_upper_bound=unprop_chord)
+            matched_u = np.isfinite(d_u) & (d_u <= unprop_chord)
+            if not np.any(matched_u):
+                continue
+            m_idx = np.where(matched_u)[0]
+            sep_u = _angsep_arcsec_vecs(v_unprop[m_idx], t_vec[i_u[m_idx]])
+            sep_unprop_all.append(sep_u)
+            n_collected += int(m_idx.size)
+            continue
+
         if t_ep_list:
             t_ep = np.concatenate(t_ep_list)
             fin_ep = t_ep[np.isfinite(t_ep) & (t_ep >= 1990.0) & (t_ep <= 2030.0)]
-            approx_t_ep = (
-                float(np.median(fin_ep)) if fin_ep.size else (target_static_epoch or 2000.0)
-            )
+            if fin_ep.size:
+                approx_t_ep = float(np.median(fin_ep))
+            elif target_static_epoch is not None:
+                approx_t_ep = target_static_epoch
+            else:
+                continue
         else:
             t_ep = None
-            approx_t_ep = target_static_epoch if target_static_epoch is not None else 2000.0
+            assert target_static_epoch is not None
+            approx_t_ep = target_static_epoch
 
         dt_approx = approx_t_ep - g_ep
         v_unprop = _radec_to_unit_vec(g_ra, g_dec)
@@ -1330,6 +1386,25 @@ def _run_gaia_pm_check(
         sep_rev_all.append(sep_r)
         dt_all.append(dt_exact)
         n_collected += int(m_idx.size)
+
+    if target_static_epoch is None and target_epoch_col is None:
+        if sep_unprop_all:
+            su_only = np.concatenate(sep_unprop_all)
+            med_u_only: float | None = round(float(np.median(su_only)), 5)
+            n_u = int(su_only.size)
+        else:
+            med_u_only = None
+            n_u = 0
+        return {
+            "status": "warn",
+            "diagnosis": "unknown_epoch",
+            "reason": (
+                "no --epoch, --epoch-col, or hats_coordinate_epoch provided; "
+                "skipped PM propagation sign check"
+            ),
+            "n_high_pm_matches": n_u,
+            "median_sep_unpropagated_arcsec": med_u_only,
+        }
 
     if not sep_prop_all:
         return {
@@ -1391,7 +1466,7 @@ def _run_layer4(
         return {"verdict": "FAIL", "issues": ["No readable Parquet schema"], "warnings": []}
 
     col_set = set(schema.names)
-    static_epoch = _parse_static_epoch(props)
+    static_epoch = cfg.epoch if cfg.epoch is not None else _parse_static_epoch(props)
 
     epoch_col = cfg.epoch_col
     if epoch_col is None:
@@ -1654,6 +1729,7 @@ def _select_phot_and_err_cols(
             name = fld.name
             if (
                 _ERR_NAME_RE.search(name)
+                and not _ERR_EXCLUDE_RE.search(name)
                 and _is_arrow_numeric(fld.type)
                 and any(
                     tok in name.lower()
@@ -1858,6 +1934,25 @@ def _run_layer5(
     morph_cols = [c for c in _MORPH_CANDIDATES if c in col_set]
     ndet_cols = [c for c in ("nDetections", "nStackDetections") if c in col_set]
 
+    # For --ps1-ndet-audit, restrict finite-photometry check strictly to true magnitude bands
+    # (never count/std/min/max helper columns like *MeanPSFMagNpt).
+    ps1_mag_cols: list[str] = []
+    if cfg.ps1_ndet_audit:
+        if cfg.phot_cols:
+            ps1_mag_cols = [c for c in phot_cols if _is_mag_column(c)] or list(phot_cols)
+        else:
+            ps1_mag_cols = [
+                c
+                for c in schema.names
+                if _PS1_MAG_COL_RE.match(c) and _is_arrow_numeric(schema.field(c).type)
+            ]
+            if not ps1_mag_cols:
+                ps1_mag_cols = [c for c in phot_cols if _is_mag_column(c)]
+            for c in ps1_mag_cols:
+                if c not in phot_cols:
+                    phot_cols.append(c)
+    ps1_mag_set = set(ps1_mag_cols)
+
     need_cols: list[str] = []
     for c in [*phot_cols, *err_cols, *morph_cols, *(ndet_cols if cfg.ps1_ndet_audit else [])]:
         if c not in need_cols:
@@ -1892,7 +1987,7 @@ def _run_layer5(
                     for c in phot_cols:
                         arr = df[c].cast(pl.Float64).to_numpy()
                         phot_stats[c].update(arr, sentinels=_SENTINEL_VALUES)
-                        if cfg.ps1_ndet_audit:
+                        if cfg.ps1_ndet_audit and c in ps1_mag_set:
                             fin_real = (
                                 np.isfinite(arr)
                                 & (~np.isclose(arr, -999.0, atol=1e-4))
@@ -1929,7 +2024,12 @@ def _run_layer5(
             warnings.append(f"Photometric column {c!r} has 0% finite values")
         if s["sentinels"]:
             warnings.append(f"Photometric column {c!r} contains sentinel values: {s['sentinels']}")
-        if s["p50"] is not None and 5.0 <= float(s["p50"]) <= 32.0:
+        p50 = s["p50"]
+        p99 = s["p99"]
+        looks_mag_range = (p50 is not None and 5.0 <= float(p50) <= 32.0) or (
+            p99 is not None and 5.0 <= float(p99) <= 35.0
+        )
+        if _is_mag_column(c) and looks_mag_range:
             mag_like_cols.append(c)
 
     err_report: dict[str, Any] = {}
@@ -1954,7 +2054,7 @@ def _run_layer5(
 
     ps1_report: dict[str, Any] | None = None
     if cfg.ps1_ndet_audit:
-        ps1_report = {}
+        ps1_report = {"audited_mag_columns": ps1_mag_cols}
         for nc, buckets_map in ps1_matrix.items():
             ps1_report[nc] = {
                 lbl: {
@@ -1973,12 +2073,13 @@ def _run_layer5(
 
     colour_report: dict[str, Any] | None = None
     if cfg.gaia_ref is not None:
+        static_epoch = cfg.epoch if cfg.epoch is not None else _parse_static_epoch(props)
         colour_report = _run_gaia_colour_locus(
             target_parts=sample_parts,
             target_ra_col=ra_col,
             target_dec_col=dec_col,
-            target_static_epoch=_parse_static_epoch(props),
-            phot_cols=mag_like_cols or phot_cols,
+            target_static_epoch=static_epoch,
+            phot_cols=mag_like_cols,
             gaia_root=cfg.gaia_ref,
         )
         for w in colour_report.get("warnings") or []:
@@ -2328,6 +2429,7 @@ def qa_hats(
     id_cols: Sequence[str] | None = None,
     phot_cols: Sequence[str] | None = None,
     err_cols: Sequence[str] | None = None,
+    epoch: float | None = None,
     epoch_col: str | None = None,
     epoch_format: str | None = None,
     gaia_ref: str | Path | None = None,
@@ -2349,6 +2451,8 @@ def qa_hats(
     out_dir.mkdir(parents=True, exist_ok=True)
     if expect_acl is not None and expect_acl not in ("public", "private"):
         raise CrossMatchError(f"Invalid expect_acl={expect_acl!r}; expected 'public' or 'private'.")
+    if epoch is not None and (not math.isfinite(epoch) or not (1900.0 <= epoch <= 2100.0)):
+        raise CrossMatchError(f"Invalid epoch={epoch!r}; expected Julian year in [1900, 2100].")
     if epoch_format is not None and epoch_format not in ("jyear", "mjd", "jd"):
         raise CrossMatchError(
             f"Invalid epoch_format={epoch_format!r}; expected 'jyear', 'mjd', or 'jd'."
@@ -2365,6 +2469,7 @@ def qa_hats(
         id_cols=[c.strip() for c in (id_cols or []) if c.strip()],
         phot_cols=[c.strip() for c in (phot_cols or []) if c.strip()],
         err_cols=[c.strip() for c in (err_cols or []) if c.strip()],
+        epoch=epoch,
         epoch_col=epoch_col,
         epoch_format=epoch_format,
         gaia_ref=gaia_path,
