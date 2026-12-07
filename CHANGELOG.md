@@ -7,8 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- The Ray engines (`ray`, `ray-union`, `ray-anchor`, and the Ray path of the
+  native HATS matcher) join the CANFAR Ray cluster that canfar-lab manages when
+  `RAY_ADDRESS` is unset. They read the head from `CANFAR_RAY_JOBS_ADDRESS` or
+  the active cluster's `~/.canfar/lab/ray/clusters/<name>/head.json` and
+  connect with Ray Client on port 10001. A cluster whose manager heartbeat is
+  stale is reported as stopped. See [Running on a Ray cluster](docs/ray-cluster.md).
+- The Ray token file is passed to Ray explicitly (`RAY_AUTH_TOKEN_PATH`,
+  default `~/.ray/auth_token`). A missing token stops the run before
+  connecting. A refused token, or a cluster that runs another Ray or Python,
+  is reported as such.
+- The driver's `xmatcher` package ships to every node as a Ray `py_modules`
+  package. `XMATCHER_RAY_RUNTIME_ENV` (JSON, or `@file`) gives the Ray
+  runtime_env that provides the other libraries (`py_executable`, `uv`,
+  `pip`, ...) when the worker image does not.
+- A preflight on every worker node refuses a worker whose Python minor
+  version, xmatcher source or library versions differ from the driver's, and
+  an input or output directory that the workers and the driver do not share.
+  Every task repeats the software check, so workers added by the autoscaler
+  are checked too.
+- Ray engines keep at most `XMATCHER_RAY_MAX_IN_FLIGHT` (default 64) tasks
+  submitted and unfinished. When no task finishes for
+  `XMATCHER_RAY_STALL_SECONDS` (default 900), the driver logs whether the
+  tasks are infeasible, waiting for the autoscaler, or just long. Nothing is
+  cancelled.
+- `ray-union` and `ray-anchor` record the writing xmatcher (version, source
+  digest, Ray version) in `resume.state`, and `ray-anchor` also records it in
+  partition footers (`xmatcher_writer`). Resuming an output from another
+  xmatcher source logs a warning.
+
 ### Changed
 
+- Ray is pinned to `ray[default]==2.61.0`, the version of the CANFAR cluster
+  images, in the Pixi environment and the `ray`, `hats-ray` and `all` extras.
 - A Ray cluster named by `RAY_ADDRESS` that cannot be joined (unreachable,
   Ray version mismatch, authentication) is an error for every Ray engine,
   whatever `--fallback-policy` says. `warn` now only lets a run continue on one

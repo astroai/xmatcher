@@ -38,7 +38,9 @@ xmatcher = { path = ".", editable = true }
 # hats 0.12 reads only `hats.properties`, not the `properties` file that xmatcher
 # and earlier hats releases write.
 hats = "<0.12"
-ray = "*"
+# The CANFAR Ray cluster runs exactly this Ray (canfar-containers
+# config/ray-deps.txt); Ray refuses a driver on any other version.
+ray = { version = "==2.61.0", extras = ["default"] }
 cdshealpix = "*"
 
 # xmatcher's matching and statistics engine. Its abi3 wheel does not link

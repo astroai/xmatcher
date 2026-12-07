@@ -793,6 +793,11 @@ Python, Polars or OS memory, and scratch disk space is required.
 
 ### Ray pairwise matching
 
+All Ray engines join a cluster the same way: `RAY_ADDRESS`, else the active
+CANFAR cluster, else a private local cluster. See
+[Running on a Ray cluster](ray-cluster.md) for discovery, the token, worker
+software, preflight checks and task pacing.
+
 `engine="ray"` groups both inputs by HEALPix pixel (order 5, via
 `cdshealpix`) and runs one Ray task per pixel group; without `cdshealpix` it
 falls back to the single-machine `fast` search, or fails under
