@@ -714,40 +714,71 @@ def fix_acl_public(root_path: str | Path, *, dry_run: bool = False) -> dict[str,
     """Ensure ``root_path`` and all descendants have world-read/traverse bits (``o+rX``).
 
     Purely additive: preserves owner, group, and special (e.g. setgid) bits.
+    Skips externally owned paths that raise ``PermissionError`` instead of aborting.
     """
     root = Path(root_path).expanduser().resolve()
     if not root.is_dir():
         raise CrossMatchError(f"Directory does not exist: {root}")
     checked = 0
     changed = 0
-    for dirpath, dirnames, filenames in os.walk(root):
+    skipped_permission_denied = 0
+
+    def _on_walk_error(err: OSError) -> None:
+        nonlocal skipped_permission_denied
+        if isinstance(err, PermissionError):
+            skipped_permission_denied += 1
+        else:
+            raise err
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_on_walk_error):
         dp = Path(dirpath)
-        st = os.stat(dp)
+        try:
+            st = os.stat(dp)
+        except PermissionError:
+            skipped_permission_denied += 1
+            dirnames.sort()
+            continue
         mode = stat.S_IMODE(st.st_mode)
         checked += 1
         if (mode & 0o005) != 0o005:
-            changed += 1
-            if not dry_run:
-                os.chmod(dp, mode | 0o005)
+            if dry_run:
+                changed += 1
+            else:
+                try:
+                    os.chmod(dp, mode | 0o005)
+                    changed += 1
+                except PermissionError:
+                    skipped_permission_denied += 1
         for fn in filenames:
             fp = dp / fn
             if fp.is_symlink():
                 continue
-            st_f = os.stat(fp)
+            try:
+                st_f = os.stat(fp)
+            except PermissionError:
+                skipped_permission_denied += 1
+                continue
             mode_f = stat.S_IMODE(st_f.st_mode)
             checked += 1
             if (mode_f & 0o004) != 0o004:
-                changed += 1
-                if not dry_run:
-                    os.chmod(fp, mode_f | 0o004)
+                if dry_run:
+                    changed += 1
+                else:
+                    try:
+                        os.chmod(fp, mode_f | 0o004)
+                        changed += 1
+                    except PermissionError:
+                        skipped_permission_denied += 1
         # Keep traversal deterministic.
         dirnames.sort()
     return {
         "action": "fix_acl_public",
         "path": str(root),
         "dry_run": dry_run,
+        "status": "skipped_permission_denied" if skipped_permission_denied else "ok",
         "paths_checked": checked,
         "paths_changed": changed,
+        "skipped_permission_denied": skipped_permission_denied,
     }
 
 
@@ -765,6 +796,7 @@ def upgrade_hats_metadata_additive(
     """Atomically write/update ``hats.properties`` (and optional Parquet metadata) without touching data files.
 
     Preserves legacy ``properties`` untouched so older readers keep working.
+    Returns ``status="skipped_permission_denied"`` if the target directory is not writable.
     """
     root = Path(root_path).expanduser().resolve()
     if not root.is_dir():
@@ -775,49 +807,66 @@ def upgrade_hats_metadata_additive(
     if not source_props.is_file():
         raise CrossMatchError(f"No properties or hats.properties file under {root}")
 
-    base_lines = _parse_properties_lines(source_props)
-    existing_map = {k: v for k, v in base_lines if k is not None}
-
     updates: dict[str, str] = {}
-    if existing_map.get("hats_version") != "v1.0":
-        updates["hats_version"] = "v1.0"
-    if "hats_ordering" not in existing_map:
-        updates["hats_ordering"] = "NESTED"
-    if epoch is not None and not existing_map.get("hats_coordinate_epoch"):
-        updates["hats_coordinate_epoch"] = _format_epoch_jyear(epoch)
-    if survey_id and not existing_map.get("hats_cols_survey_id"):
-        updates["hats_cols_survey_id"] = " ".join(c.strip() for c in survey_id if c.strip())
-
     wrote_hats_props = False
-    need_write = (not hats_props.is_file()) or bool(updates)
-    if need_write and not dry_run:
-        _atomic_write_text(hats_props, _render_properties(base_lines, updates))
-        # Ensure public read bit matches parent policy if parent is world-readable.
-        if stat.S_IMODE(os.stat(root).st_mode) & 0o004:
-            os.chmod(hats_props, stat.S_IMODE(os.stat(hats_props).st_mode) | 0o004)
-        wrote_hats_props = True
-
+    need_write = False
     generated_meta = False
     meta_rows: int | None = None
-    if generate_parquet_metadata:
-        dataset_dir = root / "dataset"
-        base_dir = dataset_dir if dataset_dir.is_dir() else root
-        if not dry_run and not (
-            (base_dir / "_common_metadata").is_file() and (base_dir / "_metadata").is_file()
-        ):
-            parts = list_hats_pixels(root)
-            meta_rows, _ = _write_parquet_dataset_metadata(root, parts)
+    try:
+        base_lines = _parse_properties_lines(source_props)
+        existing_map = {k: v for k, v in base_lines if k is not None}
+
+        if existing_map.get("hats_version") != "v1.0":
+            updates["hats_version"] = "v1.0"
+        if "hats_ordering" not in existing_map:
+            updates["hats_ordering"] = "NESTED"
+        if epoch is not None and not existing_map.get("hats_coordinate_epoch"):
+            updates["hats_coordinate_epoch"] = _format_epoch_jyear(epoch)
+        if survey_id and not existing_map.get("hats_cols_survey_id"):
+            updates["hats_cols_survey_id"] = " ".join(c.strip() for c in survey_id if c.strip())
+
+        need_write = (not hats_props.is_file()) or bool(updates)
+        if need_write and not dry_run:
+            _atomic_write_text(hats_props, _render_properties(base_lines, updates))
+            # Ensure public read bit matches parent policy if parent is world-readable.
             if stat.S_IMODE(os.stat(root).st_mode) & 0o004:
-                for mf in ("_common_metadata", "_metadata"):
-                    mp = base_dir / mf
-                    if mp.is_file():
-                        os.chmod(mp, stat.S_IMODE(os.stat(mp).st_mode) | 0o004)
-            generated_meta = True
+                os.chmod(hats_props, stat.S_IMODE(os.stat(hats_props).st_mode) | 0o004)
+            wrote_hats_props = True
+
+        if generate_parquet_metadata:
+            dataset_dir = root / "dataset"
+            base_dir = dataset_dir if dataset_dir.is_dir() else root
+            if not dry_run and not (
+                (base_dir / "_common_metadata").is_file() and (base_dir / "_metadata").is_file()
+            ):
+                parts = list_hats_pixels(root)
+                meta_rows, _ = _write_parquet_dataset_metadata(root, parts)
+                if stat.S_IMODE(os.stat(root).st_mode) & 0o004:
+                    for mf in ("_common_metadata", "_metadata"):
+                        mp = base_dir / mf
+                        if mp.is_file():
+                            os.chmod(mp, stat.S_IMODE(os.stat(mp).st_mode) | 0o004)
+                generated_meta = True
+    except PermissionError as exc:
+        return {
+            "action": "upgrade_hats_metadata_additive",
+            "path": str(root),
+            "dry_run": dry_run,
+            "status": "skipped_permission_denied",
+            "error": str(exc),
+            "legacy_properties_preserved": legacy_props.is_file(),
+            "updates": updates,
+            "wrote_hats_properties": wrote_hats_props,
+            "would_write_hats_properties": need_write,
+            "generated_parquet_metadata": generated_meta,
+            "meta_rows": meta_rows,
+        }
 
     return {
         "action": "upgrade_hats_metadata_additive",
         "path": str(root),
         "dry_run": dry_run,
+        "status": "ok",
         "legacy_properties_preserved": legacy_props.is_file(),
         "updates": updates,
         "wrote_hats_properties": wrote_hats_props,

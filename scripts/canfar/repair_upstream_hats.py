@@ -212,75 +212,99 @@ def run_batch_a(
     only: set[str] | None,
     execute: bool,
     allow_warn: bool,
+    skip_rebuilds: bool = False,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
 
     # 1. String photometry numeric rebuilds (jplus/dr3, jpas/e2dr)
-    for rel, spec in STRING_REBUILD_TARGETS.items():
-        if not _matches_only(rel, only):
-            continue
-        target = hats_root / rel
-        if not target.is_dir():
-            _log(f"SKIP missing {target}")
-            continue
-        staged = staging_root / rel
-        qa_dir = qa_root / "staged" / rel
-        _log(f"[Batch A] string-rebuild {rel} -> {staged} (execute={execute})")
-        if not execute:
-            results.append({"survey": rel, "step": "string_rebuild", "dry_run": True})
-            continue
-        build_res = repair_string_photometry_tree(
-            target,
-            staged,
-            epoch=spec["epoch"],
-            survey_id=spec["id_cols"],
-            scalar_int_cols=spec["scalar_int_cols"],
-            scalar_float_cols=spec["scalar_float_cols"],
-            list_int_cols=spec["list_int_cols"],
-            list_float_cols=spec["list_float_cols"],
-        )
-        swap_res = verify_and_swap_staged_tree(
-            staged,
-            target,
-            qa_output_dir=qa_dir,
-            gaia_ref=gaia_ref if (gaia_ref and gaia_ref.is_dir()) else None,
-            id_cols=spec["id_cols"],
-            epoch=spec["epoch"],
-            chmod_public=True,
-            allow_warn=allow_warn,
-            dry_run=False,
-        )
-        results.append({"survey": rel, "build": build_res, "swap": swap_res})
+    if not skip_rebuilds:
+        for rel, spec in STRING_REBUILD_TARGETS.items():
+            if not _matches_only(rel, only):
+                continue
+            target = hats_root / rel
+            if not target.is_dir():
+                _log(f"SKIP missing {target}")
+                continue
+            staged = staging_root / rel
+            qa_dir = qa_root / "staged" / rel
+            _log(f"[Batch A] string-rebuild {rel} -> {staged} (execute={execute})")
+            if not execute:
+                results.append({"survey": rel, "step": "string_rebuild", "dry_run": True})
+                continue
+            try:
+                build_res = repair_string_photometry_tree(
+                    target,
+                    staged,
+                    epoch=spec["epoch"],
+                    survey_id=spec["id_cols"],
+                    scalar_int_cols=spec["scalar_int_cols"],
+                    scalar_float_cols=spec["scalar_float_cols"],
+                    list_int_cols=spec["list_int_cols"],
+                    list_float_cols=spec["list_float_cols"],
+                )
+                swap_res = verify_and_swap_staged_tree(
+                    staged,
+                    target,
+                    qa_output_dir=qa_dir,
+                    gaia_ref=gaia_ref if (gaia_ref and gaia_ref.is_dir()) else None,
+                    id_cols=spec["id_cols"],
+                    epoch=spec["epoch"],
+                    chmod_public=True,
+                    allow_warn=allow_warn,
+                    dry_run=False,
+                )
+                results.append({"survey": rel, "build": build_res, "swap": swap_res})
+            except PermissionError as exc:
+                _log(f"WARN [Batch A] string-rebuild {rel} permission denied: {exc}")
+                results.append(
+                    {
+                        "survey": rel,
+                        "step": "string_rebuild",
+                        "status": "skipped_permission_denied",
+                        "error": str(exc),
+                    }
+                )
 
-    # 2. Deterministic dedup rebuild (pristine/dr2)
-    for rel, spec in DEDUP_REBUILD_TARGETS.items():
-        if not _matches_only(rel, only):
-            continue
-        target = hats_root / rel
-        if not target.is_dir():
-            _log(f"SKIP missing {target}")
-            continue
-        staged = staging_root / rel
-        qa_dir = qa_root / "staged" / rel
-        _log(f"[Batch A] dedup-rebuild {rel} -> {staged} (execute={execute})")
-        if not execute:
-            results.append({"survey": rel, "step": "dedup_rebuild", "dry_run": True})
-            continue
-        dedup_res = deduplicate_hats_tree(
-            target, staged, id_cols=spec["id_cols"], epoch=spec["epoch"]
-        )
-        swap_res = verify_and_swap_staged_tree(
-            staged,
-            target,
-            qa_output_dir=qa_dir,
-            gaia_ref=gaia_ref if (gaia_ref and gaia_ref.is_dir()) else None,
-            id_cols=spec["id_cols"],
-            epoch=spec["epoch"],
-            chmod_public=True,
-            allow_warn=allow_warn,
-            dry_run=False,
-        )
-        results.append({"survey": rel, "dedup": dedup_res, "swap": swap_res})
+        # 2. Deterministic dedup rebuild (pristine/dr2)
+        for rel, spec in DEDUP_REBUILD_TARGETS.items():
+            if not _matches_only(rel, only):
+                continue
+            target = hats_root / rel
+            if not target.is_dir():
+                _log(f"SKIP missing {target}")
+                continue
+            staged = staging_root / rel
+            qa_dir = qa_root / "staged" / rel
+            _log(f"[Batch A] dedup-rebuild {rel} -> {staged} (execute={execute})")
+            if not execute:
+                results.append({"survey": rel, "step": "dedup_rebuild", "dry_run": True})
+                continue
+            try:
+                dedup_res = deduplicate_hats_tree(
+                    target, staged, id_cols=spec["id_cols"], epoch=spec["epoch"]
+                )
+                swap_res = verify_and_swap_staged_tree(
+                    staged,
+                    target,
+                    qa_output_dir=qa_dir,
+                    gaia_ref=gaia_ref if (gaia_ref and gaia_ref.is_dir()) else None,
+                    id_cols=spec["id_cols"],
+                    epoch=spec["epoch"],
+                    chmod_public=True,
+                    allow_warn=allow_warn,
+                    dry_run=False,
+                )
+                results.append({"survey": rel, "dedup": dedup_res, "swap": swap_res})
+            except PermissionError as exc:
+                _log(f"WARN [Batch A] dedup-rebuild {rel} permission denied: {exc}")
+                results.append(
+                    {
+                        "survey": rel,
+                        "step": "dedup_rebuild",
+                        "status": "skipped_permission_denied",
+                        "error": str(exc),
+                    }
+                )
 
     # 3. Purely additive public ACL fixes (clauds, euclid/dr1/*)
     for rel in ACL_PUBLIC_TARGETS:
@@ -291,7 +315,25 @@ def run_batch_a(
             _log(f"SKIP missing {target}")
             continue
         _log(f"[Batch A] acl-public {rel} (execute={execute})")
-        results.append(fix_acl_public(target, dry_run=not execute))
+        try:
+            acl_res = fix_acl_public(target, dry_run=not execute)
+            if acl_res.get("skipped_permission_denied", 0) > 0:
+                _log(
+                    f"WARN [Batch A] acl-public {rel}: skipped "
+                    f"{acl_res['skipped_permission_denied']} permission-denied path(s)"
+                )
+            results.append({"survey": rel, **acl_res})
+        except PermissionError as exc:
+            _log(f"WARN [Batch A] acl-public {rel} permission denied: {exc}")
+            results.append(
+                {
+                    "survey": rel,
+                    "action": "fix_acl_public",
+                    "path": str(target),
+                    "status": "skipped_permission_denied",
+                    "error": str(exc),
+                }
+            )
 
     # 4. Zero-rewrite additive HATS v1.0 metadata upgrades
     for rel, spec in SURVEY_METADATA_UPGRADES.items():
@@ -302,15 +344,31 @@ def run_batch_a(
             _log(f"SKIP missing {target}")
             continue
         _log(f"[Batch A] metadata-upgrade {rel} (execute={execute})")
-        results.append(
-            upgrade_hats_metadata_additive(
+        try:
+            meta_res = upgrade_hats_metadata_additive(
                 target,
                 epoch=spec.get("epoch"),
                 survey_id=spec.get("id_cols"),
                 generate_parquet_metadata=bool(spec.get("generate_parquet_metadata", False)),
                 dry_run=not execute,
             )
-        )
+            if meta_res.get("status") == "skipped_permission_denied":
+                _log(
+                    f"WARN [Batch A] metadata-upgrade {rel} permission denied: "
+                    f"{meta_res.get('error', '')}"
+                )
+            results.append({"survey": rel, **meta_res})
+        except PermissionError as exc:
+            _log(f"WARN [Batch A] metadata-upgrade {rel} permission denied: {exc}")
+            results.append(
+                {
+                    "survey": rel,
+                    "action": "upgrade_hats_metadata_additive",
+                    "path": str(target),
+                    "status": "skipped_permission_denied",
+                    "error": str(exc),
+                }
+            )
     return results
 
 
@@ -443,6 +501,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Allow swapping a staged tree whose QA overall verdict is WARN (0 FAIL layers).",
     )
     parser.add_argument(
+        "--skip-rebuilds",
+        action="store_true",
+        help="In Batch A, skip full string/dedup rebuilds and run only ACL + metadata upgrades.",
+    )
+    parser.add_argument(
         "--execute",
         action="store_true",
         help="Apply changes (without --execute, runs in safe --dry-run mode).",
@@ -470,6 +533,7 @@ def main(argv: list[str] | None = None) -> int:
             only=only,
             execute=bool(args.execute),
             allow_warn=bool(args.allow_warn),
+            skip_rebuilds=bool(args.skip_rebuilds),
         )
     if args.batch in ("B", "all"):
         summary["results"]["batch_B"] = run_batch_b(

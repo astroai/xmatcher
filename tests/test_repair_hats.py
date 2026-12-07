@@ -551,3 +551,113 @@ def test_canfar_repair_upstream_script_end_to_end(tmp_path: Path) -> None:
         "pristine/dr2": "PASS",
         "sdss/photoprimary_dr13": "PASS",
     }
+
+
+def test_permission_denied_resilience_in_acl_metadata_and_batch_a(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PermissionError on externally-owned trees skips cleanly without aborting Batch A."""
+    script_path = (
+        Path(__file__).resolve().parents[1] / "scripts" / "canfar" / "repair_upstream_hats.py"
+    )
+    spec = importlib.util.spec_from_file_location("repair_upstream_hats_perm", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    hats_root = tmp_path / "hats"
+    staging_root = tmp_path / "staging"
+    qa_root = tmp_path / "qa"
+
+    clauds_dir = _write_tree(
+        hats_root / "clauds",
+        pl.DataFrame({"id": [1, 2], "ra": [30.0, 30.1], "dec": [-5.0, -5.1], "gmag": [19.0, 20.0]}),
+        hats_v1=False,
+    )
+    _chmod_tree(clauds_dir, 0o770, 0o660)
+
+    des_dir = _write_tree(
+        hats_root / "des" / "y6_gold",
+        pl.DataFrame(
+            {
+                "COADD_OBJECT_ID": [10, 11],
+                "RA": [12.0, 12.1],
+                "DEC": [-3.0, -3.1],
+                "g": [18.0, 19.0],
+            }
+        ),
+        ra_col="RA",
+        dec_col="DEC",
+        hats_v1=False,
+    )
+
+    real_chmod = os.chmod
+
+    def fake_chmod(path: str | os.PathLike[str], mode: int) -> None:
+        if Path(path).name == "properties" and "clauds" in str(path):
+            raise PermissionError(errno.EPERM, "Operation not permitted", str(path))
+        real_chmod(path, mode)
+
+    monkeypatch.setattr(os, "chmod", fake_chmod)
+
+    # 1. Direct fix_acl_public skips denied file and fixes the rest.
+    acl_res = fix_acl_public(clauds_dir, dry_run=False)
+    assert acl_res["status"] == "skipped_permission_denied"
+    assert acl_res["skipped_permission_denied"] == 1
+    assert acl_res["paths_changed"] >= 1
+
+    # 2. Direct upgrade_hats_metadata_additive skips non-writable tree cleanly.
+    import xmatcher.repair_hats as repair_mod
+
+    real_atomic_write = repair_mod._atomic_write_text
+
+    def fake_atomic_write(path: Path, text: str) -> None:
+        if "clauds" in str(path):
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        real_atomic_write(path, text)
+
+    monkeypatch.setattr(repair_mod, "_atomic_write_text", fake_atomic_write)
+
+    meta_denied = upgrade_hats_metadata_additive(clauds_dir, epoch=2018.0, dry_run=False)
+    assert meta_denied["status"] == "skipped_permission_denied"
+    assert meta_denied["wrote_hats_properties"] is False
+
+    # 3. Batch A with --skip-rebuilds survives clauds PermissionError and still upgrades des/y6_gold.
+    # (`clauds/properties` is still 0o660 because step 1 was denied.)
+    rc = mod.main(
+        [
+            "--batch",
+            "A",
+            "--skip-rebuilds",
+            "--execute",
+            "--hats-root",
+            str(hats_root),
+            "--staging-root",
+            str(staging_root),
+            "--qa-root",
+            str(qa_root),
+            "--gaia-ref",
+            "",
+        ]
+    )
+    assert rc == 0
+    assert (des_dir / "hats.properties").is_file()
+    summary = json.loads((qa_root / "repair_summary_batch_A.json").read_text())
+    batch_a = summary["results"]["batch_A"]
+    clauds_acl = [
+        r for r in batch_a if r.get("survey") == "clauds" and r.get("action") == "fix_acl_public"
+    ]
+    clauds_meta = [
+        r
+        for r in batch_a
+        if r.get("survey") == "clauds" and r.get("action") == "upgrade_hats_metadata_additive"
+    ]
+    des_meta = [
+        r
+        for r in batch_a
+        if r.get("survey") == "des/y6_gold" and r.get("action") == "upgrade_hats_metadata_additive"
+    ]
+    assert len(clauds_acl) == 1 and clauds_acl[0]["skipped_permission_denied"] == 1
+    assert len(clauds_meta) == 1 and clauds_meta[0]["status"] == "skipped_permission_denied"
+    assert len(des_meta) == 1 and des_meta[0]["status"] == "ok"
+    assert des_meta[0]["wrote_hats_properties"] is True
