@@ -1,0 +1,553 @@
+"""Unit and integration tests for ``xmatcher.repair_hats`` and ``scripts/canfar/repair_upstream_hats.py``."""
+
+from __future__ import annotations
+
+import errno
+import importlib.util
+import json
+import os
+import stat
+from pathlib import Path
+
+import cdshealpix
+import numpy as np
+import polars as pl
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from astropy.coordinates import Latitude, Longitude
+
+from xmatcher import hats_native, mirror
+from xmatcher.exceptions import CrossMatchError
+from xmatcher.qa_hats import qa_hats
+from xmatcher.repair_hats import (
+    deduplicate_hats_tree,
+    fix_acl_public,
+    repair_partitions_surgical,
+    repair_string_photometry_tree,
+    upgrade_hats_metadata_additive,
+    verify_and_swap_staged_tree,
+)
+
+
+def _hp29(ra: np.ndarray, dec: np.ndarray) -> np.ndarray:
+    return cdshealpix.nested.lonlat_to_healpix(
+        Longitude(ra, unit="deg"),
+        Latitude(dec, unit="deg"),
+        np.full(ra.size, 29, dtype=np.uint64),
+    ).astype(np.int64)
+
+
+def _write_tree(
+    root: Path,
+    df: pl.DataFrame,
+    *,
+    ra_col: str = "ra",
+    dec_col: str = "dec",
+    threshold: int = 50,
+    hats_v1: bool = True,
+    epoch: str | None = None,
+    survey_id: str | None = None,
+) -> Path:
+    if "_healpix_29" not in df.columns:
+        ra = df[ra_col].cast(pl.Float64).to_numpy()
+        dec = df[dec_col].cast(pl.Float64).to_numpy()
+        df = df.with_columns(pl.Series("_healpix_29", _hp29(ra, dec)))
+    mirror._write_hats_native(df, root, ra_column=ra_col, dec_column=dec_col, threshold=threshold)
+    props_lines = [
+        ln
+        for ln in (root / "properties").read_text(encoding="utf-8").splitlines()
+        if not ln.startswith(("hats_epoch=", "hats_coordinate_epoch="))
+    ]
+    props_lines.extend(["hats_col_healpix=_healpix_29", "hats_col_healpix_order=29"])
+    if epoch:
+        props_lines.append(f"hats_coordinate_epoch={epoch}")
+    if survey_id:
+        props_lines.append(f"hats_cols_survey_id={survey_id}")
+    if hats_v1:
+        props_lines.append("hats_version=v1.0")
+        (root / "hats.properties").write_text("\n".join(props_lines) + "\n", encoding="utf-8")
+        (root / "properties").unlink()
+    else:
+        (root / "properties").write_text("\n".join(props_lines) + "\n", encoding="utf-8")
+    return root
+
+
+def _chmod_tree(root: Path, dir_mode: int, file_mode: int) -> None:
+    os.chmod(root, dir_mode)
+    for p in root.rglob("*"):
+        os.chmod(p, dir_mode if p.is_dir() else file_mode)
+
+
+def test_repair_string_photometry_vector_and_scalar_sentinels(tmp_path: Path) -> None:
+    """Cast J-PLUS/J-PAS vector strings + scalar strings to numeric with sentinels -> null."""
+    df = pl.DataFrame(
+        {
+            "TILE_ID": ["99046", "99046", "99047", "99047"],
+            "NUMBER": ["9", "22", "1", "2"],
+            "ALPHA_J2000": [10.0, 10.1, 20.0, 20.1],
+            "DELTA_J2000": [5.0, 5.1, 15.0, 15.1],
+            "CLASS_STAR": ["0.98", "99.0", "", "NaN"],
+            "MAG_SCALAR": ["18.5", "-99", "-999.0", "99"],
+            "FLAGS": ["0 0 16", "NaN 0 0", "0 0 0", "1 2 3"],
+            "MASK_FLAGS": ["1 1 0", "0 0 0", "NaN NaN 0", "0 1 0"],
+            "MAG_AUTO": [
+                "18.95 99.0000 19.10",
+                "20.75 -99.0 -999",
+                "NaN 21.00 20.50",
+                "17.50 18.00 99.9",
+            ],
+            "MAG_ERR_AUTO": [
+                "0.14 99.0000 0.20",
+                "0.00 -0.05 0.12",
+                "NaN 0.08 0.10",
+                "0.05 0.06 99.0",
+            ],
+        }
+    )
+    src = _write_tree(
+        tmp_path / "jplus_raw",
+        df,
+        ra_col="ALPHA_J2000",
+        dec_col="DELTA_J2000",
+        threshold=100,
+    )
+    # Raw tree fails Layer 1 due to string-typed photometry.
+    raw_qa = qa_hats(src, tmp_path / "qa_raw", id_cols=["TILE_ID", "NUMBER"])
+    assert raw_qa["layers"]["layer1_structure"]["verdict"] == "FAIL"
+
+    staged = tmp_path / "jplus_staged"
+    res = repair_string_photometry_tree(
+        src,
+        staged,
+        epoch=2018.0,
+        survey_id=["TILE_ID", "NUMBER"],
+    )
+    assert res["rows"] == 4
+    assert res["cast_columns"]["TILE_ID"] == "scalar_int"
+    assert res["cast_columns"]["CLASS_STAR"] == "scalar_float"
+    assert res["cast_columns"]["MAG_SCALAR"] == "scalar_float"
+    assert res["cast_columns"]["FLAGS"] == "list_int"
+    assert res["cast_columns"]["MAG_AUTO"] == "list_float"
+    assert res["cast_columns"]["MAG_ERR_AUTO"] == "list_float"
+
+    repaired_df = hats_native.load_hats_all(
+        mirror.CatalogueSource(name="rep", is_local=True, path=staged)
+    ).sort(["TILE_ID", "NUMBER"])
+    assert repaired_df.schema["TILE_ID"] == pl.Int64
+    assert repaired_df.schema["CLASS_STAR"] == pl.Float32
+    assert repaired_df.schema["MAG_SCALAR"] == pl.Float32
+    assert repaired_df.schema["FLAGS"] == pl.List(pl.Int32)
+    assert repaired_df.schema["MAG_AUTO"] == pl.List(pl.Float32)
+
+    # Check exact sentinel -> null conversions (both scalar and list elements).
+    assert repaired_df["CLASS_STAR"].to_list()[0] == pytest.approx(0.98, abs=1e-4)
+    assert repaired_df["CLASS_STAR"].to_list()[1:] == [None, None, None]
+    assert repaired_df["MAG_SCALAR"].to_list()[0] == pytest.approx(18.5, abs=1e-4)
+    assert repaired_df["MAG_SCALAR"].to_list()[1:] == [None, None, None]
+    mag_auto = repaired_df["MAG_AUTO"].to_list()
+    assert mag_auto[0][1] is None  # 99.0000 -> null
+    assert mag_auto[1][1] is None and mag_auto[1][2] is None  # -99, -999 -> null
+    assert mag_auto[2][0] is None  # NaN -> null
+    assert mag_auto[3][2] is None  # 99.9 -> null
+    mag_err = repaired_df["MAG_ERR_AUTO"].to_list()
+    assert mag_err[1][0] is None and mag_err[1][1] is None  # <= 0 errors -> null
+    assert repaired_df["FLAGS"].to_list()[1] == [None, 0, 0]
+
+    # Repaired tree passes ALL 6 QA layers!
+    _chmod_tree(staged, 0o755, 0o644)
+    qa_rep = qa_hats(
+        staged, tmp_path / "qa_rep", id_cols=["TILE_ID", "NUMBER"], expect_acl="public"
+    )
+    assert qa_rep["overall_verdict"] == "PASS", qa_rep["layers"]
+
+
+def test_deduplicate_hats_tree_within_and_cross_partition(tmp_path: Path) -> None:
+    """Deterministic dedup keeps highest-completeness row within & across partitions and updates hats_nrows."""
+    df = pl.DataFrame(
+        {
+            "source_id": [101, 101, 102, 103, 103],
+            "RA": [10.0, 10.0, 10.1, 10.2, 200.0],  # 103 duplicated across two order-0 partitions
+            "Dec": [5.0, 5.0, 5.1, 5.2, -45.0],
+            "G_0": [float("nan"), 15.5, 16.0, 17.0, float("nan")],
+            "CaHK_0": [float("nan"), 16.2, 16.8, 17.8, float("nan")],
+            "FeH_Pristine": [float("nan"), -2.1, -1.5, -2.5, float("nan")],
+        }
+    )
+    src = _write_tree(tmp_path / "pristine_raw", df, ra_col="RA", dec_col="Dec", threshold=10)
+    staged = tmp_path / "pristine_staged"
+    res = deduplicate_hats_tree(src, staged, id_cols=["source_id"], epoch=2016.0)
+
+    assert res["rows_before"] == 5
+    assert res["rows_after"] == 3
+    assert res["dropped_within_partition"] == 1
+    assert res["dropped_cross_partition"] == 1
+
+    # Verify the more complete rows won for both source_id=101 (within) and source_id=103 (cross).
+    out_df = hats_native.load_hats_all(
+        mirror.CatalogueSource(name="dedup", is_local=True, path=staged)
+    ).sort("source_id")
+    assert out_df["source_id"].to_list() == [101, 102, 103]
+    assert out_df["G_0"].to_list() == pytest.approx([15.5, 16.0, 17.0])
+    assert out_df["FeH_Pristine"].to_list() == pytest.approx([-2.1, -1.5, -2.5])
+
+    # Properties updated with exact hats_nrows=3 and hats_coordinate_epoch=J2016.0.
+    props_txt = (staged / "hats.properties").read_text(encoding="utf-8")
+    assert "hats_nrows=3" in props_txt
+    assert "hats_coordinate_epoch=J2016.0" in props_txt
+
+    _chmod_tree(staged, 0o755, 0o644)
+    qa_rep = qa_hats(staged, tmp_path / "qa_dedup", id_cols=["source_id"], expect_acl="public")
+    assert qa_rep["overall_verdict"] == "PASS", qa_rep["layers"]
+
+
+def test_upgrade_hats_metadata_additive_and_acl_public(tmp_path: Path) -> None:
+    """Additive upgrade writes hats.properties + epoch + _metadata without touching legacy properties or parquet files."""
+    df = pl.DataFrame(
+        {
+            "source_id": [1, 2, 3, 4],
+            "ra": [20.0, 20.1, 20.2, 20.3],
+            "dec": [5.0, 5.1, 5.2, 5.3],
+            "gmag": [17.0, 17.5, 18.0, 18.5],
+        }
+    )
+    tree = _write_tree(tmp_path / "legacy_v0", df, hats_v1=False)
+    legacy_bytes_before = (tree / "properties").read_bytes()
+    pfile = hats_native.list_hats_pixels(tree)[0][2]
+    mtime_before = pfile.stat().st_mtime_ns
+    # Remove _common_metadata and _metadata to exercise generation.
+    (tree / "dataset" / "_common_metadata").unlink()
+    (tree / "dataset" / "_metadata").unlink()
+    # Restrict permissions to 0o770 / 0o660 to test additive ACL fix.
+    _chmod_tree(tree, 0o770, 0o660)
+
+    acl_res = fix_acl_public(tree, dry_run=False)
+    assert acl_res["paths_changed"] >= 3
+    assert (stat.S_IMODE(os.stat(tree).st_mode) & 0o075) == 0o075  # group preserved + o+rX added
+
+    up_res = upgrade_hats_metadata_additive(
+        tree,
+        epoch=2016.0,
+        survey_id=["source_id"],
+        generate_parquet_metadata=True,
+        dry_run=False,
+    )
+    assert up_res["wrote_hats_properties"] is True
+    assert up_res["generated_parquet_metadata"] is True
+    assert up_res["meta_rows"] == 4
+    # Legacy properties untouched; data parquet untouched!
+    assert (tree / "properties").read_bytes() == legacy_bytes_before
+    assert pfile.stat().st_mtime_ns == mtime_before
+    assert (tree / "hats.properties").is_file()
+    assert "hats_coordinate_epoch=J2016.0" in (tree / "hats.properties").read_text()
+    assert (tree / "dataset" / "_common_metadata").is_file()
+    assert (tree / "dataset" / "_metadata").is_file()
+
+
+def test_repair_partitions_surgical_only_rewrites_affected_files(tmp_path: Path) -> None:
+    """Surgical repair fixes _healpix_29 & dups ONLY on affected partitions, leaving clean partitions untouched."""
+    # Place rows in 4 distinct order-0 HEALPix partitions.
+    df = pl.DataFrame(
+        {
+            "object_id": [1, 2, 3, 4, 5, 6, 7, 8],
+            "ra": [45.0, 45.1, 135.0, 135.1, 225.0, 225.1, 315.0, 315.1],
+            "dec": [20.0, 20.1, 20.0, 20.1, -20.0, -20.1, -20.0, -20.1],
+            "gmag": [18.0, 18.1, 19.0, 19.1, 20.0, 20.1, 21.0, 21.1],
+        }
+    )
+    tree = _write_tree(tmp_path / "euclid_like", df, epoch="J2024.0", survey_id="object_id")
+    parts = hats_native.list_hats_pixels(tree)
+    assert len(parts) == 4
+
+    # Corrupt partition 0: flip 1 LSB in _healpix_29.
+    p0 = parts[0][2]
+    tbl0 = pq.read_table(p0).to_pydict()
+    tbl0["_healpix_29"][0] = int(tbl0["_healpix_29"][0]) ^ 1
+    pq.write_table(pa.table(tbl0), p0)
+
+    # Corrupt partition 1: duplicate object_id across its 2 rows.
+    p1 = parts[1][2]
+    df1 = pl.read_parquet(p1).with_columns(pl.lit(999, dtype=pl.Int64).alias("object_id"))
+    df1.write_parquet(p1)
+
+    # Record inodes/mtimes of clean partitions 2 and 3.
+    p2_stat_before = (parts[2][2].stat().st_ino, parts[2][2].stat().st_mtime_ns)
+    p3_stat_before = (parts[3][2].stat().st_ino, parts[3][2].stat().st_mtime_ns)
+
+    backup_dir = tmp_path / "surgical_bak"
+    res = repair_partitions_surgical(
+        tree,
+        recompute_hp29=True,
+        dedup_id_cols=["object_id"],
+        epoch=2024.0,
+        backup_dir=backup_dir,
+        dry_run=False,
+    )
+    assert res["partitions_scanned"] == 4
+    assert res["partitions_modified"] == 2
+    assert res["hp29_rows_fixed"] == 1
+    assert res["duplicate_rows_dropped"] == 1
+    assert res["new_nrows"] == 7
+
+    # Clean partitions 2 & 3 were NEVER rewritten!
+    assert (parts[2][2].stat().st_ino, parts[2][2].stat().st_mtime_ns) == p2_stat_before
+    assert (parts[3][2].stat().st_ino, parts[3][2].stat().st_mtime_ns) == p3_stat_before
+    # Originals backed up.
+    assert (backup_dir / p0.relative_to(tree)).is_file()
+    assert (backup_dir / p1.relative_to(tree)).is_file()
+
+    _chmod_tree(tree, 0o755, 0o644)
+    qa_rep = qa_hats(tree, tmp_path / "qa_surgical", id_cols=["object_id"], expect_acl="public")
+    assert qa_rep["overall_verdict"] == "PASS", qa_rep["layers"]
+
+
+def test_verify_and_swap_staged_tree_blocks_fail_and_swaps_pass(tmp_path: Path) -> None:
+    """Atomic stage-verify-swap refuses to overwrite target on QA FAIL, and swaps cleanly on PASS."""
+    bad_df = pl.DataFrame(
+        {
+            "source_id": [1, 2],
+            "ra": [10.0, 10.1],
+            "dec": [5.0, 5.1],
+            "MAG_AUTO": ["18.0", "19.0"],
+        }
+    )
+    good_df = pl.DataFrame(
+        {
+            "source_id": [1, 2],
+            "ra": [10.0, 10.1],
+            "dec": [5.0, 5.1],
+            "gmag": [18.0, 19.0],
+        }
+    )
+    target = _write_tree(tmp_path / "live_target", bad_df, epoch="J2018.0", survey_id="source_id")
+    bad_staged = _write_tree(
+        tmp_path / "bad_staged", bad_df, epoch="J2018.0", survey_id="source_id"
+    )
+    good_staged = _write_tree(
+        tmp_path / "good_staged", good_df, epoch="J2018.0", survey_id="source_id"
+    )
+
+    # 1. Failing staged tree must raise and leave live_target untouched.
+    with pytest.raises(CrossMatchError, match="Refusing to swap"):
+        verify_and_swap_staged_tree(
+            bad_staged,
+            target,
+            qa_output_dir=tmp_path / "qa_bad",
+            id_cols=["source_id"],
+            epoch=2018.0,
+        )
+    assert (
+        "MAG_AUTO"
+        in hats_native.load_hats_all(
+            mirror.CatalogueSource(name="t", is_local=True, path=target)
+        ).columns
+    )
+
+    # 2. Passing staged tree swaps atomically and leaves backup of original target.
+    swap_res = verify_and_swap_staged_tree(
+        good_staged,
+        target,
+        qa_output_dir=tmp_path / "qa_good",
+        id_cols=["source_id"],
+        epoch=2018.0,
+        chmod_public=True,
+    )
+    assert swap_res["swapped"] is True
+    assert swap_res["qa_verdict"] == "PASS"
+    assert swap_res["backup"] is not None and Path(swap_res["backup"]).is_dir()
+    assert (
+        "gmag"
+        in hats_native.load_hats_all(
+            mirror.CatalogueSource(name="t2", is_local=True, path=target)
+        ).columns
+    )
+
+
+def test_verify_and_swap_handles_cephfs_same_stdev_exdev(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same-st_dev CephFS quota-boundary EXDEV falls back to sibling staging and swaps atomically."""
+    old_df = pl.DataFrame(
+        {
+            "source_id": [1, 2],
+            "ra": [10.0, 10.1],
+            "dec": [5.0, 5.1],
+            "gmag": [17.0, 18.0],
+        }
+    )
+    new_df = pl.DataFrame(
+        {
+            "source_id": [1, 2],
+            "ra": [10.0, 10.1],
+            "dec": [5.0, 5.1],
+            "gmag": [19.5, 20.5],
+        }
+    )
+    staging_root = tmp_path / "quota_a"
+    target_root = tmp_path / "quota_b"
+    target = _write_tree(target_root / "catalog", old_df, epoch="J2018.0", survey_id="source_id")
+    staged = _write_tree(staging_root / "catalog", new_df, epoch="J2018.0", survey_id="source_id")
+
+    # Sanity check: both roots share st_dev (just like CephFS subtrees under different quotas).
+    assert os.stat(staging_root).st_dev == os.stat(target_root).st_dev
+
+    real_replace = os.replace
+
+    def fake_cephfs_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        src_p = Path(src).resolve()
+        dst_p = Path(dst).resolve()
+        if src_p.parent != dst_p.parent:
+            raise OSError(errno.EXDEV, "Invalid cross-device link", str(src), None, str(dst))
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fake_cephfs_replace)
+
+    swap_res = verify_and_swap_staged_tree(
+        staged,
+        target,
+        qa_output_dir=tmp_path / "qa_exdev",
+        id_cols=["source_id"],
+        epoch=2018.0,
+        chmod_public=True,
+    )
+    assert swap_res["swapped"] is True
+    assert swap_res["qa_verdict"] == "PASS"
+    assert swap_res["backup"] is not None and Path(swap_res["backup"]).is_dir()
+
+    loaded = hats_native.load_hats_all(
+        mirror.CatalogueSource(name="exdev_t", is_local=True, path=target)
+    ).sort("source_id")
+    assert loaded["gmag"].to_list() == [19.5, 20.5]
+
+    # No stray rename-probe or .new-* staging remnants left in either root.
+    for root_dir in (staging_root, target_root):
+        names = [p.name for p in root_dir.iterdir()]
+        assert not any("rename-probe" in n for n in names), names
+        assert not any(".new-" in n for n in names), names
+
+
+def test_canfar_repair_upstream_script_end_to_end(tmp_path: Path) -> None:
+    """Exercise scripts/canfar/repair_upstream_hats.py Batch A, Batch B, and Re-QA end-to-end."""
+    script_path = (
+        Path(__file__).resolve().parents[1] / "scripts" / "canfar" / "repair_upstream_hats.py"
+    )
+    spec = importlib.util.spec_from_file_location("repair_upstream_hats", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    hats_root = tmp_path / "hats"
+    staging_root = tmp_path / "staging"
+    qa_root = tmp_path / "qa"
+
+    # Synthetic jplus/dr3 (string phot) + pristine/dr2 (dups) + clauds (0o660 ACL) + sdss (dup)
+    _write_tree(
+        hats_root / "jplus" / "dr3",
+        pl.DataFrame(
+            {
+                "TILE_ID": ["1", "1"],
+                "NUMBER": ["10", "11"],
+                "ALPHA_J2000": [10.0, 10.1],
+                "DELTA_J2000": [5.0, 5.1],
+                "CLASS_STAR": ["0.95", "0.10"],
+                "FLAGS": ["0 0", "0 0"],
+                "MASK_FLAGS": ["0 0", "1 1"],
+                "MAG_APER_3_0": ["18.1 19.2", "99.0 20.1"],
+                "MAG_ERR_APER_3_0": ["0.1 0.2", "99.0 0.3"],
+                "MAG_PSFCOR": ["18.0 19.1", "99.0 20.0"],
+                "MAG_ERR_PSFCOR": ["0.1 0.2", "99.0 0.3"],
+                "MAG_AUTO": ["17.9 19.0", "99.0 19.9"],
+                "MAG_ERR_AUTO": ["0.1 0.2", "99.0 0.3"],
+            }
+        ),
+        ra_col="ALPHA_J2000",
+        dec_col="DELTA_J2000",
+    )
+    _write_tree(
+        hats_root / "pristine" / "dr2",
+        pl.DataFrame(
+            {
+                "source_id": [10, 10, 20],
+                "RA": [15.0, 15.0, 15.1],
+                "Dec": [5.0, 5.0, 5.1],
+                "G_0": [float("nan"), 16.5, 17.2],
+            }
+        ),
+        ra_col="RA",
+        dec_col="Dec",
+    )
+    clauds_dir = _write_tree(
+        hats_root / "clauds",
+        pl.DataFrame({"id": [1, 2], "ra": [30.0, 30.1], "dec": [-5.0, -5.1], "gmag": [19.0, 20.0]}),
+        hats_v1=False,
+    )
+    _chmod_tree(clauds_dir, 0o770, 0o660)
+    _write_tree(
+        hats_root / "sdss" / "photoprimary_dr13",
+        pl.DataFrame(
+            {
+                "id": [5, 5, 6],
+                "RA": [40.0, 40.0, 40.1],
+                "DEC": [10.0, 10.0, 10.1],
+                "rmag": [18.0, 18.0, 19.0],
+            }
+        ),
+        ra_col="RA",
+        dec_col="DEC",
+    )
+
+    rc_a = mod.main(
+        [
+            "--batch",
+            "A",
+            "--execute",
+            "--hats-root",
+            str(hats_root),
+            "--staging-root",
+            str(staging_root),
+            "--qa-root",
+            str(qa_root),
+            "--gaia-ref",
+            "",
+        ]
+    )
+    assert rc_a == 0
+    rc_b = mod.main(
+        [
+            "--batch",
+            "B",
+            "--execute",
+            "--hats-root",
+            str(hats_root),
+            "--staging-root",
+            str(staging_root),
+            "--qa-root",
+            str(qa_root),
+            "--gaia-ref",
+            "",
+        ]
+    )
+    assert rc_b == 0
+    rc_qa = mod.main(
+        [
+            "--batch",
+            "re-qa",
+            "--hats-root",
+            str(hats_root),
+            "--staging-root",
+            str(staging_root),
+            "--qa-root",
+            str(qa_root),
+            "--gaia-ref",
+            "",
+        ]
+    )
+    assert rc_qa == 0
+    summary = json.loads((qa_root / "repair_summary_batch_re-qa.json").read_text())
+    verdicts = {r["survey"]: r["overall_verdict"] for r in summary["results"]["re_qa"]}
+    assert verdicts == {
+        "clauds": "PASS",
+        "jplus/dr3": "PASS",
+        "pristine/dr2": "PASS",
+        "sdss/photoprimary_dr13": "PASS",
+    }

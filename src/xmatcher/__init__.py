@@ -52,6 +52,12 @@ _EXPORTS = {
     "scan_hats": "hats_export",
     "qa_hats": "qa_hats",
     "QAConfig": "qa_hats",
+    "repair_string_photometry_tree": "repair_hats",
+    "deduplicate_hats_tree": "repair_hats",
+    "fix_acl_public": "repair_hats",
+    "upgrade_hats_metadata_additive": "repair_hats",
+    "repair_partitions_surgical": "repair_hats",
+    "verify_and_swap_staged_tree": "repair_hats",
     "scan_frame": "io_utils",
     "write_frame": "io_utils",
     "astropy_table_to_polars": "io_utils",
@@ -88,6 +94,12 @@ __all__ = [
     "scan_hats",
     "qa_hats",
     "QAConfig",
+    "repair_string_photometry_tree",
+    "deduplicate_hats_tree",
+    "fix_acl_public",
+    "upgrade_hats_metadata_additive",
+    "repair_partitions_surgical",
+    "verify_and_swap_staged_tree",
     "scan_frame",
     "write_frame",
     "astropy_table_to_polars",
@@ -146,5 +158,13 @@ if TYPE_CHECKING:
         write_observation_release,
     )
     from .qa_hats import QAConfig, qa_hats
+    from .repair_hats import (
+        deduplicate_hats_tree,
+        fix_acl_public,
+        repair_partitions_surgical,
+        repair_string_photometry_tree,
+        upgrade_hats_metadata_additive,
+        verify_and_swap_staged_tree,
+    )
     from .request import MatchRequest, SideOverrides
     from .sources import CatalogueSource
