@@ -892,6 +892,29 @@ def _canfar_pools(cluster: str | None) -> list[_Pool] | None:
     return pools
 
 
+def _canfar_launch_errors(cluster: str, pools: Sequence[str]) -> list[str]:
+    """Why the canfar-lab autoscaler cannot start workers for *pools*, from its status file."""
+    path = canfar_ray_home() / "clusters" / cluster / "autoscaler-status.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    status = (data.get("pools") if isinstance(data, dict) else None) or {}
+    reasons = []
+    for name in pools:
+        pool = status.get(name)
+        if not isinstance(pool, dict) or int(pool.get("running", 0) or 0) > 0:
+            continue
+        if pool.get("blocked"):
+            reasons.append(f"pool {name} is blocked: {pool['blocked']}")
+        elif pool.get("last_error") and int(pool.get("consecutive_failures", 0) or 0) > 0:
+            reasons.append(
+                f"pool {name} failed its last {int(pool['consecutive_failures'])} launch(es): "
+                f"{pool['last_error']}"
+            )
+    return reasons
+
+
 def _duration(seconds: float) -> str:
     return f"{seconds / 60:.0f} min" if seconds >= 120 else f"{seconds:.0f} s"
 
@@ -952,9 +975,17 @@ def diagnose_stall(
                 f"({shapes or 'no pools'}): the tasks are infeasible. {remedy} For example "
                 "`canfar lab cluster start --pool <name>:ram=<GB>`."
             )
+        waiting = (
+            f"{head} No running worker can hold one yet ({largest}); pool(s) {', '.join(able)} can"
+        )
+        failures = _canfar_launch_errors(target.cluster or "", able)
+        if failures:
+            return (
+                f"{waiting}, but the autoscaler cannot start a worker: {'; '.join(failures)}. "
+                "Until that is fixed, the tasks never start."
+            )
         return (
-            f"{head} No running worker can hold one yet ({largest}); pool(s) "
-            f"{', '.join(able)} can, so the autoscaler should add one. If none starts, "
+            f"{waiting}, so the autoscaler should add one. If none starts, "
             "`canfar lab cluster status` shows the pending workers and Skaha's launch errors."
         )
     return (
