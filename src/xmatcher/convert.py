@@ -190,6 +190,9 @@ def _open_source(
         from .io_utils import resolve_local_hats_root
 
         root = resolve_local_hats_root(src)
+        from .community import assert_sync_complete
+
+        assert_sync_complete(root)
         props = _read_properties(root)
         files = _hats_partition_files(root)
         if not files:

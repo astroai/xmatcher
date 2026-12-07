@@ -170,10 +170,17 @@ def test_sync_output_dir_atomic_part_and_clean_resume(tmp_path: Path) -> None:
         loaded = hats_native.load_hats_all(CatalogueSource(name="out", is_local=True, path=out_dir))
         assert loaded.height == 80
 
-        # Simulate abrupt crash: wipe sync.json while keeping valid parquet files,
-        # and corrupt one parquet file on disk. Resume must adopt valid partitions
-        # and re-download ONLY the corrupted partition (+ metadata).
-        (out_dir / "sync.json").unlink()
+        # Simulate an abrupt crash: partitions landed after the last manifest
+        # checkpoint, so sync.json (which records the generation being fetched)
+        # lists none of them and has no fetched_at; one parquet file is also
+        # corrupt. Resume must adopt the valid partitions, which this size-less
+        # listing vouches for only through the recorded generation, and
+        # re-download ONLY the corrupted partition (+ metadata).
+        record = json.loads((out_dir / "sync.json").read_text())
+        assert record["generation"]
+        record["files"] = {}
+        record.pop("fetched_at")
+        (out_dir / "sync.json").write_text(json.dumps(record))
         corrupt_part = pixels[0][2]
         corrupt_part.write_bytes(b"NOT_A_PARQUET_FILE")
 

@@ -117,14 +117,19 @@ records the anchor epoch when one is configured, and `J2000` otherwise. For a
 reproducible run, set `--target-epoch` to the anchor epoch (2016.0 for Gaia
 DR3) and use `--fallback-policy error`.
 
-If propagation moves a source further than the candidate halo,
-0.5 × (match radius + largest partition diagonal), the run stops with an error
-that names the catalogue, rather than missing pairs the partition plan never
-read. This usually indicates wrong proper-motion columns or units.
+Each anchor cone reads survey candidates out to the cell radius plus the match
+radius plus a motion halo (`motion_halo_arcsec`, 600 arcsec by default with
+`--target-epoch`, 0 without). The anchor and survey motions may each use half
+of it: if propagation moves a source further than 0.5 × the halo, the run
+stops with an error that names the catalogue, rather than missing pairs the
+partition plan never read. This usually indicates wrong proper-motion columns
+or units. The halo is part of the resume fingerprint, so changing it recomputes
+finished partitions.
 
-`pm_warn` compares the anchor epoch (`--target-epoch`, else the anchor's
-configured epoch) with the survey's configured epoch; it is false when either
-is unknown or they are equal. A row with a usable anchor proper motion is
+`pm_warn` compares the epochs the positions are actually at: the target epoch
+for a catalogue that was propagated, else its configured epoch (for the anchor,
+the anchor epoch). It is false when either is unknown or they are equal, so a
+survey propagated to `--target-epoch` alongside the anchor raises no flag. A row with a usable anchor proper motion is
 flagged when its drift over the baseline exceeds half the radius. A row
 without usable motion (a null proper motion, or an anchor with no
 proper-motion columns) is flagged when the baseline exceeds five years, rather

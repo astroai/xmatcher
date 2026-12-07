@@ -81,13 +81,14 @@ _TAP_CEILING_FACTOR = 1.5
 _MANIFEST_NAME = "sync.json"
 #: Version of the HATS layout ``_write_hats_native`` produces (see there).
 _HATS_LAYOUT = 2
-#: HATS properties file names, in lookup order (HATS v0 and v1.0).
-PROPERTIES_NAMES = ("properties", "hats.properties")
+#: HATS properties file names, in lookup order: HATS v1.0 first, so a tree
+#: that still carries a legacy v0 ``properties`` is read from its current file.
+PROPERTIES_NAMES = ("hats.properties", "properties")
 _HATS_PROPERTIES_RELS = (
-    "properties",
     "hats.properties",
-    "dataset/properties",
+    "properties",
     "dataset/hats.properties",
+    "dataset/properties",
 )
 _HATS_METADATA_NAMES = frozenset(
     {
@@ -1312,7 +1313,23 @@ def _mirror_remote_hats(
     failed_before = stats.failed
     manifest_rel = _join_rel(prefix, _MANIFEST_NAME)
     manifest = _read_json(cache, manifest_rel)
+    if target_prefix is not None and not force and manifest.get("files"):
+        # The cache layout is namespaced by <name>/<version>; an explicit
+        # output directory is not.  Files recorded for another catalogue (or
+        # another release of it) must not be kept as this one's partitions.
+        held = (manifest.get("source"), manifest.get("version"))
+        if held != (src.access_identifier, version):
+            raise CrossMatchError(
+                f"{cache.root} holds a mirror of {held[0]} (version {held[1]}), not "
+                f"{src.access_identifier} (version {version}); choose another output "
+                "directory, or pass --force to replace it."
+            )
     previous_fetched_at = manifest.get("fetched_at")
+    # The tree generation (properties + partition_info digest) this sync fetches.
+    # Checkpoints record it before the first file is published, so a resumed
+    # sync knows which generation unrecorded files on disk were fetched under.
+    listing_generation = next((e["generation"] for e in remote if e.get("generation")), None)
+    in_progress_generation = manifest.get("generation")
     downloaded_before = stats.files_downloaded
     # Workers update the manifest and counters; checkpoints serialize it.
     lock = threading.Lock()
@@ -1328,6 +1345,8 @@ def _mirror_remote_hats(
         nonlocal last_checkpoint
         manifest["version"] = version
         manifest["source"] = src.access_identifier
+        if listing_generation:
+            manifest["generation"] = listing_generation
         manifest.pop("fetched_at", None)
         _write_json(cache, manifest_rel, manifest)
         last_checkpoint = time.monotonic()
@@ -1470,13 +1489,17 @@ def _mirror_remote_hats(
             and cache.exists(cache_rel)
         ):
             # Resume adoption: a partition that landed atomically before an abrupt crash
-            # (prior to the next manifest checkpoint) is verified and adopted without re-fetching.
+            # (prior to the next manifest checkpoint) is verified and adopted without
+            # re-fetching.  A listing with byte sizes vouches for the file by size.  A
+            # size-less (generation-only) listing vouches only when the interrupted sync
+            # was fetching this same generation; otherwise the file may be an older
+            # release's, and recording it under the new generation would keep it forever.
             disk_size = cache.size(cache_rel)
-            size_ok = (
-                (disk_size == new_size)
-                if isinstance(new_size, int) and new_size >= 0
-                else (disk_size > 0)
-            )
+            same_generation = generation is not None and in_progress_generation == generation
+            if isinstance(new_size, int) and new_size >= 0:
+                size_ok = disk_size == new_size
+            else:
+                size_ok = same_generation and disk_size > 0
             if size_ok:
                 try:
                     num_rows = _verify_parquet_file(
@@ -1486,7 +1509,7 @@ def _mirror_remote_hats(
                     data_todo.append(entry)
                 else:
                     rec: dict[str, Any] = {"size": disk_size, "rows": num_rows}
-                    if generation:
+                    if same_generation:
                         rec["generation"] = generation
                     files_existing[rel] = rec
                     adopted_unmanifested = True
@@ -1538,6 +1561,8 @@ def _mirror_remote_hats(
             pruned = True
         manifest["version"] = version
         manifest["source"] = src.access_identifier
+        if listing_generation:
+            manifest["generation"] = listing_generation
         if stats.failed == failed_before:
             manifest["fetched_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         else:

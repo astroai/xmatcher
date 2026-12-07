@@ -254,9 +254,16 @@ def test_sync_refuses_when_remaining_downloads_cross_the_floor(tmp_path, monkeyp
     fetched: list[str] = []
 
     def fetch(url, bucket, *, dest=None, **_k):
+        # Partitions must pass the Parquet footer check that runs before publication.
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
         fetched.append(url)
-        dest.write_bytes(b"x")
-        return None, 1
+        if url.endswith(".parquet"):
+            pq.write_table(pa.table({"ra": [1.0]}), dest)
+        else:
+            dest.write_bytes(b"x")
+        return None, dest.stat().st_size
 
     monkeypatch.setattr(mirror, "_http_request", fetch)
     monkeypatch.setattr(

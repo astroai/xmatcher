@@ -64,6 +64,7 @@ def required_sdist_files(
         ("docs/archive", "*.png"),
         ("scripts", "*.py"),
         ("scripts", "*.sh"),
+        ("scripts/canfar", "*.py"),
         ("scripts/git-hooks", "pre-push"),
     ):
         required.extend(sorted((root / directory).glob(pattern)))

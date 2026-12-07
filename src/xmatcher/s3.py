@@ -23,6 +23,7 @@ S3's 301 region redirect is followed by ``urllib``.
 
 from __future__ import annotations
 
+import builtins
 import io
 import os
 import shutil
@@ -336,9 +337,9 @@ class S3Remote:
         """Whole object as bytes."""
         return self._read_url(self.object_url(rel))
 
-    def read_parquet(self, rel: str) -> pl.DataFrame:
+    def read_parquet(self, rel: str, columns: builtins.list[str] | None = None) -> pl.DataFrame:
         """Read a Parquet object without staging it to disk."""
-        return pl.read_parquet(io.BytesIO(self.read_bytes(rel)))
+        return pl.read_parquet(io.BytesIO(self.read_bytes(rel)), columns=columns)
 
 
 __all__ = [

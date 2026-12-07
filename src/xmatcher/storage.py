@@ -49,7 +49,10 @@ class Storage:
         """Entry names directly under ``rel`` (files and dirs)."""
         raise NotImplementedError
 
-    def read_parquet(self, rel: str) -> pl.DataFrame:  # pragma: no cover - protocol
+    def read_parquet(
+        self, rel: str, columns: builtins.list[str] | None = None
+    ) -> pl.DataFrame:  # pragma: no cover - protocol
+        """Read the Parquet file at ``rel``, decoding only ``columns`` when given."""
         raise NotImplementedError
 
     def parquet_schema(self, rel: str) -> dict[str, object]:  # pragma: no cover - protocol
@@ -71,7 +74,11 @@ class Storage:
         raise NotImplementedError
 
     def stage_out(self, local: Path, rel: str) -> None:  # pragma: no cover
-        """Copy a local file into the durable root at ``rel``."""
+        """Copy a local file into the durable root at ``rel``.
+
+        A ``*.part`` file already beside the target is moved, not copied
+        (:class:`LocalStorage`): ``local`` is gone afterwards.
+        """
 
     def stage_in(self, rel: str, local: Path) -> None:  # pragma: no cover
         """Copy ``rel`` from the durable root to a local file."""
@@ -104,6 +111,17 @@ def _fsync(path: Path) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def durable_replace(tmp: Path, dest: Path) -> None:
+    """Publish ``tmp`` at ``dest``: flush its data, then rename it into place.
+
+    Resume logic treats a file that exists as finished, so the bytes must be
+    on disk before the name is: a node crash then leaves either the previous
+    state or the complete file, never a truncated one under the final name.
+    """
+    _fsync(tmp)
+    os.replace(tmp, dest)
 
 
 def _tmp_path(target: Path) -> Path:
@@ -167,8 +185,8 @@ class LocalStorage(Storage):
             return []
         return sorted(entry.name for entry in p.iterdir())
 
-    def read_parquet(self, rel: str) -> pl.DataFrame:
-        return pl.read_parquet(self._path(rel))
+    def read_parquet(self, rel: str, columns: builtins.list[str] | None = None) -> pl.DataFrame:
+        return pl.read_parquet(self._path(rel), columns=columns)
 
     def parquet_schema(self, rel: str) -> dict[str, object]:
         return dict(pl.read_parquet_schema(self._path(rel)))
@@ -180,8 +198,7 @@ class LocalStorage(Storage):
         tmp = _tmp_path(target)
         try:
             df.write_parquet(tmp)
-            _fsync(tmp)
-            os.replace(tmp, target)
+            durable_replace(tmp, target)
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
@@ -202,14 +219,14 @@ class LocalStorage(Storage):
         target = self._path(rel)
         target.parent.mkdir(parents=True, exist_ok=True)
         if local.parent == target.parent and local.name.endswith(".part"):
-            _fsync(local)
-            os.replace(local, target)
+            # A staged download beside its target is published by rename;
+            # the caller's ``local`` no longer exists afterwards.
+            durable_replace(local, target)
             return
         tmp = _tmp_path(target)
         try:
             shutil.copy2(local, tmp)
-            _fsync(tmp)
-            os.replace(tmp, target)
+            durable_replace(tmp, target)
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
@@ -381,7 +398,7 @@ class VOSpaceStorage(Storage):
         except Exception:
             return []
 
-    def read_parquet(self, rel: str) -> pl.DataFrame:
+    def read_parquet(self, rel: str, columns: builtins.list[str] | None = None) -> pl.DataFrame:
         import tempfile
 
         tmpdir = tempfile.mkdtemp(prefix="xmatcher-vos-")
@@ -390,7 +407,7 @@ class VOSpaceStorage(Storage):
             self.stage_in(rel, local)
             if not local.exists():
                 raise FileNotFoundError(rel)
-            return pl.read_parquet(local)
+            return pl.read_parquet(local, columns=columns)
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
 

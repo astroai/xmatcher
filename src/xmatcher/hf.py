@@ -23,6 +23,7 @@ trusting the first page.
 
 from __future__ import annotations
 
+import builtins
 import io
 import json
 import os
@@ -381,9 +382,9 @@ class HFRemote:
         with self._open(self.resolve_url(rel)) as resp:
             return resp.read()
 
-    def read_parquet(self, rel: str) -> pl.DataFrame:
+    def read_parquet(self, rel: str, columns: builtins.list[str] | None = None) -> pl.DataFrame:
         """Read a Parquet file without staging it to disk."""
-        return pl.read_parquet(io.BytesIO(self.read_bytes(rel)))
+        return pl.read_parquet(io.BytesIO(self.read_bytes(rel)), columns=columns)
 
 
 __all__ = [

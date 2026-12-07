@@ -38,14 +38,15 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from .exceptions import CrossMatchError
 from .sources import CatalogueSource, is_remote_hats_uri
 
 logger = logging.getLogger(__name__)
 
 #: Sync-record file names recognised in a community tree.
 SYNC_RECORD_NAMES = ("sync.json",)
-#: HATS properties file names, in lookup order.
-PROPERTIES_NAMES = ("properties", "hats.properties")
+#: HATS properties file names, in lookup order (HATS v1.0 before legacy v0).
+PROPERTIES_NAMES = ("hats.properties", "properties")
 _PARTITION_INDEX = ("partition_info.csv", "dataset/partition_info.parquet", "dataset/_metadata")
 _INDEX_VERSION = 1
 DEFAULT_INDEX_TTL_S = 24 * 3600.0
@@ -82,6 +83,37 @@ def read_properties(tree: Path) -> dict[str, str] | None:
             out[key.strip()] = value.strip()
         return out
     return None
+
+
+def assert_sync_complete(tree: Path) -> None:
+    """Refuse a local tree whose xmatcher sync record says it is incomplete.
+
+    ``xmatcher sync --output-dir`` writes into a plain directory, which is
+    later read like any local HATS tree.  A re-sync that failed part-way
+    leaves new and old partitions side by side with the old ``properties``,
+    and its record without ``fetched_at``; reading that tree would mix two
+    releases.  A tree with no sync record is not checked.
+    """
+    for name in SYNC_RECORD_NAMES:
+        path = tree / name
+        if not path.is_file():
+            continue
+        try:
+            record = json.loads(path.read_text())
+        except (OSError, ValueError) as exc:
+            raise CrossMatchError(
+                f"HATS tree {tree}: unreadable sync record {name}: {exc}"
+            ) from exc
+        reason = (
+            _record_complete(record, tree)
+            if isinstance(record, dict)
+            else "its sync record is not a JSON object"
+        )
+        if reason:
+            raise CrossMatchError(
+                f"HATS tree {tree} is not a complete copy: {reason}. "
+                "Rerun the `xmatcher sync` that wrote it to finish the copy."
+            )
 
 
 def _record_complete(record: dict[str, Any], tree: Path) -> str | None:
@@ -186,7 +218,6 @@ def scan_root(root: str | Path, *, max_depth: int = _MAX_DEPTH) -> list[dict[str
                                 "record": record_name,
                                 "source": record["source"],
                                 "version": record["version"],
-                                "fetched_at": record.get("fetched_at"),
                             }
                         )
                         break
@@ -206,15 +237,26 @@ def scan_root(root: str | Path, *, max_depth: int = _MAX_DEPTH) -> list[dict[str
     return found
 
 
-def _signature(root: str) -> str:
-    """Cheap change signature: mtimes of ``root`` and its first-level dirs."""
+def _signature(root: str, depth: int = 2) -> str:
+    """Cheap change signature: mtimes of ``root`` and its dirs ``depth`` levels down.
+
+    Community trees sit at ``<survey>/<release>``, so two levels see a release
+    being added, replaced or gaining its sync record.  Deeper changes wait for
+    the index TTL; a served tree is verified against its sync record anyway.
+    """
     parts: list[str] = []
-    try:
-        parts.append(f".:{os.stat(root).st_mtime_ns}")
-        for entry in sorted(os.scandir(root), key=lambda e: e.name):
-            if entry.name.startswith(".") or not entry.is_dir():
+
+    def walk(path: str, rel: str, level: int) -> None:
+        parts.append(f"{rel}:{os.stat(path).st_mtime_ns}")
+        if level >= depth:
+            return
+        for entry in sorted(os.scandir(path), key=lambda e: e.name):
+            if entry.name.startswith(_SKIP_PREFIXES) or not entry.is_dir():
                 continue
-            parts.append(f"{entry.name}:{entry.stat().st_mtime_ns}")
+            walk(entry.path, f"{rel}/{entry.name}", level + 1)
+
+    try:
+        walk(root, ".", 0)
     except OSError:
         return "missing"
     return hashlib.sha1("\n".join(parts).encode()).hexdigest()

@@ -7,6 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- A Ray cluster named by `RAY_ADDRESS` that cannot be joined (unreachable,
+  Ray version mismatch, authentication) is an error for every Ray engine,
+  whatever `--fallback-policy` says. `warn` now only lets a run continue on one
+  machine when a private local cluster cannot start.
+- HATS readers prefer `hats.properties` (HATS v1.0) to a legacy `properties`
+  file when a tree carries both.
+- A local HATS tree whose `sync.json` lacks `fetched_at` (a `sync --output-dir`
+  that did not finish) is refused by every reader, with a message to rerun the
+  sync.
+- `sync --output-dir` refuses a directory that holds another catalogue's (or
+  another release's) mirror unless `--force` is given.
+- `ray-anchor` resume fingerprints include the motion halo, so outputs started
+  by an earlier version are recomputed.
+- Ray union tasks reserve `--chunk-memory-gb` of Ray memory, capped like
+  `ray-anchor` reservations. Both caps now count only nodes with CPUs, so a
+  head started with `--num-cpus=0` no longer sets them.
+- A `vos:` union output is staged under the cache root, where Ray workers can
+  write it, and the staging copy is removed after the upload.
+
+### Fixed
+
+- `ray-union` trees record the target epoch in `hats_epoch` when positions were
+  propagated, instead of the hub catalogue's epoch.
+- `ray-anchor` fails when an anchor partition has no output the driver can see,
+  or when an output holds a different number of rows than its anchor partition,
+  instead of publishing a smaller (or empty) catalogue.
+- `ray-union` assembly fails if the output holds a different number of rows than
+  its chunks.
+- Ray writers flush every file before renaming it into place, and resume checks
+  each finished file's Parquet footer rather than its existence, so a node crash
+  cannot leave a truncated resume point.
+- `ray-union` and `ray-anchor` hold an exclusive lock on their output directory,
+  and remove temporary files a killed run left behind.
+- A failed `ray.init` shuts down the half-started cluster.
+- `ray-anchor` keeps each partition's dropped survey-row counts in its Parquet
+  footer, so `xmatcher_invalid_survey_rows` stays complete after a crash, and a
+  resumed run no longer reschedules empty anchor partitions.
+- `ray-anchor` `pm_warn` uses the epochs the positions are at after
+  propagation, and the anchor's partition inventory is validated like a union
+  input's.
+- Remote `ray-anchor` survey reads decode only the planned columns.
+- Remote union inputs with empty placeholder partitions outside the declared
+  inventory are accepted, as local ones are.
+- Sync resume adopts an unrecorded partition when the listing gives its byte
+  size, or, for a size-less listing, only when the interrupted sync was fetching
+  the same tree generation (now recorded in `sync.json`). A crash followed by an
+  upstream update no longer records an older release's partition as current.
+- The source archive ships `scripts/canfar/`, which `tests/test_repair_hats.py`
+  needs.
+- `_metadata` and `_common_metadata` are written atomically.
+
 ## [0.7.2] — 2026-12-01
 
 ### Changed
@@ -30,10 +83,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   a column name already contains the join suffix.
 - Replacing a local HATS output replaces its partition tree, including old
   pixels that the new result does not cover.
-- Ray unions validate input partitions, fail if the combination cap would
-  omit an eligible detection, and compute the output HEALPix index from the
-  joined position. Resumed Ray runs and local projections detect changes to
-  individual input Parquet files.
+- Ray unions validate input partitions (footer row counts against `hats_nrows`
+  for local trees, the partition inventory for remote ones), fail if the
+  combination cap would omit an eligible detection, and compute the output
+  HEALPix index from the joined position. Resumed Ray runs and local projections
+  detect changes to individual input Parquet files (local files by size and
+  modification time, remote files by content hash).
 
 ### Performance
 
