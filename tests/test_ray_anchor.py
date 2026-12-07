@@ -387,6 +387,10 @@ def test_invalid_anchor_rows_still_abort(survey_tree: Path) -> None:
         survey_tree / "anchor",
         pl.DataFrame({"id": [99], "ra": [float("nan")], "dec": [0.0]}),
     )
+    # Keep the advertised row count honest: the anchor's inventory is checked
+    # against hats_nrows before any partition runs.
+    props = survey_tree / "anchor" / "properties"
+    props.write_text(props.read_text().replace("hats_nrows=6", "hats_nrows=7"))
     anchor = _source("anchor", survey_tree / "anchor")
     survey = _source("a", survey_tree / "a", id_column="sid")
     plan = build_anchor_plan(anchor, [survey], sep_arcsec=1.5, out_dir=str(survey_tree / "out"))

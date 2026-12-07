@@ -133,7 +133,7 @@ def test_assemble_block_does_not_allocate_unused_null_frame(monkeypatch):
             dtypes={"ra_2": pl.Float64, "dec_2": pl.Float64, "id_2": pl.Int64},
         ),
     ]
-    plan = ray_union.UnionPlan(cats, 1.0, 0.0, 10, [], "")
+    plan = ray_union.UnionPlan(cats, 1.0, 0.0, 10, "")
 
     def unexpected_null_frame(*args, **kwargs):
         raise AssertionError("a nonempty partner frame must not allocate null columns")
@@ -601,7 +601,7 @@ def test_nonlocal_partition_fingerprint_detects_same_size_edits(tmp_path, monkey
     cat = ray_union.CataloguePlan(
         "remote", "vos:test", "", "ra", "dec", partitions=[ray_union.PartitionPlan(0, 0, "part")]
     )
-    plan = ray_union.UnionPlan([cat], 1.0, 0.0, 10, [], str(tmp_path / "out"))
+    plan = ray_union.UnionPlan([cat], 1.0, 0.0, 10, str(tmp_path / "out"))
     monkeypatch.setattr(ray_union, "open_storage", lambda root: Remote())
     first = ray_union._input_fingerprint(plan.catalogues)
     file.write_bytes(b"other")
@@ -872,7 +872,7 @@ def test_strict_ray_preserves_failed_explicit_address(monkeypatch, tmp_path, bac
     monkeypatch.setattr(ray, "is_initialized", lambda: False)
     monkeypatch.setattr(ray, "init", init)
     frame = pl.DataFrame({"id": [1], "ra": [10.0], "dec": [0.0]})
-    with pytest.raises(CrossMatchError, match="fallback_policy='error'"):
+    with pytest.raises(CrossMatchError, match="RAY_ADDRESS=unreachable-test-address:6379"):
         if backend == "pair":
             source = CatalogueSource(name="test", is_local=True, ra_column="ra", dec_column="dec")
             ray_engine.ray_zone_match(
@@ -890,12 +890,14 @@ def test_strict_ray_preserves_failed_explicit_address(monkeypatch, tmp_path, bac
     assert os.environ["RAY_ADDRESS"] == address
 
 
-def test_ray_address_warning_fallback_preserves_environment(monkeypatch, caplog):
+def test_ray_address_failure_never_falls_back_under_warn(monkeypatch):
+    """fallback_policy='warn' covers a local cluster that cannot start, not a named one."""
     import os
 
     import ray
 
     from xmatcher import ray_engine
+    from xmatcher.exceptions import CrossMatchError
     from xmatcher.sources import CatalogueSource
 
     def init(**kwargs):
@@ -906,10 +908,8 @@ def test_ray_address_warning_fallback_preserves_environment(monkeypatch, caplog)
     monkeypatch.setattr(ray, "init", init)
     frame = pl.DataFrame({"ra": [10.0], "dec": [0.0]})
     source = CatalogueSource(name="test", is_local=True, ra_column="ra", dec_column="dec")
-    left, right, seps = ray_engine.ray_zone_match(
-        frame, frame, source, source, matchers.MatchSpec(fallback_policy="warn")
-    )
-    assert left.tolist() == right.tolist() == [0]
-    np.testing.assert_allclose(seps, [0.0], atol=1e-9)
+    with pytest.raises(CrossMatchError, match="could not join the Ray cluster"):
+        ray_engine.ray_zone_match(
+            frame, frame, source, source, matchers.MatchSpec(fallback_policy="warn")
+        )
     assert os.environ["RAY_ADDRESS"] == "unreachable-test-address:6379"
-    assert "using single-machine zone" in caplog.text

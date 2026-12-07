@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -51,12 +52,15 @@ def _hats_root(src: CatalogueSource) -> Path:
     root = Path(path).expanduser()
     if not root.exists():
         raise CrossMatchError(f"HATS path does not exist: {root}")
+    from .community import assert_sync_complete  # noqa: PLC0415
+
+    assert_sync_complete(root)
     return root
 
 
 def _read_properties(root: Path) -> dict[str, str]:
     props: dict[str, str] = {}
-    for name in ("properties", "hats.properties"):
+    for name in ("hats.properties", "properties"):  # HATS v1.0 before legacy v0
         p = root / name
         if not p.exists():
             continue
@@ -413,7 +417,7 @@ def hats_native_crossmatch(
             from .ray_union import _init_ray
 
             if not ray_mod.is_initialized():
-                _init_ray(ray_mod, engine="ray", fallback_policy=spec.fallback_policy)
+                _init_ray(ray_mod, engine="ray")
                 owns_ray = True
             remote_fn: Any = ray_mod.remote(_pixel_task_payload)
             right_index_ref = ray_mod.put(right_idx_str)
@@ -437,10 +441,10 @@ def hats_native_crossmatch(
             ]
             return pl.concat(ray_mod.get(futures), how="diagonal_relaxed")
         except Exception as exc:
-            if spec.fallback_policy == "error":
-                raise CrossMatchError(
-                    f"HATS native Ray execution failed under fallback_policy='error': {exc}"
-                ) from exc
+            # A named cluster (RAY_ADDRESS) that fails must not quietly turn
+            # into a serial run on this machine.
+            if spec.fallback_policy == "error" or os.environ.get("RAY_ADDRESS"):
+                raise CrossMatchError(f"HATS native Ray execution failed: {exc}") from exc
             logger.warning("HATS native Ray unavailable (%s); serial pixel tasks", exc)
         finally:
             if owns_ray:

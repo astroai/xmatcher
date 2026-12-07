@@ -1602,9 +1602,11 @@ def test_ray_engine_find_all_parity_with_zone():
     assert np.allclose(sep_zone, sep_ray, atol=1e-6)
 
 
-def test_ray_engine_failed_address_warns_and_preserves_environment(monkeypatch, caplog):
-    """The public wrapper preserves a failed address and uses the warned zone fallback."""
+def test_ray_engine_failed_address_raises_and_preserves_environment(monkeypatch):
+    """A named cluster that cannot be joined is an error, never a local fallback."""
     import os
+
+    from xmatcher.exceptions import CrossMatchError
 
     ray = pytest.importorskip("ray")
     monkeypatch.setenv("RAY_ADDRESS", "head.example:6379")
@@ -1619,11 +1621,10 @@ def test_ray_engine_failed_address_warns_and_preserves_environment(monkeypatch, 
     left = pl.DataFrame({"id": [0, 1], "ra": [10.0, 10.001], "dec": [5.0, 5.0]})
     right = pl.DataFrame({"id": ["r0", "r1"], "ra": [10.0005, 30.0], "dec": [5.0005, 5.0]})
     spec = MatchSpec(radius_arcsec=15.0, find="best", fallback_policy="warn")
-    out = sky_match(_src("a"), _src("b"), left.lazy(), right.lazy(), spec, engine="ray").collect()
+    with pytest.raises(CrossMatchError, match="RAY_ADDRESS=head.example:6379"):
+        sky_match(_src("a"), _src("b"), left.lazy(), right.lazy(), spec, engine="ray").collect()
     assert [call["address"] for call in calls] == ["head.example:6379"]
     assert os.environ["RAY_ADDRESS"] == "head.example:6379"
-    assert "using single-machine zone engine" in caplog.text
-    assert out.select("id", "id_2").sort("id").rows() == [(0, "r0"), (1, "r0")]
 
 
 def test_ray_engine_graceful_fallback_when_unavailable(monkeypatch):

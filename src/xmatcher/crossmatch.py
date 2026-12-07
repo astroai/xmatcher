@@ -19,6 +19,7 @@ Top-level operations:
 import difflib
 import logging
 import os
+import shutil
 import tempfile
 import time
 from collections.abc import Callable
@@ -921,6 +922,9 @@ class CrossMatch:
         return src
 
     def _hats_source(self, path: Path, overrides) -> CatalogueSource:
+        from .community import assert_sync_complete  # noqa: PLC0415
+
+        assert_sync_complete(path)
         return CatalogueSource(
             name=path.name,
             is_local=False,
@@ -1637,7 +1641,12 @@ class CrossMatch:
                     f"Invalid vos: output '{output_file}' (need a container and a name)."
                 )
             vos_storage = open_storage(vos_root)
-            staging = Path(tempfile.mkdtemp(prefix="xmatcher-union-vos-"))
+            # Ray workers write the staged tree, so it must sit where they
+            # read their inputs (the shared cache root), never in the
+            # driver's own TMPDIR, which other pods cannot see.
+            staging_parent = Path(cache_root) / ".vos-staging"
+            staging_parent.mkdir(parents=True, exist_ok=True)
+            staging = Path(tempfile.mkdtemp(prefix="xmatcher-union-vos-", dir=staging_parent))
             out_dir = staging / _name
             if vos_storage.list(""):
                 try:
@@ -1774,6 +1783,7 @@ class CrossMatch:
                     _copy_tree_files(LocalStorage(str(staging)), vos_storage, "")
                     logger.info("uploaded union output to %s", out_text)
                     _append_run("vos_uploaded", output=out_text)
+                    shutil.rmtree(staging, ignore_errors=True)
                 _append_run("done", attempt=attempt)
                 return None
             except Exception as exc:  # noqa: BLE001

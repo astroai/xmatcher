@@ -210,13 +210,22 @@ def ray_zone_match(
         # discovery, which would attach to another process's cluster on this
         # host). An explicit address must never be silently replaced by a
         # local cluster under strict fallback policy.
+        address = os.environ.get("RAY_ADDRESS")
         try:
             ray.init(
-                address=os.environ.get("RAY_ADDRESS") or "local",
+                address=address or "local",
                 ignore_reinit_error=True,
                 logging_level=logging.WARNING,
             )
         except Exception as exc:
+            # A failed init can leave a half-started local cluster behind.
+            ray.shutdown()
+            if address:
+                # A named cluster that cannot be joined (unreachable, version
+                # mismatch, authentication) must not become a local run.
+                raise CrossMatchError(
+                    f"engine='ray' could not join the Ray cluster at RAY_ADDRESS={address}: {exc}"
+                ) from exc
             if spec.fallback_policy == "error":
                 raise CrossMatchError(
                     "engine='ray' could not initialize Ray under fallback_policy='error'"

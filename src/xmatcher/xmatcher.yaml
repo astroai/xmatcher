@@ -78,6 +78,13 @@ catalogue_aliases:
   gaia3_hats: "gaia_dr3_hats"
   gaia_lsdb: "gaia_lsdb_hats"
   gaia_dr3_lsdb: "gaia_lsdb_hats"
+  gaiadr4: "gaia_dr4"
+  gaia_dr4_hats: "gaia_dr4"
+  gaia4_hats: "gaia_dr4"
+  gaia_dr4_lsdb: "gaia_dr4"
+  gaia_dr4_xp_continuous_mean_spectrum: "gaia_dr4_xp"
+  gaia_dr4_xp_continuous: "gaia_dr4_xp"
+  gaia_dr4_rvs_mean_spectrum: "gaia_dr4_rvs"
   sdss_hats: "sdss_dr16_hats"
   sdss16_hats: "sdss_dr16_hats"
   catwise_hats: "catwise2020_hats"
@@ -234,6 +241,165 @@ catalogues:
     ra_err_column: "ra_error"
     dec_err_column: "dec_error"
     corr_column: "ra_dec_corr"
+    pos_err_units: "mas"
+    default_pos_error_arcsec: 0.01
+
+  # --- Gaia DR4 HATS catalogues (LSDB HATS v1.0, epoch J2017.5) ---
+  gaia_dr4:
+    description: "Gaia DR4 gaia_source catalogue via LSDB HATS v1.0 (J2017.5)"
+    archive: hats
+    service_id: hats_service
+    release: "dr4"
+    access_identifier: "https://data.lsdb.io/hats/gaia_dr4/gaia"
+    local_paths: ["gaia/dr4"]
+    hats_nrows: 2000033276
+    obs_collection: "gaia"
+    estimated_size: 'huge'
+    ra_column: "ra"
+    dec_column: "dec"
+    id_column: "source_id"
+    epoch: 2017.5
+    epoch_column: "ref_epoch"
+    default_columns: ["source_id", "ra", "dec", "ref_epoch", "ra_error", "dec_error", "ra_dec_corr", "parallax", "parallax_error", "pmra", "pmra_error", "pmdec", "pmdec_error", "ruwe", "phot_g_mean_mag", "phot_bp_mean_mag", "phot_rp_mean_mag", "bp_rp", "radial_velocity", "radial_velocity_error", "phot_variable_flag", "duplicated_source", "l", "b"]
+    pm_ra_column: "pmra"
+    pm_dec_column: "pmdec"
+    parallax_column: "parallax"
+    radial_velocity_column: "radial_velocity"
+    ra_err_column: "ra_error"
+    dec_err_column: "dec_error"
+    corr_column: "ra_dec_corr"
+    pos_err_units: "mas"
+    default_pos_error_arcsec: 0.01
+
+  gaia_dr4_all_source:
+    description: "Gaia DR4 all_source superset (including faint/unreliable sources) via LSDB HATS v1.0 (J2017.5)"
+    archive: hats
+    service_id: hats_service
+    release: "dr4"
+    access_identifier: "https://data.lsdb.io/hats/gaia_dr4_all_source/gaia_dr4_all_source"
+    local_paths: ["gaia/dr4_all_source"]
+    hats_nrows: 2793009568
+    obs_collection: "gaia_dr4_all_source"
+    estimated_size: 'huge'
+    ra_column: "ra"
+    dec_column: "dec"
+    id_column: "source_id"
+    epoch: 2017.5
+    default_columns: ["source_id", "ra", "dec", "parallax", "parallax_error", "pmra", "pmra_error", "pmdec", "pmdec_error", "ruwe", "phot_g_mean_mag", "phot_bp_mean_mag", "phot_rp_mean_mag", "bp_rp", "in_gaia_source", "quality_flag", "spurious_class", "unreliable_astrometry", "phot_variable_flag"]
+    pm_ra_column: "pmra"
+    pm_dec_column: "pmdec"
+    parallax_column: "parallax"
+    ra_err_column: "ra_error"
+    dec_err_column: "dec_error"
+    corr_column: "ra_dec_corr"
+    pos_err_units: "mas"
+    default_pos_error_arcsec: 0.02
+
+  gaia_dr4_xp:
+    description: "Gaia DR4 XP continuous mean spectra via LSDB HATS v1.0 (J2017.5)"
+    archive: hats
+    service_id: hats_service
+    release: "dr4"
+    access_identifier: "https://data.lsdb.io/hats/gaia_dr4_xp_continuous_mean_spectrum/gaia_dr4_xp_continuous_mean_spectrum"
+    local_paths: ["gaia/dr4_xp_continuous"]
+    hats_nrows: 1824229813
+    obs_collection: "gaia_dr4_xp_continuous_mean_spectrum"
+    estimated_size: 'huge'
+    ra_column: "ra"
+    dec_column: "dec"
+    id_column: "source_id"
+    epoch: 2017.5
+    default_columns: ["source_id", "ra", "dec", "solution_id", "bp_basis_function_id", "bp_n_parameters", "bp_coefficients", "bp_coefficient_errors", "rp_basis_function_id", "rp_n_parameters", "rp_coefficients", "rp_coefficient_errors", "spec_proc_flag"]
+    pos_err_units: "mas"
+    default_pos_error_arcsec: 0.01
+
+  gaia_dr4_dr3_neighbourhood:
+    description: "Gaia DR4 to DR3 neighbourhood crosswalk table via LSDB HATS v1.0 (J2017.5)"
+    archive: hats
+    service_id: hats_service
+    release: "dr4"
+    access_identifier: "https://data.lsdb.io/hats/gaia_dr4_dr3_neighbourhood/gaia_dr4_dr3_neighbourhood"
+    local_paths: ["gaia/dr4_dr3_neighbourhood"]
+    hats_nrows: 2448832159
+    obs_collection: "gaia_dr4_dr3_neighbourhood"
+    estimated_size: 'huge'
+    ra_column: "ra"
+    dec_column: "dec"
+    id_column: "source_id"
+    epoch: 2017.5
+    default_columns: ["source_id", "ra", "dec", "dr3_source_id", "angular_distance", "magnitude_difference", "proper_motion_propagation", "probable_match"]
+    pos_err_units: "mas"
+    default_pos_error_arcsec: 0.01
+
+  gaia_dr4_rvs:
+    description: "Gaia DR4 RVS mean spectra via LSDB HATS v1.0 (J2017.5)"
+    archive: hats
+    service_id: hats_service
+    release: "dr4"
+    access_identifier: "https://data.lsdb.io/hats/gaia_dr4_rvs_mean_spectrum/gaia_dr4_rvs_mean_spectrum"
+    local_paths: ["gaia/dr4_rvs_mean_spectrum"]
+    hats_nrows: 250022127
+    obs_collection: "gaia_dr4_rvs_mean_spectrum"
+    estimated_size: 'huge'
+    ra_column: "ra"
+    dec_column: "dec"
+    id_column: "source_id"
+    epoch: 2017.5
+    default_columns: ["source_id", "ra", "dec", "solution_id", "flux", "flux_error", "combined_transits", "combined_ccds", "is_contaminated", "has_spikes", "invalid_radial_velocity"]
+    pos_err_units: "mas"
+    default_pos_error_arcsec: 0.01
+
+  gaia_dr4_all_source_rvs:
+    description: "Gaia DR4 all_source RVS validity/summary flags via LSDB HATS v1.0 (J2017.5)"
+    archive: hats
+    service_id: hats_service
+    release: "dr4"
+    access_identifier: "https://data.lsdb.io/hats/gaia_dr4_all_source_rvs/gaia_dr4_all_source_rvs"
+    local_paths: ["gaia/dr4_all_source_rvs"]
+    hats_nrows: 312247580
+    obs_collection: "gaia_dr4_all_source_rvs"
+    estimated_size: 'huge'
+    ra_column: "ra"
+    dec_column: "dec"
+    id_column: "source_id"
+    epoch: 2017.5
+    default_columns: ["source_id", "ra", "dec", "solution_id", "radial_velocity_single_is_valid", "rv_invalid_reason", "vbroad_is_valid", "vbroad_invalid_reason", "grvs_mag_is_valid", "grvs_mag_invalid_reason", "in_gaia_source", "nb_transits_total", "rv_assumed_sb2"]
+    pos_err_units: "mas"
+    default_pos_error_arcsec: 0.01
+
+  gaia_dr4_vari_summary:
+    description: "Gaia DR4 variability summary via LSDB HATS v1.0 (J2017.5)"
+    archive: hats
+    service_id: hats_service
+    release: "dr4"
+    access_identifier: "https://data.lsdb.io/hats/gaia_dr4_vari_summary/gaia_dr4_vari_summary"
+    local_paths: ["gaia/dr4_vari_summary"]
+    hats_nrows: 403061676
+    obs_collection: "gaia_dr4_vari_summary"
+    estimated_size: 'huge'
+    ra_column: "ra"
+    dec_column: "dec"
+    id_column: "source_id"
+    epoch: 2017.5
+    default_columns: ["source_id", "ra", "dec", "num_selected_g_fov", "mean_mag_g_fov", "std_dev_mag_g_fov", "range_mag_g_fov", "abbe_mag_g_fov", "stetson_mag_g_fov", "mean_mag_bp", "mean_mag_rp", "in_vari_classifier_result"]
+    pos_err_units: "mas"
+    default_pos_error_arcsec: 0.01
+
+  gaia_dr4_nss_two_body_orbit:
+    description: "Gaia DR4 non-single-star two-body orbit solutions via LSDB HATS v1.0 (J2017.5)"
+    archive: hats
+    service_id: hats_service
+    release: "dr4"
+    access_identifier: "https://data.lsdb.io/hats/gaia_dr4_nss_two_body_orbit/gaia_dr4_nss_two_body_orbit"
+    local_paths: ["gaia/dr4_nss_two_body_orbit"]
+    hats_nrows: 5938714
+    obs_collection: "gaia_dr4_nss_two_body_orbit"
+    estimated_size: 'medium'
+    ra_column: "ra_source"
+    dec_column: "dec_source"
+    id_column: "source_id"
+    epoch: 2017.5
+    default_columns: ["source_id", "ra_source", "dec_source", "solution_type", "period", "eccentricity", "semi_major_axis", "inclination", "mass_ratio", "center_of_mass_velocity", "semi_amplitude_primary", "significance", "gof", "flags", "in_supp_table"]
     pos_err_units: "mas"
     default_pos_error_arcsec: 0.01
 

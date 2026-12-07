@@ -338,7 +338,10 @@ def _replace_hats_output(staged: Path, out: Path) -> None:
     if not existing:
         os.replace(staged, out)
         return
-    if existing != {"dataset", "properties", "partition_info.csv"} or not is_hats_dir(out):
+    if existing not in (
+        {"dataset", "properties", "partition_info.csv"},
+        {"dataset", "hats.properties", "partition_info.csv"},
+    ) or not is_hats_dir(out):
         raise InputError(
             f"HATS output '{out}' contains other files. Choose a fresh output directory."
         )

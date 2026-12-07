@@ -50,6 +50,7 @@ module must import without ray installed).
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import heapq
 import itertools
@@ -60,7 +61,7 @@ import os
 import shutil
 import tempfile
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -72,7 +73,7 @@ from . import matchers
 from .exceptions import CrossMatchError
 from .hats_native import _pixel_parquet_files
 from .sources import CatalogueSource
-from .storage import LocalStorage, Storage, open_storage
+from .storage import LocalStorage, Storage, durable_replace, open_storage
 
 logger = logging.getLogger(__name__)
 
@@ -165,7 +166,6 @@ class UnionPlan:
     sep_arcsec: float
     delta_deg: float
     max_tuples: int
-    col_names: list[str]  # final output column order (incl. sep_arcsec/_src_cats)
     out_dir: str
     chunk_memory_gb: float = 8.0
     chunks: list[ChunkPlan] = field(default_factory=list)
@@ -268,7 +268,12 @@ def _catalogue_root(src: CatalogueSource, cache_root: str | None) -> tuple[str, 
             src.hats_cache_root or cache_root or default_cache_root(),
             src.hats_cache_rel,
         )
-    return str(src.path or src.access_identifier or ""), ""
+    root = str(src.path or src.access_identifier or "")
+    if root and not root.startswith("vos:"):
+        from .community import assert_sync_complete  # noqa: PLC0415
+
+        assert_sync_complete(Path(root))
+    return root, ""
 
 
 def _list_partitions(rel: str, storage: Storage) -> list[PartitionPlan]:
@@ -346,7 +351,15 @@ def _validate_partition_inventory(
     props: dict[str, str],
     *,
     source: str,
+    count_rows: bool = True,
 ) -> None:
+    """Check the partition files against the tree's declared inventory.
+
+    With ``count_rows`` (and a local root) every footer is read: each
+    partition's ``est_rows`` is set and the total must match ``hats_nrows``.
+    Without it only the inventory is compared, so a planner that reads
+    footers lazily keeps doing so.
+    """
     declared = _declared_pixels(rel, storage)
     on_disk = {(part.order, part.pix) for part in parts}
     if not parts and (props.get("hats_nrows") != "0" or declared != set()):
@@ -354,7 +367,8 @@ def _validate_partition_inventory(
     if len(on_disk) != len(parts):
         raise CrossMatchError(f"Catalogue '{source}' has duplicate HATS partitions.")
     total = 0
-    if isinstance(storage, LocalStorage):
+    counted = count_rows and isinstance(storage, LocalStorage)
+    if counted:
         for part in parts:
             count = _footer_row_count(storage, part.rel)
             if count is None:
@@ -366,7 +380,20 @@ def _validate_partition_inventory(
     if declared is not None:
         missing = declared - on_disk
         # A source can have placeholder files for empty sky pixels. Accept
-        # extra local partitions only when their footers show they have no rows.
+        # extra partitions only when they hold no rows.  Footers counted above
+        # are reused; otherwise only the unlisted files are read, and they are
+        # empty placeholders unless the inventory is wrong.
+        for part in parts:
+            if (part.order, part.pix) not in declared and part.est_rows is None:
+                count = _footer_row_count(storage, part.rel)
+                if count is None:
+                    try:
+                        count = storage.read_parquet(part.rel).height
+                    except Exception as exc:  # noqa: BLE001
+                        raise CrossMatchError(
+                            f"Catalogue '{source}': cannot read unlisted partition {part.rel}"
+                        ) from exc
+                part.est_rows = count
         unlisted = {
             (part.order, part.pix)
             for part in parts
@@ -378,12 +405,7 @@ def _validate_partition_inventory(
                 f"({len(missing)} missing, {len(unlisted)} unlisted)."
             )
     advertised = props.get("hats_nrows")
-    if (
-        isinstance(storage, LocalStorage)
-        and advertised is not None
-        and advertised.isdecimal()
-        and total != int(advertised)
-    ):
+    if counted and advertised is not None and advertised.isdecimal() and total != int(advertised):
         raise CrossMatchError(
             f"Catalogue '{source}' advertises {advertised} HATS rows, but its files contain {total}."
         )
@@ -503,7 +525,6 @@ def build_union_plan(
 
     catalogues: list[CataloguePlan] = []
     used: set[str] = set(_FIXED_COLS)
-    all_cols: list[str] = []
     max_delta = 0.0
 
     for ci, src in enumerate(sources):
@@ -562,7 +583,6 @@ def build_union_plan(
                 col = f"{col}_{ci + 1}"
             used.add(col)
             final_cols.append(col)
-        all_cols.extend(final_cols)
 
         dtypes: dict[str, pl.DataType] = {
             final: schema[orig] for orig, final in zip(cols, final_cols, strict=True)
@@ -613,7 +633,6 @@ def build_union_plan(
             )
         )
 
-    all_cols += ["sep_arcsec", "_src_cats", "_union_ra", "_union_dec", _HEALPIX_INDEX]
     eff_arcsec = float(sep_arcsec)
     max_motion_deg = 0.0
     if matcher != "sky" or target_epoch is not None:
@@ -625,7 +644,6 @@ def build_union_plan(
             sep_arcsec,
             max_delta,
             max_tuples,
-            all_cols,
             out_dir,
             matcher=matcher,
             max_error=float(max_error),
@@ -740,7 +758,6 @@ def build_union_plan(
         delta_deg=max_delta,
         max_tuples=max_tuples,
         chunk_memory_gb=chunk_memory_gb,
-        col_names=all_cols,
         out_dir=out_dir,
         chunks=chunks,
         rest=rest,
@@ -1465,19 +1482,24 @@ def _run_chunk(plan: UnionPlan, chunk: ChunkPlan) -> dict[str, Any]:
                 for block in blocks:
                     writer.write_table(block.to_arrow())
                     rows += block.height
-        os.replace(staged, dest)
+        durable_replace(staged, dest)
     return {"key": chunk.key, "rows": rows}
 
 
-def _atomic_write_parquet(table: pl.DataFrame | pl.LazyFrame, dest: Path) -> None:
-    """Write ``table`` to ``dest`` via a temp file + rename (crash-safe resume)."""
+def _atomic_write_parquet(
+    table: pl.DataFrame | pl.LazyFrame, dest: Path, *, metadata: dict[str, str] | None = None
+) -> None:
+    """Write ``table`` to ``dest`` via a temp file, fsync and rename.
+
+    ``metadata`` lands in the Parquet footer's key-value metadata.
+    """
     tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
     try:
         if isinstance(table, pl.LazyFrame):
-            table.sink_parquet(tmp)
+            table.sink_parquet(tmp, metadata=metadata)
         else:
-            table.write_parquet(tmp)
-        os.replace(tmp, dest)
+            table.write_parquet(tmp, metadata=metadata)
+        durable_replace(tmp, dest)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -1618,6 +1640,26 @@ def _hub_router(
 # --------------------------------------------------------------------------- #
 # Ray factories (lazy import; repo pattern)
 # --------------------------------------------------------------------------- #
+def _node_memory_cap(ray: Any) -> int:
+    """90% of the largest alive worker node's schedulable Ray memory (0 if unknown).
+
+    Nodes without CPUs are skipped: a head started with ``--num-cpus=0``
+    advertises memory but runs no task, and a cap taken from it can exceed
+    every worker, leaving each reservation unschedulable.  A reservation
+    clamped to this cap gives a task a worker node to itself.
+    """
+    try:
+        sizes = [
+            float((node.get("Resources") or {}).get("memory", 0.0))
+            for node in ray.nodes()
+            if node.get("Alive", node.get("alive", True))
+            and float((node.get("Resources") or {}).get("CPU", 0.0)) > 0
+        ]
+    except Exception:  # noqa: BLE001 - scheduling hint only
+        return 0
+    return int(0.9 * max(sizes, default=0.0))
+
+
 def _chunk_task_factory() -> Any:
     import ray  # noqa: PLC0415
 
@@ -1642,14 +1684,14 @@ def _rest_task_factory() -> Any:
 # output assembly
 # --------------------------------------------------------------------------- #
 def _read_hats_properties(storage: Storage, rel: str) -> dict[str, str]:
-    """Parse the ``key=value`` lines of ``<rel>/properties`` (or hats.properties).
+    """Parse the ``key=value`` lines of ``<rel>/hats.properties`` (or legacy ``properties``).
 
     Storage-agnostic (mirror inputs are local dirs or ``vos:`` roots — HTTP
     sources are materialised into the cache before the plan builds).  Any
     read failure returns ``{}``: the HATS spec defaults apply.
     """
     props: dict[str, str] = {}
-    for name in ("properties", "hats.properties"):
+    for name in ("hats.properties", "properties"):  # HATS v1.0 before legacy v0
         full = f"{rel}/{name}" if rel else name
         try:
             if isinstance(storage, LocalStorage):
@@ -1679,12 +1721,20 @@ def _read_hats_properties(storage: Storage, rel: str) -> dict[str, str]:
 
 
 def _read_hub_props(plan: UnionPlan) -> dict[str, str]:
+    """The union tree's properties: the hub's, with the union's own columns.
+
+    ``hats_epoch`` follows the positions actually written: with a target
+    epoch every position was propagated there, so the hub's epoch would make
+    a reader apply the motion again.
+    """
     hub = plan.catalogues[0]
     out: dict[str, str] = {}
     try:
         storage = open_storage(hub.root)
         if isinstance(storage, LocalStorage):
-            for name in ("properties", "hats.properties"):
+            # HATS v1.0 names the file hats.properties; a tree carrying both
+            # keeps the legacy copy only for older readers.
+            for name in ("hats.properties", "properties"):
                 p = Path(storage.root) / hub.rel / name
                 if p.is_file():
                     for line in p.read_text().splitlines():
@@ -1701,6 +1751,8 @@ def _read_hub_props(plan: UnionPlan) -> dict[str, str]:
     out["hats_ordering"] = "NESTED"
     out.setdefault("hats_nested", "True")
     out.setdefault("obs_collection", hub.name)
+    if plan.target_epoch is not None:
+        out["hats_epoch"] = f"J{float(plan.target_epoch):.3f}"
     return out
 
 
@@ -1713,7 +1765,7 @@ def _atomic_write_csv(table: pl.DataFrame, dest: Path) -> None:
     tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
     try:
         table.write_csv(tmp)
-        os.replace(tmp, dest)
+        durable_replace(tmp, dest)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -1737,7 +1789,7 @@ def _atomic_write_text(text: str, dest: Path) -> None:
     tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
     try:
         tmp.write_text(text)
-        os.replace(tmp, dest)
+        durable_replace(tmp, dest)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -1747,7 +1799,6 @@ def _write_hats_tree(
     info_rows: Sequence[dict[str, Any]],
     props: dict[str, str],
     *,
-    verify_counts: bool = False,
     create_metadata: bool = True,
 ) -> dict[str, int]:
     """Write the HATS metadata for a tree whose partitions are already on disk.
@@ -1787,7 +1838,7 @@ def _write_hats_tree(
         rel = f"{loc}.parquet"
         path = dataset / rel
         footer = pq.read_metadata(path)
-        if verify_counts and footer.num_rows != count:
+        if footer.num_rows != count:
             raise CrossMatchError(
                 f"HATS partition {rel} contains {footer.num_rows} rows but expected {count}"
             )
@@ -1796,7 +1847,7 @@ def _write_hats_tree(
             # could not name the partition; pyarrow writes one empty row group.
             tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
             pq.write_table(pq.read_table(path), tmp)
-            os.replace(tmp, path)
+            durable_replace(tmp, path)
             footer = pq.read_metadata(path)
         part_schema = footer.schema.to_arrow_schema()
         if arrow_schema is None:
@@ -1816,14 +1867,28 @@ def _write_hats_tree(
     tree_props = dict(props)
     tree_props["hats_nrows"] = str(total)
     tree_props["hats_npix_suffix"] = ".parquet"
+    if info.height:
+        tree_props["hats_max_depth"] = str(int(info["Norder"].max()))  # type: ignore[arg-type]
     _atomic_write_text(_props_text(tree_props), out / "properties")
     if arrow_schema is not None:
-        pq.write_metadata(arrow_schema, dataset / "_common_metadata")
+        _atomic_write_metadata(arrow_schema, dataset / "_common_metadata")
         if create_metadata:
-            pq.write_metadata(arrow_schema, dataset / "_metadata", metadata_collector=footers)
+            _atomic_write_metadata(arrow_schema, dataset / "_metadata", footers)
         else:
             (dataset / "_metadata").unlink(missing_ok=True)
     return {"rows": total, "partitions": info.height}
+
+
+def _atomic_write_metadata(schema: Any, dest: Path, footers: list[Any] | None = None) -> None:
+    """Write a ``_metadata``/``_common_metadata`` file via temp file + rename."""
+    import pyarrow.parquet as pq  # noqa: PLC0415
+
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
+    try:
+        pq.write_metadata(schema, tmp, metadata_collector=footers)
+        durable_replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _assemble(plan: UnionPlan) -> dict[str, Any]:
@@ -1908,7 +1973,7 @@ def _assemble(plan: UnionPlan) -> dict[str, Any]:
         dest = dataset / f"{loc}.parquet"
         dest.parent.mkdir(parents=True, exist_ok=True)
         if len(paths) == 1 and list(schemas[paths[0]].items()) == list(target.items()):
-            os.replace(paths[0], dest)
+            durable_replace(paths[0], dest)
             rows = _parquet_row_count(dest)
         else:
             frames = [
@@ -1934,6 +1999,13 @@ def _assemble(plan: UnionPlan) -> dict[str, Any]:
     shutil.rmtree(staging)
     # the union's row count (set by the writer), never the hub's inherited one
     stats = _write_hats_tree(out, info, _read_hub_props(plan))
+    # Repartitioning moves rows between files; it must neither drop nor
+    # duplicate one.
+    chunk_rows = sum(_parquet_row_count(path) for path in files)
+    if stats["rows"] != chunk_rows:
+        raise CrossMatchError(
+            f"ray-union assembly wrote {stats['rows']} rows from chunks holding {chunk_rows}"
+        )
     return {"chunks": len(info), "rows": stats["rows"]}
 
 
@@ -2026,27 +2098,85 @@ def _input_fingerprint(catalogues: Sequence[CataloguePlan]) -> list[dict[str, An
     return files
 
 
-def _init_ray(ray: Any, *, engine: str, fallback_policy: str) -> None:
+def _init_ray(ray: Any, *, engine: str) -> None:
     """Join ``RAY_ADDRESS`` when set, else start a private cluster.
 
     ``address="auto"`` (Ray's default discovery) attaches to whatever cluster
     another process on this host started last; the run then shares its CPUs
-    and dies when that unrelated cluster stops.
+    and dies when that unrelated cluster stops.  An address that cannot be
+    joined (unreachable, version mismatch, authentication) is an error: a
+    distributed run must never quietly become a single-machine one.  A failed
+    ``ray.init`` is followed by ``ray.shutdown()``: callers only own a
+    cluster once this returns, so a half-started one would otherwise outlive
+    the run.
     """
     address = os.environ.get("RAY_ADDRESS")
-    if address:
+    try:
+        # Explicit 'local' bypasses discovery without changing caller env.
+        ray.init(address=address or "local", ignore_reinit_error=True)
+    except Exception as exc:
+        ray.shutdown()
+        where = f"the Ray cluster at RAY_ADDRESS={address}" if address else "a local Ray cluster"
+        raise CrossMatchError(f"engine='{engine}' could not start or join {where}: {exc}") from exc
+
+
+def _finished_parquet(path: Path) -> bool:
+    """True when ``path`` is a complete Parquet file (resume point).
+
+    Existence alone is not enough: a file published before writes were
+    flushed can be truncated after a node crash.  An unreadable footer means
+    the task runs again and atomically replaces the file; nothing is deleted
+    here, so a transient read error costs a recomputation, not data.
+    """
+    if not path.is_file():
+        return False
+    try:
+        import pyarrow.parquet as pq  # noqa: PLC0415
+
+        pq.read_metadata(path)
+    except Exception as exc:  # noqa: BLE001 - any unreadable footer means redo
+        logger.warning("recomputing unreadable resume file %s: %s", path, exc)
+        return False
+    return True
+
+
+@contextlib.contextmanager
+def _output_lock(out: Path, engine: str) -> Iterator[None]:
+    """Hold an exclusive ``flock`` on ``out`` for a whole run.
+
+    Two runs into one output directory would sweep each other's staged files
+    and interleave resume state.  The kernel releases the lock if the
+    process dies, so a crashed run never blocks the next one.
+    """
+    import fcntl  # noqa: PLC0415 - POSIX only, like the supported platforms
+
+    path = out / ".xmatcher-run.lock"
+    with open(path, "a") as handle:
         try:
-            ray.init(address=address, ignore_reinit_error=True)
-            return
-        except ConnectionError as exc:
-            if fallback_policy == "error":
-                raise CrossMatchError(
-                    f"engine='{engine}' could not connect to RAY_ADDRESS under "
-                    "fallback_policy='error'"
-                ) from exc
-            logger.warning("Cannot connect to RAY_ADDRESS; starting a local Ray cluster.")
-    # Explicit 'local' bypasses RAY_ADDRESS without changing caller env.
-    ray.init(address="local", ignore_reinit_error=True)
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise CrossMatchError(
+                f"Another {engine} run is writing {out} (lock {path}); wait for it "
+                "to finish or choose another output directory."
+            ) from None
+        yield
+
+
+def _sweep_temporaries(out: Path) -> None:
+    """Remove temporaries a killed run left inside ``out``.
+
+    Writers stage ``.<name>.<pid>.tmp`` files and ``.chunk-*`` directories
+    beside their targets; SIGKILL skips their cleanup.  Callers hold
+    :func:`_output_lock` and call this before any task starts, so whatever
+    is left belongs to a dead run.
+    """
+    if not out.is_dir():
+        return
+    for path in list(out.rglob(".*")):
+        if path.is_dir() and path.name.startswith(".chunk-"):
+            shutil.rmtree(path, ignore_errors=True)
+        elif path.is_file() and path.name.endswith(".tmp"):
+            path.unlink(missing_ok=True)
 
 
 def ray_union_match(
@@ -2085,167 +2215,178 @@ def ray_union_match(
             if output_path.is_relative_to(input_path) or input_path.is_relative_to(output_path):
                 raise CrossMatchError("ray-union output must not overlap an input catalogue")
     out.mkdir(parents=True, exist_ok=True)
-    task_rows = DEFAULT_TASK_ROWS if task_rows is None else task_rows
-    chunk_memory_gb = DEFAULT_CHUNK_MEMORY_GB if chunk_memory_gb is None else chunk_memory_gb
-    max_tuples = DEFAULT_MAX_TUPLES if max_tuples is None else max_tuples
-    sep_arcsec = float(sep_arcsec)
-    global _LAST_PLAN  # noqa: PLW0603 - inspectable by tests / doctor
-    plan = build_union_plan(
-        list(sources),
-        sep_arcsec=sep_arcsec,
-        hats_threshold=int(hats_threshold),
-        task_rows=task_rows,
-        chunk_memory_gb=chunk_memory_gb,
-        max_tuples=max_tuples,
-        out_dir=str(out),
-        cache_root=cache_root,
-        matcher=matcher,
-        max_error=float(max_error),
-        target_epoch=target_epoch,
-        pm_prior=pm_prior,
-        pm_prior_magnitude_column=pm_prior_magnitude_column,
-        fallback_policy=fallback_policy,
-    )
-    _LAST_PLAN = plan
-    fingerprint: dict[str, Any] = {
-        # Only what changes the output: --task-rows, --chunk-memory-gb and
-        # --hats-threshold are sizing guards, and the run-time guard asks the
-        # user to raise --chunk-memory-gb, which must not discard finished
-        # chunks.  est_rows depends on --hats-threshold for remote roots.
-        "sep_arcsec": sep_arcsec,
-        "max_tuples": max_tuples,
-        "plan_version": 6,
-        "fallback_policy": fallback_policy,
-        "inputs": [
-            {
-                **asdict(cat),
-                "partitions": [[p.order, p.pix, p.rel] for p in cat.partitions],
-                "dtypes": {col: str(dtype) for col, dtype in cat.dtypes.items()},
-            }
-            for cat in plan.catalogues
-        ],
-        # Local freshness uses stat, not a full O(bytes) digest;
-        # nonlocal files require content hashes because their mtimes are unknown.
-        "input_files": _input_fingerprint(plan.catalogues),
-    }
-    if matcher != "sky":
-        fingerprint["matcher"] = matcher
-        fingerprint["max_error"] = float(max_error)
-    if target_epoch is not None:
-        fingerprint["target_epoch"] = float(target_epoch)
-    if pm_prior:
-        fingerprint["pm_prior"] = True
-        if pm_prior_magnitude_column is not None:
-            fingerprint["pm_prior_magnitude_column"] = pm_prior_magnitude_column
-
-    state_path = out / _STATE_NAME
-    prior_fp = None
-    if state_path.exists():
-        try:
-            prior_fp = json.loads(state_path.read_text()).get("fingerprint")
-        except (OSError, ValueError):
-            prior_fp = None
-    if prior_fp is None and any((out / sub).exists() for sub in ("chunks", "dataset")):
-        raise CrossMatchError(
-            "Cannot resume existing output without a valid fingerprint; use a new output directory."
+    with _output_lock(out, "ray-union"):
+        task_rows = DEFAULT_TASK_ROWS if task_rows is None else task_rows
+        chunk_memory_gb = DEFAULT_CHUNK_MEMORY_GB if chunk_memory_gb is None else chunk_memory_gb
+        max_tuples = DEFAULT_MAX_TUPLES if max_tuples is None else max_tuples
+        sep_arcsec = float(sep_arcsec)
+        global _LAST_PLAN  # noqa: PLW0603 - inspectable by tests / doctor
+        plan = build_union_plan(
+            list(sources),
+            sep_arcsec=sep_arcsec,
+            hats_threshold=int(hats_threshold),
+            task_rows=task_rows,
+            chunk_memory_gb=chunk_memory_gb,
+            max_tuples=max_tuples,
+            out_dir=str(out),
+            cache_root=cache_root,
+            matcher=matcher,
+            max_error=float(max_error),
+            target_epoch=target_epoch,
+            pm_prior=pm_prior,
+            pm_prior_magnitude_column=pm_prior_magnitude_column,
+            fallback_policy=fallback_policy,
         )
-    if prior_fp is not None and prior_fp != fingerprint:
-        # different parameters/inputs into the same out dir: stale chunks and
-        # an assembled dataset from the old run must not leak into this one.
-        import shutil  # noqa: PLC0415
-
-        for sub in ("chunks", "dataset"):
-            if (out / sub).exists():
-                shutil.rmtree(out / sub)
-        for name in ("properties", "partition_info.csv"):
-            (out / name).unlink(missing_ok=True)
-
-    if progress_cb:
-        progress_cb(
-            f"plan: {len(plan.chunks)} chunks, {len(plan.rest)} rest runs, "
-            f"delta={plan.delta_deg:.4f} deg, radius={sep_arcsec} arcsec"
-        )
-    _atomic_write_text(
-        json.dumps({"status": "running", "fingerprint": fingerprint}, indent=2), state_path
-    )
-
-    import ray  # noqa: PLC0415
-
-    owns_ray = not ray.is_initialized()
-    if owns_ray:
-        _init_ray(ray, engine="ray-union", fallback_policy=fallback_policy)
-    try:
-        plan_ref = ray.put(plan)
-        chunk_fn = _chunk_task_factory()
-        rest_fn = _rest_task_factory()
-        todo = []
-        key_of = {}
-        for chunk in plan.chunks:
-            if not (out / "chunks" / f"{chunk.key}.parquet").exists():
-                fref = chunk_fn.remote(plan_ref, chunk)
-                key_of[fref] = chunk.key
-                todo.append(fref)
-        for rest in plan.rest:
-            if not (out / "chunks" / f"{rest.key}.parquet").exists():
-                fref = rest_fn.remote(plan_ref, rest)
-                key_of[fref] = rest.key
-                todo.append(fref)
-        total = len(todo)
-        if progress_cb:
-            progress_cb(f"ray-union: {total} task(s) to run")
-        _append_event(out, "start", tasks=total)
-        started_at = time.time()
-        done = 0
-        last_report = 0.0
-        while todo:
-            ready, todo = ray.wait(todo, num_returns=min(32, len(todo)), timeout=5.0)
-            if not ready:
-                continue
-            ray.get(ready)  # surface task errors (Ray retries each task first)
-            done += len(ready)
-            for fref in ready:
-                _append_event(out, "chunk_done", key=key_of.get(fref))
-            now = time.time()
-            if now - last_report >= 1.0:
-                last_report = now
-                rate = done / max(now - started_at, 1e-6)
-                eta = int((total - done) / rate) if rate > 0 else None
-                eta_s = f", ETA {eta}s" if eta is not None else ""
-                if progress_cb:
-                    progress_cb(
-                        f"ray-union: {done}/{total} tasks "
-                        f"({100.0 * done / max(total, 1):.0f}%, {rate:.1f}/s{eta_s})"
-                    )
-                _atomic_write_text(
-                    json.dumps(
-                        {
-                            "status": "running",
-                            "done": done,
-                            "total": total,
-                            "fingerprint": fingerprint,
-                            "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                        },
-                        indent=2,
-                    ),
-                    state_path,
-                )
-        assembled = _assemble(plan)
-        rows = int(assembled.get("rows", 0))  # assembled total, not the task delta
-        _atomic_write_text(
-            json.dumps(
+        _LAST_PLAN = plan
+        fingerprint: dict[str, Any] = {
+            # Only what changes the output: --task-rows, --chunk-memory-gb and
+            # --hats-threshold are sizing guards, and the run-time guard asks the
+            # user to raise --chunk-memory-gb, which must not discard finished
+            # chunks.  est_rows depends on --hats-threshold for remote roots.
+            "sep_arcsec": sep_arcsec,
+            "max_tuples": max_tuples,
+            "plan_version": 6,
+            "fallback_policy": fallback_policy,
+            "inputs": [
                 {
-                    "status": "done",
-                    "chunks": assembled["chunks"],
-                    "rows": rows,
-                    "fingerprint": fingerprint,
-                },
-                indent=2,
-            ),
-            state_path,
-        )
-        _append_event(out, "done", rows=rows, chunks=assembled["chunks"])
+                    **asdict(cat),
+                    "partitions": [[p.order, p.pix, p.rel] for p in cat.partitions],
+                    "dtypes": {col: str(dtype) for col, dtype in cat.dtypes.items()},
+                }
+                for cat in plan.catalogues
+            ],
+            # Local freshness uses stat, not a full O(bytes) digest;
+            # nonlocal files require content hashes because their mtimes are unknown.
+            "input_files": _input_fingerprint(plan.catalogues),
+        }
+        if matcher != "sky":
+            fingerprint["matcher"] = matcher
+            fingerprint["max_error"] = float(max_error)
+        if target_epoch is not None:
+            fingerprint["target_epoch"] = float(target_epoch)
+        if pm_prior:
+            fingerprint["pm_prior"] = True
+            if pm_prior_magnitude_column is not None:
+                fingerprint["pm_prior_magnitude_column"] = pm_prior_magnitude_column
+
+        state_path = out / _STATE_NAME
+        prior_fp = None
+        if state_path.exists():
+            try:
+                prior_fp = json.loads(state_path.read_text()).get("fingerprint")
+            except (OSError, ValueError):
+                prior_fp = None
+        if prior_fp is None and any((out / sub).exists() for sub in ("chunks", "dataset")):
+            raise CrossMatchError(
+                "Cannot resume existing output without a valid fingerprint; use a new output directory."
+            )
+        if prior_fp is not None and prior_fp != fingerprint:
+            # different parameters/inputs into the same out dir: stale chunks and
+            # an assembled dataset from the old run must not leak into this one.
+            import shutil  # noqa: PLC0415
+
+            for sub in ("chunks", "dataset"):
+                if (out / sub).exists():
+                    shutil.rmtree(out / sub)
+            for name in ("properties", "hats.properties", "partition_info.csv"):
+                (out / name).unlink(missing_ok=True)
+
         if progress_cb:
-            progress_cb(f"ray-union: {total} tasks, {rows} rows, {assembled['chunks']} partitions")
-    finally:
+            progress_cb(
+                f"plan: {len(plan.chunks)} chunks, {len(plan.rest)} rest runs, "
+                f"delta={plan.delta_deg:.4f} deg, radius={sep_arcsec} arcsec"
+            )
+        _atomic_write_text(
+            json.dumps({"status": "running", "fingerprint": fingerprint}, indent=2), state_path
+        )
+
+        import ray  # noqa: PLC0415
+
+        owns_ray = not ray.is_initialized()
         if owns_ray:
-            ray.shutdown()
+            _init_ray(ray, engine="ray-union")
+        try:
+            _sweep_temporaries(out)
+            plan_ref = ray.put(plan)
+            chunk_fn = _chunk_task_factory()
+            rest_fn = _rest_task_factory()
+            # Chunks are planned to fit chunk_memory_gb; reserve it so Ray does
+            # not pack more of them onto a node than its memory holds.
+            cap = _node_memory_cap(ray)
+            memory = int(min(plan.chunk_memory_gb * 1024**3, cap)) if cap else 0
+            if memory:
+                chunk_fn = chunk_fn.options(memory=memory)
+                rest_fn = rest_fn.options(memory=memory)
+            todo = []
+            key_of = {}
+            for chunk in plan.chunks:
+                if not _finished_parquet(out / "chunks" / f"{chunk.key}.parquet"):
+                    fref = chunk_fn.remote(plan_ref, chunk)
+                    key_of[fref] = chunk.key
+                    todo.append(fref)
+            for rest in plan.rest:
+                if not _finished_parquet(out / "chunks" / f"{rest.key}.parquet"):
+                    fref = rest_fn.remote(plan_ref, rest)
+                    key_of[fref] = rest.key
+                    todo.append(fref)
+            total = len(todo)
+            if progress_cb:
+                progress_cb(f"ray-union: {total} task(s) to run")
+            _append_event(out, "start", tasks=total)
+            started_at = time.time()
+            done = 0
+            last_report = 0.0
+            while todo:
+                ready, todo = ray.wait(todo, num_returns=min(32, len(todo)), timeout=5.0)
+                if not ready:
+                    continue
+                ray.get(ready)  # surface task errors (Ray retries each task first)
+                done += len(ready)
+                for fref in ready:
+                    _append_event(out, "chunk_done", key=key_of.get(fref))
+                now = time.time()
+                if now - last_report >= 1.0:
+                    last_report = now
+                    rate = done / max(now - started_at, 1e-6)
+                    eta = int((total - done) / rate) if rate > 0 else None
+                    eta_s = f", ETA {eta}s" if eta is not None else ""
+                    if progress_cb:
+                        progress_cb(
+                            f"ray-union: {done}/{total} tasks "
+                            f"({100.0 * done / max(total, 1):.0f}%, {rate:.1f}/s{eta_s})"
+                        )
+                    _atomic_write_text(
+                        json.dumps(
+                            {
+                                "status": "running",
+                                "done": done,
+                                "total": total,
+                                "fingerprint": fingerprint,
+                                "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                            },
+                            indent=2,
+                        ),
+                        state_path,
+                    )
+            assembled = _assemble(plan)
+            rows = int(assembled.get("rows", 0))  # assembled total, not the task delta
+            _atomic_write_text(
+                json.dumps(
+                    {
+                        "status": "done",
+                        "chunks": assembled["chunks"],
+                        "rows": rows,
+                        "fingerprint": fingerprint,
+                    },
+                    indent=2,
+                ),
+                state_path,
+            )
+            _append_event(out, "done", rows=rows, chunks=assembled["chunks"])
+            if progress_cb:
+                progress_cb(
+                    f"ray-union: {total} tasks, {rows} rows, {assembled['chunks']} partitions"
+                )
+        finally:
+            if owns_ray:
+                ray.shutdown()

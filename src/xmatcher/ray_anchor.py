@@ -75,9 +75,13 @@ from .ray_union import (
     _init_ray,
     _input_fingerprint,
     _list_partitions,
+    _node_memory_cap,
+    _output_lock,
     _partition_index,
     _plan_source,
     _read_hats_properties,
+    _sweep_temporaries,
+    _validate_partition_inventory,
     _write_hats_tree,
 )
 from .sources import CatalogueSource
@@ -314,6 +318,10 @@ def _build_catalogue_plan(
         raise CrossMatchError(
             f"catalogue '{src.name}' has no HATS partitions under {root!r}/{rel!r}"
         )
+    # The anchor defines the master's rows: its footers are all read by the
+    # planner anyway, so check them against hats_nrows too.  Survey footers
+    # are read lazily, for the partitions a plan selects.
+    _validate_partition_inventory(rel, storage, parts, props, source=src.name, count_rows=is_anchor)
     ordering = next((v for k, v in props.items() if k.lower() == "hats_ordering"), "")
     if ordering.upper() == "RING":
         from .ray_union import _cdshealpix
@@ -717,7 +725,7 @@ def _read_frame(
         if isinstance(storage, LocalStorage):
             frame = pl.read_parquet(Path(storage.root) / part.rel, columns=cat.cols)
         else:
-            frame = storage.read_parquet(part.rel).select(cat.cols)
+            frame = storage.read_parquet(part.rel, columns=cat.cols)
         frame = frame.rename(dict(zip(cat.cols, cat.final_cols, strict=True)))
         bad = 0
         if invalid is not None and frame.height:
@@ -801,8 +809,12 @@ def _pm_warn(anchor_frame: pl.DataFrame, plan: AnchorPlan, survey: CataloguePlan
     warn = np.zeros(height, dtype=bool)
     if not height:
         return warn
-    anchor_epoch = plan.target_epoch if plan.target_epoch is not None else plan.anchor_epoch
-    survey_epoch = survey.epoch
+    # The baseline is between the epochs the positions are actually at: a
+    # catalogue that was propagated sits at the target epoch, one that could
+    # not move keeps its own.
+    target = plan.target_epoch
+    anchor_epoch = target if _moves(plan.anchor, target) else plan.anchor_epoch
+    survey_epoch = target if _moves(survey, target) else survey.epoch
     if anchor_epoch is None or survey_epoch is None:
         return warn
     dt = abs(float(anchor_epoch) - float(survey_epoch))
@@ -979,23 +991,12 @@ def run_anchor_partition(plan: AnchorPlan, index: int) -> dict[str, Any]:
     output = output.select(plan.out_columns)
     dest = Path(plan.out_dir) / "dataset" / _output_rel(part)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write_parquet(output, dest)
+    # The dropped-row counts travel with the partition, so a resumed run
+    # recovers them for every partition it skips (see _finished_partition).
+    _atomic_write_parquet(output, dest, metadata={_INVALID_META_KEY: json.dumps(invalid)})
     return finish(
         {"index": index, "rows": output.height, "rel": _output_rel(part), "invalid": invalid}
     )
-
-
-def _node_memory_cap(ray: Any) -> int:
-    """90% of the largest alive node's schedulable Ray memory (0 if unknown)."""
-    try:
-        sizes = [
-            float((node.get("Resources") or {}).get("memory", 0.0))
-            for node in ray.nodes()
-            if node.get("Alive", node.get("alive", True))
-        ]
-    except Exception:  # noqa: BLE001 - scheduling hint only
-        return 0
-    return int(0.9 * max(sizes, default=0.0))
 
 
 def _task_reservation(plan: AnchorPlan, index: int, scale: float, cap: int) -> int:
@@ -1020,6 +1021,34 @@ def _anchor_task_factory() -> Any:
 # --------------------------------------------------------------------------- #
 # output metadata
 # --------------------------------------------------------------------------- #
+#: Footer key holding a partition's dropped survey rows, ``{tag: {part: n}}``.
+_INVALID_META_KEY = "xmatcher_invalid_survey_rows"
+
+
+def _finished_partition(dest: Path) -> dict[str, dict[str, int]] | None:
+    """The dropped-row counts of a finished output partition, else ``None``.
+
+    A partition is finished when its footer reads and carries the counts
+    :func:`run_anchor_partition` stores there.  A truncated file (a node
+    crash before the write reached disk) is unreadable; a file without the
+    key predates this format.  Either is recomputed.
+    """
+    if not dest.is_file():
+        return None
+    try:
+        import pyarrow.parquet as pq  # noqa: PLC0415
+
+        meta = pq.read_metadata(dest).metadata or {}
+        raw = meta.get(_INVALID_META_KEY.encode())
+        if raw is None:
+            return None
+        counts = json.loads(raw)
+        return {str(t): {str(i): int(n) for i, n in c.items()} for t, c in counts.items()}
+    except Exception as exc:  # noqa: BLE001 - any unreadable footer means redo
+        logger.warning("recomputing incomplete anchor partition %s: %s", dest, exc)
+        return None
+
+
 def _merge_invalid(
     acc: dict[str, dict[str, int]], result: dict[str, Any] | None
 ) -> dict[str, dict[str, int]]:
@@ -1037,19 +1066,49 @@ def _invalid_totals(acc: dict[str, dict[str, int]]) -> dict[str, int]:
 
 
 def _write_metadata(
-    plan: AnchorPlan, invalid: dict[str, dict[str, int]] | None = None
+    plan: AnchorPlan,
+    invalid: dict[str, dict[str, int]] | None = None,
+    empty: set[str] | frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
+    """Write the master's HATS metadata over its finished partitions.
+
+    Every anchor partition must be accounted for: an output file, or listed
+    in ``empty`` (no anchor rows).  A missing file is an error, never a
+    smaller catalogue: workers that wrote to a path the driver cannot see
+    (a per-pod ``/scratch``) would otherwise publish a valid 0-row tree.
+    Each output must also hold one row per anchor row; a local anchor's
+    footer gives that count.
+    """
     out = Path(plan.out_dir)
     dataset = out / "dataset"
     dataset.mkdir(parents=True, exist_ok=True)
+    missing = [
+        _output_rel(part)
+        for part in plan.anchor.partitions
+        if _output_rel(part) not in empty and not (dataset / _output_rel(part)).is_file()
+    ]
+    if missing:
+        raise CrossMatchError(
+            f"ray-anchor: {len(missing)} anchor partition(s) have no output under {dataset} "
+            f"(first: {missing[0]}). Workers must write to a directory the driver can read; "
+            "use a shared path (such as /arc) for the output."
+        )
+    anchor_storage = open_storage(plan.anchor.root)
+    local = LocalStorage(str(out))
     info_rows: list[dict[str, Any]] = []
     for part in plan.anchor.partitions:
         dest = dataset / _output_rel(part)
-        if not dest.exists():
+        if not dest.is_file():
             continue
-        count = _footer_row_count(LocalStorage(str(out)), str(dest.relative_to(out)))
+        count = _footer_row_count(local, str(dest.relative_to(out)))
         if count is None:
-            count = 0
+            raise CrossMatchError(f"ray-anchor: cannot read the output footer of {dest}")
+        expected = _footer_row_count(anchor_storage, part.rel)
+        if expected is not None and expected != count:
+            raise CrossMatchError(
+                f"ray-anchor: {dest.name} holds {count} rows but anchor partition "
+                f"{part.rel} has {expected}"
+            )
         info_rows.append(
             {
                 "Norder": int(part.order),
@@ -1113,11 +1172,14 @@ def _fingerprint(plan: AnchorPlan) -> dict[str, Any]:
 
     return {
         # 3: n_within/sep_arcsec/sep_second share one inclusive radius rule.
-        "version": 3,
+        # 4: partitions carry their dropped-row counts in the footer.
+        "version": 4,
         "anchor": cat_fp(plan.anchor),
         "surveys": [cat_fp(c) for c in plan.surveys],
         "tags": plan.survey_tags,
         "sep_arcsec": plan.sep_arcsec,
+        # The motion halo widens every candidate cone and sets the guard.
+        "delta_deg": plan.delta_deg,
         "target_epoch": plan.target_epoch,
         "anchor_epoch": plan.anchor_epoch,
         "fallback_policy": plan.fallback_policy,
@@ -1132,7 +1194,7 @@ def _clean_output(out: Path) -> None:
         path = out / name
         if path.exists():
             shutil.rmtree(path)
-    for name in ("properties", "partition_info.csv", "partition_info.parquet"):
+    for name in ("properties", "hats.properties", "partition_info.csv", "partition_info.parquet"):
         (out / name).unlink(missing_ok=True)
 
 
@@ -1175,175 +1237,185 @@ def ray_anchor_match(
         raise CrossMatchError(f"task_memory_scale must be >= 0, got {task_memory_scale}")
     out = Path(str(output_file))
     out.mkdir(parents=True, exist_ok=True)
-    for source in (anchor, *surveys):
-        root, rel = _catalogue_root(source, cache_root)
-        if not root.startswith("vos:"):
-            input_path = (Path(root) / rel).resolve()
-            output_path = out.resolve()
-            if output_path.is_relative_to(input_path) or input_path.is_relative_to(output_path):
-                raise CrossMatchError("ray-anchor output must not overlap an input catalogue")
+    with _output_lock(out, "ray-anchor"):
+        for source in (anchor, *surveys):
+            root, rel = _catalogue_root(source, cache_root)
+            if not root.startswith("vos:"):
+                input_path = (Path(root) / rel).resolve()
+                output_path = out.resolve()
+                if output_path.is_relative_to(input_path) or input_path.is_relative_to(output_path):
+                    raise CrossMatchError("ray-anchor output must not overlap an input catalogue")
 
-    global _LAST_PLAN
-    plan = build_anchor_plan(
-        anchor,
-        surveys,
-        sep_arcsec=float(sep_arcsec),
-        out_dir=str(out),
-        cache_root=cache_root,
-        hats_threshold=int(hats_threshold),
-        task_rows=int(task_rows or DEFAULT_TASK_ROWS),
-        chunk_memory_gb=float(chunk_memory_gb or DEFAULT_CHUNK_MEMORY_GB),
-        target_epoch=target_epoch,
-        anchor_id_name=anchor_id_name,
-        matcher=matcher,
-        fallback_policy=fallback_policy,
-        motion_halo_arcsec=motion_halo_arcsec,
-        anchor_partitions=anchor_partitions,
-        read_threads=int(read_threads or DEFAULT_READ_THREADS),
-    )
-    _LAST_PLAN = plan
-
-    fingerprint = _fingerprint(plan)
-    state_path = out / _STATE_NAME
-    prior = None
-    invalid: dict[str, dict[str, int]] = {}
-    task_stats: dict[str, Any] = {}
-    if state_path.exists():
-        try:
-            prior_state = json.loads(state_path.read_text())
-            prior = prior_state.get("fingerprint")
-            if prior == fingerprint:
-                invalid = {
-                    str(k): {str(i): int(n) for i, n in v.items()}
-                    for k, v in (prior_state.get("invalid_rows") or {}).items()
-                }
-                task_stats = dict(prior_state.get("task_stats") or {})
-        except (OSError, ValueError, AttributeError, TypeError):
-            prior = None
-    if prior is None and any((out / sub).exists() for sub in ("dataset", "chunks")):
-        raise CrossMatchError(
-            "cannot resume an existing anchor output without a valid fingerprint; "
-            "use a new output directory"
+        global _LAST_PLAN
+        plan = build_anchor_plan(
+            anchor,
+            surveys,
+            sep_arcsec=float(sep_arcsec),
+            out_dir=str(out),
+            cache_root=cache_root,
+            hats_threshold=int(hats_threshold),
+            task_rows=int(task_rows or DEFAULT_TASK_ROWS),
+            chunk_memory_gb=float(chunk_memory_gb or DEFAULT_CHUNK_MEMORY_GB),
+            target_epoch=target_epoch,
+            anchor_id_name=anchor_id_name,
+            matcher=matcher,
+            fallback_policy=fallback_policy,
+            motion_halo_arcsec=motion_halo_arcsec,
+            anchor_partitions=anchor_partitions,
+            read_threads=int(read_threads or DEFAULT_READ_THREADS),
         )
-    if prior is not None and prior != fingerprint:
-        _clean_output(out)
+        _LAST_PLAN = plan
 
-    def write_state(status: str, **extra: Any) -> None:
-        _atomic_write_text(
-            json.dumps(
-                {
-                    "status": status,
-                    **extra,
-                    "fingerprint": fingerprint,
-                    "invalid_rows": invalid,
-                    "task_stats": task_stats,
-                },
-                indent=2,
-            ),
-            state_path,
-        )
+        fingerprint = _fingerprint(plan)
+        state_path = out / _STATE_NAME
+        prior = None
+        invalid: dict[str, dict[str, int]] = {}
+        task_stats: dict[str, Any] = {}
+        # Anchor partitions with no rows write no output file; the state records
+        # them so a resumed run does not schedule them again.
+        empty: set[str] = set()
+        if state_path.exists():
+            try:
+                prior_state = json.loads(state_path.read_text())
+                prior = prior_state.get("fingerprint")
+                if prior == fingerprint:
+                    task_stats = dict(prior_state.get("task_stats") or {})
+                    empty = {str(rel) for rel in prior_state.get("empty_partitions") or []}
+            except (OSError, ValueError, AttributeError, TypeError):
+                prior = None
+        if prior is None and any((out / sub).exists() for sub in ("dataset", "chunks")):
+            raise CrossMatchError(
+                "cannot resume an existing anchor output without a valid fingerprint; "
+                "use a new output directory"
+            )
+        if prior is not None and prior != fingerprint:
+            _clean_output(out)
 
-    def record(result: dict[str, Any] | None) -> None:
-        _merge_invalid(invalid, result)
-        stats = (result or {}).get("stats")
-        if not stats:
-            return
-        task_stats[str(result["rel"])] = stats  # type: ignore[index]
-        logger.info(
-            "anchor task %s: %d rows, %.1f s, peak RSS %.2f GiB, %d survey rows read",
-            result["rel"],  # type: ignore[index]
-            int(stats.get("anchor_rows", 0)),
-            float(stats.get("seconds", 0.0)),
-            float(stats.get("peak_rss_gib", 0.0)),
-            sum(int(s.get("rows", 0)) for s in (stats.get("surveys") or {}).values()),
-        )
+        def write_state(status: str, **extra: Any) -> None:
+            _atomic_write_text(
+                json.dumps(
+                    {
+                        "status": status,
+                        **extra,
+                        "fingerprint": fingerprint,
+                        "invalid_rows": invalid,
+                        "empty_partitions": sorted(empty),
+                        "task_stats": task_stats,
+                    },
+                    indent=2,
+                ),
+                state_path,
+            )
 
-    write_state("running")
-    if progress_cb:
-        progress_cb(
-            f"anchor plan: {len(plan.anchor.partitions)} anchor partitions, "
-            f"{len(plan.surveys)} survey(s), radius={plan.sep_arcsec} arcsec"
-        )
+        def record(result: dict[str, Any] | None) -> None:
+            _merge_invalid(invalid, result)
+            if result is not None and int(result.get("rows", 0)) == 0:
+                empty.add(str(result["rel"]))
+            stats = (result or {}).get("stats")
+            if not stats:
+                return
+            task_stats[str(result["rel"])] = stats  # type: ignore[index]
+            logger.info(
+                "anchor task %s: %d rows, %.1f s, peak RSS %.2f GiB, %d survey rows read",
+                result["rel"],  # type: ignore[index]
+                int(stats.get("anchor_rows", 0)),
+                float(stats.get("seconds", 0.0)),
+                float(stats.get("peak_rss_gib", 0.0)),
+                sum(int(s.get("rows", 0)) for s in (stats.get("surveys") or {}).values()),
+            )
 
-    todo = [
-        index
-        for index in range(len(plan.anchor.partitions))
-        if not (out / "dataset" / _output_rel(plan.anchor.partitions[index])).exists()
-    ]
-    started = time.time()
-    if not todo:
-        assembled = _write_metadata(plan, invalid)
+        write_state("running")
         if progress_cb:
-            progress_cb(f"anchor: {assembled['rows']} rows, reused existing partitions")
-        write_state("done", rows=assembled["rows"])
-        return
+            progress_cb(
+                f"anchor plan: {len(plan.anchor.partitions)} anchor partitions, "
+                f"{len(plan.surveys)} survey(s), radius={plan.sep_arcsec} arcsec"
+            )
 
-    ray: Any = None
-    try:
-        ray = importlib.import_module("ray")
-    except ImportError:
-        ray = None
+        _sweep_temporaries(out)
+        todo = []
+        for index, part in enumerate(plan.anchor.partitions):
+            rel = _output_rel(part)
+            if rel in empty:
+                continue
+            done_invalid = _finished_partition(out / "dataset" / rel)
+            if done_invalid is None:
+                todo.append(index)
+            else:
+                _merge_invalid(invalid, {"invalid": done_invalid})
+        started = time.time()
+        if not todo:
+            assembled = _write_metadata(plan, invalid, empty)
+            if progress_cb:
+                progress_cb(f"anchor: {assembled['rows']} rows, reused existing partitions")
+            write_state("done", rows=assembled["rows"])
+            return
 
-    if ray is None:
-        for done, index in enumerate(todo, start=1):
-            record(run_anchor_partition(plan, index))
-            if done % 50 == 0:
-                write_state("running")
-            if progress_cb and (done == len(todo) or done % 10 == 0):
-                progress_cb(f"anchor: {done}/{len(todo)} partitions")
-    else:
-        owns_ray = not ray.is_initialized()
-        if owns_ray:
-            _init_ray(ray, engine="ray-anchor", fallback_policy=fallback_policy)
+        ray: Any = None
         try:
-            plan_ref = ray.put(plan)
-            task = _anchor_task_factory()
-            cap = _node_memory_cap(ray)
-            refs = []
-            for index in todo:
-                memory = _task_reservation(plan, index, scale, cap)
-                refs.append(
-                    task.options(memory=memory).remote(plan_ref, index)
-                    if memory
-                    else task.remote(plan_ref, index)
-                )
-            if progress_cb and scale > 0 and cap:
-                need = max(plan.task_memory[i] for i in todo) * scale
-                progress_cb(
-                    f"anchor: reserving task memory (largest {need / 1024**3:.1f} GiB, "
-                    f"node cap {cap / 1024**3:.1f} GiB)"
-                )
-            done = 0
-            while refs:
-                ready, refs = ray.wait(refs, num_returns=min(32, len(refs)), timeout=5.0)
-                if not ready:
-                    continue
-                for result in ray.get(ready):
-                    record(result)
-                write_state("running")
-                done += len(ready)
-                if progress_cb:
-                    elapsed = max(time.time() - started, 1e-6)
-                    progress_cb(
-                        f"anchor: {done}/{len(todo)} partitions "
-                        f"({100.0 * done / len(todo):.0f}%, {done / elapsed:.1f}/s)"
-                    )
-        finally:
-            if owns_ray:
-                ray.shutdown()
+            ray = importlib.import_module("ray")
+        except ImportError:
+            ray = None
 
-    assembled = _write_metadata(plan, invalid)
-    write_state("done", rows=assembled["rows"])
-    totals = _invalid_totals(invalid)
-    if totals:
-        logger.warning(
-            "ray-anchor dropped survey rows with invalid coordinates: %s",
-            ", ".join(f"{tag}={n}" for tag, n in totals.items()),
-        )
-    if progress_cb:
-        progress_cb(
-            f"anchor: {assembled['rows']} rows, {assembled['partitions']} output partitions"
-        )
+        if ray is None:
+            for done, index in enumerate(todo, start=1):
+                record(run_anchor_partition(plan, index))
+                if done % 50 == 0:
+                    write_state("running")
+                if progress_cb and (done == len(todo) or done % 10 == 0):
+                    progress_cb(f"anchor: {done}/{len(todo)} partitions")
+        else:
+            owns_ray = not ray.is_initialized()
+            if owns_ray:
+                _init_ray(ray, engine="ray-anchor")
+            try:
+                plan_ref = ray.put(plan)
+                task = _anchor_task_factory()
+                cap = _node_memory_cap(ray)
+                refs = []
+                for index in todo:
+                    memory = _task_reservation(plan, index, scale, cap)
+                    refs.append(
+                        task.options(memory=memory).remote(plan_ref, index)
+                        if memory
+                        else task.remote(plan_ref, index)
+                    )
+                if progress_cb and scale > 0 and cap:
+                    need = max(plan.task_memory[i] for i in todo) * scale
+                    progress_cb(
+                        f"anchor: reserving task memory (largest {need / 1024**3:.1f} GiB, "
+                        f"node cap {cap / 1024**3:.1f} GiB)"
+                    )
+                done = 0
+                while refs:
+                    ready, refs = ray.wait(refs, num_returns=min(32, len(refs)), timeout=5.0)
+                    if not ready:
+                        continue
+                    for result in ray.get(ready):
+                        record(result)
+                    write_state("running")
+                    done += len(ready)
+                    if progress_cb:
+                        elapsed = max(time.time() - started, 1e-6)
+                        progress_cb(
+                            f"anchor: {done}/{len(todo)} partitions "
+                            f"({100.0 * done / len(todo):.0f}%, {done / elapsed:.1f}/s)"
+                        )
+            finally:
+                if owns_ray:
+                    ray.shutdown()
+
+        assembled = _write_metadata(plan, invalid, empty)
+        write_state("done", rows=assembled["rows"])
+        totals = _invalid_totals(invalid)
+        if totals:
+            logger.warning(
+                "ray-anchor dropped survey rows with invalid coordinates: %s",
+                ", ".join(f"{tag}={n}" for tag, n in totals.items()),
+            )
+        if progress_cb:
+            progress_cb(
+                f"anchor: {assembled['rows']} rows, {assembled['partitions']} output partitions"
+            )
 
 
 __all__ = [
