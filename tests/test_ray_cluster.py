@@ -561,6 +561,45 @@ def test_stall_waits_for_the_autoscaler_when_a_pool_fits(caplog) -> None:
     assert "mem-xl" in warnings[0]
 
 
+def test_stall_names_the_autoscalers_launch_error(caplog) -> None:
+    cluster_dir = _cluster("c1")
+    (cluster_dir / "cluster.json").write_text(
+        json.dumps({"pools": {"cpu": {"cores": 1, "ram_gb": 4, "max_workers": 8}}})
+    )
+    refused = "Skaha could not pull images.canfar.net/astroai/ray-worker:26.12"
+    (cluster_dir / "autoscaler-status.json").write_text(
+        json.dumps(
+            {
+                "pools": {
+                    "cpu": {
+                        "running": 0,
+                        "consecutive_failures": 12,
+                        "last_error": refused,
+                    }
+                }
+            }
+        )
+    )
+    fake = FakeRay(nodes=[])
+    warnings = _stalled_run(fake, {"CPU": 1.0}, caplog, cluster="c1")
+    assert "cannot start a worker" in warnings[0]
+    assert f"pool cpu failed its last 12 launch(es): {refused}" in warnings[0]
+    assert "should add one" not in warnings[0]
+
+
+def test_stall_ignores_a_launch_error_the_autoscaler_recovered_from(caplog) -> None:
+    cluster_dir = _cluster("c1")
+    (cluster_dir / "cluster.json").write_text(
+        json.dumps({"pools": {"cpu": {"cores": 1, "ram_gb": 4, "max_workers": 8}}})
+    )
+    (cluster_dir / "autoscaler-status.json").write_text(
+        json.dumps({"pools": {"cpu": {"consecutive_failures": 0, "last_error": "old"}}})
+    )
+    fake = FakeRay(nodes=[])
+    warnings = _stalled_run(fake, {"CPU": 1.0}, caplog, cluster="c1")
+    assert "autoscaler should add one" in warnings[0]
+
+
 # --------------------------------------------------------------------------- #
 # writer record
 # --------------------------------------------------------------------------- #

@@ -139,8 +139,10 @@ Each task asks for one CPU. `ray-union` and `ray-anchor` tasks also reserve
 Ray memory. When no task has finished for `XMATCHER_RAY_STALL_SECONDS`, the
 driver logs one of three diagnoses. The tasks may be infeasible, because no
 pool of the CANFAR cluster can hold the largest request. They may be waiting
-for a worker that the autoscaler should add. Or, when the cluster has room,
-they may simply be long. Nothing is cancelled.
+for a worker that the autoscaler should add. When the canfar-lab
+autoscaler keeps failing to start that worker (for example, Skaha cannot pull
+the worker image), the message quotes its last launch error. Or, when the
+cluster has room, they may simply be long. Nothing is cancelled.
 
 ## Who wrote an output
 

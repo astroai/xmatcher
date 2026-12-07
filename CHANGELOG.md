@@ -31,8 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Ray engines keep at most `XMATCHER_RAY_MAX_IN_FLIGHT` (default 64) tasks
   submitted and unfinished. When no task finishes for
   `XMATCHER_RAY_STALL_SECONDS` (default 900), the driver logs whether the
-  tasks are infeasible, waiting for the autoscaler, or just long. Nothing is
-  cancelled.
+  tasks are infeasible, waiting for the autoscaler, or just long. When the
+  canfar-lab autoscaler keeps failing to start a worker, it quotes the
+  autoscaler's last launch error. Nothing is cancelled.
 - `ray-union` and `ray-anchor` record the writing xmatcher (version, source
   digest, Ray version) in `resume.state`, and `ray-anchor` also records it in
   partition footers (`xmatcher_writer`). Resuming an output from another
