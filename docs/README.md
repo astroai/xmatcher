@@ -58,6 +58,9 @@ flowchart LR
   and reading over HTTPS, S3 and Hugging Face.
 - [Gaia-anchored masters](ray-anchor.md): one row per anchor source, built on
   a Ray cluster from HATS inputs.
+- [Running on a Ray cluster](ray-cluster.md): how the Ray engines find a
+  CANFAR or other cluster, authenticate, get software onto the workers, check
+  them before the first task, and pace their tasks.
 
 ## Data contracts
 

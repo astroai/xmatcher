@@ -21,10 +21,11 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-import os
+import time
 
 import numpy as np
 
+from . import ray_cluster
 from .exceptions import CrossMatchError
 from .matchers import _first_occurrence_indices
 
@@ -65,6 +66,7 @@ def _get_ray_pixel_batch():
         r_groups_ref: dict,
         spec,
         chord_max: float,
+        expected: dict | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Process one left HEALPix pixel batch as a Ray task.
 
@@ -76,6 +78,7 @@ def _get_ray_pixel_batch():
         """
         from .matchers import _chord_to_arcsec, _SkySearch
 
+        ray_cluster.check_worker(expected)
         empty = (
             np.array([], dtype=np.int64),
             np.array([], dtype=np.int64),
@@ -132,51 +135,6 @@ def _get_ray_pixel_batch():
     return _RAY_PIXEL_BATCH
 
 
-def _ray_gather_with_progress(futures, total: int):
-    """Gather Ray task results with a polling progress indicator.
-
-    Uses ``ray.wait()`` to collect results one at a time and logs progress
-    at INFO level with batch count, percentage, and throughput.
-    """
-    import time
-
-    import ray
-
-    remaining = list(futures)
-    results: list = []
-    start_time = time.time()
-    last_log = start_time
-
-    while remaining:
-        ready, remaining = ray.wait(remaining, num_returns=1, timeout=None)
-        results.extend(ray.get(ready))
-        done = len(results)
-        now = time.time()
-        # Log at most once per second so the progress bar doesn't spam.
-        if done == total or now - last_log >= 1.0:
-            elapsed = max(now - start_time, 1e-6)
-            rate = done / elapsed
-            eta = (total - done) / rate if rate > 0 else 0
-            logger.info(
-                "Ray progress: %d/%d batches (%.0f%%, %.1f/s, ETA %.0fs)",
-                done,
-                total,
-                100.0 * done / total,
-                rate,
-                eta,
-            )
-            last_log = now
-
-    elapsed = time.time() - start_time
-    logger.info(
-        "Ray gather complete: %d batches in %.1fs (%.1f/s).",
-        total,
-        elapsed,
-        total / max(elapsed, 1e-6),
-    )
-    return results
-
-
 def ray_zone_match(
     left,
     right,
@@ -203,46 +161,31 @@ def ray_zone_match(
 
     import ray
 
-    owns_ray = not ray.is_initialized()
-    if owns_ray:
-        # Join the cluster in $RAY_ADDRESS when one is running; with the env
-        # unset start a private local cluster ("local", not Ray's default
-        # discovery, which would attach to another process's cluster on this
-        # host). An explicit address must never be silently replaced by a
-        # local cluster under strict fallback policy.
-        address = os.environ.get("RAY_ADDRESS")
-        try:
-            ray.init(
-                address=address or "local",
-                ignore_reinit_error=True,
-                logging_level=logging.WARNING,
-            )
-        except Exception as exc:
-            # A failed init can leave a half-started local cluster behind.
-            ray.shutdown()
-            if address:
-                # A named cluster that cannot be joined (unreachable, version
-                # mismatch, authentication) must not become a local run.
-                raise CrossMatchError(
-                    f"engine='ray' could not join the Ray cluster at RAY_ADDRESS={address}: {exc}"
-                ) from exc
-            if spec.fallback_policy == "error":
-                raise CrossMatchError(
-                    "engine='ray' could not initialize Ray under fallback_policy='error'"
-                ) from exc
-            logger.warning("Ray init failed (%s); using single-machine zone engine.", exc)
-            return _zone_match(left, right, left_src, right_src, spec)
+    try:
+        session = ray_cluster.connect(ray, engine="ray")
+    except ray_cluster.RayInitError as exc:
+        # A named cluster that cannot be joined (unreachable, version
+        # mismatch, authentication) must not become a local run.
+        if exc.target.remote:
+            raise
+        if spec.fallback_policy == "error":
+            raise CrossMatchError(
+                "engine='ray' could not initialize Ray under fallback_policy='error'"
+            ) from exc
+        logger.warning("Ray init failed (%s); using single-machine zone engine.", exc)
+        return _zone_match(left, right, left_src, right_src, spec)
 
     try:
-        return _ray_zone_dispatch(ray, left, right, left_src, right_src, spec)
+        ray_cluster.preflight(ray, session, engine="ray")
+        return _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec)
     finally:
-        if owns_ray:
+        if session.owns:
             # A cluster this call started is this call's to stop; a caller's
-            # session, or the RAY_ADDRESS cluster it joined, keeps running.
+            # session keeps running.
             ray.shutdown()
 
 
-def _ray_zone_dispatch(ray, left, right, left_src, right_src, spec):
+def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
     """Fan the pixel batches of :func:`ray_zone_match` out on a running Ray."""
     import math
 
@@ -357,7 +300,7 @@ def _ray_zone_dispatch(ray, left, right, left_src, right_src, spec):
     task_spec = dataclasses.replace(spec, find="all") if need_all_candidates else spec
     l_xyz = _radec_to_xyz(l_ra, l_dec)
     l_xyz_ref = ray.put(l_xyz)
-    spec_ref = ray.put(task_spec)
+    spec_ref = ray_cluster.put(ray, task_spec, session=session, engine="ray", what="match spec")
     chord_max_ref = ray.put(chord_max)
 
     # Scope every task's right-side inputs to the pixels inside its cone.
@@ -368,9 +311,9 @@ def _ray_zone_dispatch(ray, left, right, left_src, right_src, spec):
     # intra-batch angular spread around the representative point so boundary
     # pairs are never missed.
     pixel_batch_fn = _get_ray_pixel_batch()
-    futures: list = []
-    total_batches = 0
-    for l_pix_int, left_indices in l_by_pix.items():
+
+    def submit(batch: tuple[int, np.ndarray]):
+        l_pix_int, left_indices = batch
         indices_arr = np.asarray(left_indices, dtype=np.int64)
         rep_i = int(indices_arr[indices_arr.shape[0] // 2])
         batch_xyz = l_xyz[indices_arr]
@@ -389,7 +332,7 @@ def _ray_zone_dispatch(ray, left, right, left_src, right_src, spec):
         )
         task_refs = {int(p): r_xyz_refs[int(p)] for p in npix if int(p) in r_xyz_refs}
         task_groups = {int(p): r_groups[int(p)] for p in npix if int(p) in r_groups}
-        future = pixel_batch_fn.remote(
+        return pixel_batch_fn.remote(
             l_pix_int,
             indices_arr,
             l_xyz_ref,
@@ -397,14 +340,46 @@ def _ray_zone_dispatch(ray, left, right, left_src, right_src, spec):
             task_groups,
             spec_ref,
             chord_max_ref,
+            session.expected,
         )
-        futures.append(future)
-        total_batches += 1
 
-    logger.info("Submitted %d pixel batches to Ray workers.", total_batches)
+    total_batches = len(l_by_pix)
+    logger.info(
+        "Running %d pixel batches on Ray workers (at most %d at once).",
+        total_batches,
+        session.settings.max_in_flight,
+    )
+    results: list = []
+    start_time = time.time()
+    last_log = start_time
 
-    # Gather results with progress reporting.
-    results = _ray_gather_with_progress(futures, total_batches)
+    def finished(_batch, result) -> None:
+        nonlocal last_log
+        results.append(result)
+        now = time.time()
+        # At most one progress line per second.
+        if len(results) == total_batches or now - last_log >= 1.0:
+            rate = len(results) / max(now - start_time, 1e-6)
+            logger.info(
+                "Ray progress: %d/%d batches (%.0f%%, %.1f/s, ETA %.0fs)",
+                len(results),
+                total_batches,
+                100.0 * len(results) / total_batches,
+                rate,
+                (total_batches - len(results)) / rate if rate > 0 else 0,
+            )
+            last_log = now
+
+    ray_cluster.run_bounded(
+        ray,
+        list(l_by_pix.items()),
+        submit,
+        finished,
+        settings=session.settings,
+        label="engine='ray'",
+        request_of=lambda _batch: {"CPU": 1.0},
+        target=session.target,
+    )
 
     # Concatenate per-pixel batch results.
     l_parts, r_parts, sep_parts = [], [], []

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import logging
 import math
-import os
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -230,6 +229,87 @@ def _match_frames(
     return result.collect()
 
 
+def _checked_pixel_task(expected: dict[str, Any] | None, *args: Any) -> pl.DataFrame:
+    """:func:`_pixel_task_payload` on a worker checked against the driver."""
+    from . import ray_cluster  # noqa: PLC0415
+
+    ray_cluster.check_worker(expected)
+    return _pixel_task_payload(*args)
+
+
+def _pixel_tasks_on_ray(
+    left_pixels: list[tuple[int, int, Path]],
+    args: tuple[Any, ...],
+    right_empty_schema: pl.Schema | None,
+    spec: MatchSpec,
+) -> pl.DataFrame | None:
+    """Match each left pixel as a Ray task; ``None`` to run them serially here.
+
+    Only a private local Ray may fall back to the serial path (and only under
+    ``fallback_policy='warn'``): a named cluster that fails is an error.
+    """
+    try:
+        import ray as ray_mod  # noqa: PLC0415
+    except ImportError as exc:
+        if spec.fallback_policy == "error":
+            raise CrossMatchError(f"HATS native Ray execution failed: {exc}") from exc
+        logger.warning("HATS native Ray unavailable (%s); serial pixel tasks", exc)
+        return None
+    from . import ray_cluster  # noqa: PLC0415
+
+    try:
+        session = ray_cluster.connect(ray_mod, engine="ray")
+    except ray_cluster.RayInitError as exc:
+        if spec.fallback_policy == "error" or exc.target.remote:
+            raise CrossMatchError(f"HATS native Ray execution failed: {exc}") from exc
+        logger.warning("HATS native Ray unavailable (%s); serial pixel tasks", exc)
+        return None
+    try:
+        ray_cluster.preflight(ray_mod, session, engine="ray")
+        right_index, right_hats, right_all, *rest = args
+        remote_fn: Any = ray_mod.remote(_checked_pixel_task)
+        index_ref = ray_mod.put(right_index)
+        frame_ref = ray_mod.put(right_all)
+        frames: dict[int, pl.DataFrame] = {}
+
+        def submit(item: tuple[int, tuple[int, int, Path]]) -> Any:
+            _, (order, pix, path) = item
+            return remote_fn.remote(
+                session.expected,
+                order,
+                pix,
+                str(path),
+                index_ref,
+                right_hats,
+                frame_ref,
+                *rest,
+                right_empty_schema,
+            )
+
+        ray_cluster.run_bounded(
+            ray_mod,
+            list(enumerate(left_pixels)),
+            submit,
+            lambda item, frame: frames.__setitem__(item[0], frame),
+            settings=session.settings,
+            label="HATS native ray",
+            request_of=lambda _item: {"CPU": 1.0},
+            target=session.target,
+        )
+        return pl.concat([frames[i] for i in range(len(left_pixels))], how="diagonal_relaxed")
+    except Exception as exc:
+        # A named cluster that fails must not quietly turn into a serial
+        # run on this machine.
+        if spec.fallback_policy == "error" or session.target.remote:
+            raise CrossMatchError(f"HATS native Ray execution failed: {exc}") from exc
+        logger.warning("HATS native Ray unavailable (%s); serial pixel tasks", exc)
+        return None
+    finally:
+        if session.owns:
+            # Stop only the cluster this call started.
+            ray_mod.shutdown()
+
+
 def _pixel_task_payload(
     order: int,
     pix: int,
@@ -410,46 +490,10 @@ def hats_native_crossmatch(
     right_idx_str = {pix: str(path) for _, pix, path in right_pixels}
 
     if eng == "ray":
-        owns_ray = False
-        try:
-            import ray as ray_mod
-
-            from .ray_union import _init_ray
-
-            if not ray_mod.is_initialized():
-                _init_ray(ray_mod, engine="ray")
-                owns_ray = True
-            remote_fn: Any = ray_mod.remote(_pixel_task_payload)
-            right_index_ref = ray_mod.put(right_idx_str)
-            right_frame_ref = ray_mod.put(right_all)
-            futures = [
-                remote_fn.remote(
-                    order,
-                    pix,
-                    str(path),
-                    right_index_ref,
-                    right_hats,
-                    right_frame_ref,
-                    src1,
-                    src2,
-                    spec,
-                    right_suffix,
-                    eng,
-                    right_empty_schema,
-                )
-                for order, pix, path in left_pixels
-            ]
-            return pl.concat(ray_mod.get(futures), how="diagonal_relaxed")
-        except Exception as exc:
-            # A named cluster (RAY_ADDRESS) that fails must not quietly turn
-            # into a serial run on this machine.
-            if spec.fallback_policy == "error" or os.environ.get("RAY_ADDRESS"):
-                raise CrossMatchError(f"HATS native Ray execution failed: {exc}") from exc
-            logger.warning("HATS native Ray unavailable (%s); serial pixel tasks", exc)
-        finally:
-            if owns_ray:
-                # Stop only the cluster this call started.
-                ray_mod.shutdown()
+        args = (right_idx_str, right_hats, right_all, src1, src2, spec, right_suffix, eng)
+        on_ray = _pixel_tasks_on_ray(left_pixels, args, right_empty_schema, spec)
+        if on_ray is not None:
+            return on_ray
 
     results = [
         _pixel_task_payload(

@@ -108,6 +108,7 @@ The [user guide](docs/usage.md) explains how to choose between them.
 | [Catalogue naming](docs/naming.md) | Catalogue names, aliases and explicit identifiers |
 | [HATS sources](docs/hats-sources.md) | Registry lookups, verified remote trees, mirroring |
 | [Gaia-anchored masters](docs/ray-anchor.md) | The `ray-anchor` engine and its output schema |
+| [Running on a Ray cluster](docs/ray-cluster.md) | Joining a CANFAR or other Ray cluster, the token, worker software, preflight checks, task pacing |
 | [Documentation index](docs/README.md) | All guides, data contracts and release notes |
 
 ## Contributing
