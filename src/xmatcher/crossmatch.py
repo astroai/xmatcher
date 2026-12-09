@@ -1536,7 +1536,7 @@ class CrossMatch:
         if params.get("find") not in (None, "all"):
             raise CrossMatchError(
                 "engine='ray-union' enumerates counterpart combinations and does not "
-                "support --matches best. Use --matches all or omit --matches."
+                f"support --matches {params.get('find')}. Use --matches all or omit --matches."
             )
         unsupported = [
             key

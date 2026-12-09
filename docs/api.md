@@ -159,8 +159,9 @@ pass a `MatchSpec` through `crossmatch_request`.
   - `join_type` (`str`): `"1and2"` (inner), `"all1"` (left), `"all2"`
     (right), `"1or2"` or `"all"` (full outer), `"1not2"` (left anti),
     `"2not1"` (right anti).
-  - `find` (`str`): `"best"` (nearest or top-ranked counterpart) or `"all"`
-    (every pair within the criterion).
+  - `find` (`str`): `"best"` (nearest or top-ranked counterpart per primary
+    row), `"all"` (every pair within the criterion) or `"unique"` (one-to-one:
+    best-ranked pairs first, each row of either catalogue used at most once).
   - `ra`, `dec`, `radius_deg`: cone for remote downloads.
 
 When `memory_budget_bytes` is set and both inputs are local CSV/Parquet
@@ -465,7 +466,7 @@ non-finite or out-of-range numbers) raise `ValueError` at construction.
 | `xgb_model_path` | `str \| None` | `None` | Save/load path of the XGBoost model (`.joblib`). |
 | `macauff_flux_columns` | `list[str]` | `[]` | Multi-band flux columns for `macauff`. |
 | `join_type` | `str` | `"1and2"` | `"1and2"`, `"1or2"`, `"all"`, `"all1"`, `"all2"`, `"1not2"`, `"2not1"`. |
-| `find` | `str` | `"best"` | `"best"` or `"all"`. |
+| `find` | `str` | `"best"` | `"best"`, `"all"` or `"unique"` (one-to-one; see [algorithms §3](algorithms.md#one-to-one-matching-findunique)). Not available for the $N$-way association, `ray-union`, `ray-anchor` or the bounded-memory path. |
 | `prior_columns` | `list[str]` | `[]` | Nonempty: Bayesian `p_match` scoring with heuristic photometric KDE terms. Columns must exist in both catalogues and hold comparable quantities. |
 | `probabilistic` | `bool` | `False` | Positional `p_match` scoring (also settable on `MatchRequest`). |
 | `target_epoch` | `float \| None` | `None` | Julian-year epoch for proper-motion propagation. |

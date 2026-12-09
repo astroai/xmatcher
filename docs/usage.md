@@ -375,8 +375,13 @@ result = cm.crossmatch_request(MatchRequest(cat1="cat_a.parquet", cat2="cat_b.pa
 ```
 
 `find="best"` keeps the nearest counterpart per row of the first catalogue
-(ties go to the lowest row index of the second); `find="all"` keeps every pair
-within the radius.
+(ties go to the lowest row index of the second), so one source of the second
+catalogue can be the counterpart of several primaries; `find="all"` keeps every
+pair within the radius. `find="unique"` makes a one-to-one assignment: the
+best-ranked pairs are taken first and each source of either catalogue appears
+at most once, so a primary whose nearest counterpart is taken by a better pair
+gets its next candidate, or none
+([algorithms §3](algorithms.md#one-to-one-matching-findunique)).
 
 ### B. Per-row error radius (`matcher="skyerr"`)
 

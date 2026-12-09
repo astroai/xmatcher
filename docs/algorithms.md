@@ -105,6 +105,28 @@ $$
 
 where $w_k$ is the column weight and $s_k$ the population standard deviation of column $k$ over both catalogues combined (1 when it is zero). The spatial term is the squared chord in radians, which is negligible next to any non-zero photometric term at arcsecond scales: within the radius, the choice is effectively photometric.
 
+### One-to-one matching (`find="unique"`)
+
+`find="best"` reduces each primary row independently, so one secondary source
+can be the best counterpart of several primaries. `find="unique"` instead
+assigns the admitted pairs one-to-one. Every engine and scoring matcher runs
+as for `find="all"`; the pairs are then taken in order of the rank `find="best"`
+uses (separation for `sky`, $\theta/\min(R, N_\sigma(\sigma_1+\sigma_2))$ for
+`skyerr`, $d_{\text{M}}^2$ for `skyellipse`, $D$ for `extra_distance_cols`, the
+score, descending, for `lr`, `ml`, `xgb`, `auf` and `macauff`), with ties
+broken by separation, then the lower secondary row, then the lower primary
+row. A pair is kept when neither of its rows is already taken. This is the
+symmetric best match of STILTS `find=best`, and the result does not depend on
+the engine.
+
+The greedy pass is computed in rounds: every pair that is the best remaining
+pair of both its rows is kept, and the pairs that share a row with a kept pair
+are removed. Under a strict order this gives exactly the greedy result, so the
+rounds can be vectorised. `filter_expr` applies after the assignment, and a
+rejected pair is not replaced. `find="unique"` is not available for the
+$N$-way association, `ray-union`, `ray-anchor` or the bounded-memory path,
+and is rejected there.
+
 ---
 
 ## 4. Astrometric & distance matchers

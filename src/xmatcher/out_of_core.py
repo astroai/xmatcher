@@ -271,6 +271,11 @@ def _validate_semantics(req: MatchRequest, src1: CatalogueSource, src2: Catalogu
         raise CrossMatchError(
             "Bounded-memory matching currently supports matcher='sky' and 'skyerr' only."
         )
+    if req.spec.find == "unique":
+        raise CrossMatchError(
+            "Bounded-memory matching does not support find='unique' (a one-to-one assignment "
+            "over the whole candidate set); use find='best' or 'all', or raise the memory budget."
+        )
     if (
         req.probabilistic
         or req.spec.prior_columns

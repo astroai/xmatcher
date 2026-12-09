@@ -101,7 +101,7 @@ xmatcher match [catalogues ...] [options]
 
 | Option | Default | Description |
 |---|---|---|
-| `--matches best\|all` | `best` for pairwise matching, `all` for `ray-union` | Keep the best-ranked eligible match or all eligible matches. The method determines the ranking. |
+| `--matches best\|all\|unique` | `best` for pairwise matching, `all` for `ray-union` | Keep the best-ranked eligible match per source of catalogue 1, all eligible matches, or a one-to-one assignment (`unique`) in which each source of either catalogue appears at most once. The method determines the ranking. |
 | `--post-match-filter SQL` | none | SQL condition applied to selected matches. A rejected best match leaves the primary source without a retained counterpart. |
 | `--extra-distance-cols COLUMN:WEIGHT,...` | none | Rank eligible pairs using sky position and weighted column differences (e.g. `g:0.5,bp_rp:0.3`). |
 | `--keep-rows ROWS` | `matched` (`all-sources` with `--union`) | Select output rows after match selection. See the table below. |

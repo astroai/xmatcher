@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `find="unique"` (CLI `--matches unique`): a one-to-one pairwise match. The
+  admitted pairs are taken in the order `find="best"` ranks them, and a pair
+  is kept only when neither source is already taken, so a source of the second
+  catalogue is no longer the counterpart of several primaries (the symmetric
+  best match of STILTS `find=best`). Works with every pairwise matcher and
+  engine and gives the same pairs on each. The $N$-way association,
+  `ray-union`, `ray-anchor` and the bounded-memory path reject it.
+
 - The Ray engines (`ray`, `ray-union`, `ray-anchor`, and the Ray path of the
   native HATS matcher) join the CANFAR Ray cluster that canfar-lab manages when
   `RAY_ADDRESS` is unset. They read the head from `CANFAR_RAY_JOBS_ADDRESS` or
