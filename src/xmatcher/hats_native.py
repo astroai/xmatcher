@@ -20,15 +20,15 @@ import polars as pl
 
 from . import _torchsky
 from .exceptions import CrossMatchError
-from .matchers import MatchSpec, sky_match
+from .matchers import _ONE_TO_ONE_FIND_MODES, MatchSpec, sky_match
 from .sources import CatalogueSource, is_remote_hats_uri
 
 logger = logging.getLogger(__name__)
 
-# ``find="unique"`` on the pixel path: every pixel task returns all its
-# admitted pairs with these row identities and the pair's rank, and the driver
-# makes the one-to-one assignment over all pixels (a counterpart near a pixel
-# boundary is a candidate of left rows in several pixels).
+# ``find="unique"`` and ``"mutual"`` on the pixel path: every pixel task
+# returns all its admitted pairs with these row identities and the pair's
+# rank, and the driver reduces them over all pixels (a counterpart near a
+# pixel boundary is a candidate of left rows in several pixels).
 _LPIX, _LROW = "__xm_left_pix", "__xm_left_row"
 _RPIX, _RROW = "__xm_right_pix", "__xm_right_row"
 _RANK = "__xm_unique_rank"
@@ -207,11 +207,11 @@ def _with_row_ids(df: pl.DataFrame, pix: int, pix_column: str, row_column: str) 
 def _unique_over_pixels(
     frame: pl.DataFrame, spec: MatchSpec, left_columns: Sequence[str]
 ) -> pl.DataFrame:
-    """One-to-one assignment over the pairs of every pixel (``find="unique"``).
+    """One-to-one reduction over the pairs of every pixel (``unique``, ``mutual``).
 
     *frame* holds every pixel's admitted pairs (and, for outer joins, its left
     rows without any) with the row identities and rank columns. The pairs are
-    assigned as :func:`xmatcher.matchers._one_to_one` does in memory, then
+    reduced as :func:`xmatcher.matchers._one_to_one` does in memory, then
     ``filter_expr`` and the join type apply, as in :func:`sky_match`.
     """
     from . import matchers  # noqa: PLC0415
@@ -235,6 +235,7 @@ def _unique_over_pixels(
         dense(_RPIX, _RROW),
         pairs[matchers.SEP_COLUMN].to_numpy(),
         pairs[_RANK].to_numpy(),
+        mutual=spec.find == "mutual",
     )
     kept = pairs[keep]
     if spec.filter_expr and kept.height:
@@ -523,10 +524,10 @@ def hats_native_crossmatch(
 
     assert left_root is not None
     left_inventory = left_pixels
-    # find="unique": pixels return all their admitted pairs (inner, or with
-    # their unmatched left rows for the outer joins); the assignment, the
-    # filter and the join type apply over all pixels (_unique_over_pixels).
-    unique = spec.find == "unique"
+    # find="unique"/"mutual": pixels return all their admitted pairs (inner,
+    # or with their unmatched left rows for the outer joins); the reduction,
+    # the filter and the join type apply over all pixels (_unique_over_pixels).
+    unique = spec.find in _ONE_TO_ONE_FIND_MODES
     pixel_spec = (
         replace(
             spec,

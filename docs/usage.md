@@ -380,8 +380,10 @@ catalogue can be the counterpart of several primaries; `find="all"` keeps every
 pair within the radius. `find="unique"` makes a one-to-one assignment: the
 best-ranked pairs are taken first and each source of either catalogue appears
 at most once, so a primary whose nearest counterpart is taken by a better pair
-gets its next candidate, or none
-([algorithms §3](algorithms.md#one-to-one-matching-findunique)).
+gets its next candidate, or none. `find="mutual"` keeps only the pairs that are
+the best of both their sources, as STILTS `tmatch2 find=best` does: a subset of
+`find="unique"`
+([algorithms §3](algorithms.md#one-to-one-matching-findunique-findmutual)).
 
 ### B. Per-row error radius (`matcher="skyerr"`)
 

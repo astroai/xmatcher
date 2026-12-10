@@ -14,13 +14,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   is kept only when neither source is already taken, so a source of the second
   catalogue is no longer the counterpart of several primaries. A primary whose
   best counterpart went to a better pair takes its best free one, so the result
-  holds every pair of STILTS `find=best` (which keeps only pairs that are each
-  other's best) and those fallbacks. Works with every pairwise matcher and
-  engine and gives the same pairs on each (`engine="stilts"` supplies the
-  admitted pairs); the partitioned native HATS path assigns once over all
-  pixels. The $N$-way association, `ray-union`,
+  holds every `find="mutual"` pair and those fallbacks. Works with every
+  pairwise matcher and engine and gives the same pairs on each
+  (`engine="stilts"` supplies the admitted pairs); the partitioned native HATS
+  path assigns once over all pixels. The $N$-way association, `ray-union`,
   `ray-anchor` and the bounded-memory path reject it, the $N$-way association
   before it starts.
+
+- `find="mutual"` (CLI `--matches mutual`): only the pairs that are the best
+  match of both their sources, as STILTS `tmatch2 find=best` (TOPCAT's
+  symmetric best match) keeps them. A source whose best counterpart prefers
+  another source stays unmatched, so it is a subset of `find="unique"`. Same
+  ranks, engines, HATS pixel path and restrictions as `find="unique"`.
 
 - The Ray engines (`ray`, `ray-union`, `ray-anchor`, and the Ray path of the
   native HATS matcher) join the CANFAR Ray cluster that canfar-lab manages when

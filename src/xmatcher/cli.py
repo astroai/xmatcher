@@ -1083,11 +1083,12 @@ def _build_match_subparser() -> argparse.ArgumentParser:
         "--matches",
         "--find",
         dest="find",
-        choices=["best", "all", "unique"],
+        choices=["best", "all", "unique", "mutual"],
         help="Keep the best-ranked eligible match per source of catalogue 1 (best), all "
-        "eligible matches (all), or a one-to-one assignment, best-ranked pairs first, in "
-        "which each source of either catalogue appears at most once (unique). "
-        "Default: best for pair matching; ray-union enumerates combinations.",
+        "eligible matches (all), a one-to-one assignment, best-ranked pairs first, in "
+        "which each source of either catalogue appears at most once (unique), or only "
+        "the pairs that are the best match of both their sources (mutual, STILTS "
+        "find=best). Default: best for pair matching; ray-union enumerates combinations.",
     )
     g_pairs.add_argument(
         "--post-match-filter",

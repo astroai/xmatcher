@@ -73,7 +73,10 @@ _EPOCH_SIGMA = "_xmatcher_spill_epoch_sigma"
 # to an empty frame, i.e. a silently empty crossmatch result.
 _MATCHER_KINDS = frozenset({"sky", "skyerr", "skyellipse", "lr", "ml", "xgb", "auf", "macauff"})
 _JOIN_TYPES = frozenset({"1and2", "1or2", "all", "all1", "all2", "1not2", "2not1"})
-_FIND_MODES = frozenset({"best", "all", "unique"})
+_FIND_MODES = frozenset({"best", "all", "unique", "mutual"})
+# Modes that keep at most one pair per source on each side: the engines and
+# scorers run with find="all" and the admitted pairs are reduced afterwards.
+_ONE_TO_ONE_FIND_MODES = frozenset({"unique", "mutual"})
 # The N-way association enumerates hypotheses per primary; a global
 # one-to-one assignment over them is not defined.
 _NWAY_FIND_MODES = frozenset({"best", "all"})
@@ -135,8 +138,10 @@ class MatchSpec:
     # "best": each primary keeps its top-ranked counterpart (a counterpart may
     # serve several primaries). "all": every admitted pair. "unique": a greedy
     # one-to-one assignment, best-ranked pairs first, so each source on either
-    # side appears at most once (it keeps every pair STILTS ``find=best`` keeps,
-    # and also gives a row whose best counterpart is taken its best free one).
+    # side appears at most once; a row whose best counterpart is taken gets its
+    # best free one. "mutual": only the pairs that are the best of both their
+    # rows (STILTS ``find=best``, TOPCAT's symmetric best match), a subset of
+    # "unique".
     find: str = "best"
     # Bayesian-prior columns. When non-empty and present in both catalogues,
     # add empirical photometric KDE terms to the requested ``p_match`` score.
@@ -1594,6 +1599,8 @@ def _one_to_one(
     right_idx: np.ndarray,
     seps: np.ndarray,
     rank: np.ndarray,
+    *,
+    mutual: bool = False,
 ) -> np.ndarray:
     """Positions of a greedy one-to-one assignment of candidate pairs.
 
@@ -1601,8 +1608,10 @@ def _one_to_one(
     lowest right row, then lowest left row) and a pair is kept only when
     neither of its rows is already taken, so a row whose best counterpart went
     to a better pair takes its best free one. Non-finite ranks sort last.
-    STILTS ``find=best`` keeps only the first round below (the pairs that are
-    the best of both their rows), a subset of this assignment.
+
+    ``mutual=True`` (``find="mutual"``) keeps only the first round below: the
+    pairs that are the best of both their rows, as STILTS ``find=best`` does.
+    A row whose best counterpart prefers another row stays unmatched.
 
     Under that strict order the greedy result equals the result of repeatedly
     keeping every *locally dominant* pair (the best remaining pair of both its
@@ -1626,7 +1635,7 @@ def _one_to_one(
     taken_l = np.zeros(first_of_l.size, dtype=bool)
     taken_r = np.zeros(first_of_r.size, dtype=bool)
     kept: list[np.ndarray] = []
-    for _ in range(_UNIQUE_MAX_ROUNDS):
+    for _ in range(1 if mutual else _UNIQUE_MAX_ROUNDS):
         if cand.size == 0:
             break
         li, ri = left_idx[cand], right_idx[cand]
@@ -1644,7 +1653,7 @@ def _one_to_one(
         taken_r[right_idx[chosen]] = True
         cand = cand[~(taken_l[li] | taken_r[ri])]
     else:
-        if cand.size:
+        if cand.size and not mutual:
             used_l: set[int] = set()
             used_r: set[int] = set()
             rest = []
@@ -1672,7 +1681,7 @@ def _unique_rank(
     spec: MatchSpec,
     score: np.ndarray | None,
 ) -> np.ndarray:
-    """Per-pair rank (lower is better) that ``find="best"`` uses, for ``unique``.
+    """Per-pair rank (lower is better) that ``find="best"`` uses, for ``unique`` and ``mutual``.
 
     ``extra_distance_cols`` rank by the N-d distance (for every matcher, as
     ``find="best"`` reduces on it before any scoring); otherwise scoring
@@ -3662,8 +3671,8 @@ def sky_match(
 ) -> pl.LazyFrame:
     """Run a positional crossmatch and return a lazy result frame.
 
-    ``_rank_column`` (internal) adds each pair's ``find="unique"`` rank, so a
-    partitioned caller can make the one-to-one assignment over all partitions.
+    ``_rank_column`` (internal) adds each pair's ``find="unique"``/``"mutual"``
+    rank, so a partitioned caller can reduce the pairs over all partitions.
     """
     _validate_coordinate_frames([left_src, right_src], target_epoch=spec.target_epoch)
     if not left_src.ra_column or not left_src.dec_column:
@@ -3707,11 +3716,11 @@ def sky_match(
 
     from . import stilts
 
-    # ``find="unique"`` is a global assignment over the admitted pairs: every
-    # engine and scorer runs with ``find="all"`` and the pairs are reduced
-    # one-to-one after scoring, before ``filter_expr`` (as for ``best``).
-    unique = spec.find == "unique"
-    engine_spec = dataclasses.replace(spec, find="all") if unique else spec
+    # ``find="unique"`` and ``"mutual"`` are global over the admitted pairs:
+    # every engine and scorer runs with ``find="all"`` and the pairs are
+    # reduced one-to-one after scoring, before ``filter_expr`` (as for ``best``).
+    one_to_one = spec.find in _ONE_TO_ONE_FIND_MODES
+    engine_spec = dataclasses.replace(spec, find="all") if one_to_one else spec
 
     unsupported = _stilts_unsupported(engine_spec)
     chosen = engine
@@ -3793,7 +3802,7 @@ def sky_match(
         left = _collect_side(left_lf, left_src, "left")
         right = _collect_side(right_lf, right_src, "right")
         try:
-            if not unique:
+            if not one_to_one:
                 return stilts.stilts_sky_match(
                     left_src,
                     right_src,
@@ -3805,9 +3814,9 @@ def sky_match(
                     tmpdir=tmpdir,
                     right_suffix=right_suffix,
                 ).lazy()
-            # find="unique": STILTS supplies the admitted pairs and the
-            # assignment below runs as for every other engine (STILTS's own
-            # find=best never moves a row to a second-best counterpart).
+            # find="unique"/"mutual": STILTS supplies the admitted pairs and
+            # the reduction below runs as for every other engine, with the
+            # same ranks and tie-breaks.
             stilts_pairs = _stilts_candidate_pairs(
                 left,
                 right,
@@ -3932,14 +3941,14 @@ def sky_match(
             engine_spec,
         )
 
-    # --- one-to-one assignment (find="unique") ------------------------------
-    if unique and l_idx.size > 0:
+    # --- one-to-one reduction (find="unique" or "mutual") -------------------
+    if one_to_one and l_idx.size > 0:
         score = _pair_score(
             reliability_arr, ml_score_arr, xgb_score_arr, auf_prob_arr, macauff_prob_arr
         )
         rank = _unique_rank(left, right, left_src, right_src, l_idx, r_idx, seps, spec, score)
-        keep = _one_to_one(l_idx, r_idx, seps, rank)
-        logger.info("find='unique' kept %d/%d admitted pairs.", keep.size, l_idx.size)
+        keep = _one_to_one(l_idx, r_idx, seps, rank, mutual=spec.find == "mutual")
+        logger.info("find=%r kept %d/%d admitted pairs.", spec.find, keep.size, l_idx.size)
         l_idx, r_idx, seps = l_idx[keep], r_idx[keep], seps[keep]
         lr_arr, reliability_arr, ml_score_arr, xgb_score_arr, auf_prob_arr, macauff_prob_arr = (
             values[keep] if values is not None else None

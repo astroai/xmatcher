@@ -1,4 +1,5 @@
-"""``find="unique"``: a one-to-one assignment, best-ranked pairs first."""
+"""``find="unique"`` (a one-to-one assignment, best-ranked pairs first) and
+``find="mutual"`` (only the pairs that are the best of both their rows)."""
 
 import numpy as np
 import polars as pl
@@ -225,32 +226,34 @@ def test_unique_extra_distance_cols_prefers_photometric_twin():
     assert out["rid"].to_list() == [0, 1]
 
 
-def test_unique_is_rejected_where_a_global_assignment_is_not_available(tmp_path):
+@pytest.mark.parametrize("find", ["unique", "mutual"])
+def test_one_to_one_is_rejected_where_a_global_assignment_is_not_available(tmp_path, find):
     with pytest.raises(CrossMatchError, match="N-way"):
-        build_nway_frame([], None, find="unique")
+        build_nway_frame([], None, find=find)
 
     left, right = _field(seed=9, n_left=40, n_right=40)
     p1, p2 = tmp_path / "l.parquet", tmp_path / "r.parquet"
     left.write_parquet(p1)
     right.write_parquet(p2)
-    with pytest.raises(CrossMatchError, match="find='unique'"):
+    with pytest.raises(CrossMatchError, match=f"find='{find}'"):
         CrossMatch().crossmatch(
             p1,
             p2,
             output_file=tmp_path / "out.parquet",
             radius_arcsec=2.0,
             engine="fast",
-            find="unique",
+            find=find,
             memory_budget_bytes=4096,
             scratch_dir=tmp_path / "scratch",
             partition_order=2,
         )
 
 
-def test_cli_accepts_matches_unique():
+@pytest.mark.parametrize("find", ["unique", "mutual"])
+def test_cli_accepts_matches_unique_and_mutual(find):
     parser = _build_match_subparser()
-    params = _build_params(parser.parse_args(["a.parquet", "b.parquet", "--matches", "unique"]))
-    assert params["find"] == "unique"
+    params = _build_params(parser.parse_args(["a.parquet", "b.parquet", "--matches", find]))
+    assert params["find"] == find
 
 
 def test_spec_rejects_unknown_find():
@@ -399,7 +402,8 @@ def test_hats_native_unique_on_ray(tmp_path):
     assert sorted(on_ray["lid"].to_list()) == sorted(memory["lid"].to_list())
 
 
-def test_nway_rejects_unique_before_resolving_catalogues(monkeypatch):
+@pytest.mark.parametrize("find", ["unique", "mutual"])
+def test_nway_rejects_unique_before_resolving_catalogues(monkeypatch, find):
     # Rejected before any catalogue is resolved (downloaded, or a HATS tree
     # loaded whole), not only later in build_nway_frame.
     left, right = _field(seed=21, n_left=20, n_right=20)
@@ -409,15 +413,16 @@ def test_nway_rejects_unique_before_resolving_catalogues(monkeypatch):
 
     monkeypatch.setattr(CrossMatch, "resolve_source", resolved)
     with pytest.raises(CrossMatchError, match="N-way"):
-        CrossMatch().nway_match([left, right, right], radius_arcsec=2.0, find="unique")
+        CrossMatch().nway_match([left, right, right], radius_arcsec=2.0, find=find)
 
 
 # --------------------------------------------------------------------------- #
 # engine="stilts" (and "auto" when STILTS is installed)
 # --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("find", ["unique", "mutual"])
 @pytest.mark.parametrize("engine", ["stilts", "auto"])
 @pytest.mark.parametrize("join_type", ["1and2", "all1"])
-def test_stilts_engine_supplies_candidates_and_unique_assigns(monkeypatch, engine, join_type):
+def test_stilts_engine_supplies_candidates_and_unique_assigns(monkeypatch, engine, join_type, find):
     """STILTS returns every admitted pair; the assignment must still run.
 
     A stand-in returns STILTS's ``find=all`` inner join (computed here by the
@@ -434,7 +439,7 @@ def test_stilts_engine_supplies_candidates_and_unique_assigns(monkeypatch, engin
 
     monkeypatch.setattr(stilts, "stilts_available", lambda *a, **k: True)
     monkeypatch.setattr(stilts, "stilts_sky_match", fake_stilts)
-    kwargs = {"radius_arcsec": 20.0, "find": "unique", "join_type": join_type}
+    kwargs = {"radius_arcsec": 20.0, "find": find, "join_type": join_type}
     got = _match(left, right, engine=engine, fallback_policy="error", **kwargs)
     monkeypatch.undo()
     expected = _match(left, right, engine="fast", **kwargs)
@@ -457,3 +462,127 @@ def test_real_stilts_engine_unique_matches_fast(matcher):
     on_fast = _match(left, right, engine="fast", **kwargs)
     assert _pairs(on_stilts) == _pairs(on_fast)
     assert on_stilts["rid"].is_unique().all()
+
+
+# --------------------------------------------------------------------------- #
+# find="mutual": the pairs that are the best of both their rows
+# --------------------------------------------------------------------------- #
+def _mutual_reference(left_idx, right_idx, seps, rank):
+    """Pairs first, in the documented order, for both their rows (the definition)."""
+    rank = np.where(np.isfinite(rank), rank, np.inf)
+    order = np.lexsort((left_idx, right_idx, seps, rank))
+    best_l: dict[int, int] = {}
+    best_r: dict[int, int] = {}
+    for pos in order.tolist():
+        best_l.setdefault(int(left_idx[pos]), pos)
+        best_r.setdefault(int(right_idx[pos]), pos)
+    return sorted(pos for pos in best_l.values() if best_r[int(right_idx[pos])] == pos)
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_mutual_keeps_the_pairs_best_for_both_rows(seed):
+    rng = np.random.default_rng(seed)
+    n = int(rng.integers(1, 400))
+    left_idx = rng.integers(0, max(1, n // 3), n)
+    right_idx = rng.integers(0, max(1, n // 4), n)
+    seps = rng.integers(0, 5, n).astype(float)
+    rank = rng.integers(0, 6, n).astype(float)
+    rank[rng.random(n) < 0.05] = np.nan
+    mutual = _one_to_one(left_idx, right_idx, seps, rank, mutual=True)
+    assert sorted(mutual.tolist()) == _mutual_reference(left_idx, right_idx, seps, rank)
+    unique = _one_to_one(left_idx, right_idx, seps, rank)
+    assert set(mutual.tolist()) <= set(unique.tolist())
+    assert np.all(np.diff(left_idx[mutual]) >= 0)
+
+
+def test_mutual_drops_a_row_whose_best_counterpart_prefers_another():
+    left, right = _contested()
+    # L1's best is R0, whose best is L0; R1's best is L1, whose best is R0.
+    mutual = _match(left, right, radius_arcsec=2.0, find="mutual")
+    assert list(zip(mutual["lid"], mutual["rid"], strict=True)) == [(0, 0)]
+    unique = _match(left, right, radius_arcsec=2.0, find="unique").sort("lid")
+    assert unique["rid"].to_list() == [0, 1]
+    kept = _match(left, right, radius_arcsec=2.0, find="mutual", join_type="all1").sort("lid")
+    assert kept["lid"].to_list() == [0, 1]
+    assert kept["rid"].to_list() == [0, None]
+
+
+@pytest.mark.parametrize("matcher", ["sky", "skyerr", "skyellipse"])
+def test_mutual_pairs_are_each_others_best_on_every_engine(matcher):
+    left, right = _field(seed=4)
+    kwargs = {"radius_arcsec": 8.0, "matcher": matcher, "max_error": 3.0}
+    results = {}
+    for engine in _ENGINES:
+        if engine == "torchsky" and (not _torchsky.installed() or matcher == "skyellipse"):
+            continue
+        out = _match(left, right, find="mutual", engine=engine, **kwargs)
+        assert out["lid"].is_unique().all()
+        assert out["rid"].is_unique().all()
+        results[engine] = sorted(zip(out["lid"].to_list(), out["rid"].to_list(), strict=True))
+    reference = results.pop("fast")
+    assert reference, "the field should produce matches"
+    for engine, pairs in results.items():
+        assert pairs == reference, engine
+
+    # The definition, from find="best" run from each side.
+    best_l = _match(left, right, find="best", **kwargs)
+    best_r = _match(right, left, find="best", **kwargs)
+    best_of_l = dict(zip(best_l["lid"].to_list(), best_l["rid"].to_list(), strict=True))
+    best_of_r = dict(zip(best_r["rid"].to_list(), best_r["lid"].to_list(), strict=True))
+    assert reference == sorted((li, ri) for li, ri in best_of_l.items() if best_of_r.get(ri) == li)
+    unique = _match(left, right, find="unique", **kwargs)
+    assert set(reference) <= set(zip(unique["lid"].to_list(), unique["rid"].to_list(), strict=True))
+
+
+@pytest.mark.parametrize("join_type", ["1and2", "all1"])
+def test_hats_native_mutual_equals_in_memory(tmp_path, join_type):
+    from xmatcher import hats_native
+
+    left, right = _boundary_field()
+    lroot, _ = _write_hats_tree(tmp_path / "L", left, order=8)
+    rroot, _ = _write_hats_tree(tmp_path / "R", right, order=8)
+    kwargs = {"radius_arcsec": 30.0, "join_type": join_type}
+    hats = hats_native.hats_native_crossmatch(
+        _hats_src("L", lroot), _hats_src("R", rroot), MatchSpec(find="mutual", **kwargs)
+    )
+    memory = _match(left, right, find="mutual", **kwargs)
+    assert not any(c.startswith("__xm_") for c in hats.columns)
+    assert _pairs(hats) == _pairs(memory)
+    assert sorted(hats["lid"].to_list()) == sorted(memory["lid"].to_list())
+
+
+def test_real_stilts_find_best_equals_mutual(tmp_path):
+    """STILTS ``tmatch2 find=best`` (TOPCAT's symmetric best match) is ``mutual``."""
+    from xmatcher import stilts
+
+    base = stilts._resolve_base_command(None)
+    if base is None:
+        pytest.skip("STILTS is not installed")
+    left, right = _field(seed=33, n_left=500, n_right=400)
+    p1, p2, out = tmp_path / "l.csv", tmp_path / "r.csv", tmp_path / "best.csv"
+    left.select("lid", "ra", "dec").write_csv(p1)
+    right.select("rid", "ra", "dec").write_csv(p2)
+    stilts._run_stilts(
+        base,
+        "tmatch2",
+        {
+            "in1": p1,
+            "ifmt1": "csv",
+            "in2": p2,
+            "ifmt2": "csv",
+            "matcher": "sky",
+            "values1": "ra dec",
+            "values2": "ra dec",
+            "params": 20.0,
+            "find": "best",
+            "join": "1and2",
+            "out": out,
+            "ofmt": "csv",
+        },
+    )
+    native = pl.read_csv(out)
+    mutual = _match(left, right, radius_arcsec=20.0, find="mutual")
+    assert native.height > 0
+    assert sorted(zip(native["lid"].to_list(), native["rid"].to_list(), strict=True)) == _pairs(
+        mutual
+    )
