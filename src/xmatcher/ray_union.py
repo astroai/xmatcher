@@ -136,6 +136,7 @@ class CataloguePlan:
     parallax_column: str | None = None
     radial_velocity_column: str | None = None
     frame: str = "icrs"
+    epoch_unit: str = "jyear"  # what epoch_column holds (jyear, jd or mjd)
 
 
 @dataclass
@@ -630,6 +631,7 @@ def build_union_plan(
                 parallax_column=_map_col(src.parallax_column),
                 radial_velocity_column=_map_col(src.radial_velocity_column),
                 frame=src.frame or "icrs",
+                epoch_unit=src.epoch_unit,
             )
         )
 
@@ -816,6 +818,7 @@ def _plan_source(cat: CataloguePlan) -> CatalogueSource:
         parallax_column=cat.parallax_column,
         radial_velocity_column=cat.radial_velocity_column,
         frame=cat.frame,
+        epoch_unit=cat.epoch_unit,
     )
 
 
@@ -866,6 +869,7 @@ def _cat_frame(
                 target_epoch,
                 propagate_covariance=plan.matcher == "skyellipse",
                 fallback_policy=plan.fallback_policy,
+                pm_prior=plan.pm_prior,
             )
             if plan.pm_prior:
                 frame, _, _, _ = matchers._apply_pm_drift_prior(

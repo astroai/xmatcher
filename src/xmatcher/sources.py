@@ -136,6 +136,14 @@ class CatalogueSource:
     # ("community" or "local_paths"); such a tree is never written.
     read_only_origin: str | None = None
 
+    # What ``epoch_column`` holds: "jyear" (Julian years), "jd" (Julian Dates)
+    # or "mjd" (Modified Julian Dates).  ``epoch`` is always a Julian year.
+    epoch_unit: str = "jyear"
+    # Where the positions are referred to: "barycentric" (catalogue
+    # convention) or "earth" (seen from the Earth at each row's epoch, so a
+    # nearby star carries its annual parallax; e.g. 2MASS).
+    observer: str = "barycentric"
+
     def lazy(self) -> pl.LazyFrame:
         """Return the catalogue as a LazyFrame (local sources only)."""
         if self._frame is not None:

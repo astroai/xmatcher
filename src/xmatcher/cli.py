@@ -477,6 +477,8 @@ OUTDATED_CATALOGUE_FIELDS: frozenset[str] = frozenset(
         "parallax_column",
         "radial_velocity_column",
         "epoch_column",
+        "epoch_unit",
+        "observer",
         "pos_err_units",
         "default_pos_error_arcsec",
         "default_columns",
@@ -745,6 +747,8 @@ _SIDE_CLI_TYPES: dict[str, Callable[[str], object]] = {
     "default_pos_error_arcsec": float,
     "epoch": float,
     "epoch_column": str,
+    "epoch_unit": str,
+    "observer": str,
     "pm_ra_column": str,
     "pm_dec_column": str,
     "parallax_column": str,
@@ -827,6 +831,7 @@ def _build_params(args) -> dict:
         columns_2=args.columns_2,
         prior_columns=prior_columns,
         target_epoch=args.target_epoch,
+        pairwise_epochs=bool(getattr(args, "pairwise_epochs", False)),
         filter_expr=args.filter_expr,
         extra_distance_cols=extra_distance,
         batch_size=args.batch_size,
@@ -941,7 +946,8 @@ def _build_match_subparser() -> argparse.ArgumentParser:
             "Repeat or supply comma-separated KEY=VALUE pairs. Keys:\n"
             "  ra_column, dec_column, id_column, ra_err_column, dec_err_column,\n"
             "  corr_column, pos_err_units, default_pos_error_arcsec, epoch,\n"
-            "  epoch_column, pm_ra_column, pm_dec_column, parallax_column,\n"
+            "  epoch_column, epoch_unit (jyear, jd or mjd), observer (barycentric\n"
+            "  or earth), pm_ra_column, pm_dec_column, parallax_column,\n"
             "  radial_velocity_column, frame, lr_magnitude_column.\n"
             "Example: --catalogue-option 1 ra_err_column=ra_err,pos_err_units=mas"
         ),
@@ -1275,6 +1281,14 @@ def _build_match_subparser() -> argparse.ArgumentParser:
         metavar="JYEAR",
         help="Propagate positions with available motion measurements to this Julian-year "
         "epoch (e.g. 2016.0).",
+    )
+    g_pm.add_argument(
+        "--pairwise-epochs",
+        dest="pairwise_epochs",
+        action="store_true",
+        help="Match each pair at the epoch of its row in the catalogue without proper "
+        "motions (e.g. 2MASS jdate), adding the annual parallax for a catalogue observed "
+        "from the Earth. Instead of --target-epoch; matcher sky only.",
     )
     g_pm.add_argument(
         "--pm-prior",

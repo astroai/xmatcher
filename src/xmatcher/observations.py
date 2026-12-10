@@ -19,6 +19,7 @@ from typing import Any
 
 import polars as pl
 
+from .astro_utils import epoch_jyear_expr
 from .sources import CatalogueSource
 
 # Persisted v1 wire names stay fixed across the package rename to preserve IDs.
@@ -191,7 +192,7 @@ def source_inventory(source: CatalogueSource) -> pl.LazyFrame:
         _column(frame, source.ra_column).alias("ra_deg"),
         _column(frame, source.dec_column).alias("dec_deg"),
         (
-            _column(frame, source.epoch_column)
+            epoch_jyear_expr(_column(frame, source.epoch_column), source.epoch_unit)
             if source.epoch_column
             else pl.lit(source.epoch, dtype=pl.Float64)
         ).alias("epoch_jyear"),
@@ -666,6 +667,8 @@ def write_observation_release(
                         "dec_column",
                         "epoch",
                         "epoch_column",
+                        "epoch_unit",
+                        "observer",
                         "frame",
                         "pm_ra_column",
                         "pm_dec_column",

@@ -475,6 +475,7 @@ def hats_native_crossmatch(
         or spec.probabilistic
         or bool(spec.extra_distance_cols)
         or spec.target_epoch is not None
+        or spec.pairwise_epochs
         or any(
             _read_properties(root).get("hats_ordering", "NESTED").upper() == "RING"
             for root in (left_root, right_root)

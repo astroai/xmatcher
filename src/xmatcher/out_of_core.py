@@ -14,6 +14,7 @@ import numpy as np
 import polars as pl
 
 from . import io_utils
+from .astro_utils import epoch_jyear_expr
 from .exceptions import CrossMatchError
 from .matchers import (
     _EPOCH_SIGMA,
@@ -291,6 +292,11 @@ def _validate_semantics(req: MatchRequest, src1: CatalogueSource, src2: Catalogu
         raise CrossMatchError(
             "Bounded-memory matching does not yet support a missing-motion prior."
         )
+    if req.spec.pairwise_epochs:
+        raise CrossMatchError(
+            "Bounded-memory matching does not support pairwise_epochs; raise the memory "
+            "budget or match with one target_epoch."
+        )
     if req.spec.target_epoch is not None and (
         not math.isfinite(req.spec.target_epoch) or req.spec.target_epoch <= 0
     ):
@@ -324,9 +330,12 @@ def _required_columns(
     if spec.matcher == "skyerr":
         required.extend((src.ra_err_column, src.dec_err_column))
     if spec.target_epoch is not None:
+        # _align_epoch reads the epoch column unless a catalogue without
+        # motion columns or prior falls back to its nominal epoch.
+        dated = bool((src.pm_ra_column and src.pm_dec_column) or spec.pm_prior or src.epoch is None)
         required.extend(
             (
-                src.epoch_column,
+                src.epoch_column if dated else None,
                 src.pm_ra_column,
                 src.pm_dec_column,
                 src.parallax_column,
@@ -441,7 +450,10 @@ def _align_epoch(
     radial velocity; uncertain RV is rejected instead of silently dropping its
     variance. Reference-epoch rows retain their declared positional errors.
     Explicit ``pm_prior`` supports the existing radial RMS drift model on
-    sides with no measured PM columns; it does not replace invalid measured PM.
+    sides with no measured PM columns, and on the rows of a PM catalogue whose
+    motion is missing (e.g. Gaia DR4 acceleration solutions): those rows keep
+    their position and get the drift prior in their errors.  Without
+    ``pm_prior`` a moving row with no motion is an error.
     """
     if src.frame.lower() != "icrs":
         raise CrossMatchError("Epoch alignment requires ICRS coordinates.")
@@ -451,9 +463,13 @@ def _align_epoch(
     lf = lf.with_columns(pl.col(src.ra_column, src.dec_column).cast(pl.Float64))
     if propagate_covariance:
         lf = lf.with_columns(_sigma_expr(src, _EPOCH_SIGMA))
-    if src.epoch_column:
-        reference = pl.col(src.epoch_column).cast(pl.Float64)
+    prior_only = pm_prior and not (src.pm_ra_column or src.pm_dec_column)
+    has_motion = bool(src.pm_ra_column and src.pm_dec_column)
+    if src.epoch_column and (has_motion or pm_prior or src.epoch is None):
+        reference = epoch_jyear_expr(pl.col(src.epoch_column).cast(pl.Float64), src.epoch_unit)
     elif src.epoch is not None:
+        # Without motion columns or the prior nothing moves, so the nominal
+        # epoch decides, even when each row is dated (2MASS at J2000.0).
         reference = pl.repeat(float(src.epoch), pl.len(), dtype=pl.Float64)
     else:
         raise CrossMatchError(f"'{src.name}' needs a known epoch for proper motion alignment.")
@@ -461,35 +477,61 @@ def _align_epoch(
     if lf.select(invalid_epoch.sum()).collect(engine="streaming").item():
         raise CrossMatchError(f"'{src.name}' contains invalid proper motion reference epochs.")
     moving = reference != epoch
-    prior_only = pm_prior and not (src.pm_ra_column or src.pm_dec_column)
-    if src.pm_ra_column and src.pm_dec_column:
+    if has_motion:
+        assert src.pm_ra_column and src.pm_dec_column
         pmra = pl.col(src.pm_ra_column).cast(pl.Float64)
         pmdec = pl.col(src.pm_dec_column).cast(pl.Float64)
-        invalid_motion = moving & (
-            pmra.is_null() | pmdec.is_null() | ~pmra.is_finite() | ~pmdec.is_finite()
-        )
+        no_motion = pmra.is_null() | pmdec.is_null() | ~pmra.is_finite() | ~pmdec.is_finite()
+        invalid_motion = moving & no_motion
     else:
+        no_motion = pl.lit(True)
         invalid_motion = moving & pl.lit(not prior_only)
-    if lf.select(invalid_motion.sum()).collect(engine="streaming").item():
+    stranded = lf.select(invalid_motion.sum()).collect(engine="streaming").item()
+    if stranded and not (pm_prior and has_motion):
         raise CrossMatchError(
-            f"'{src.name}' needs finite proper motion for rows away from target_epoch; "
-            "supply measured motion or an explicitly stationary model."
+            f"'{src.name}' needs finite proper motion for rows away from target_epoch "
+            f"({stranded} rows have none); set pm_prior to give them the drift prior, "
+            "fill their motion with fill_missing_motion(), or supply an explicitly "
+            "stationary model."
+        )
+    if stranded:
+        logger.info(
+            "'%s': %d rows away from target_epoch have no proper motion; they keep their "
+            "position and pm_prior adds the drift prior to their errors.",
+            src.name,
+            stranded,
         )
     if not lf.select(moving.any()).collect(engine="streaming").item():
         return lf
+
+    def prior_sigma(rows: pl.DataFrame) -> np.ndarray:
+        """Declared errors plus the drift prior, for rows that cannot be moved."""
+        inflated = _apply_pm_drift_prior(
+            src, src, rows, rows.head(0), epoch, magnitude_column=magnitude_column
+        )[0]
+        sigma = _pos_sigma_arcsec(inflated, src)
+        if sigma is None:
+            raise CrossMatchError(f"'{src.name}' needs positional errors for a motion prior.")
+        return sigma
 
     def propagate(batch: pl.DataFrame) -> pl.DataFrame:
         changed = batch.select(moving).to_series().to_numpy()
         if not changed.any():
             return batch
         if prior_only:
-            inflated = _apply_pm_drift_prior(
-                src, src, batch, batch.head(0), epoch, magnitude_column=magnitude_column
-            )[0]
-            sigma = _pos_sigma_arcsec(inflated, src)
-            if sigma is None:
-                raise CrossMatchError(f"'{src.name}' needs positional errors for a motion prior.")
-            return batch.with_columns(pl.Series(_EPOCH_SIGMA, sigma))
+            if _EPOCH_SIGMA not in batch.columns:
+                return batch  # plain sky: the rows simply keep their positions
+            return batch.with_columns(pl.Series(_EPOCH_SIGMA, prior_sigma(batch)))
+        if pm_prior and has_motion:
+            # Rows with no motion keep their position and take the drift prior.
+            unmoved = changed & batch.select(no_motion).to_series().to_numpy()
+            changed &= ~unmoved
+            if unmoved.any() and _EPOCH_SIGMA in batch.columns:
+                sigma = batch[_EPOCH_SIGMA].to_numpy().copy()
+                sigma[unmoved] = prior_sigma(batch.filter(pl.Series(unmoved)))
+                batch = batch.with_columns(pl.Series(_EPOCH_SIGMA, sigma))
+            if not changed.any():
+                return batch
         subset = batch.filter(pl.Series(changed))
         if propagate_covariance:
             covariance = _astrometric_covariance_mas(subset, src)

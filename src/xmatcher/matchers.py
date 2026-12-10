@@ -50,6 +50,7 @@ import numpy as np
 import polars as pl
 
 from . import _torchsky
+from .astro_utils import epoch_to_jyear, validate_epoch_unit, validate_observer
 from .exceptions import CrossMatchError
 from .sources import (
     ASTROMETRIC_COVARIANCE_KEYS,
@@ -185,6 +186,13 @@ class MatchSpec:
     # ``warn`` logs a warning and falls back; ``error`` raises when an engine
     # cannot honor the requested semantics.
     fallback_policy: str = "warn"
+    # Match every pair at the epoch of its row in the catalogue without proper
+    # motions (e.g. 2MASS ``jdate``) instead of at one ``target_epoch``: the
+    # catalogue with motions is propagated to each candidate's own epoch, and
+    # an ``observer="earth"`` catalogue also gets the star's annual parallax at
+    # that epoch.  Plain ``sky`` matching only; output keeps catalogue
+    # positions and ``separation`` is the per-pair epoch separation.
+    pairwise_epochs: bool = False
 
     def __post_init__(self) -> None:
         try:
@@ -238,17 +246,41 @@ class MatchSpec:
             raise ValueError(f"find must be one of {sorted(_FIND_MODES)}, got {self.find!r}")
         if not isinstance(self.probabilistic, bool):
             raise ValueError("probabilistic must be a boolean")
+        if not isinstance(self.pairwise_epochs, bool):
+            raise ValueError("pairwise_epochs must be a boolean")
+        if self.pairwise_epochs:
+            if self.target_epoch is not None:
+                raise ValueError(
+                    "pairwise_epochs and target_epoch are exclusive: pairwise matching "
+                    "moves each pair to its own row's epoch"
+                )
+            if self.matcher != "sky":
+                raise ValueError("pairwise_epochs supports matcher='sky' only")
+            if self.extra_distance_cols:
+                raise ValueError("pairwise_epochs does not support extra_distance_cols")
+            if self.pm_prior:
+                raise ValueError(
+                    "pm_prior widens positional errors at target_epoch; "
+                    "pairwise_epochs has no target epoch"
+                )
 
 
 # --------------------------------------------------------------------------- #
 # polars helpers
 # --------------------------------------------------------------------------- #
 def _validate_coordinate_frames(
-    sources: list[CatalogueSource], *, target_epoch: float | None = None, id_join: bool = False
+    sources: list[CatalogueSource],
+    *,
+    target_epoch: float | None = None,
+    id_join: bool = False,
+    pairwise_epochs: bool = False,
 ) -> None:
     """Reject comparisons requiring a coordinate transform this matcher lacks."""
     if id_join:
         return
+    for source in sources:
+        validate_epoch_unit(source.epoch_unit)
+        validate_observer(source.observer)
     frames = set()
     for source in sources:
         if (
@@ -264,6 +296,8 @@ def _validate_coordinate_frames(
         )
     if target_epoch is not None and frames != {"icrs"}:
         raise CrossMatchError("Target-epoch propagation requires ICRS coordinates")
+    if pairwise_epochs and frames != {"icrs"}:
+        raise CrossMatchError("Pairwise-epoch propagation requires ICRS coordinates")
 
 
 def _gather(df: pl.DataFrame, idx: np.ndarray) -> pl.DataFrame:
@@ -1081,6 +1115,121 @@ def _astrometric_covariance_mas(
     return ordered_covariance, valid, angular_valid
 
 
+def _row_epochs_jyear(df: pl.DataFrame, src: CatalogueSource) -> np.ndarray | None:
+    """Each row's epoch in Julian years, or ``None`` when *src* declares none.
+
+    The ``epoch_column`` (converted from its ``epoch_unit``) wins when the
+    frame holds it; otherwise every row gets the catalogue-level ``epoch``.
+    """
+    if src.epoch_column and src.epoch_column in df.columns:
+        values = df[src.epoch_column].cast(pl.Float64).to_numpy()
+        return epoch_to_jyear(values, src.epoch_unit)
+    if src.epoch is not None:
+        return np.full(df.height, float(src.epoch), dtype=float)
+    return None
+
+
+def _missing_motion(df: pl.DataFrame, src: CatalogueSource) -> np.ndarray | None:
+    """Rows of a catalogue with proper-motion columns whose motion is unknown.
+
+    ``None`` when the frame has no proper-motion columns at all.
+    """
+    if not (src.pm_ra_column and src.pm_dec_column):
+        return None
+    if src.pm_ra_column not in df.columns or src.pm_dec_column not in df.columns:
+        return None
+    pmra = df[src.pm_ra_column].cast(pl.Float64).to_numpy()
+    pmdec = df[src.pm_dec_column].cast(pl.Float64).to_numpy()
+    return ~(np.isfinite(pmra) & np.isfinite(pmdec))
+
+
+def _report_missing_motion(
+    src: CatalogueSource, label: str, count: int, total: int, *, pm_prior: bool | None
+) -> None:
+    """Log the rows of a catalogue with motion columns that cannot be moved.
+
+    ``pm_prior`` is ``None`` where the drift prior does not apply.
+    """
+    if pm_prior:
+        logger.info(
+            "%s ('%s'): %d of %d rows have no proper motion; they keep their catalogue "
+            "position and pm_prior adds the drift prior to their errors.",
+            label,
+            src.name,
+            count,
+            total,
+        )
+        return
+    hint = "pm_prior widens their errors; " if pm_prior is False else ""
+    logger.warning(
+        "%s ('%s'): %d of %d rows have no proper motion and stay at their catalogue "
+        "position; %sfill_missing_motion() copies motion from a companion table "
+        "(e.g. the Gaia DR4 NSS solutions).",
+        label,
+        src.name,
+        count,
+        total,
+        hint,
+    )
+
+
+def _space_motion_rows(
+    df: pl.DataFrame,
+    src: CatalogueSource,
+    ra: np.ndarray,
+    dec: np.ndarray,
+    pmra: np.ndarray,
+    pmdec: np.ndarray,
+    epoch: np.ndarray,
+    *,
+    label: str,
+    fallback_policy: str,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Rows complete and admissible for 6D propagation, with parallax and RV.
+
+    Other rows take the angular path.  A complete row faster than half the
+    speed of light is physically inconsistent: an error under
+    ``fallback_policy="error"``, else a warning and the angular path.
+    """
+    complete = np.zeros(df.height, dtype=bool)
+    if not (
+        src.parallax_column
+        and src.radial_velocity_column
+        and src.parallax_column in df.columns
+        and src.radial_velocity_column in df.columns
+    ):
+        return complete, None, None
+    parallax = df[src.parallax_column].to_numpy().astype(float, copy=False)
+    radial_velocity = df[src.radial_velocity_column].to_numpy().astype(float, copy=False)
+    complete = (
+        np.isfinite(ra)
+        & np.isfinite(dec)
+        & np.isfinite(pmra)
+        & np.isfinite(pmdec)
+        & np.isfinite(epoch)
+        & np.isfinite(parallax)
+        & (parallax > 0.0)
+        & np.isfinite(radial_velocity)
+    )
+    transverse_speed = (
+        4.740470463 * np.hypot(pmra, pmdec) / np.where(parallax > 0.0, parallax, np.nan)
+    )
+    admissible = np.hypot(transverse_speed, radial_velocity) < 0.5 * 299_792.458
+    rejected = complete & ~admissible
+    if np.any(rejected):
+        if fallback_policy == "error":
+            raise CrossMatchError(
+                "6D space-motion propagation has physically inconsistent velocity rows."
+            )
+        logger.warning(
+            "6D space-motion propagation %s: %d physically inconsistent rows "
+            "kept on the angular path",
+            label,
+            int(rejected.sum()),
+        )
+    return complete & admissible, parallax, radial_velocity
+
+
 def _apply_proper_motion(
     left: pl.DataFrame,
     right: pl.DataFrame,
@@ -1090,12 +1239,14 @@ def _apply_proper_motion(
     *,
     propagate_covariance: bool = False,
     fallback_policy: str = "warn",
+    pm_prior: bool = False,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Propagate coordinates to ``target_epoch`` using per-row PM + epoch.
 
     Mutates *left* and/or *right* in-place when both PM columns and epoch
     information are available on a side.  Returns the (possibly modified)
-    pair.
+    pair.  Rows with no measured motion stay put and are reported: a warning,
+    or an info line when ``pm_prior`` gives them the drift prior afterwards.
     """
     from .astro_utils import (
         propagate_proper_motion,
@@ -1128,11 +1279,8 @@ def _apply_proper_motion(
             logger.debug("PM columns missing from %s data; skipping.", label)
             return df
 
-        if src.epoch_column and src.epoch_column in df.columns:
-            epoch_arr = df[src.epoch_column].to_numpy().astype(float, copy=False)
-        elif src.epoch is not None:
-            epoch_arr = np.full(df.height, float(src.epoch), dtype=float)
-        else:
+        epoch_arr = _row_epochs_jyear(df, src)
+        if epoch_arr is None:
             logger.debug("No epoch info on %s side; skipping.", label)
             return df
 
@@ -1140,45 +1288,31 @@ def _apply_proper_motion(
         dec_arr = df[src.dec_column].to_numpy().astype(float, copy=False)
         pmra = df[src.pm_ra_column].to_numpy().astype(float, copy=False)
         pmde = df[src.pm_dec_column].to_numpy().astype(float, copy=False)
-
-        complete = np.zeros(df.height, dtype=bool)
-        parallax = radial_velocity = None
-        has_6d_columns = bool(
-            src.parallax_column
-            and src.radial_velocity_column
-            and src.parallax_column in df.columns
-            and src.radial_velocity_column in df.columns
+        stranded = (
+            ~(np.isfinite(pmra) & np.isfinite(pmde))
+            & np.isfinite(epoch_arr)
+            & (epoch_arr != target_epoch)
         )
-        if has_6d_columns:
-            parallax = df[src.parallax_column].to_numpy().astype(float, copy=False)
-            radial_velocity = df[src.radial_velocity_column].to_numpy().astype(float, copy=False)
-            complete = (
-                np.isfinite(ra_arr)
-                & np.isfinite(dec_arr)
-                & np.isfinite(pmra)
-                & np.isfinite(pmde)
-                & np.isfinite(epoch_arr)
-                & np.isfinite(parallax)
-                & (parallax > 0.0)
-                & np.isfinite(radial_velocity)
+        if np.any(stranded):
+            _report_missing_motion(
+                src,
+                f"PM propagation {label}",
+                int(stranded.sum()),
+                df.height,
+                pm_prior=pm_prior,
             )
-            transverse_speed = (
-                4.740470463 * np.hypot(pmra, pmde) / np.where(parallax > 0.0, parallax, np.nan)
-            )
-            admissible = np.hypot(transverse_speed, radial_velocity) < 0.5 * 299_792.458
-            rejected = complete & ~admissible
-            if np.any(rejected):
-                if fallback_policy == "error":
-                    raise CrossMatchError(
-                        "6D space-motion propagation has physically inconsistent velocity rows."
-                    )
-                logger.warning(
-                    "6D space-motion propagation %s: %d physically inconsistent rows "
-                    "kept on the angular path",
-                    label,
-                    int(rejected.sum()),
-                )
-            complete &= admissible
+
+        complete, parallax, radial_velocity = _space_motion_rows(
+            df,
+            src,
+            ra_arr,
+            dec_arr,
+            pmra,
+            pmde,
+            epoch_arr,
+            label=label,
+            fallback_policy=fallback_policy,
+        )
 
         # Ensure we own a writeable copy to avoid mutating the original dataframe.
         # .astype(..., copy=False) returns a read-only view if the column is already float64.
@@ -1340,7 +1474,9 @@ def _apply_pm_drift_prior(
     from Galactic latitude and appends a per-row ``_pm_drift_arcsec`` column
     to the DataFrame.  :func:`_pos_sigma_arcsec` and
     :func:`_pos_covariance` then add the drift in quadrature to each row's
-    astrometric errors.  Sides with measured PMs are left unchanged.
+    astrometric errors.  In a catalogue with PM columns only the rows whose
+    motion is missing (e.g. Gaia DR4 acceleration solutions) get a drift; rows
+    with measured motion get zero, and a side with no such rows is unchanged.
 
     When *magnitude_column* is set, ``σ_μ`` is scaled by a distance proxy
     ``10^{-0.2 (mag - 15)}`` (clipped to [0.3, 3.0]) — brighter stars get
@@ -1356,22 +1492,14 @@ def _apply_pm_drift_prior(
     def _inflate_side(
         src: CatalogueSource, df: pl.DataFrame, label: str
     ) -> tuple[pl.DataFrame, CatalogueSource]:
-        # Skip if this side already has measured PM columns.
-        has_pm = bool(
-            src.pm_ra_column
-            and src.pm_dec_column
-            and src.pm_ra_column in df.columns
-            and src.pm_dec_column in df.columns
-        )
-        if has_pm:
+        # Rows with measured motion are propagated, not inflated.
+        missing = _missing_motion(df, src)
+        if missing is not None and not missing.any():
             return df, src
 
         # Need epoch info to compute time baseline.
-        if src.epoch_column and src.epoch_column in df.columns:
-            epoch_arr = df[src.epoch_column].to_numpy().astype(float, copy=False)
-        elif src.epoch is not None:
-            epoch_arr = np.full(df.height, float(src.epoch), dtype=float)
-        else:
+        epoch_arr = _row_epochs_jyear(df, src)
+        if epoch_arr is None:
             logger.debug(
                 "pm_prior: no epoch on %s side; skipping drift inflation.",
                 label,
@@ -1379,6 +1507,8 @@ def _apply_pm_drift_prior(
             return df, src
 
         delta_t = np.abs(epoch_arr - target_epoch)  # years
+        if missing is not None:
+            delta_t = np.where(missing, delta_t, 0.0)
         if np.all(delta_t < 0.01):
             return df, src  # negligible baseline
 
@@ -1410,12 +1540,15 @@ def _apply_pm_drift_prior(
         # and added in quadrature by _pos_sigma_arcsec / _pos_covariance.
         # No need to inflate default_pos_error_arcsec — per-row drift is
         # more precise and avoids double-counting the median drift.
+        inflated = missing if missing is not None else np.ones(df.height, dtype=bool)
         logger.info(
-            "pm_prior %s: median σ_μ=%.1f mas/yr, median Δt=%.0f yr, median drift=%.3f arcsec.",
+            "pm_prior %s: %d rows without proper motion, median σ_μ=%.1f mas/yr, "
+            "median Δt=%.0f yr, median drift=%.3f arcsec.",
             label,
-            float(np.median(sigma_mu_mas_yr)),
-            float(np.median(delta_t)),
-            float(np.median(sigma_drift_arcsec)),
+            int(inflated.sum()),
+            float(np.median(sigma_mu_mas_yr[inflated])),
+            float(np.median(delta_t[inflated])),
+            float(np.median(sigma_drift_arcsec[inflated])),
         )
         # Per-row drift is handled by _pos_sigma_arcsec / _pos_covariance
         # which add it in quadrature to per-row astrometric errors.
@@ -3654,6 +3787,306 @@ def _bayesian_qualify(
 # --------------------------------------------------------------------------- #
 # public API
 # --------------------------------------------------------------------------- #
+# --------------------------------------------------------------------------- #
+# Pairwise epochs: each pair at the epoch of its row without motion
+# --------------------------------------------------------------------------- #
+# The search allowance bounds how far a row can move between the reference
+# epoch and any candidate's epoch: the straight-line motion between the two
+# ends of the epoch range (x1.01 covers 6D perspective curvature), plus, for
+# an Earth-observed catalogue, the annual parallax (the Earth stays within
+# 1.017 au of the Sun and the Sun within 0.01 au of the barycentre).
+_PAIRWISE_MOTION_FACTOR = 1.01
+_PAIRWISE_PARALLAX_FACTOR = 1.05
+_PAIRWISE_FLOOR_ARCSEC = 1e-4
+_MAX_RADIUS_ARCSEC = 648_000.0
+
+
+@dataclass
+class _MotionState:
+    """One catalogue's astrometry, ready to be moved to any epoch."""
+
+    ra: np.ndarray
+    dec: np.ndarray
+    pmra: np.ndarray
+    pmdec: np.ndarray
+    epoch: np.ndarray
+    parallax: np.ndarray | None
+    radial_velocity: np.ndarray | None
+    complete: np.ndarray
+
+    def take(self, rows: np.ndarray) -> "_MotionState":
+        return _MotionState(
+            ra=self.ra[rows],
+            dec=self.dec[rows],
+            pmra=self.pmra[rows],
+            pmdec=self.pmdec[rows],
+            epoch=self.epoch[rows],
+            parallax=None if self.parallax is None else self.parallax[rows],
+            radial_velocity=None if self.radial_velocity is None else self.radial_velocity[rows],
+            complete=self.complete[rows],
+        )
+
+    def moved_to(self, target: float | np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Positions at *target* (one Julian year, or one per row)."""
+        from .astro_utils import propagate_proper_motion, propagate_space_motion
+
+        targets = np.broadcast_to(np.asarray(target, dtype=float), self.ra.shape)
+        out_ra = self.ra.copy()
+        out_dec = self.dec.copy()
+        angular = ~self.complete
+        if np.any(angular):
+            out_ra[angular], out_dec[angular] = propagate_proper_motion(
+                self.ra[angular],
+                self.dec[angular],
+                self.pmra[angular],
+                self.pmdec[angular],
+                self.epoch[angular],
+                targets[angular],
+            )
+        if np.any(self.complete):
+            assert self.parallax is not None and self.radial_velocity is not None
+            rows = self.complete
+            try:
+                out_ra[rows], out_dec[rows] = propagate_space_motion(
+                    self.ra[rows],
+                    self.dec[rows],
+                    self.pmra[rows],
+                    self.pmdec[rows],
+                    self.parallax[rows],
+                    self.radial_velocity[rows],
+                    self.epoch[rows],
+                    targets[rows],
+                )
+            except ValueError as exc:
+                raise CrossMatchError(
+                    f"6D space-motion propagation failed for {int(rows.sum())} rows: {exc}"
+                ) from exc
+        return out_ra, out_dec
+
+
+def _can_move(df: pl.DataFrame, src: CatalogueSource) -> bool:
+    return bool(
+        src.pm_ra_column
+        and src.pm_dec_column
+        and src.pm_ra_column in df.columns
+        and src.pm_dec_column in df.columns
+        and (src.epoch is not None or (src.epoch_column and src.epoch_column in df.columns))
+        and validate_observer(src.observer) == "barycentric"
+    )
+
+
+def _motion_state(df: pl.DataFrame, src: CatalogueSource, *, fallback_policy: str) -> _MotionState:
+    epoch = _row_epochs_jyear(df, src)
+    assert epoch is not None and src.pm_ra_column and src.pm_dec_column
+    ra = df[src.ra_column].cast(pl.Float64).to_numpy()
+    dec = df[src.dec_column].cast(pl.Float64).to_numpy()
+    pmra = df[src.pm_ra_column].cast(pl.Float64).to_numpy()
+    pmdec = df[src.pm_dec_column].cast(pl.Float64).to_numpy()
+    missing = ~(np.isfinite(pmra) & np.isfinite(pmdec)) & np.isfinite(epoch)
+    if np.any(missing):
+        _report_missing_motion(src, "pairwise epochs", int(missing.sum()), df.height, pm_prior=None)
+    complete, parallax, radial_velocity = _space_motion_rows(
+        df,
+        src,
+        ra,
+        dec,
+        pmra,
+        pmdec,
+        epoch,
+        label="pairwise epochs",
+        fallback_policy=fallback_policy,
+    )
+    if parallax is None and src.parallax_column and src.parallax_column in df.columns:
+        parallax = df[src.parallax_column].cast(pl.Float64).to_numpy()
+    return _MotionState(ra, dec, pmra, pmdec, epoch, parallax, radial_velocity, complete)
+
+
+def _fixed_epochs(df: pl.DataFrame, src: CatalogueSource) -> np.ndarray:
+    """The epoch of each row of the catalogue matched in place, validated."""
+    if src.epoch_column and src.epoch_column not in df.columns:
+        raise CrossMatchError(
+            f"pairwise_epochs needs the epoch column '{src.epoch_column}' of '{src.name}'."
+        )
+    epochs = _row_epochs_jyear(df, src)
+    if epochs is None:
+        raise CrossMatchError(
+            f"pairwise_epochs needs the epochs of '{src.name}': declare epoch or epoch_column."
+        )
+    bad = ~np.isfinite(epochs) | (epochs <= 0.0)
+    if np.any(bad):
+        raise CrossMatchError(
+            f"'{src.name}' has {int(bad.sum())} rows with a missing or invalid epoch."
+        )
+    return epochs
+
+
+def _separation_arcsec(
+    ra1: np.ndarray, dec1: np.ndarray, ra2: np.ndarray, dec2: np.ndarray
+) -> np.ndarray:
+    chord = np.linalg.norm(_radec_to_xyz(ra1, dec1) - _radec_to_xyz(ra2, dec2), axis=1)
+    return _chord_to_arcsec(chord)
+
+
+def _pairwise_epoch_pairs(
+    left: pl.DataFrame,
+    right: pl.DataFrame,
+    left_src: CatalogueSource,
+    right_src: CatalogueSource,
+    spec: MatchSpec,
+    engine_pairs,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pairs within ``radius_arcsec`` at the epoch of each pair's fixed row.
+
+    One catalogue (left when it can) has proper motions and barycentric
+    positions: it moves.  The other stays where it was observed, and each
+    candidate pair is compared at that row's epoch, with the moving star's
+    annual parallax added when the fixed catalogue was observed from the
+    Earth.  Candidates come from ``engine_pairs`` around a reference-epoch
+    position, with each row's search radius widened by how far it can move
+    over the fixed catalogue's epoch range.  ``spec.find`` is applied here
+    (``"best"`` keeps the nearest pair per left row); ``"unique"`` and
+    ``"mutual"`` arrive as ``"all"`` and are reduced by the caller.
+    """
+    empty = (np.array([], dtype=np.int64), np.array([], dtype=np.int64), np.array([], float))
+    if _can_move(left, left_src):
+        mover, fixed, mover_src, fixed_src = left, right, left_src, right_src
+    elif _can_move(right, right_src):
+        mover, fixed, mover_src, fixed_src = right, left, right_src, left_src
+    else:
+        raise CrossMatchError(
+            "pairwise_epochs needs one catalogue with proper motions, epochs and "
+            f"barycentric positions; neither '{left_src.name}' nor '{right_src.name}' has them."
+        )
+    mover_is_left = mover is left
+    epochs = _fixed_epochs(fixed, fixed_src)
+    if mover.height == 0 or fixed.height == 0:
+        return empty
+    earth = validate_observer(fixed_src.observer) == "earth"
+    state = _motion_state(mover, mover_src, fallback_policy=spec.fallback_policy)
+    if earth and state.parallax is None:
+        logger.warning(
+            "pairwise epochs: '%s' was observed from the Earth but '%s' has no parallax "
+            "column; annual parallax is not applied.",
+            fixed_src.name,
+            mover_src.name,
+        )
+
+    first, last = float(epochs.min()), float(epochs.max())
+    reference = 0.5 * (first + last)
+    ref_ra, ref_dec = state.moved_to(reference)
+    reach = np.zeros(mover.height)
+    if last > first:
+        for end in (first, last):
+            end_ra, end_dec = state.moved_to(end)
+            reach = np.maximum(reach, _separation_arcsec(ref_ra, ref_dec, end_ra, end_dec))
+    slack = _PAIRWISE_MOTION_FACTOR * reach + _PAIRWISE_FLOOR_ARCSEC
+    if earth and state.parallax is not None:
+        parallax = np.nan_to_num(state.parallax, nan=0.0)
+        slack += _PAIRWISE_PARALLAX_FACTOR * np.clip(parallax, 0.0, None) / 1000.0
+    if not np.all(np.isfinite(slack)):
+        raise CrossMatchError(f"'{mover_src.name}' has rows that cannot be propagated.")
+
+    # Group rows by allowance (powers of two) so slow rows keep a tight search.
+    radius = float(spec.radius_arcsec)
+    step = max(radius / 4.0, 1e-3)
+    group = np.zeros(mover.height, dtype=np.int64)
+    wide = slack > step
+    group[wide] = np.ceil(np.log2(slack[wide] / step)).astype(np.int64)
+    fixed_pos = pl.DataFrame(
+        {
+            fixed_src.ra_column: fixed[fixed_src.ra_column].cast(pl.Float64),
+            fixed_src.dec_column: fixed[fixed_src.dec_column].cast(pl.Float64),
+        }
+    )
+    found_mover: list[np.ndarray] = []
+    found_fixed: list[np.ndarray] = []
+    for value in np.unique(group):
+        rows = np.flatnonzero(group == value)
+        search_spec = dataclasses.replace(
+            spec,
+            find="all",
+            radius_arcsec=min(radius + step * 2.0 ** float(value), _MAX_RADIUS_ARCSEC),
+        )
+        moved_pos = pl.DataFrame(
+            {mover_src.ra_column: ref_ra[rows], mover_src.dec_column: ref_dec[rows]}
+        )
+        if mover_is_left:
+            m_idx, f_idx, _ = engine_pairs(moved_pos, fixed_pos, search_spec)
+        else:
+            f_idx, m_idx, _ = engine_pairs(fixed_pos, moved_pos, search_spec)
+        found_mover.append(rows[np.asarray(m_idx, dtype=np.int64)])
+        found_fixed.append(np.asarray(f_idx, dtype=np.int64))
+    m_all = np.concatenate(found_mover)
+    f_all = np.concatenate(found_fixed)
+    logger.info(
+        "pairwise epochs: %d candidates for %d moving rows over epochs %.3f-%.3f.",
+        m_all.size,
+        mover.height,
+        first,
+        last,
+    )
+    if m_all.size == 0:
+        return empty
+
+    # Exact test: each candidate at its fixed row's own epoch.
+    targets = epochs[f_all]
+    pair_state = state.take(m_all)
+    pair_ra, pair_dec = pair_state.moved_to(targets)
+    if earth and pair_state.parallax is not None:
+        from .astro_utils import apply_annual_parallax
+
+        pair_ra, pair_dec = apply_annual_parallax(pair_ra, pair_dec, pair_state.parallax, targets)
+    seps = _separation_arcsec(
+        pair_ra,
+        pair_dec,
+        fixed_pos[fixed_src.ra_column].to_numpy()[f_all],
+        fixed_pos[fixed_src.dec_column].to_numpy()[f_all],
+    )
+    keep = seps <= radius
+    m_all, f_all, seps = m_all[keep], f_all[keep], seps[keep]
+    l_idx, r_idx = (m_all, f_all) if mover_is_left else (f_all, m_all)
+    order = np.lexsort((r_idx, seps, l_idx))
+    l_idx, r_idx, seps = l_idx[order], r_idx[order], seps[order]
+    if spec.find == "best":
+        return _best_per_primary(l_idx, r_idx, seps, seps)
+    return l_idx, r_idx, seps
+
+
+_ENGINE_LABELS = {
+    "astropy": "astropy",
+    "fast": "fast (torchsky)",
+    "torchsky": "torchsky",
+    "zone": "zone (torchsky)",
+    "ray": "ray (distributed)",
+}
+
+
+def _engine_pairs(
+    chosen: str,
+    left: pl.DataFrame,
+    right: pl.DataFrame,
+    left_src: CatalogueSource,
+    right_src: CatalogueSource,
+    spec: MatchSpec,
+    *,
+    tree_workers: int = -1,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Candidate pairs from one in-memory engine (every engine but STILTS)."""
+    if chosen == "astropy":
+        return _astropy_match(left, right, left_src, right_src, spec)
+    if chosen == "fast":
+        return _local_match(left, right, left_src, right_src, spec, workers=tree_workers)
+    if chosen == "torchsky":
+        return _torchsky_match(left, right, left_src, right_src, spec)
+    if chosen == "zone":
+        return _zone_match(left, right, left_src, right_src, spec)
+    if chosen == "ray":
+        from .ray_engine import ray_zone_match
+
+        return ray_zone_match(left, right, left_src, right_src, spec)
+    raise CrossMatchError(f"Unknown engine '{chosen}'.")
+
+
 def sky_match(
     left_src: CatalogueSource,
     right_src: CatalogueSource,
@@ -3674,7 +4107,11 @@ def sky_match(
     ``_rank_column`` (internal) adds each pair's ``find="unique"``/``"mutual"``
     rank, so a partitioned caller can reduce the pairs over all partitions.
     """
-    _validate_coordinate_frames([left_src, right_src], target_epoch=spec.target_epoch)
+    _validate_coordinate_frames(
+        [left_src, right_src],
+        target_epoch=spec.target_epoch,
+        pairwise_epochs=spec.pairwise_epochs,
+    )
     if not left_src.ra_column or not left_src.dec_column:
         raise CrossMatchError(f"RA/Dec columns unknown for '{left_src.name}'.")
     if not right_src.ra_column or not right_src.dec_column:
@@ -3769,6 +4206,7 @@ def sky_match(
                 float(spec.target_epoch),
                 propagate_covariance=spec.matcher == "skyellipse",
                 fallback_policy=spec.fallback_policy,
+                pm_prior=spec.pm_prior,
             )
         # PM drift prior: inflate errors for sides without measured PMs.
         if spec.pm_prior and spec.matcher != "skyerr":
@@ -3838,37 +4276,27 @@ def sky_match(
     if stilts_pairs is not None:
         l_idx, r_idx, seps = stilts_pairs
         logger.info("STILTS sky match: %d admitted pairs.", len(l_idx))
-    elif chosen == "astropy":
-        left = _collect_side(left_lf, left_src, "left")
-        right = _collect_side(right_lf, right_src, "right")
-        l_idx, r_idx, seps = _astropy_match(left, right, left_src, right_src, engine_spec)
-        logger.info("astropy sky match: %d matched pairs.", len(l_idx))
-    elif chosen == "fast":
-        left = _collect_side(left_lf, left_src, "left")
-        right = _collect_side(right_lf, right_src, "right")
-        l_idx, r_idx, seps = _local_match(
-            left, right, left_src, right_src, engine_spec, workers=_tree_workers
-        )
-        logger.info("fast (torchsky) sky match: %d matched pairs.", len(l_idx))
-    elif chosen == "torchsky":
-        left = _collect_side(left_lf, left_src, "left")
-        right = _collect_side(right_lf, right_src, "right")
-        l_idx, r_idx, seps = _torchsky_match(left, right, left_src, right_src, engine_spec)
-        logger.info("torchsky sky match: %d matched pairs.", len(l_idx))
-    elif chosen == "zone":
-        left = _collect_side(left_lf, left_src, "left")
-        right = _collect_side(right_lf, right_src, "right")
-        l_idx, r_idx, seps = _zone_match(left, right, left_src, right_src, engine_spec)
-        logger.info("zone (torchsky) sky match: %d matched pairs.", len(l_idx))
-    elif chosen == "ray":
-        from .ray_engine import ray_zone_match
-
-        left = _collect_side(left_lf, left_src, "left")
-        right = _collect_side(right_lf, right_src, "right")
-        l_idx, r_idx, seps = ray_zone_match(left, right, left_src, right_src, engine_spec)
-        logger.info("ray (distributed) sky match: %d matched pairs.", len(l_idx))
-    else:
+    elif chosen not in _ENGINE_LABELS:
         raise CrossMatchError(f"Unknown engine '{chosen}'.")
+    else:
+        left = _collect_side(left_lf, left_src, "left")
+        right = _collect_side(right_lf, right_src, "right")
+        if spec.pairwise_epochs:
+            l_idx, r_idx, seps = _pairwise_epoch_pairs(
+                left,
+                right,
+                left_src,
+                right_src,
+                engine_spec,
+                lambda lf, rf, search: _engine_pairs(
+                    chosen, lf, rf, left_src, right_src, search, tree_workers=_tree_workers
+                ),
+            )
+        else:
+            l_idx, r_idx, seps = _engine_pairs(
+                chosen, left, right, left_src, right_src, engine_spec, tree_workers=_tree_workers
+            )
+        logger.info("%s sky match: %d matched pairs.", _ENGINE_LABELS[chosen], len(l_idx))
 
     # --- Likelihood Ratio scoring (post-engine) ----------------------------
     lr_arr: np.ndarray | None = None
@@ -4090,4 +4518,6 @@ def _stilts_unsupported(spec: MatchSpec) -> list[str]:
         unsupported.append("probabilistic scoring")
     if spec.filter_expr:
         unsupported.append("filter_expr")
+    if spec.pairwise_epochs:
+        unsupported.append("pairwise_epochs")
     return unsupported
