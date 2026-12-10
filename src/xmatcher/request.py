@@ -29,6 +29,7 @@ from typing import Any
 
 import polars as pl
 
+from .exceptions import CrossMatchError
 from .matchers import MatchSpec
 
 FrameInput = str | Path | pl.DataFrame | pl.LazyFrame
@@ -48,6 +49,8 @@ _SIDE_PARAM_KEYS = frozenset(
         "default_pos_error_arcsec",
         "epoch",
         "epoch_column",
+        "epoch_unit",
+        "observer",
         "pm_ra_column",
         "pm_dec_column",
         "parallax_column",
@@ -68,6 +71,7 @@ _MATCH_PARAM_KEYS = frozenset(
         "prior_columns",
         "probabilistic",
         "target_epoch",
+        "pairwise_epochs",
         "filter_expr",
         "extra_distance_cols",
         "batch_size",
@@ -122,6 +126,13 @@ def check_match_params(params: dict[str, Any], *, method: str, n_catalogues: int
     ``radius_arcsec=5``) and run with the default. Per-catalogue keys must name
     an existing catalogue (``ra_column_3`` needs three inputs).
     """
+    if params.get("pairwise_epochs") and (
+        method != "crossmatch" or str(params.get("engine") or "").lower().startswith("ray-")
+    ):
+        raise CrossMatchError(
+            "pairwise_epochs applies to two-catalogue crossmatch() with an in-memory engine; "
+            f"{method}() with engine={params.get('engine')!r} matches at one target_epoch."
+        )
     unknown = []
     for key in params:
         if key in _MATCH_PARAM_KEYS:
@@ -179,7 +190,13 @@ class SideOverrides:
     """Catalogue-level Julian-year epoch."""
 
     epoch_column: str | None = None
-    """Per-row Julian-year epoch column."""
+    """Per-row epoch column, in Julian years unless ``epoch_unit`` says otherwise."""
+
+    epoch_unit: str | None = None
+    """What ``epoch_column`` holds: ``"jyear"``, ``"jd"`` or ``"mjd"``."""
+
+    observer: str | None = None
+    """``"earth"`` when positions are seen from the Earth at each row's epoch."""
 
     pm_ra_column: str | None = None
     """Cosine-weighted right-ascension proper-motion column, in mas/yr."""
@@ -217,6 +234,8 @@ class SideOverrides:
             "default_pos_error_arcsec",
             "epoch",
             "epoch_column",
+            "epoch_unit",
+            "observer",
             "pm_ra_column",
             "pm_dec_column",
             "parallax_column",
@@ -341,6 +360,7 @@ class MatchRequest:
             prior_columns=prior,
             probabilistic=params.get("probabilistic", False),
             target_epoch=params.get("target_epoch"),
+            pairwise_epochs=params.get("pairwise_epochs", False),
             filter_expr=params.get("filter_expr"),
             extra_distance_cols=extra_distance,
             batch_size=params.get("batch_size"),
@@ -381,6 +401,8 @@ class MatchRequest:
                 default_pos_error_arcsec=params.get("default_pos_error_arcsec_1"),
                 epoch=params.get("epoch_1"),
                 epoch_column=params.get("epoch_column_1"),
+                epoch_unit=params.get("epoch_unit_1"),
+                observer=params.get("observer_1"),
                 pm_ra_column=params.get("pm_ra_column_1"),
                 pm_dec_column=params.get("pm_dec_column_1"),
                 parallax_column=params.get("parallax_column_1"),
@@ -401,6 +423,8 @@ class MatchRequest:
                 default_pos_error_arcsec=params.get("default_pos_error_arcsec_2"),
                 epoch=params.get("epoch_2"),
                 epoch_column=params.get("epoch_column_2"),
+                epoch_unit=params.get("epoch_unit_2"),
+                observer=params.get("observer_2"),
                 pm_ra_column=params.get("pm_ra_column_2"),
                 pm_dec_column=params.get("pm_dec_column_2"),
                 parallax_column=params.get("parallax_column_2"),

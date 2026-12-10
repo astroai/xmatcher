@@ -101,7 +101,7 @@ xmatcher match [catalogues ...] [options]
 
 | Option | Default | Description |
 |---|---|---|
-| `--matches best\|all` | `best` for pairwise matching, `all` for `ray-union` | Keep the best-ranked eligible match or all eligible matches. The method determines the ranking. |
+| `--matches best\|all\|unique\|mutual` | `best` for pairwise matching, `all` for `ray-union` | Keep the best-ranked eligible match per source of catalogue 1, all eligible matches, a one-to-one assignment (`unique`) in which each source of either catalogue appears at most once, or only the pairs that are the best match of both their sources (`mutual`, as STILTS `find=best`). The method determines the ranking. |
 | `--post-match-filter SQL` | none | SQL condition applied to selected matches. A rejected best match leaves the primary source without a retained counterpart. |
 | `--extra-distance-cols COLUMN:WEIGHT,...` | none | Rank eligible pairs using sky position and weighted column differences (e.g. `g:0.5,bp_rp:0.3`). |
 | `--keep-rows ROWS` | `matched` (`all-sources` with `--union`) | Select output rows after match selection. See the table below. |
@@ -126,7 +126,8 @@ first catalogue. See its [engine limits](ray-anchor.md#limits).
 | Option | Default | Description |
 |---|---|---|
 | `--target-epoch JYEAR` | none | Propagate positions with available motion measurements to this Julian-year epoch, for example `2016.0`. |
-| `--pm-prior` | off | Add estimated drift uncertainty for sources lacking measured proper motions (Wilson 2023). Requires `--target-epoch`. |
+| `--pairwise-epochs` | off | Instead of one target epoch, compare each pair at the epoch of its row in the catalogue without proper motions (for example 2MASS `jdate`), adding the annual parallax when that catalogue was observed from the Earth (`observer=earth`). Matcher `sky`, two catalogues. |
+| `--pm-prior` | off | Add estimated drift uncertainty for sources lacking measured proper motions (Wilson 2023), including rows of a catalogue with proper motions whose motion is missing. Requires `--target-epoch`. |
 | `--pm-prior-mag-col COL` | none | Magnitude column used to refine the proper-motion drift dispersion. |
 
 ### Match by source identifier
@@ -160,8 +161,10 @@ to select the region to retrieve from a remote catalogue.
 Keys accepted by `--catalogue-option` are `ra_column`, `dec_column`,
 `id_column`, `ra_err_column`, `dec_err_column`, `corr_column`,
 `pos_err_units`, `default_pos_error_arcsec`, `epoch`, `epoch_column`,
-`pm_ra_column`, `pm_dec_column`, `parallax_column`, `radial_velocity_column`,
-`frame` and `lr_magnitude_column`. An unknown key is an error.
+`epoch_unit` (`jyear`, `jd` or `mjd`: what `epoch_column` holds), `observer`
+(`barycentric` or `earth`), `pm_ra_column`, `pm_dec_column`,
+`parallax_column`, `radial_velocity_column`, `frame` and
+`lr_magnitude_column`. An unknown key is an error.
 Specify positional uncertainty units with `pos_err_units`. The RA
 uncertainty and proper motion columns use the east component on the tangent
 plane (including the cosine of declination).

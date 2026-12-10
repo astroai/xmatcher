@@ -445,6 +445,7 @@ def _build_catalogue_plan(
         parallax_column=mapped(src.parallax_column),
         radial_velocity_column=mapped(src.radial_velocity_column),
         frame=src.frame or "icrs",
+        epoch_unit=src.epoch_unit,
     )
 
 
@@ -1162,7 +1163,7 @@ def _write_metadata(
 # --------------------------------------------------------------------------- #
 def _fingerprint(plan: AnchorPlan) -> dict[str, Any]:
     def cat_fp(cat: CataloguePlan) -> dict[str, Any]:
-        return {
+        fp = {
             "name": cat.name,
             "root": cat.root,
             "rel": cat.rel,
@@ -1181,6 +1182,11 @@ def _fingerprint(plan: AnchorPlan) -> dict[str, Any]:
             "radial_velocity_column": cat.radial_velocity_column,
             "frame": cat.frame,
         }
+        # A non-default epoch unit is recorded; the default leaves existing
+        # fingerprints (and so resumable runs) unchanged.
+        if cat.epoch_unit != "jyear":
+            fp["epoch_unit"] = cat.epoch_unit
+        return fp
 
     return {
         # 3: n_within/sep_arcsec/sep_second share one inclusive radius rule.

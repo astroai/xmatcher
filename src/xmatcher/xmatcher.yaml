@@ -438,8 +438,14 @@ catalogues:
     # The LSDB tree names declination `decl` (hats_col_dec=decl).
     dec_column: "decl"
     id_column: "designation"
+    # Nominal epoch; each row is one observation dated by jdate (a Julian
+    # Date, 1997.4-2001.2) and seen from the Earth, so a nearby star carries
+    # its annual parallax.  pairwise_epochs matches every row at its own date.
     epoch: 2000.0
-    default_columns: ["designation", "ra", "decl", "j_m", "h_m", "k_m", "j_msigcom", "h_msigcom", "k_msigcom", "ph_qual", "rd_flg", "glon", "glat"]
+    epoch_column: "jdate"
+    epoch_unit: "jd"
+    observer: "earth"
+    default_columns: ["designation", "ra", "decl", "j_m", "h_m", "k_m", "j_msigcom", "h_msigcom", "k_msigcom", "ph_qual", "rd_flg", "glon", "glat", "jdate"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.2
 

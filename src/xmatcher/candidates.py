@@ -182,6 +182,7 @@ def write_candidate_release(
                 epoch_column="epoch_jyear"
                 if source.epoch_column or source.epoch is not None
                 else None,
+                epoch_unit="jyear",
                 **motion_aliases,
             )
         pair_paths = []

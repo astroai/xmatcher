@@ -28,6 +28,7 @@ _EXPORTS = {
     "MatchSpec": "matchers",
     "MatchRequest": "request",
     "SideOverrides": "request",
+    "fill_missing_motion": "motion",
     "source_inventory": "observations",
     "namespaced_source_id": "observations",
     "normalize_photometry": "observations",
@@ -70,6 +71,7 @@ __all__ = [
     "MatchSpec",
     "MatchRequest",
     "SideOverrides",
+    "fill_missing_motion",
     "source_inventory",
     "namespaced_source_id",
     "normalize_photometry",
@@ -147,6 +149,7 @@ if TYPE_CHECKING:
         write_frame,
     )
     from .matchers import MatchSpec
+    from .motion import fill_missing_motion
     from .observations import (
         namespaced_source_id,
         normalize_photometry,

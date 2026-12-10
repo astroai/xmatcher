@@ -159,8 +159,11 @@ pass a `MatchSpec` through `crossmatch_request`.
   - `join_type` (`str`): `"1and2"` (inner), `"all1"` (left), `"all2"`
     (right), `"1or2"` or `"all"` (full outer), `"1not2"` (left anti),
     `"2not1"` (right anti).
-  - `find` (`str`): `"best"` (nearest or top-ranked counterpart) or `"all"`
-    (every pair within the criterion).
+  - `find` (`str`): `"best"` (nearest or top-ranked counterpart per primary
+    row), `"all"` (every pair within the criterion), `"unique"` (one-to-one:
+    best-ranked pairs first, each row of either catalogue used at most once)
+    or `"mutual"` (only pairs that are the best of both their rows, as STILTS
+    `find=best`).
   - `ra`, `dec`, `radius_deg`: cone for remote downloads.
 
 When `memory_budget_bytes` is set and both inputs are local CSV/Parquet
@@ -465,11 +468,12 @@ non-finite or out-of-range numbers) raise `ValueError` at construction.
 | `xgb_model_path` | `str \| None` | `None` | Save/load path of the XGBoost model (`.joblib`). |
 | `macauff_flux_columns` | `list[str]` | `[]` | Multi-band flux columns for `macauff`. |
 | `join_type` | `str` | `"1and2"` | `"1and2"`, `"1or2"`, `"all"`, `"all1"`, `"all2"`, `"1not2"`, `"2not1"`. |
-| `find` | `str` | `"best"` | `"best"` or `"all"`. |
+| `find` | `str` | `"best"` | `"best"`, `"all"`, `"unique"` (one-to-one) or `"mutual"` (mutual best pairs); see [algorithms §3](algorithms.md#one-to-one-matching-findunique-findmutual). Not available for the $N$-way association, `ray-union`, `ray-anchor` or the bounded-memory path. |
 | `prior_columns` | `list[str]` | `[]` | Nonempty: Bayesian `p_match` scoring with heuristic photometric KDE terms. Columns must exist in both catalogues and hold comparable quantities. |
 | `probabilistic` | `bool` | `False` | Positional `p_match` scoring (also settable on `MatchRequest`). |
 | `target_epoch` | `float \| None` | `None` | Julian-year epoch for proper-motion propagation. |
-| `pm_prior` | `bool` | `False` | Assumed proper-motion drift uncertainty model inspired by Wilson (2023). |
+| `pairwise_epochs` | `bool` | `False` | Compare each pair at the epoch of its row in the catalogue without proper motions, adding the annual parallax when that catalogue's `observer` is `"earth"`; see [algorithms §5C](algorithms.md#c-pairwise-epochs-and-annual-parallax-pairwise_epochstrue). `matcher="sky"` only; excludes `target_epoch`, `pm_prior` and `extra_distance_cols`. Two-catalogue in-memory matches only (`crossmatch`, `crossmatch_request`). |
+| `pm_prior` | `bool` | `False` | Assumed proper-motion drift uncertainty model inspired by Wilson (2023), for catalogues without proper-motion columns and for rows whose motion is missing. |
 | `pm_prior_magnitude_column` | `str \| None` | `None` | Magnitude column for the Wilson (2023) distance-proxy scaling. |
 | `filter_expr` | `str \| None` | `None` | Polars SQL `WHERE` clause applied after scoring and `find` selection; a rejected best match is not replaced. Uses input column names with the result suffixes. Malformed expressions and unknown columns raise `CrossMatchError`. |
 | `extra_distance_cols` | `dict[str, float]` | `{}` | Columns and nonnegative weights for $N$-dimensional `find="best"` ranking. Columns must exist on both sides with finite numeric values, or `CrossMatchError` is raised. |
@@ -496,7 +500,9 @@ decides.
 | `astrometric_covariance_columns` | `dict[str, str] \| None` | Astrometric covariance column mapping for epoch propagation. |
 | `pos_err_units` | `str \| None` | Unit of the error columns (registry default `"arcsec"`). |
 | `default_pos_error_arcsec` | `float \| None` | Positional error to assume when no error column exists. |
-| `epoch`, `epoch_column` | `float \| None`, `str \| None` | Reference epoch (Julian year), as a constant or a column. |
+| `epoch`, `epoch_column` | `float \| None`, `str \| None` | Reference epoch, as a constant (Julian year) or a column. |
+| `epoch_unit` | `str \| None` | What `epoch_column` holds: `"jyear"` (default), `"jd"` or `"mjd"`. |
+| `observer` | `str \| None` | `"barycentric"` (default) or `"earth"`: positions seen from the Earth at each row's epoch, which `pairwise_epochs` corrects for annual parallax. |
 | `pm_ra_column`, `pm_dec_column`, `parallax_column`, `radial_velocity_column` | `str \| None` | Astrometry columns for epoch propagation. |
 | `columns` | `list[str] \| None` | Column projection. |
 | `endpoint` | `str \| None` | TAP endpoint for a bare table id. |
@@ -513,7 +519,8 @@ endpoint. Supply `astrometric_covariance_columns` through Python or YAML.
 input that `resolve_source` returns and that `project_hats`, `export_hats`,
 `scan_hats` and the observation functions accept. It carries `name`,
 `is_local`, the column and astrometry fields of `SideOverrides` (with
-`pos_err_units="arcsec"` and `frame="icrs"` as defaults), the access fields
+`pos_err_units="arcsec"`, `frame="icrs"`, `epoch_unit="jyear"` and
+`observer="barycentric"` as defaults), the access fields
 `access_method`, `archive`, `access_identifier`, `tap_url` and
 `default_columns`, a local `path`, and release metadata. Build one with
 `CrossMatch.resolve_source` rather than directly.
@@ -595,6 +602,31 @@ from xmatcher import (
 | `is_hats_dir` | `(path: str \| Path) -> bool` | `True` when `path` is a directory containing a `properties` (or `hats.properties`) file. A bare `_metadata` file does not count. |
 | `astropy_table_to_polars` | `(table) -> pl.DataFrame` | Converts through Arrow/NumPy buffers. Multidimensional columns are dropped, byte-string columns decoded as UTF-8, masked values become nulls. |
 | `polars_to_astropy` | `(frame: FrameLike) -> astropy.table.Table` | Collects a lazy frame; nullable columns become `MaskedColumn`. |
+
+### `fill_missing_motion`
+
+```python
+from xmatcher import fill_missing_motion
+
+fill_missing_motion(
+    frame,                       # pl.DataFrame | pl.LazyFrame
+    companion,                   # pl.DataFrame | pl.LazyFrame, one row per key
+    *,
+    key="source_id",
+    columns=("pmra", "pmdec", "parallax"),
+    flag="motion_filled",        # None: no flag column
+)  # -> same kind of frame as `frame`
+```
+
+Copies proper motions into the rows of `frame` that lack them. A row is filled
+when its first two `columns` are null or not finite and the `companion` row
+with the same `key` has finite values for both; all of `columns` then come
+from the companion, cast to `frame`'s types. The companion uses the same
+column names and reference epoch. Use it for Gaia DR4, where sources with an
+acceleration solution (and some with an orbit) have no motion in
+`gaia_source`; their motion is in `nss_acceleration_astro`,
+`nss_two_body_orbit` and `all_source`. Raises `CrossMatchError` for a missing
+column, a companion key on several rows, or an existing `flag` column.
 
 ### `xmatcher.convert.convert`
 

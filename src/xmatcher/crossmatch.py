@@ -37,6 +37,8 @@ from .astro_utils import (
     require_finite_coordinates,
     sky_extent,
     sky_extent_from_frame,
+    validate_epoch_unit,
+    validate_observer,
 )
 from .discovery import (
     catalogue_entry_from_schema,
@@ -120,6 +122,8 @@ _SIDE_OVERRIDE_KEYS = (
     "default_pos_error_arcsec",
     "epoch",
     "epoch_column",
+    "epoch_unit",
+    "observer",
     "pm_ra_column",
     "pm_dec_column",
     "parallax_column",
@@ -465,6 +469,15 @@ class CrossMatch:
                     raise ConfigError(
                         f"Catalogue '{name}' has invalid '{field_name}'; expected a column name."
                     )
+            for field_name, check in (
+                ("epoch_unit", validate_epoch_unit),
+                ("observer", validate_observer),
+            ):
+                if field_name in cat:
+                    try:
+                        check(cat[field_name])
+                    except CrossMatchError as exc:
+                        raise ConfigError(f"Catalogue '{name}': {exc}") from exc
             covariance_columns = cat.get("astrometric_covariance_columns")
             if covariance_columns is not None:
                 if not isinstance(covariance_columns, dict) or set(covariance_columns) != set(
@@ -893,6 +906,11 @@ class CrossMatch:
             ),
             epoch=overrides.get("epoch") if "epoch" in overrides else cfg.get("epoch"),
             epoch_column=overrides.get("epoch_column") or cfg.get("epoch_column"),
+            # A user's epoch column is in Julian years unless they say otherwise;
+            # the registry's unit describes only the registry's column.
+            epoch_unit=overrides.get("epoch_unit")
+            or ("jyear" if overrides.get("epoch_column") else cfg.get("epoch_unit", "jyear")),
+            observer=overrides.get("observer") or cfg.get("observer", "barycentric"),
             pm_ra_column=overrides.get("pm_ra_column") or cfg.get("pm_ra_column"),
             pm_dec_column=overrides.get("pm_dec_column") or cfg.get("pm_dec_column"),
             parallax_column=overrides.get("parallax_column") or cfg.get("parallax_column"),
@@ -1308,6 +1326,7 @@ class CrossMatch:
                         target_ep,
                         propagate_covariance=req.spec.matcher == "skyellipse",
                         fallback_policy=req.spec.fallback_policy,
+                        pm_prior=req.spec.pm_prior,
                     )
                     if req.spec.pm_prior:
                         frames[i], _, sources[i], _ = _matchers._apply_pm_drift_prior(
@@ -1536,7 +1555,7 @@ class CrossMatch:
         if params.get("find") not in (None, "all"):
             raise CrossMatchError(
                 "engine='ray-union' enumerates counterpart combinations and does not "
-                "support --matches best. Use --matches all or omit --matches."
+                f"support --matches {params.get('find')}. Use --matches all or omit --matches."
             )
         unsupported = [
             key
@@ -2415,6 +2434,12 @@ class CrossMatch:
 
         if not np.isfinite(radius_arcsec) or radius_arcsec <= 0:
             raise CrossMatchError("nway_match radius_arcsec must be positive and finite")
+        if find not in _matchers._NWAY_FIND_MODES:
+            # Checked before the association, which build_nway_frame also checks.
+            raise CrossMatchError(
+                f"find must be one of {sorted(_matchers._NWAY_FIND_MODES)} for N-way "
+                f"association, got {find!r}"
+            )
         n_cats = len(catalogues)
         magnitude_columns = [
             params.get(f"lr_magnitude_column_{n}") or params.get("lr_magnitude_column")
@@ -2495,6 +2520,7 @@ class CrossMatch:
                     target_ep,
                     propagate_covariance=True,
                     fallback_policy=fallback_policy,
+                    pm_prior=pm_prior,
                 )
                 if pm_prior:
                     frames[i], _, sources[i], _ = _matchers._apply_pm_drift_prior(
@@ -2581,7 +2607,10 @@ class CrossMatch:
         src1 = self.resolve_source(req.cat1, req.side1.as_dict())
         src2 = self.resolve_source(req.cat2, req.side2.as_dict())
         _validate_coordinate_frames(
-            [src1, src2], target_epoch=req.spec.target_epoch, id_join=req.id_join
+            [src1, src2],
+            target_epoch=req.spec.target_epoch,
+            id_join=req.id_join,
+            pairwise_epochs=req.spec.pairwise_epochs,
         )
 
         if req.memory_budget_bytes is not None and src1.is_local and src2.is_local:
@@ -2631,7 +2660,10 @@ class CrossMatch:
         progress_cb: Callable[[str], None] | None = None,
     ) -> pl.LazyFrame:
         _validate_coordinate_frames(
-            [src1, src2], target_epoch=req.spec.target_epoch, id_join=req.id_join
+            [src1, src2],
+            target_epoch=req.spec.target_epoch,
+            id_join=req.id_join,
+            pairwise_epochs=req.spec.pairwise_epochs,
         )
         if req.id_join and (src1.access_method == "hats" or src2.access_method == "hats"):
             from .hats_export import scan_hats
@@ -2687,7 +2719,10 @@ class CrossMatch:
         right_suffix: str = _RIGHT_SUFFIX,
     ) -> pl.LazyFrame:
         _validate_coordinate_frames(
-            [src1, src2], target_epoch=req.spec.target_epoch, id_join=req.id_join
+            [src1, src2],
+            target_epoch=req.spec.target_epoch,
+            id_join=req.id_join,
+            pairwise_epochs=req.spec.pairwise_epochs,
         )
         ids = self._id_columns(src1, src2, req)
         if ids:
@@ -2721,6 +2756,7 @@ class CrossMatch:
             remote.access_method == "cds_xmatch"
             and not req.id_join
             and req.spec.target_epoch is None
+            and not req.spec.pairwise_epochs
             and not req.probabilistic
             and not req.spec.prior_columns
             and req.spec.matcher == "sky"
@@ -2769,6 +2805,7 @@ class CrossMatch:
             and src1.tap_url == src2.tap_url
             and not req.id_join
             and req.spec.target_epoch is None
+            and not req.spec.pairwise_epochs
             and not req.probabilistic
             and not req.spec.prior_columns
             and req.spec.matcher == "sky"
@@ -2807,9 +2844,10 @@ class CrossMatch:
         ra = req.ra
         dec = req.dec
         radius_deg = req.radius_deg
-        if (
-            req.spec.matcher in {"skyerr", "skyellipse"} or req.spec.target_epoch is not None
-        ) and any(value is None for value in (ra, dec, radius_deg)):
+        moves = req.spec.target_epoch is not None or req.spec.pairwise_epochs
+        if (req.spec.matcher in {"skyerr", "skyellipse"} or moves) and any(
+            value is None for value in (ra, dec, radius_deg)
+        ):
             raise CrossMatchError(
                 "Remote uncertainty/epoch matching needs an explicit region (ra, dec, radius_deg); unknown remote errors or motion cannot define a safe automatic halo"
             )
@@ -2857,7 +2895,7 @@ class CrossMatch:
                 required.extend(src.astrometric_covariance_columns.values())
         required.extend(req.spec.prior_columns)
         required.extend(req.spec.extra_distance_cols)
-        if req.spec.target_epoch is not None:
+        if moves:
             required.extend(
                 (
                     src.pm_ra_column,

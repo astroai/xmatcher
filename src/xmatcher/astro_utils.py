@@ -150,12 +150,13 @@ def propagate_proper_motion(
     pm_ra_cosdec: np.ndarray,
     pm_dec: np.ndarray,
     source_epoch: np.ndarray,
-    target_epoch: float,
+    target_epoch: float | np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Propagate ICRS coordinates to ``target_epoch`` (Julian year).
 
     Proper motions are in mas/yr (``pm_ra_cosdec`` already includes cos(Dec)).
-    Returns ``(ra_deg, dec_deg)``. NaN proper motions are treated as zero.
+    ``target_epoch`` is one epoch or one per row.  Returns ``(ra_deg, dec_deg)``.
+    NaN proper motions are treated as zero: callers report such rows.
     """
     ra = np.asarray(ra, dtype=float)
     dec = np.asarray(dec, dtype=float)
@@ -186,7 +187,7 @@ def propagate_proper_motion_with_jacobian(
     pm_ra_cosdec: np.ndarray,
     pm_dec: np.ndarray,
     source_epoch: np.ndarray,
-    target_epoch: float,
+    target_epoch: float | np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return torchsky angular positions and local 2x4 Jacobians."""
     torchsky_propagate = _load_torchsky_propagate_proper_motion_with_jacobian()
@@ -214,9 +215,9 @@ def propagate_space_motion(
     parallax: np.ndarray,
     radial_velocity: np.ndarray,
     source_epoch: np.ndarray,
-    target_epoch: float,
+    target_epoch: float | np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Propagate complete finite ICRS states to a common Julian-year epoch.
+    """Propagate complete finite ICRS states to a Julian-year epoch (or one per row).
 
     Parallax is in mas and radial velocity in km/s. Callers must route missing
     or non-positive-distance rows through :func:`propagate_proper_motion`.
@@ -254,7 +255,7 @@ def propagate_space_motion_with_jacobian(
     parallax: np.ndarray,
     radial_velocity: np.ndarray,
     source_epoch: np.ndarray,
-    target_epoch: float,
+    target_epoch: float | np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return Torchsky-propagated positions and local 6D Jacobians.
 
@@ -285,6 +286,121 @@ def propagate_space_motion_with_jacobian(
 def _load_torchsky_propagate_space_motion_with_jacobian():
     """Return Torchsky's local phase-space Jacobian primitive when installed."""
     return _torchsky.require("wcs", "epoch propagation").propagate_space_motion_with_jacobian
+
+
+# --------------------------------------------------------------------------- #
+# Epoch units and observer location
+# --------------------------------------------------------------------------- #
+EPOCH_UNITS: tuple[str, ...] = ("jyear", "jd", "mjd")
+"""What an ``epoch_column`` may hold: Julian years (the default), Julian Dates
+or Modified Julian Dates.  A catalogue-level ``epoch`` is always a Julian year."""
+
+OBSERVERS: tuple[str, ...] = ("barycentric", "earth")
+"""Where a catalogue's positions are referred to.  ``"barycentric"`` (the
+default) is the astrometric-catalogue convention: parallax is solved for, not
+in the positions.  ``"earth"`` means each row is the position seen from the
+Earth at the row's epoch, as in a single-epoch ground-based survey such as
+2MASS, so a nearby star is displaced by its annual parallax."""
+
+_JD_J2000 = 2451545.0
+_MJD_J2000 = 51544.5
+_DAYS_PER_JULIAN_YEAR = 365.25
+
+
+def validate_epoch_unit(unit: object) -> str:
+    """Return the canonical spelling of an epoch unit, or raise :class:`CrossMatchError`."""
+    value = "jyear" if unit is None else str(unit).strip().lower()
+    if value not in EPOCH_UNITS:
+        raise CrossMatchError(f"epoch_unit must be one of {', '.join(EPOCH_UNITS)}; got {unit!r}.")
+    return value
+
+
+def validate_observer(observer: object) -> str:
+    """Return the canonical observer name, or raise :class:`CrossMatchError`."""
+    value = "barycentric" if observer is None else str(observer).strip().lower()
+    if value not in OBSERVERS:
+        raise CrossMatchError(f"observer must be one of {', '.join(OBSERVERS)}; got {observer!r}.")
+    return value
+
+
+def epoch_to_jyear(values, unit: str) -> np.ndarray:
+    """Convert epoch values held in *unit* (see :data:`EPOCH_UNITS`) to Julian years.
+
+    Julian year ``J = 2000 + (JD - 2451545) / 365.25``; ``MJD = JD - 2400000.5``.
+    """
+    arr = np.asarray(values, dtype=float)
+    unit = validate_epoch_unit(unit)
+    if unit == "jd":
+        return 2000.0 + (arr - _JD_J2000) / _DAYS_PER_JULIAN_YEAR
+    if unit == "mjd":
+        return 2000.0 + (arr - _MJD_J2000) / _DAYS_PER_JULIAN_YEAR
+    return arr
+
+
+def epoch_jyear_expr(expr, unit: str):
+    """The polars counterpart of :func:`epoch_to_jyear` for a Float64 expression."""
+    unit = validate_epoch_unit(unit)
+    if unit == "jd":
+        return 2000.0 + (expr - _JD_J2000) / _DAYS_PER_JULIAN_YEAR
+    if unit == "mjd":
+        return 2000.0 + (expr - _MJD_J2000) / _DAYS_PER_JULIAN_YEAR
+    return expr
+
+
+def earth_barycentric_position_au(epoch_jyear) -> np.ndarray:
+    """The Earth's barycentric ICRS position in au at each Julian-year epoch.
+
+    Uses the SOFA/ERFA ``epv00`` ephemeris (about 5 km accuracy); the TT/TDB
+    and UTC difference of about a minute moves the Earth by ~2000 km, which is
+    1e-5 of the parallax and below every catalogue's precision.
+    """
+    import erfa  # noqa: PLC0415 - astropy's ERFA binding
+
+    epochs = np.asarray(epoch_jyear, dtype=float)
+    days = (epochs - 2000.0) * _DAYS_PER_JULIAN_YEAR
+    _, barycentric = erfa.epv00(_JD_J2000, days)
+    return np.asarray(barycentric["p"], dtype=float)
+
+
+def apply_annual_parallax(
+    ra: np.ndarray,
+    dec: np.ndarray,
+    parallax_mas: np.ndarray,
+    epoch_jyear: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Move barycentric directions to where they are seen from the Earth.
+
+    A star at barycentric unit direction ``u`` and parallax ``p`` (radians) is
+    seen from the Earth at barycentric position ``E`` (au) along
+    ``u - p E``.  Rows with a missing or non-positive parallax are returned
+    unchanged.  Aberration and light deflection are left out: a survey's
+    astrometric calibration against a reference catalogue removes them.
+    """
+    ra = np.asarray(ra, dtype=float)
+    dec = np.asarray(dec, dtype=float)
+    parallax = np.asarray(parallax_mas, dtype=float)
+    shift = np.isfinite(parallax) & (parallax > 0.0)
+    out_ra = ra.copy()
+    out_dec = dec.copy()
+    if not np.any(shift):
+        return out_ra, out_dec
+    ra_rad = np.radians(ra[shift])
+    dec_rad = np.radians(dec[shift])
+    direction = np.stack(
+        (
+            np.cos(dec_rad) * np.cos(ra_rad),
+            np.cos(dec_rad) * np.sin(ra_rad),
+            np.sin(dec_rad),
+        ),
+        axis=-1,
+    )
+    epochs = np.broadcast_to(np.asarray(epoch_jyear, dtype=float), ra.shape)[shift]
+    earth = earth_barycentric_position_au(epochs)
+    parallax_rad = np.radians(parallax[shift] / 3_600_000.0)
+    seen = direction - parallax_rad[:, None] * earth
+    out_ra[shift] = np.degrees(np.arctan2(seen[:, 1], seen[:, 0])) % 360.0
+    out_dec[shift] = np.degrees(np.arctan2(seen[:, 2], np.hypot(seen[:, 0], seen[:, 1])))
+    return out_ra, out_dec
 
 
 def _as_numpy(value) -> np.ndarray:

@@ -375,8 +375,15 @@ result = cm.crossmatch_request(MatchRequest(cat1="cat_a.parquet", cat2="cat_b.pa
 ```
 
 `find="best"` keeps the nearest counterpart per row of the first catalogue
-(ties go to the lowest row index of the second); `find="all"` keeps every pair
-within the radius.
+(ties go to the lowest row index of the second), so one source of the second
+catalogue can be the counterpart of several primaries; `find="all"` keeps every
+pair within the radius. `find="unique"` makes a one-to-one assignment: the
+best-ranked pairs are taken first and each source of either catalogue appears
+at most once, so a primary whose nearest counterpart is taken by a better pair
+gets its next candidate, or none. `find="mutual"` keeps only the pairs that are
+the best of both their sources, as STILTS `tmatch2 find=best` does: a subset of
+`find="unique"`
+([algorithms §3](algorithms.md#one-to-one-matching-findunique-findmutual)).
 
 ### B. Per-row error radius (`matcher="skyerr"`)
 
@@ -455,16 +462,100 @@ below is enabled. Target-epoch propagation requires both catalogues in ICRS.
 More generally, both inputs must declare the same coordinate frame:
 `xmatcher` does not convert frames.
 
+An `epoch_column` holds Julian years unless `epoch_unit` says otherwise:
+`"jd"` for Julian Dates (2MASS `jdate`) or `"mjd"` for Modified Julian Dates
+(`SideOverrides(epoch_column="mjd_obs", epoch_unit="mjd")`, CLI
+`--catalogue-option 2 epoch_column=mjd_obs,epoch_unit=mjd`). A catalogue-level
+`epoch` is always a Julian year.
+
+#### Rows without proper motion
+
+A catalogue with proper-motion columns can still lack a motion for some rows:
+Gaia DR3 two-parameter sources, or, in Gaia DR4, every source with an
+acceleration solution (`nss_acceleration_astro`) and some with a two-body
+orbit. Such a row cannot be moved, so it is matched at its catalogue position;
+`xmatcher` logs how many rows of each catalogue this affects. Two remedies:
+
+- `pm_prior=True` gives those rows the drift uncertainty of §E (with `skyerr`,
+  without it such rows are an error rather than silently stationary);
+- `fill_missing_motion` copies the motion measured elsewhere into those rows
+  before matching. For Gaia DR4 the non-single-star tables and `all_source`
+  carry it:
+
+```python
+from xmatcher import fill_missing_motion
+
+gaia = fill_missing_motion(gaia_source, nss_acceleration_astro)  # by source_id
+gaia = fill_missing_motion(gaia, nss_two_body_orbit, flag="motion_filled_orbit")
+```
+
+A row is filled when its `pmra`/`pmdec` are missing and the companion row
+with the same `source_id` has them; `pmra`, `pmdec` and `parallax` are then
+all taken from the companion, and the `motion_filled` column marks the row.
+
+#### Each pair at its own epoch (`pairwise_epochs`)
+
+One `target_epoch` fits a catalogue observed at one time. A survey such as
+2MASS observed each row on its own night (1997–2001), so a fast star moved
+to a single nominal epoch can be arcseconds from where 2MASS saw it.
+`pairwise_epochs=True` (CLI `--pairwise-epochs`) instead moves the catalogue
+with proper motions to the date of each candidate row of the other catalogue
+and measures the separation there. When the other catalogue was observed from
+the Earth (`observer="earth"`), the moving star's annual parallax at that date
+is added too: a nearby star is otherwise off by up to its parallax (768 mas
+for Proxima Centauri).
+
+```python
+result = cm.crossmatch(
+    "gaia_dr3_field.parquet",
+    "twomass_field.parquet",
+    radius_arcsec=1.0,
+    pairwise_epochs=True,
+    find="mutual",
+    epoch_1=2016.0,
+    pm_ra_column_1="pmra",
+    pm_dec_column_1="pmdec",
+    parallax_column_1="parallax",
+    radial_velocity_column_1="radial_velocity",
+    epoch_column_2="jdate",  # each row's Julian Date
+    epoch_unit_2="jd",
+    observer_2="earth",  # positions seen from the Earth on that date
+)
+```
+
+The registry's `twomass_psc_hats` entry (2MASS from LSDB) declares
+`epoch_column="jdate"`, `epoch_unit="jd"` and `observer="earth"` already; for
+VizieR's `twomass_psc`, or another survey, set them per catalogue.
+
+In two Gaia DR4 × 2MASS test fields at 1″, pairwise epochs without the
+parallax find all 34,159 and 24,696 pairs of a barycentric truth (Gaia moved to
+each 2MASS row's date), where the nominal 2000.0 epoch gets 19 and 8 of them
+wrong or misses them. With the annual parallax, 7 rows take another
+counterpart, each a tie: two DR4 sources
+within 4 mas of the same separation, or a pair crossing the 1″ radius. The
+parallax brings Proxima from 0.72″ to 0.04″ of its 2MASS position.
+
+The catalogue with proper motions and barycentric positions moves (the left
+one when both qualify); the other needs epochs and stays where it was
+observed. The output keeps catalogue positions, and `sep_arcsec` is the
+separation at each pair's date. Pairwise epochs work with `matcher="sky"`,
+every `find` mode and join type, and every in-memory engine (`fast`,
+`astropy`, `torchsky`, `zone`, `ray`; `engine="stilts"` falls back to `fast`).
+They exclude `target_epoch` and `pm_prior`, and are two-catalogue only: the
+bounded-memory path, `crossmatch_multi`, `union_match` and the Ray multi-catalogue
+engines reject them.
+
 ### E. Assumed proper-motion drift model (Wilson 2023-inspired)
 
-For a catalogue that has a known epoch but no proper-motion columns,
+For a catalogue that has a known epoch but no proper-motion columns, and for
+the rows of a catalogue with proper motions whose motion is missing,
 `pm_prior=True` (CLI `--pm-prior`, which requires `--target-epoch`) adds an
 assumed drift uncertainty, in quadrature, to each row's positional error. The
 dispersion depends on Galactic latitude and, with `pm_prior_magnitude_column`
 (CLI `--pm-prior-mag-col`), on a magnitude used as a distance proxy; the model
 is in [algorithms §5B](algorithms.md#b-assumed-kinematic-drift-prior-pm_priortrue-wilson-2023).
-Catalogues with measured proper motions are propagated as in D and left
-unchanged by the prior. The drift enters error-aware matchers, so combine it
+Rows with measured proper motions are propagated as in D and left unchanged
+by the prior. The drift enters error-aware matchers, so combine it
 with `skyerr` or `skyellipse` and positional errors on both sides:
 
 ```python
@@ -720,6 +811,14 @@ multi_match = cm.crossmatch_multi(
     join_type="1and2",
 )
 ```
+
+Use `find="mutual"` (or `"unique"`) when a chain bridges two catalogues
+through a third. With the default `find="best"`, each step lets several rows
+share one counterpart: when a survey splits a star into two objects, the
+bridged row gets both. Bridging 2MASS and Euclid through Gaia, where Euclid
+splits about 5% of the stars, `best` at both steps left about 11% of the
+2MASS rows with two Euclid objects; `mutual` matched all 24,147 rows of two
+test fields correctly, including every star faster than 100 mas/yr.
 
 ### Union catalogues (`union_match`, `--union`)
 

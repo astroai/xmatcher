@@ -350,10 +350,11 @@ def test_mismatches_name_python_source_and_libraries() -> None:
     assert ray_cluster.environment_mismatches(expected, same) == []
 
     other = _report(polars="1.41.0", torch=None)
-    other["python"] = "3.12"
+    # A Python no test job runs: "3.12" matched the driver on the 3.12 job.
+    other["python"] = "2.7"
     other["xmatcher_digest"] = "0" * 16
     problems = ray_cluster.environment_mismatches(expected, other)
-    assert any(p.startswith("Python 3.12") for p in problems)
+    assert any(p.startswith("Python 2.7 (driver ") for p in problems)
     assert any("did not reach this worker" in p for p in problems)
     assert "polars 1.41.0 (driver 1.40.0)" in problems
     assert "torch missing (driver 2.14.1)" in problems

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
@@ -36,7 +38,7 @@ def _isolate_storage_configuration(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
 @pytest.fixture(autouse=True)
 def _isolate_ray_cluster(
     monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
-) -> None:
+) -> Iterator[None]:
     """Keep the Ray engines off the user's CANFAR cluster and real Ray token.
 
     Discovery reads ``~/.canfar/lab/ray`` and the token ``~/.ray/auth_token``;
@@ -52,15 +54,24 @@ def _isolate_ray_cluster(
     monkeypatch.setattr(ray_cluster, "canfar_ray_home", lambda: home / "canfar-lab-ray")
     monkeypatch.setattr(ray_cluster, "ray_token_path", lambda environ=None: token)
     monkeypatch.setattr(ray_cluster, "_reset_ray_token_cache", lambda: None)
-    for var in (
+    isolated = (
         "CANFAR_RAY_JOBS_ADDRESS",
         "RAY_AUTH_TOKEN",
         "RAY_AUTH_TOKEN_PATH",
         ray_cluster.MAX_IN_FLIGHT_ENV,
         ray_cluster.STALL_SECONDS_ENV,
         ray_cluster.RUNTIME_ENV_ENV,
-    ):
+    )
+    for var in isolated:
         monkeypatch.delenv(var, raising=False)
+    yield
+    # use_ray_token() sets RAY_AUTH_TOKEN_PATH directly, which monkeypatch
+    # does not undo.  Left set, it reached the next module-scoped ray.init()
+    # (set up before this fixture), whose cluster then expected the test
+    # token while this process sent the one Ray had cached: InvalidAuthToken.
+    # monkeypatch, torn down after this, restores any value set beforehand.
+    for var in isolated:
+        os.environ.pop(var, None)
 
 
 # --------------------------------------------------------------------------- #
