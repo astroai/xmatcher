@@ -256,3 +256,204 @@ def test_cli_accepts_matches_unique():
 def test_spec_rejects_unknown_find():
     with pytest.raises(ValueError, match="unique"):
         MatchSpec(radius_arcsec=1.0, find="best1")
+
+
+# --------------------------------------------------------------------------- #
+# HATS-native pixel path: the assignment is global, not per left pixel
+# --------------------------------------------------------------------------- #
+def _write_hats_tree(root, frame, order):
+    """A one-order NESTED HATS tree of *frame* (one parquet per pixel)."""
+    import astropy.units as u
+    from astropy.coordinates import Latitude, Longitude
+
+    lonlat_to_healpix = pytest.importorskip("cdshealpix.nested").lonlat_to_healpix
+    pix = np.asarray(
+        lonlat_to_healpix(
+            Longitude(frame["ra"].to_numpy(), u.deg),
+            Latitude(frame["dec"].to_numpy(), u.deg),
+            order,
+        ),
+        dtype=np.int64,
+    )
+    root.mkdir(parents=True)
+    (root / "properties").write_text("hats_col_ra=ra\nhats_col_dec=dec\nhats_npix_suffix=/\n")
+    for p in np.unique(pix):
+        pixel_dir = root / "dataset" / f"Norder={order}" / "Dir=0" / f"Npix={int(p)}"
+        pixel_dir.mkdir(parents=True)
+        frame.filter(pl.Series(pix == p)).write_parquet(pixel_dir / "catalog.parquet")
+    return root, np.unique(pix).size
+
+
+def _hats_src(name, root):
+    return CatalogueSource(
+        name=name,
+        is_local=False,
+        access_method="hats",
+        access_identifier=str(root),
+        ra_column="ra",
+        dec_column="dec",
+        ra_err_column="e_ra",
+        dec_err_column="e_dec",
+        pos_err_units="arcsec",
+        frame="icrs",
+    )
+
+
+def _boundary_field(seed=11, n=900):
+    """Dense sources over several order-8 pixels (~0.23 deg), pairs across edges."""
+    rng = np.random.default_rng(seed)
+
+    def side(name, size):
+        return pl.DataFrame(
+            {
+                "ra": 45.0 + rng.uniform(0.0, 0.5, size),
+                "dec": 10.0 + rng.uniform(0.0, 0.5, size),
+                "e_ra": rng.uniform(0.2, 1.0, size),
+                "e_dec": rng.uniform(0.2, 1.0, size),
+            }
+        ).with_row_index(name)
+
+    return side("lid", n), side("rid", int(n * 0.8))
+
+
+def _pairs(frame):
+    return sorted(
+        (int(li), int(ri))
+        for li, ri in zip(frame["lid"].to_list(), frame["rid"].to_list(), strict=True)
+        if ri is not None
+    )
+
+
+@pytest.mark.parametrize(
+    ("join_type", "filter_expr"),
+    [
+        ("1and2", None),
+        ("all1", None),
+        ("1not2", None),
+        ("1and2", "rid % 3 <> 0"),
+        ("all1", "rid % 3 <> 0"),
+        ("1not2", "rid % 3 <> 0"),
+    ],
+)
+def test_hats_native_unique_equals_in_memory(tmp_path, join_type, filter_expr):
+    from xmatcher import hats_native
+
+    left, right = _boundary_field()
+    lroot, n_left_pix = _write_hats_tree(tmp_path / "L", left, order=8)
+    rroot, _ = _write_hats_tree(tmp_path / "R", right, order=8)
+    assert n_left_pix >= 4, "the field must span several pixels"
+    kwargs = {"radius_arcsec": 30.0, "join_type": join_type, "filter_expr": filter_expr}
+
+    hats = hats_native.hats_native_crossmatch(
+        _hats_src("L", lroot), _hats_src("R", rroot), MatchSpec(find="unique", **kwargs)
+    )
+    memory = _match(left, right, find="unique", **kwargs)
+    assert not any(c.startswith("__xm_") for c in hats.columns)
+    assert set(hats.columns) == set(memory.columns)
+    assert sorted(hats["lid"].to_list()) == sorted(memory["lid"].to_list())
+    if join_type != "1not2":
+        assert _pairs(hats) == _pairs(memory)
+        assert hats["rid"].drop_nulls().is_unique().all()
+
+    # The pixel path really is different from a per-pixel assignment: with
+    # find="best" some counterpart serves primaries in two different pixels.
+    best = hats_native.hats_native_crossmatch(
+        _hats_src("L", lroot), _hats_src("R", rroot), MatchSpec(find="best", radius_arcsec=30.0)
+    )
+    assert not best["rid"].is_unique().all()
+
+
+@pytest.mark.parametrize("matcher", ["sky", "skyerr"])
+def test_hats_native_unique_with_local_right_catalogue(tmp_path, matcher):
+    from xmatcher import hats_native
+
+    left, right = _boundary_field(seed=12, n=1500)
+    lroot, _ = _write_hats_tree(tmp_path / "L", left, order=8)
+    kwargs = {"radius_arcsec": 30.0, "matcher": matcher, "max_error": 10.0}
+    hats = hats_native.hats_native_crossmatch(
+        _hats_src("L", lroot),
+        _src("R"),
+        MatchSpec(find="unique", **kwargs),
+        local_lf2=right.lazy(),
+    )
+    memory = _match(left, right, find="unique", **kwargs)
+    assert _pairs(hats) == _pairs(memory)
+    assert hats["rid"].is_unique().all()
+
+
+def test_hats_native_unique_on_ray(tmp_path):
+    pytest.importorskip("ray")
+    from xmatcher import hats_native
+
+    left, right = _boundary_field(seed=11)
+    lroot, _ = _write_hats_tree(tmp_path / "L", left, order=8)
+    rroot, _ = _write_hats_tree(tmp_path / "R", right, order=8)
+    # fallback_policy="error": a Ray that cannot start fails the test instead
+    # of quietly running the serial pixel path.
+    spec = MatchSpec(radius_arcsec=30.0, find="unique", join_type="all1", fallback_policy="error")
+    on_ray = hats_native.hats_native_crossmatch(
+        _hats_src("L", lroot), _hats_src("R", rroot), spec, engine="ray"
+    )
+    memory = _match(left, right, radius_arcsec=30.0, find="unique", join_type="all1")
+    assert _pairs(on_ray) == _pairs(memory)
+    assert sorted(on_ray["lid"].to_list()) == sorted(memory["lid"].to_list())
+
+
+def test_nway_rejects_unique_before_resolving_catalogues(monkeypatch):
+    # Rejected before any catalogue is resolved (downloaded, or a HATS tree
+    # loaded whole), not only later in build_nway_frame.
+    left, right = _field(seed=21, n_left=20, n_right=20)
+
+    def resolved(*_args, **_kwargs):
+        raise AssertionError("catalogues resolved before find was checked")
+
+    monkeypatch.setattr(CrossMatch, "resolve_source", resolved)
+    with pytest.raises(CrossMatchError, match="N-way"):
+        CrossMatch().nway_match([left, right, right], radius_arcsec=2.0, find="unique")
+
+
+# --------------------------------------------------------------------------- #
+# engine="stilts" (and "auto" when STILTS is installed)
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("engine", ["stilts", "auto"])
+@pytest.mark.parametrize("join_type", ["1and2", "all1"])
+def test_stilts_engine_supplies_candidates_and_unique_assigns(monkeypatch, engine, join_type):
+    """STILTS returns every admitted pair; the assignment must still run.
+
+    A stand-in returns STILTS's ``find=all`` inner join (computed here by the
+    fast engine), so this runs without Java.
+    """
+    from xmatcher import stilts
+
+    left, right = _field(seed=31, n_left=400, n_right=300)
+    requests = []
+
+    def fake_stilts(left_src, right_src, lft, rgt, spec, **kwargs):
+        requests.append((spec.find, spec.join_type))
+        return sky_match(left_src, right_src, lft.lazy(), rgt.lazy(), spec, engine="fast").collect()
+
+    monkeypatch.setattr(stilts, "stilts_available", lambda *a, **k: True)
+    monkeypatch.setattr(stilts, "stilts_sky_match", fake_stilts)
+    kwargs = {"radius_arcsec": 20.0, "find": "unique", "join_type": join_type}
+    got = _match(left, right, engine=engine, fallback_policy="error", **kwargs)
+    monkeypatch.undo()
+    expected = _match(left, right, engine="fast", **kwargs)
+    assert requests == [("all", "1and2")]
+    assert got.columns == expected.columns
+    assert _pairs(got) == _pairs(expected)
+    assert sorted(got["lid"].to_list()) == sorted(expected["lid"].to_list())
+    assert got["rid"].drop_nulls().is_unique().all()
+
+
+@pytest.mark.parametrize("matcher", ["sky", "skyerr"])
+def test_real_stilts_engine_unique_matches_fast(matcher):
+    from xmatcher import stilts
+
+    if not stilts.stilts_available():
+        pytest.skip("STILTS is not installed")
+    left, right = _field(seed=32, n_left=500, n_right=400)
+    kwargs = {"radius_arcsec": 20.0, "find": "unique", "matcher": matcher, "max_error": 10.0}
+    on_stilts = _match(left, right, engine="stilts", fallback_policy="error", **kwargs)
+    on_fast = _match(left, right, engine="fast", **kwargs)
+    assert _pairs(on_stilts) == _pairs(on_fast)
+    assert on_stilts["rid"].is_unique().all()

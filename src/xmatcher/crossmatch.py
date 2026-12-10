@@ -2415,6 +2415,12 @@ class CrossMatch:
 
         if not np.isfinite(radius_arcsec) or radius_arcsec <= 0:
             raise CrossMatchError("nway_match radius_arcsec must be positive and finite")
+        if find not in _matchers._NWAY_FIND_MODES:
+            # Checked before the association, which build_nway_frame also checks.
+            raise CrossMatchError(
+                f"find must be one of {sorted(_matchers._NWAY_FIND_MODES)} for N-way "
+                f"association, got {find!r}"
+            )
         n_cats = len(catalogues)
         magnitude_columns = [
             params.get(f"lr_magnitude_column_{n}") or params.get("lr_magnitude_column")

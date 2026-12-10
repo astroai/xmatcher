@@ -133,9 +133,10 @@ class MatchSpec:
     macauff_flux_columns: list[str] = field(default_factory=list)
     join_type: str = "1and2"
     # "best": each primary keeps its top-ranked counterpart (a counterpart may
-    # serve several primaries). "all": every admitted pair. "unique": a
+    # serve several primaries). "all": every admitted pair. "unique": a greedy
     # one-to-one assignment, best-ranked pairs first, so each source on either
-    # side appears at most once (STILTS ``find=best``).
+    # side appears at most once (it keeps every pair STILTS ``find=best`` keeps,
+    # and also gives a row whose best counterpart is taken its best free one).
     find: str = "best"
     # Bayesian-prior columns. When non-empty and present in both catalogues,
     # add empirical photometric KDE terms to the requested ``p_match`` score.
@@ -312,6 +313,7 @@ def _build_result(
     xgb_score: np.ndarray | None = None,
     auf_prob: np.ndarray | None = None,
     macauff_prob: np.ndarray | None = None,
+    extra_columns: dict[str, np.ndarray] | None = None,
 ) -> pl.DataFrame:
     # Sanitise before renaming so matched and unmatched rows share a schema.
     prefixes = (_PM_DRIFT_COLUMN, _PROPAGATED_COV_PREFIX, _EPOCH_SIGMA)
@@ -345,6 +347,8 @@ def _build_result(
         matched = matched.hstack(
             pl.DataFrame({"macauff_prob": np.asarray(macauff_prob, dtype=float)})
         )
+    for name, values in (extra_columns or {}).items():
+        matched = matched.hstack(pl.DataFrame({name: np.asarray(values, dtype=float)}))
 
     jt = spec.join_type
     parts = []
@@ -1580,6 +1584,11 @@ def _pair_order(
     return order
 
 
+def _pair_score(*scores: np.ndarray | None) -> np.ndarray | None:
+    """The scoring matcher's per-pair score (the first one present), if any."""
+    return next((values for values in scores if values is not None), None)
+
+
 def _one_to_one(
     left_idx: np.ndarray,
     right_idx: np.ndarray,
@@ -1590,8 +1599,10 @@ def _one_to_one(
 
     Pairs are taken best first (lowest *rank*, then smallest separation, then
     lowest right row, then lowest left row) and a pair is kept only when
-    neither of its rows is already taken: the symmetric best match of STILTS
-    ``find=best``. Non-finite ranks sort last.
+    neither of its rows is already taken, so a row whose best counterpart went
+    to a better pair takes its best free one. Non-finite ranks sort last.
+    STILTS ``find=best`` keeps only the first round below (the pairs that are
+    the best of both their rows), a subset of this assignment.
 
     Under that strict order the greedy result equals the result of repeatedly
     keeping every *locally dominant* pair (the best remaining pair of both its
@@ -1609,8 +1620,9 @@ def _one_to_one(
     # ``cand`` is kept in that order, so it never needs re-sorting.
     cand = _pair_order(left_idx, right_idx, np.asarray(seps, dtype=float), rank)
     # Row -> first position in ``cand`` and "row taken" flags, by direct indexing.
-    first_of_l = np.empty(int(left_idx.max()) + 1, dtype=np.int64)
-    first_of_r = np.empty(int(right_idx.max()) + 1, dtype=np.int64)
+    no_pos = np.iinfo(np.int64).max
+    first_of_l = np.full(int(left_idx.max()) + 1, no_pos, dtype=np.int64)
+    first_of_r = np.full(int(right_idx.max()) + 1, no_pos, dtype=np.int64)
     taken_l = np.zeros(first_of_l.size, dtype=bool)
     taken_r = np.zeros(first_of_r.size, dtype=bool)
     kept: list[np.ndarray] = []
@@ -1619,9 +1631,12 @@ def _one_to_one(
             break
         li, ri = left_idx[cand], right_idx[cand]
         positions = np.arange(cand.size, dtype=np.int64)
-        # Assigning in reverse leaves each row's first (best) position.
-        first_of_l[li[::-1]] = positions[::-1]
-        first_of_r[ri[::-1]] = positions[::-1]
+        # Each row's first (best) remaining position. ``ufunc.at`` is defined
+        # for repeated indices; plain fancy assignment is not.
+        first_of_l[li] = no_pos
+        first_of_r[ri] = no_pos
+        np.minimum.at(first_of_l, li, positions)
+        np.minimum.at(first_of_r, ri, positions)
         dominant = (first_of_l[li] == positions) & (first_of_r[ri] == positions)
         chosen = cand[dominant]
         kept.append(chosen)
@@ -1659,18 +1674,21 @@ def _unique_rank(
 ) -> np.ndarray:
     """Per-pair rank (lower is better) that ``find="best"`` uses, for ``unique``.
 
-    Scoring matchers rank by their score, descending; ``extra_distance_cols``
-    by the N-d distance; ``skyerr`` by separation over the pair's limit;
-    ``skyellipse`` by Mahalanobis d²; ``sky`` by separation.
+    ``extra_distance_cols`` rank by the N-d distance (for every matcher, as
+    ``find="best"`` reduces on it before any scoring); otherwise scoring
+    matchers rank by their score, descending; ``skyerr`` by separation over
+    the pair's limit; ``skyellipse`` by Mahalanobis d²; ``sky`` by separation.
     """
-    if score is not None:
-        return -np.asarray(score, dtype=float)
+    if left_idx.size == 0:
+        return np.array([], dtype=float)
     l_ra = left[left_src.ra_column].to_numpy()
     l_dec = left[left_src.dec_column].to_numpy()
     r_ra = right[right_src.ra_column].to_numpy()
     r_dec = right[right_src.dec_column].to_numpy()
     if spec.extra_distance_cols:
         return _nd_distances(left_idx, right_idx, l_ra, l_dec, r_ra, r_dec, left, right, spec)
+    if score is not None:
+        return -np.asarray(score, dtype=float)
     if spec.matcher == "skyerr":
         lsig = _pos_sigma_arcsec(left, left_src)
         rsig = _pos_sigma_arcsec(right, right_src)
@@ -3640,8 +3658,13 @@ def sky_match(
     tmpdir: str | None = None,
     right_suffix: str = _RIGHT_SUFFIX,
     _tree_workers: int = -1,
+    _rank_column: str | None = None,
 ) -> pl.LazyFrame:
-    """Run a positional crossmatch and return a lazy result frame."""
+    """Run a positional crossmatch and return a lazy result frame.
+
+    ``_rank_column`` (internal) adds each pair's ``find="unique"`` rank, so a
+    partitioned caller can make the one-to-one assignment over all partitions.
+    """
     _validate_coordinate_frames([left_src, right_src], target_epoch=spec.target_epoch)
     if not left_src.ra_column or not left_src.dec_column:
         raise CrossMatchError(f"RA/Dec columns unknown for '{left_src.name}'.")
@@ -3764,22 +3787,37 @@ def sky_match(
             )
         return frame
 
+    stilts_pairs: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
     if chosen == "stilts":
         # Coordinate errors are input errors, not engine-fallback conditions.
         left = _collect_side(left_lf, left_src, "left")
         right = _collect_side(right_lf, right_src, "right")
         try:
-            return stilts.stilts_sky_match(
-                left_src,
-                right_src,
+            if not unique:
+                return stilts.stilts_sky_match(
+                    left_src,
+                    right_src,
+                    left,
+                    right,
+                    engine_spec,
+                    stilts_cmd_base=stilts_cmd_base,
+                    java_opts=java_opts,
+                    tmpdir=tmpdir,
+                    right_suffix=right_suffix,
+                ).lazy()
+            # find="unique": STILTS supplies the admitted pairs and the
+            # assignment below runs as for every other engine (STILTS's own
+            # find=best never moves a row to a second-best counterpart).
+            stilts_pairs = _stilts_candidate_pairs(
                 left,
                 right,
+                left_src,
+                right_src,
                 engine_spec,
                 stilts_cmd_base=stilts_cmd_base,
                 java_opts=java_opts,
                 tmpdir=tmpdir,
-                right_suffix=right_suffix,
-            ).lazy()
+            )
         except Exception as exc:
             if spec.fallback_policy == "error":
                 raise CrossMatchError(
@@ -3788,7 +3826,10 @@ def sky_match(
             logger.warning("STILTS match failed (%s); falling back to fast engine.", exc)
             chosen = "fast"
 
-    if chosen == "astropy":
+    if stilts_pairs is not None:
+        l_idx, r_idx, seps = stilts_pairs
+        logger.info("STILTS sky match: %d admitted pairs.", len(l_idx))
+    elif chosen == "astropy":
         left = _collect_side(left_lf, left_src, "left")
         right = _collect_side(right_lf, right_src, "right")
         l_idx, r_idx, seps = _astropy_match(left, right, left_src, right_src, engine_spec)
@@ -3893,19 +3934,8 @@ def sky_match(
 
     # --- one-to-one assignment (find="unique") ------------------------------
     if unique and l_idx.size > 0:
-        score = next(
-            (
-                values
-                for values in (
-                    reliability_arr,
-                    ml_score_arr,
-                    xgb_score_arr,
-                    auf_prob_arr,
-                    macauff_prob_arr,
-                )
-                if values is not None
-            ),
-            None,
+        score = _pair_score(
+            reliability_arr, ml_score_arr, xgb_score_arr, auf_prob_arr, macauff_prob_arr
         )
         rank = _unique_rank(left, right, left_src, right_src, l_idx, r_idx, seps, spec, score)
         keep = _one_to_one(l_idx, r_idx, seps, rank)
@@ -3947,6 +3977,16 @@ def sky_match(
         )
 
     p_match = _bayesian_qualify(left, right, l_idx, r_idx, seps, left_src, right_src, spec)
+    extra_columns = None
+    if _rank_column is not None:
+        score = _pair_score(
+            reliability_arr, ml_score_arr, xgb_score_arr, auf_prob_arr, macauff_prob_arr
+        )
+        extra_columns = {
+            _rank_column: _unique_rank(
+                left, right, left_src, right_src, l_idx, r_idx, seps, spec, score
+            )
+        }
     return _build_result(
         left,
         right,
@@ -3962,6 +4002,7 @@ def sky_match(
         xgb_score=xgb_score_arr,
         auf_prob=auf_prob_arr,
         macauff_prob=macauff_prob_arr,
+        extra_columns=extra_columns,
     ).lazy()
 
 
@@ -3989,6 +4030,40 @@ def id_join(
     if join_type == "2not1":
         return right_lf.join(left_lf, left_on=id_right, right_on=id_left, how="anti", suffix=suffix)
     return left_lf.join(right_lf, left_on=id_left, right_on=id_right, how=how, suffix=suffix)
+
+
+def _stilts_candidate_pairs(
+    left: pl.DataFrame,
+    right: pl.DataFrame,
+    left_src: CatalogueSource,
+    right_src: CatalogueSource,
+    spec: MatchSpec,
+    *,
+    stilts_cmd_base: str | None = None,
+    java_opts: str | None = None,
+    tmpdir: str | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """STILTS's admitted pairs (``find=all``, inner join): row indices and separations."""
+    from . import stilts
+
+    if left.height == 0 or right.height == 0:
+        return np.array([], dtype=np.int64), np.array([], dtype=np.int64), np.array([], float)
+    left_row, right_row = "_xmatcher_stilts_row_1", "_xmatcher_stilts_row_2"
+    result = stilts.stilts_sky_match(
+        left_src,
+        right_src,
+        left.with_columns(pl.int_range(pl.len(), dtype=pl.Int64).alias(left_row)),
+        right.with_columns(pl.int_range(pl.len(), dtype=pl.Int64).alias(right_row)),
+        dataclasses.replace(spec, find="all", join_type="1and2"),
+        stilts_cmd_base=stilts_cmd_base,
+        java_opts=java_opts,
+        tmpdir=tmpdir,
+    )
+    return (
+        result[left_row].to_numpy().astype(np.int64),
+        result[right_row].to_numpy().astype(np.int64),
+        result[SEP_COLUMN].to_numpy().astype(float),
+    )
 
 
 def _stilts_unsupported(spec: MatchSpec) -> list[str]:

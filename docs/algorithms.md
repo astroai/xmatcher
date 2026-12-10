@@ -115,15 +115,22 @@ uses (separation for `sky`, $\theta/\min(R, N_\sigma(\sigma_1+\sigma_2))$ for
 `skyerr`, $d_{\text{M}}^2$ for `skyellipse`, $D$ for `extra_distance_cols`, the
 score, descending, for `lr`, `ml`, `xgb`, `auf` and `macauff`), with ties
 broken by separation, then the lower secondary row, then the lower primary
-row. A pair is kept when neither of its rows is already taken. This is the
-symmetric best match of STILTS `find=best`, and the result does not depend on
-the engine.
+row. A pair is kept when neither of its rows is already taken, so a primary
+whose best counterpart went to a better pair takes its best free one; the
+result does not depend on the engine (with `engine="stilts"`, STILTS supplies
+the admitted pairs and xmatcher assigns them). STILTS `tmatch2 find=best`
+(TOPCAT's symmetric best match) keeps only the pairs that are the best of both
+their rows, the first round below: a subset of `find="unique"`, equal to it
+when no row has to fall back to a second-best counterpart.
 
 The greedy pass is computed in rounds: every pair that is the best remaining
 pair of both its rows is kept, and the pairs that share a row with a kept pair
 are removed. Under a strict order this gives exactly the greedy result, so the
-rounds can be vectorised. `filter_expr` applies after the assignment, and a
-rejected pair is not replaced. `find="unique"` is not available for the
+rounds can be vectorised. The partitioned native HATS path (serial or on Ray)
+gathers every pixel's admitted pairs and assigns them once, over all pixels, so
+a counterpart near a pixel boundary is never given to primaries in two pixels.
+`filter_expr` applies after the assignment, and a rejected pair is not
+replaced. `find="unique"` is not available for the
 $N$-way association, `ray-union`, `ray-anchor` or the bounded-memory path,
 and is rejected there.
 
