@@ -70,7 +70,13 @@ def fill_missing_motion(
     if flag is not None and flag in schema.names():
         raise CrossMatchError(f"fill_missing_motion: the frame already has a '{flag}' column")
     duplicated = (
-        other.group_by(key).len().filter(pl.col("len") > 1).select(pl.len()).collect().item()
+        other.filter(pl.col(key).is_not_null())
+        .group_by(key)
+        .len()
+        .filter(pl.col("len") > 1)
+        .select(pl.len())
+        .collect()
+        .item()
     )
     if duplicated:
         raise CrossMatchError(

@@ -14,7 +14,7 @@ import numpy as np
 import polars as pl
 
 from . import io_utils
-from .astro_utils import epoch_jyear_expr
+from .astro_utils import JYEAR_PLAUSIBLE_RANGE, epoch_jyear_expr, implausible_epochs_error
 from .exceptions import CrossMatchError
 from .matchers import (
     _EPOCH_SIGMA,
@@ -465,7 +465,8 @@ def _align_epoch(
         lf = lf.with_columns(_sigma_expr(src, _EPOCH_SIGMA))
     prior_only = pm_prior and not (src.pm_ra_column or src.pm_dec_column)
     has_motion = bool(src.pm_ra_column and src.pm_dec_column)
-    if src.epoch_column and (has_motion or pm_prior or src.epoch is None):
+    dated_by_column = bool(src.epoch_column and (has_motion or pm_prior or src.epoch is None))
+    if dated_by_column:
         reference = epoch_jyear_expr(pl.col(src.epoch_column).cast(pl.Float64), src.epoch_unit)
     elif src.epoch is not None:
         # Without motion columns or the prior nothing moves, so the nominal
@@ -474,8 +475,24 @@ def _align_epoch(
     else:
         raise CrossMatchError(f"'{src.name}' needs a known epoch for proper motion alignment.")
     invalid_epoch = reference.is_null() | ~reference.is_finite() | (reference <= 0)
-    if lf.select(invalid_epoch.sum()).collect(engine="streaming").item():
+    # A JD or MJD column declared in Julian years dates its rows millennia away.
+    low, high = JYEAR_PLAUSIBLE_RANGE
+    outside = (reference < low) | (reference > high)
+    invalid, count, median = (
+        lf.select(
+            invalid_epoch.sum().alias("invalid"),
+            outside.sum().alias("outside"),
+            reference.filter(outside).median().alias("median"),
+        )
+        .collect(engine="streaming")
+        .row(0)
+    )
+    if invalid:
         raise CrossMatchError(f"'{src.name}' contains invalid proper motion reference epochs.")
+    if count:
+        raise implausible_epochs_error(
+            src.name, src.epoch_unit if dated_by_column else "jyear", int(count), float(median)
+        )
     moving = reference != epoch
     if has_motion:
         assert src.pm_ra_column and src.pm_dec_column

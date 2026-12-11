@@ -288,7 +288,7 @@ $$
 \qquad \theta_{ij} \le R
 $$
 
-where $\hat{\mathbf u}_i(t)$ is row $i$ propagated to $t$ as in [A](#a-epoch-propagation-target_epoch) (6D when complete) and $\hat{\mathbf v}_j$ is the fixed row's catalogue position.
+where $\hat{\mathbf u}_i(t)$ is row $i$ propagated to $t$ as in [A](#a-epoch-propagation-target_epoch) (6D when complete) and $\hat{\mathbf v}_j$ is the fixed row's catalogue position. A fixed row without an epoch takes the catalogue's nominal `epoch` (an error when there is none), and epochs outside 1000–3000 as Julian years are rejected as a wrong `epoch_unit` or as placeholders.
 
 **Annual parallax.** A fixed catalogue with `observer="earth"` gives positions seen from the Earth on the night of observation, which carry each star's annual parallax. The moving star's barycentric direction $\hat{\mathbf u}$ is then replaced by the direction from the Earth,
 

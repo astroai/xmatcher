@@ -337,6 +337,41 @@ def epoch_to_jyear(values, unit: str) -> np.ndarray:
     return arr
 
 
+# Julian-year epochs of astronomical catalogues lie far inside this range;
+# a Julian Date (~2.45e6) or MJD (~5e4) read as Julian years lies far outside.
+JYEAR_PLAUSIBLE_RANGE: tuple[float, float] = (1000.0, 3000.0)
+
+
+def check_jyear_epochs(epochs, *, name: str, unit: str) -> None:
+    """Raise :class:`CrossMatchError` when finite epochs are no plausible Julian years.
+
+    *epochs* are already converted from *unit*.  Values such as 2451000 or
+    51000 are a Julian Date or MJD column read as Julian years: the error
+    names the ``epoch_unit`` to set instead of propagating by millennia.
+    """
+    values = np.asarray(epochs, dtype=float)
+    finite = values[np.isfinite(values)]
+    low, high = JYEAR_PLAUSIBLE_RANGE
+    outside = finite[(finite < low) | (finite > high)]
+    if outside.size:
+        raise implausible_epochs_error(name, unit, outside.size, float(np.median(outside)))
+
+
+def implausible_epochs_error(name: str, unit: str, count: int, median: float) -> CrossMatchError:
+    """The error for *count* epochs outside :data:`JYEAR_PLAUSIBLE_RANGE` (median *median*)."""
+    low, high = JYEAR_PLAUSIBLE_RANGE
+    if 2_400_000.0 <= median <= 2_500_000.0:
+        hint = ' They look like Julian Dates: set epoch_unit="jd".'
+    elif 30_000.0 <= median <= 80_000.0:
+        hint = ' They look like Modified Julian Dates: set epoch_unit="mjd".'
+    else:
+        hint = " If they are placeholders for unknown epochs (0, -999), make them null."
+    return CrossMatchError(
+        f"'{name}' has {count} epochs outside {low:g}-{high:g} as Julian years "
+        f"(epoch_unit={unit!r}; median {median:.6g}).{hint}"
+    )
+
+
 def epoch_jyear_expr(expr, unit: str):
     """The polars counterpart of :func:`epoch_to_jyear` for a Float64 expression."""
     unit = validate_epoch_unit(unit)

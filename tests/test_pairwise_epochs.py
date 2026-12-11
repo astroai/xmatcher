@@ -18,6 +18,7 @@ from xmatcher.astro_utils import (
 from xmatcher.exceptions import ConfigError, CrossMatchError
 from xmatcher.matchers import (
     _PM_DRIFT_COLUMN,
+    SEP_COLUMN,
     _apply_pm_drift_prior,
     _apply_proper_motion,
     sky_match,
@@ -316,6 +317,26 @@ def test_pairwise_epochs_report_rows_without_motion(caplog):
     assert "fill_missing_motion" in caplog.text
 
 
+def test_pairwise_epochs_date_undated_rows_at_the_catalogue_epoch(caplog):
+    gaia, twomass, _ = _survey(n=40, n_fast=0, parallax=False)
+    spec = MatchSpec(radius_arcsec=0.5, pairwise_epochs=True)
+    # Rows without a date are matched at the nominal epoch, as at target_epoch.
+    undated = twomass.with_columns(
+        pl.when(pl.col("designation") < 4).then(None).otherwise(pl.col("jdate")).alias("jdate")
+    )
+    with caplog.at_level(logging.INFO, logger="xmatcher.matchers"):
+        out = _match(gaia, undated, spec, observer="barycentric")
+    assert "4 of 40 rows of 'twomass' have no epoch" in caplog.text
+    dated = _match(gaia, twomass, spec, observer="barycentric")
+    later = dated.filter(pl.col("designation") >= 4)
+    assert out.filter(pl.col("designation") >= 4).equals(later)
+    first = twomass.filter(pl.col("designation") < 4)
+    nominal = _match(gaia, first, spec, epoch_column=None, observer="barycentric")
+    nominal = nominal.sort("designation")
+    early = out.filter(pl.col("designation") < 4).sort("designation")
+    np.testing.assert_allclose(early[SEP_COLUMN].to_numpy(), nominal[SEP_COLUMN].to_numpy())
+
+
 def test_pairwise_epochs_validation():
     with pytest.raises(ValueError, match="exclusive"):
         MatchSpec(pairwise_epochs=True, target_epoch=2000.0)
@@ -343,9 +364,11 @@ def test_pairwise_epochs_validation():
         _match(gaia, twomass.drop("jdate"), spec)
     with pytest.raises(CrossMatchError, match="declare epoch or epoch_column"):
         _match(gaia, twomass, spec, epoch=None, epoch_column=None)
-    bad = twomass.with_columns(pl.lit(None, dtype=pl.Float64).alias("jdate"))
-    with pytest.raises(CrossMatchError, match="20 rows with a missing or invalid epoch"):
-        _match(gaia, bad, spec)
+    undated = twomass.with_columns(pl.lit(None, dtype=pl.Float64).alias("jdate"))
+    with pytest.raises(CrossMatchError, match="20 rows with a missing epoch and no catalogue"):
+        _match(gaia, undated, spec, epoch=None)
+    with pytest.raises(CrossMatchError, match='look like Julian Dates: set epoch_unit="jd"'):
+        _match(gaia, twomass, spec, epoch_unit="jyear")
     with pytest.raises(CrossMatchError, match="Pairwise-epoch propagation requires ICRS"):
         sky_match(
             _mover(frame="fk5"), _fixed(frame="fk5"), gaia.lazy(), twomass.lazy(), spec
@@ -443,6 +466,20 @@ def _with_gaps(n=6):
         pl.lit(0.2).alias("ra_error"),
         pl.lit(0.2).alias("dec_error"),
     )
+
+
+def test_target_epoch_notes_that_the_earth_observer_needs_pairwise_epochs(caplog):
+    gaia, twomass, _ = _survey(n=10, n_fast=0)
+    with caplog.at_level(logging.INFO, logger="xmatcher.matchers"):
+        sky_match(
+            _mover(),
+            _fixed(),
+            gaia.lazy(),
+            twomass.lazy(),
+            MatchSpec(radius_arcsec=1.0, target_epoch=2000.0),
+            engine="fast",
+        ).collect()
+    assert "annual parallax is applied only with pairwise_epochs" in caplog.text
 
 
 def test_target_epoch_reports_rows_without_motion(caplog):
@@ -584,6 +621,23 @@ def test_fill_missing_motion_copies_the_companion_solution():
     assert lazy.collect().drop("pmra").equals(out.drop("pmra", "motion_filled"))
 
 
+def test_fill_missing_motion_ignores_companion_rows_without_a_key():
+    frame = pl.DataFrame(
+        {"source_id": [1], "pmra": [None], "pmdec": [None], "parallax": [1.0]},
+        schema_overrides={"pmra": pl.Float64, "pmdec": pl.Float64},
+    )
+    companion = pl.DataFrame(
+        {
+            "source_id": [None, None, 1],
+            "pmra": [5.0, 6.0, 7.0],
+            "pmdec": [5.0, 6.0, 8.0],
+            "parallax": [5.0, 6.0, 9.0],
+        }
+    )
+    out = fill_missing_motion(frame, companion)
+    assert out.select("pmra", "pmdec", "parallax", "motion_filled").row(0) == (7.0, 8.0, 9.0, True)
+
+
 def test_fill_missing_motion_rejects_ambiguous_or_incomplete_inputs():
     frame = pl.DataFrame({"source_id": [1], "pmra": [None], "pmdec": [None], "parallax": [1.0]})
     twice = pl.DataFrame(
@@ -617,9 +671,35 @@ def test_registry_dates_each_twomass_row():
     source = CrossMatch().resolve_source("twomass_psc_hats", {})
     assert (source.epoch_column, source.epoch_unit, source.observer) == ("jdate", "jd", "earth")
     assert "jdate" in (source.default_columns or [])
-    # A user's own epoch column is in Julian years unless they say otherwise.
+    # A user's own epoch column is in Julian years unless they say otherwise;
+    # naming the registry's own column keeps the registry's unit.
     own = CrossMatch().resolve_source("twomass_psc_hats", {"epoch_column": "my_epoch"})
     assert (own.epoch_column, own.epoch_unit) == ("my_epoch", "jyear")
+    same = CrossMatch().resolve_source("twomass_psc_hats", {"epoch_column": "jdate"})
+    assert (same.epoch_column, same.epoch_unit) == ("jdate", "jd")
+    mjd = CrossMatch().resolve_source(
+        "twomass_psc_hats", {"epoch_column": "mjd", "epoch_unit": "mjd"}
+    )
+    assert (mjd.epoch_column, mjd.epoch_unit) == ("mjd", "mjd")
+
+
+def test_julian_dates_read_as_julian_years_are_rejected():
+    from xmatcher.astro_utils import check_jyear_epochs
+
+    check_jyear_epochs([1997.5, 2016.0, float("nan")], name="ok", unit="jyear")
+    with pytest.raises(CrossMatchError, match="Modified Julian Dates"):
+        check_jyear_epochs([51000.0, 51500.0], name="m", unit="jyear")
+    with pytest.raises(CrossMatchError, match="1 epochs outside"):
+        check_jyear_epochs([2000.0, 12.0], name="x", unit="jyear")
+    gaia, twomass, _ = _survey(n=8, n_fast=0)
+    as_years = _mover(epoch=None, epoch_column="jdate")
+    with pytest.raises(CrossMatchError, match='set epoch_unit="jd"'):
+        _apply_proper_motion(
+            gaia.with_columns(twomass["jdate"]), gaia.head(0), as_years, _mover(), 2000.0
+        )
+    # The bounded-memory and skyerr alignment checks the same.
+    with pytest.raises(CrossMatchError, match='set epoch_unit="jd"'):
+        _align_epoch(gaia.with_columns(twomass["jdate"]).lazy(), as_years, 2000.0)
 
 
 def test_config_rejects_unknown_epoch_unit_or_observer(tmp_path):
