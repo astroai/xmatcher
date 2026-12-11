@@ -51,6 +51,7 @@ Every subcommand accepts these options, before or after the subcommand name:
 | [`sync`](#xmatcher-sync) | Mirror remote TAP or HATS catalogues into the local HATS cache. |
 | [`project-hats`](#xmatcher-project-hats) | Write a narrower HATS tree retaining only specified columns. |
 | [`export-hats`](#xmatcher-export-hats) | Flatten a configured, synced or local HATS catalogue to one `.parquet` or `.fits` file. |
+| [`qa-hats`](#xmatcher-qa-hats) | Check a local HATS catalogue in bounded memory and write a PASS/WARN/FAIL report. |
 | [`convert`](#xmatcher-convert) | Convert a local catalogue between FITS, Parquet, HATS and CSV, in any direction. |
 | [`completion`](#xmatcher-completion) | Emit a shell completion script for `bash`, `zsh`, or `fish`. |
 | [`doctor`](#xmatcher-doctor) | Compare the active configuration with the bundled baseline and report drift. |
@@ -101,7 +102,7 @@ xmatcher match [catalogues ...] [options]
 
 | Option | Default | Description |
 |---|---|---|
-| `--matches best\|all` | `best` for pairwise matching, `all` for `ray-union` | Keep the best-ranked eligible match or all eligible matches. The method determines the ranking. |
+| `--matches best\|all\|unique\|mutual` | `best` for pairwise matching, `all` for `ray-union` | Keep the best-ranked eligible match per source of catalogue 1, all eligible matches, a one-to-one assignment (`unique`) in which each source of either catalogue appears at most once, or only the pairs that are the best match of both their sources (`mutual`, as STILTS `find=best`). The method determines the ranking. |
 | `--post-match-filter SQL` | none | SQL condition applied to selected matches. A rejected best match leaves the primary source without a retained counterpart. |
 | `--extra-distance-cols COLUMN:WEIGHT,...` | none | Rank eligible pairs using sky position and weighted column differences (e.g. `g:0.5,bp_rp:0.3`). |
 | `--keep-rows ROWS` | `matched` (`all-sources` with `--union`) | Select output rows after match selection. See the table below. |
@@ -126,7 +127,8 @@ first catalogue. See its [engine limits](ray-anchor.md#limits).
 | Option | Default | Description |
 |---|---|---|
 | `--target-epoch JYEAR` | none | Propagate positions with available motion measurements to this Julian-year epoch, for example `2016.0`. |
-| `--pm-prior` | off | Add estimated drift uncertainty for sources lacking measured proper motions (Wilson 2023). Requires `--target-epoch`. |
+| `--pairwise-epochs` | off | Instead of one target epoch, compare each pair at the epoch of its row in the catalogue without proper motions (for example 2MASS `jdate`), adding the annual parallax when that catalogue was observed from the Earth (`observer=earth`). Matcher `sky`, two catalogues. |
+| `--pm-prior` | off | Add estimated drift uncertainty for sources lacking measured proper motions (Wilson 2023), including rows of a catalogue with proper motions whose motion is missing. Requires `--target-epoch`. |
 | `--pm-prior-mag-col COL` | none | Magnitude column used to refine the proper-motion drift dispersion. |
 
 ### Match by source identifier
@@ -160,8 +162,10 @@ to select the region to retrieve from a remote catalogue.
 Keys accepted by `--catalogue-option` are `ra_column`, `dec_column`,
 `id_column`, `ra_err_column`, `dec_err_column`, `corr_column`,
 `pos_err_units`, `default_pos_error_arcsec`, `epoch`, `epoch_column`,
-`pm_ra_column`, `pm_dec_column`, `parallax_column`, `radial_velocity_column`,
-`frame` and `lr_magnitude_column`. An unknown key is an error.
+`epoch_unit` (`jyear`, `jd` or `mjd`: what `epoch_column` holds), `observer`
+(`barycentric` or `earth`), `pm_ra_column`, `pm_dec_column`,
+`parallax_column`, `radial_velocity_column`, `frame` and
+`lr_magnitude_column`. An unknown key is an error.
 Specify positional uncertainty units with `pos_err_units`. The RA
 uncertainty and proper motion columns use the east component on the tangent
 plane (including the cosine of declination).
@@ -377,7 +381,8 @@ replica root inside a read-only root is refused.
 | `--rate-limit FLOAT` | catalogue `sync.rate_limit_rps`, else `cache.rate_limit_rps`, else `1.0` | Requests/sec per remote host; `0` disables throttling. |
 | `--force` | off | Refetch every file or page, ignoring the incremental manifest. |
 | `--cache-root PATH` | as for `match` | Durable cache root for mirrored HATS catalogues. |
-| `--threads INT` | `8` | Parallel download workers. |
+| `--output-dir DIR` | none | Mirror one remote HATS catalogue straight into `DIR` as a flat HATS tree, downloading to `.part` files and resuming cleanly. `DIR` may not hold another catalogue's or release's mirror unless `--force` is given, and readers refuse it until a sync has finished (`sync.json` records `fetched_at`). |
+| `--threads INT`, `--workers INT` | `8` | Parallel download workers. |
 | `--hats-split-rows INT` | `100000` | Subdivide a HEALPix cell above this row count when a TAP table is converted to HATS. |
 | `--fresh-after DAYS` | always probe | Skip the change-probe for copies fully synced within this many days. |
 | `--min-free-gib FLOAT` | `10.0` | Fail fast when the cache root has less free space than this many GiB. `XMATCHER_MIN_FREE_GB` overrides the default. |
@@ -444,6 +449,63 @@ xmatcher export-hats ./gaia_core.hats gaia_core.fits --columns Source,RA_ICRS,DE
 |---|---|---|
 | `--columns COLS` | all | Comma-separated columns to retain. |
 | `--keep-healpix29` | off | Keep the HATS `_healpix_29` index column. |
+
+---
+
+## `xmatcher qa-hats`
+
+Checks a local HATS v0 or v1.0 catalogue in bounded memory and writes
+`qa_report.json` and a Markdown summary, `QA_REPORT.md`, to `--output-dir`.
+Six layers each report PASS, WARN or FAIL:
+
+1. Structure: `hats.properties` or `properties`, NESTED ordering,
+   `partition_info` against the Parquet files, one schema across all
+   partitions (string-typed photometry is flagged), and the row count against
+   `hats_nrows`.
+2. Coordinates and HEALPix: finite RA/Dec in range, `_healpix_29` against
+   `cdshealpix`, rows outside their partition, and the footprint.
+3. Identifiers: the `--id-cols` key is non-null and unique within and across
+   partitions.
+4. Astrometry and epochs: the epoch range and placeholder values, positional
+   error quantiles, positive-definite covariances and, with `--gaia-ref`, the
+   sign of high proper motions.
+5. Photometry: finite fractions, quantiles and placeholder values per band,
+   and, with `--gaia-ref`, a bright-star colour check.
+6. Usability: a cone search, a column projection and, with `--expect-acl`, the
+   POSIX world-access policy.
+
+Layer 1 reads every partition; `--sample-parts` limits the row-level layers
+to a deterministic sample. The exit status is `0` for PASS or WARN and `1` when
+any layer fails. The same checks run from Python as `xmatcher.qa_hats` (see the
+[API](api.md#hats-quality-checks-and-repair)).
+
+```bash
+xmatcher qa-hats <hats_dir> --output-dir DIR [options]
+```
+
+```bash
+xmatcher qa-hats /arc/projects/hats/gaia/dr4 --output-dir ./qa/gaia_dr4 --expect-acl public
+xmatcher qa-hats /arc/projects/hats/ps1/otmo --output-dir ./qa/ps1 \
+    --id-cols objID --epoch-col epochMean --epoch-format mjd \
+    --gaia-ref /arc/projects/hats/gaia/dr4 --sample-parts 64 --ps1-ndet-audit
+```
+
+### Options
+
+| Option | Default | Description |
+|---|---|---|
+| `-o DIR`, `--output-dir DIR` | required | Directory for `qa_report.json` and `QA_REPORT.md`. |
+| `--id-cols COLS` | none | Comma-separated identifier column(s) for the layer 3 uniqueness check. |
+| `--phot-cols COLS` | none | Comma-separated photometric columns for the layer 1 type and layer 5 checks. |
+| `--err-cols COLS` | none | Comma-separated positional or photometric error (or inverse-variance) columns. |
+| `--epoch JYEAR` | `hats_coordinate_epoch` | The catalogue's coordinate epoch in Julian years. |
+| `--epoch-col COL` | none | Per-row epoch column for the layer 4 checks. |
+| `--epoch-format jyear\|mjd\|jd` | detected | What `--epoch-col` holds. |
+| `--gaia-ref GAIA_HATS` | none | A local Gaia HATS catalogue for the proper-motion sign and colour checks. |
+| `--sample-parts N` | all | Check N partitions, chosen deterministically, in layers 2 to 6. |
+| `--expect-acl public\|private` | none | Require world read access (`public`: `o+rX`) or none (`private`: `o-rwx`). |
+| `--ps1-ndet-audit` | off | Tabulate Pan-STARRS `nDetections`/`nStackDetections` against finite photometry. |
+| `--ra-col COL`, `--dec-col COL` | `hats_col_ra`, `hats_col_dec` | Coordinate columns. |
 
 ---
 

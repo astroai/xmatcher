@@ -10,20 +10,29 @@ from __future__ import annotations
 
 import logging
 import math
-import os
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import polars as pl
 
 from . import _torchsky
 from .exceptions import CrossMatchError
-from .matchers import MatchSpec, sky_match
+from .matchers import _ONE_TO_ONE_FIND_MODES, MatchSpec, sky_match
 from .sources import CatalogueSource, is_remote_hats_uri
 
 logger = logging.getLogger(__name__)
+
+# ``find="unique"`` and ``"mutual"`` on the pixel path: every pixel task
+# returns all its admitted pairs with these row identities and the pair's
+# rank, and the driver reduces them over all pixels (a counterpart near a
+# pixel boundary is a candidate of left rows in several pixels).
+_LPIX, _LROW = "__xm_left_pix", "__xm_left_row"
+_RPIX, _RROW = "__xm_right_pix", "__xm_right_row"
+_RANK = "__xm_unique_rank"
+_UNIQUE_COLUMNS = (_LPIX, _LROW, _RPIX, _RROW, _RANK)
 
 
 def _hats_root(src: CatalogueSource) -> Path:
@@ -187,6 +196,72 @@ def margin_pixels(
     ]
 
 
+def _with_row_ids(df: pl.DataFrame, pix: int, pix_column: str, row_column: str) -> pl.DataFrame:
+    """Tag each row with its pixel and its row number in that pixel."""
+    return df.with_columns(
+        pl.lit(int(pix), dtype=pl.Int64).alias(pix_column),
+        pl.int_range(pl.len(), dtype=pl.Int64).alias(row_column),
+    )
+
+
+def _unique_over_pixels(
+    frame: pl.DataFrame, spec: MatchSpec, left_columns: Sequence[str]
+) -> pl.DataFrame:
+    """One-to-one reduction over the pairs of every pixel (``unique``, ``mutual``).
+
+    *frame* holds every pixel's admitted pairs (and, for outer joins, its left
+    rows without any) with the row identities and rank columns. The pairs are
+    reduced as :func:`xmatcher.matchers._one_to_one` does in memory, then
+    ``filter_expr`` and the join type apply, as in :func:`sky_match`.
+    """
+    from . import matchers  # noqa: PLC0415
+
+    internal = [c for c in _UNIQUE_COLUMNS if c in frame.columns]
+    if _RROW not in frame.columns:
+        return frame.drop(internal)
+    pairs = frame.filter(pl.col(_RROW).is_not_null())
+
+    def dense(pix: str, row: str) -> np.ndarray:
+        # (pixel, row) -> its dense rank in (pixel, row) order: the pixel's
+        # offset plus the row, then ranked (as np.unique, without its sort of
+        # row tuples, which is ~20x slower at 10^7 pairs).
+        sizes = pairs.group_by(pix).agg((pl.col(row).max() + 1).alias("n")).sort(pix)
+        starts = sizes["n"].cum_sum() - sizes["n"]
+        flat = pl.col(pix).replace_strict(sizes[pix], starts, return_dtype=pl.Int64) + pl.col(row)
+        return pairs.select(flat.rank("dense").cast(pl.Int64) - 1).to_series().to_numpy()
+
+    keep = matchers._one_to_one(
+        dense(_LPIX, _LROW),
+        dense(_RPIX, _RROW),
+        pairs[matchers.SEP_COLUMN].to_numpy(),
+        pairs[_RANK].to_numpy(),
+        mutual=spec.find == "mutual",
+    )
+    kept = pairs[keep]
+    if spec.filter_expr and kept.height:
+        try:
+            kept = (
+                pl.SQLContext(tmp=kept)
+                .execute(f"SELECT * FROM tmp WHERE {spec.filter_expr}")
+                .collect()
+            )
+        except Exception as exc:
+            raise CrossMatchError(f"Invalid filter_expr {spec.filter_expr!r}: {exc}") from exc
+    order = [_LPIX, _LROW]
+    if spec.join_type == "1and2":
+        return kept.sort(order).drop(internal)
+    left_ids = frame.select(order).unique()
+    unmatched = (
+        frame.join(left_ids.join(kept.select(order), on=order, how="anti"), on=order, how="semi")
+        .unique(subset=order, keep="first")
+        .select([c for c in left_columns if c in frame.columns])
+        .sort(order)
+    )
+    if spec.join_type == "1not2":
+        return unmatched.drop([c for c in internal if c in unmatched.columns])
+    return pl.concat([kept.sort(order), unmatched], how="diagonal_relaxed").drop(internal)
+
+
 def _frame_source(base: CatalogueSource, df: pl.DataFrame) -> CatalogueSource:
     return replace(
         base,
@@ -209,6 +284,7 @@ def _match_frames(
     right_suffix: str,
     *,
     worker_task: bool = False,
+    rank_column: str | None = None,
 ) -> pl.DataFrame:
     lsrc = _frame_source(left_src, left_df)
     rsrc = _frame_source(right_src, right_df)
@@ -226,8 +302,92 @@ def _match_frames(
         right_suffix=right_suffix,
         # Ray allocates one CPU per pixel task; no nested tree pool.
         _tree_workers=1 if worker_task and engine == "ray" else -1,
+        _rank_column=rank_column,
     )
     return result.collect()
+
+
+def _checked_pixel_task(expected: dict[str, Any] | None, *args: Any) -> pl.DataFrame:
+    """:func:`_pixel_task_payload` on a worker checked against the driver."""
+    from . import ray_cluster  # noqa: PLC0415
+
+    ray_cluster.check_worker(expected)
+    return _pixel_task_payload(*args)
+
+
+def _pixel_tasks_on_ray(
+    left_pixels: list[tuple[int, int, Path]],
+    args: tuple[Any, ...],
+    right_empty_schema: pl.Schema | None,
+    spec: MatchSpec,
+    pair_ids: bool = False,
+) -> pl.DataFrame | None:
+    """Match each left pixel as a Ray task; ``None`` to run them serially here.
+
+    Only a private local Ray may fall back to the serial path (and only under
+    ``fallback_policy='warn'``): a named cluster that fails is an error.
+    """
+    try:
+        import ray as ray_mod  # noqa: PLC0415
+    except ImportError as exc:
+        if spec.fallback_policy == "error":
+            raise CrossMatchError(f"HATS native Ray execution failed: {exc}") from exc
+        logger.warning("HATS native Ray unavailable (%s); serial pixel tasks", exc)
+        return None
+    from . import ray_cluster  # noqa: PLC0415
+
+    try:
+        session = ray_cluster.connect(ray_mod, engine="ray")
+    except ray_cluster.RayInitError as exc:
+        if spec.fallback_policy == "error" or exc.target.remote:
+            raise CrossMatchError(f"HATS native Ray execution failed: {exc}") from exc
+        logger.warning("HATS native Ray unavailable (%s); serial pixel tasks", exc)
+        return None
+    try:
+        ray_cluster.preflight(ray_mod, session, engine="ray")
+        right_index, right_hats, right_all, *rest = args
+        remote_fn: Any = ray_mod.remote(_checked_pixel_task)
+        index_ref = ray_mod.put(right_index)
+        frame_ref = ray_mod.put(right_all)
+        frames: dict[int, pl.DataFrame] = {}
+
+        def submit(item: tuple[int, tuple[int, int, Path]]) -> Any:
+            _, (order, pix, path) = item
+            return remote_fn.remote(
+                session.expected,
+                order,
+                pix,
+                str(path),
+                index_ref,
+                right_hats,
+                frame_ref,
+                *rest,
+                right_empty_schema,
+                pair_ids,
+            )
+
+        ray_cluster.run_bounded(
+            ray_mod,
+            list(enumerate(left_pixels)),
+            submit,
+            lambda item, frame: frames.__setitem__(item[0], frame),
+            settings=session.settings,
+            label="HATS native ray",
+            request_of=lambda _item: {"CPU": 1.0},
+            target=session.target,
+        )
+        return pl.concat([frames[i] for i in range(len(left_pixels))], how="diagonal_relaxed")
+    except Exception as exc:
+        # A named cluster that fails must not quietly turn into a serial
+        # run on this machine.
+        if spec.fallback_policy == "error" or session.target.remote:
+            raise CrossMatchError(f"HATS native Ray execution failed: {exc}") from exc
+        logger.warning("HATS native Ray unavailable (%s); serial pixel tasks", exc)
+        return None
+    finally:
+        if session.owns:
+            # Stop only the cluster this call started.
+            ray_mod.shutdown()
 
 
 def _pixel_task_payload(
@@ -243,19 +403,30 @@ def _pixel_task_payload(
     right_suffix: str,
     engine: str = "fast",
     right_empty_schema: pl.Schema | None = None,
+    pair_ids: bool = False,
 ) -> pl.DataFrame:
     left_df = _load_pixel_path(Path(left_path))
+    if pair_ids:
+        left_df = _with_row_ids(left_df, pix, _LPIX, _LROW)
     if right_hats:
         marg = (
             _healpix_neighbors(order, pix, radius_arcsec=spec.radius_arcsec) if right_index else []
         )
-        frames = [_load_pixel_path(Path(right_index[p])) for p in marg if p in right_index]
-        frames = [f for f in frames if f.height > 0]
+        frames = []
+        for p in marg:
+            if p not in right_index:
+                continue
+            frame = _load_pixel_path(Path(right_index[p]))
+            if frame.height > 0:
+                frames.append(_with_row_ids(frame, p, _RPIX, _RROW) if pair_ids else frame)
         if frames:
             right_df = pl.concat(frames, how="diagonal_relaxed")
         else:
             right_df = pl.DataFrame(schema=right_empty_schema)
+            if pair_ids:
+                right_df = _with_row_ids(right_df, -1, _RPIX, _RROW)
     else:
+        # A local right catalogue carries its row identities from the driver.
         right_df = right_payload
     return _match_frames(
         src1,
@@ -266,6 +437,7 @@ def _pixel_task_payload(
         engine,
         right_suffix,
         worker_task=True,
+        rank_column=_RANK if pair_ids else None,
     )
 
 
@@ -303,6 +475,7 @@ def hats_native_crossmatch(
         or spec.probabilistic
         or bool(spec.extra_distance_cols)
         or spec.target_epoch is not None
+        or spec.pairwise_epochs
         or any(
             _read_properties(root).get("hats_ordering", "NESTED").upper() == "RING"
             for root in (left_root, right_root)
@@ -352,6 +525,20 @@ def hats_native_crossmatch(
 
     assert left_root is not None
     left_inventory = left_pixels
+    # find="unique"/"mutual": pixels return all their admitted pairs (inner,
+    # or with their unmatched left rows for the outer joins); the reduction,
+    # the filter and the join type apply over all pixels (_unique_over_pixels).
+    unique = spec.find in _ONE_TO_ONE_FIND_MODES
+    pixel_spec = (
+        replace(
+            spec,
+            find="all",
+            filter_expr=None,
+            join_type="1and2" if spec.join_type == "1and2" else "all1",
+        )
+        if unique
+        else spec
+    )
     right_all = None
     right_empty_schema = None
     if right_root is not None:
@@ -359,6 +546,8 @@ def hats_native_crossmatch(
     else:
         right_lf = local_lf2 if local_lf2 is not None else src2.lazy()
         right_all = right_lf.collect() if left_pixels else right_lf.limit(0).collect()
+        if unique:
+            right_all = _with_row_ids(right_all, -1, _RPIX, _RROW)
         # Pruning drops left pixels with no right source nearby: only an inner
         # join may lose those rows, and the needed-pixel set is computed at a
         # single order, so a mixed-order left tree is not pruned.  (Target-epoch
@@ -396,7 +585,7 @@ def hats_native_crossmatch(
                 left_pixels = [p for p in left_pixels if p[1] in needed]
 
     if not left_pixels:
-        return _match_frames(
+        empty = _match_frames(
             src1,
             src2,
             pl.DataFrame(schema=_pixel_schema(left_root, left_inventory)),
@@ -406,50 +595,23 @@ def hats_native_crossmatch(
             right_suffix,
             worker_task=True,
         )
+        return empty.drop([c for c in _UNIQUE_COLUMNS if c in empty.columns])
 
     right_idx_str = {pix: str(path) for _, pix, path in right_pixels}
 
+    def finish(frame: pl.DataFrame) -> pl.DataFrame:
+        if not unique:
+            return frame
+        left_columns = [*_pixel_schema(left_root, left_inventory).names(), _LPIX, _LROW]
+        return _unique_over_pixels(frame, spec, left_columns)
+
     if eng == "ray":
-        owns_ray = False
-        try:
-            import ray as ray_mod
-
-            from .ray_union import _init_ray
-
-            if not ray_mod.is_initialized():
-                _init_ray(ray_mod, engine="ray")
-                owns_ray = True
-            remote_fn: Any = ray_mod.remote(_pixel_task_payload)
-            right_index_ref = ray_mod.put(right_idx_str)
-            right_frame_ref = ray_mod.put(right_all)
-            futures = [
-                remote_fn.remote(
-                    order,
-                    pix,
-                    str(path),
-                    right_index_ref,
-                    right_hats,
-                    right_frame_ref,
-                    src1,
-                    src2,
-                    spec,
-                    right_suffix,
-                    eng,
-                    right_empty_schema,
-                )
-                for order, pix, path in left_pixels
-            ]
-            return pl.concat(ray_mod.get(futures), how="diagonal_relaxed")
-        except Exception as exc:
-            # A named cluster (RAY_ADDRESS) that fails must not quietly turn
-            # into a serial run on this machine.
-            if spec.fallback_policy == "error" or os.environ.get("RAY_ADDRESS"):
-                raise CrossMatchError(f"HATS native Ray execution failed: {exc}") from exc
-            logger.warning("HATS native Ray unavailable (%s); serial pixel tasks", exc)
-        finally:
-            if owns_ray:
-                # Stop only the cluster this call started.
-                ray_mod.shutdown()
+        args = (right_idx_str, right_hats, right_all, src1, src2, pixel_spec, right_suffix, eng)
+        on_ray = _pixel_tasks_on_ray(
+            left_pixels, args, right_empty_schema, pixel_spec, pair_ids=unique
+        )
+        if on_ray is not None:
+            return finish(on_ray)
 
     results = [
         _pixel_task_payload(
@@ -461,11 +623,12 @@ def hats_native_crossmatch(
             right_all,
             src1,
             src2,
-            spec,
+            pixel_spec,
             right_suffix,
             eng,
             right_empty_schema,
+            unique,
         )
         for order, pix, path in left_pixels
     ]
-    return pl.concat(results, how="diagonal_relaxed")
+    return finish(pl.concat(results, how="diagonal_relaxed"))

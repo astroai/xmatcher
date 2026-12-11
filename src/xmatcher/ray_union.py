@@ -69,7 +69,7 @@ from typing import Any
 import numpy as np
 import polars as pl
 
-from . import matchers
+from . import matchers, ray_cluster
 from .exceptions import CrossMatchError
 from .hats_native import _pixel_parquet_files
 from .sources import CatalogueSource
@@ -136,6 +136,7 @@ class CataloguePlan:
     parallax_column: str | None = None
     radial_velocity_column: str | None = None
     frame: str = "icrs"
+    epoch_unit: str = "jyear"  # what epoch_column holds (jyear, jd or mjd)
 
 
 @dataclass
@@ -630,6 +631,7 @@ def build_union_plan(
                 parallax_column=_map_col(src.parallax_column),
                 radial_velocity_column=_map_col(src.radial_velocity_column),
                 frame=src.frame or "icrs",
+                epoch_unit=src.epoch_unit,
             )
         )
 
@@ -816,6 +818,7 @@ def _plan_source(cat: CataloguePlan) -> CatalogueSource:
         parallax_column=cat.parallax_column,
         radial_velocity_column=cat.radial_velocity_column,
         frame=cat.frame,
+        epoch_unit=cat.epoch_unit,
     )
 
 
@@ -866,6 +869,7 @@ def _cat_frame(
                 target_epoch,
                 propagate_covariance=plan.matcher == "skyellipse",
                 fallback_policy=plan.fallback_policy,
+                pm_prior=plan.pm_prior,
             )
             if plan.pm_prior:
                 frame, _, _, _ = matchers._apply_pm_drift_prior(
@@ -1664,7 +1668,10 @@ def _chunk_task_factory() -> Any:
     import ray  # noqa: PLC0415
 
     @ray.remote(num_cpus=1.0)
-    def chunk_task(plan: UnionPlan, chunk: ChunkPlan) -> dict[str, Any]:
+    def chunk_task(
+        plan: UnionPlan, chunk: ChunkPlan, expected: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        ray_cluster.check_worker(expected)
         return _run_chunk(plan, chunk)
 
     return chunk_task
@@ -1674,7 +1681,10 @@ def _rest_task_factory() -> Any:
     import ray  # noqa: PLC0415
 
     @ray.remote(num_cpus=1.0)
-    def rest_task(plan: UnionPlan, rest: RestPlan) -> dict[str, Any]:
+    def rest_task(
+        plan: UnionPlan, rest: RestPlan, expected: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        ray_cluster.check_worker(expected)
         return _run_rest(plan, rest)
 
     return rest_task
@@ -2098,26 +2108,14 @@ def _input_fingerprint(catalogues: Sequence[CataloguePlan]) -> list[dict[str, An
     return files
 
 
-def _init_ray(ray: Any, *, engine: str) -> None:
-    """Join ``RAY_ADDRESS`` when set, else start a private cluster.
-
-    ``address="auto"`` (Ray's default discovery) attaches to whatever cluster
-    another process on this host started last; the run then shares its CPUs
-    and dies when that unrelated cluster stops.  An address that cannot be
-    joined (unreachable, version mismatch, authentication) is an error: a
-    distributed run must never quietly become a single-machine one.  A failed
-    ``ray.init`` is followed by ``ray.shutdown()``: callers only own a
-    cluster once this returns, so a half-started one would otherwise outlive
-    the run.
-    """
-    address = os.environ.get("RAY_ADDRESS")
-    try:
-        # Explicit 'local' bypasses discovery without changing caller env.
-        ray.init(address=address or "local", ignore_reinit_error=True)
-    except Exception as exc:
-        ray.shutdown()
-        where = f"the Ray cluster at RAY_ADDRESS={address}" if address else "a local Ray cluster"
-        raise CrossMatchError(f"engine='{engine}' could not start or join {where}: {exc}") from exc
+def _local_input_roots(catalogues: Sequence[CataloguePlan]) -> list[Path]:
+    """The input catalogue directories every worker must see (local roots only)."""
+    roots = []
+    for cat in catalogues:
+        storage = open_storage(cat.root)
+        if isinstance(storage, LocalStorage):
+            roots.append(Path(storage.root) / cat.rel)
+    return roots
 
 
 def _finished_parquet(path: Path) -> bool:
@@ -2273,8 +2271,11 @@ def ray_union_match(
         prior_fp = None
         if state_path.exists():
             try:
-                prior_fp = json.loads(state_path.read_text()).get("fingerprint")
-            except (OSError, ValueError):
+                prior_state = json.loads(state_path.read_text())
+                prior_fp = prior_state.get("fingerprint")
+                if prior_fp == fingerprint:
+                    ray_cluster.warn_on_writer_change(prior_state.get("writer"), "ray-union", out)
+            except (OSError, ValueError, AttributeError):
                 prior_fp = None
         if prior_fp is None and any((out / sub).exists() for sub in ("chunks", "dataset")):
             raise CrossMatchError(
@@ -2296,18 +2297,29 @@ def ray_union_match(
                 f"plan: {len(plan.chunks)} chunks, {len(plan.rest)} rest runs, "
                 f"delta={plan.delta_deg:.4f} deg, radius={sep_arcsec} arcsec"
             )
+        writer = ray_cluster.writer_record()
         _atomic_write_text(
-            json.dumps({"status": "running", "fingerprint": fingerprint}, indent=2), state_path
+            json.dumps(
+                {"status": "running", "fingerprint": fingerprint, "writer": writer}, indent=2
+            ),
+            state_path,
         )
 
         import ray  # noqa: PLC0415
 
-        owns_ray = not ray.is_initialized()
-        if owns_ray:
-            _init_ray(ray, engine="ray-union")
+        session = ray_cluster.connect(ray, engine="ray-union")
         try:
+            ray_cluster.preflight(
+                ray,
+                session,
+                engine="ray-union",
+                out_dir=out,
+                paths=_local_input_roots(plan.catalogues),
+            )
             _sweep_temporaries(out)
-            plan_ref = ray.put(plan)
+            plan_ref = ray_cluster.put(
+                ray, plan, session=session, engine="ray-union", what="union plan"
+            )
             chunk_fn = _chunk_task_factory()
             rest_fn = _rest_task_factory()
             # Chunks are planned to fit chunk_memory_gb; reserve it so Ray does
@@ -2317,18 +2329,16 @@ def ray_union_match(
             if memory:
                 chunk_fn = chunk_fn.options(memory=memory)
                 rest_fn = rest_fn.options(memory=memory)
-            todo = []
-            key_of = {}
-            for chunk in plan.chunks:
-                if not _finished_parquet(out / "chunks" / f"{chunk.key}.parquet"):
-                    fref = chunk_fn.remote(plan_ref, chunk)
-                    key_of[fref] = chunk.key
-                    todo.append(fref)
-            for rest in plan.rest:
-                if not _finished_parquet(out / "chunks" / f"{rest.key}.parquet"):
-                    fref = rest_fn.remote(plan_ref, rest)
-                    key_of[fref] = rest.key
-                    todo.append(fref)
+            todo: list[tuple[Any, ChunkPlan | RestPlan]] = [
+                (chunk_fn, chunk)
+                for chunk in plan.chunks
+                if not _finished_parquet(out / "chunks" / f"{chunk.key}.parquet")
+            ]
+            todo += [
+                (rest_fn, rest)
+                for rest in plan.rest
+                if not _finished_parquet(out / "chunks" / f"{rest.key}.parquet")
+            ]
             total = len(todo)
             if progress_cb:
                 progress_cb(f"ray-union: {total} task(s) to run")
@@ -2336,14 +2346,11 @@ def ray_union_match(
             started_at = time.time()
             done = 0
             last_report = 0.0
-            while todo:
-                ready, todo = ray.wait(todo, num_returns=min(32, len(todo)), timeout=5.0)
-                if not ready:
-                    continue
-                ray.get(ready)  # surface task errors (Ray retries each task first)
-                done += len(ready)
-                for fref in ready:
-                    _append_event(out, "chunk_done", key=key_of.get(fref))
+
+            def finished(item: tuple[Any, ChunkPlan | RestPlan], _result: Any) -> None:
+                nonlocal done, last_report
+                done += 1
+                _append_event(out, "chunk_done", key=item[1].key)
                 now = time.time()
                 if now - last_report >= 1.0:
                     last_report = now
@@ -2362,12 +2369,25 @@ def ray_union_match(
                                 "done": done,
                                 "total": total,
                                 "fingerprint": fingerprint,
+                                "writer": writer,
                                 "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                             },
                             indent=2,
                         ),
                         state_path,
                     )
+
+            ray_cluster.run_bounded(
+                ray,
+                todo,
+                # Ray retries a task whose worker dies; a task's error propagates.
+                lambda item: item[0].remote(plan_ref, item[1], session.expected),
+                finished,
+                settings=session.settings,
+                label="ray-union",
+                request_of=lambda _item: {"CPU": 1.0, "memory": float(memory)},
+                target=session.target,
+            )
             assembled = _assemble(plan)
             rows = int(assembled.get("rows", 0))  # assembled total, not the task delta
             _atomic_write_text(
@@ -2377,6 +2397,7 @@ def ray_union_match(
                         "chunks": assembled["chunks"],
                         "rows": rows,
                         "fingerprint": fingerprint,
+                        "writer": writer,
                     },
                     indent=2,
                 ),
@@ -2388,5 +2409,5 @@ def ray_union_match(
                     f"ray-union: {total} tasks, {rows} rows, {assembled['chunks']} partitions"
                 )
         finally:
-            if owns_ray:
+            if session.owns:
                 ray.shutdown()

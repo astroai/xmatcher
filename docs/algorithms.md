@@ -105,6 +105,38 @@ $$
 
 where $w_k$ is the column weight and $s_k$ the population standard deviation of column $k$ over both catalogues combined (1 when it is zero). The spatial term is the squared chord in radians, which is negligible next to any non-zero photometric term at arcsecond scales: within the radius, the choice is effectively photometric.
 
+### One-to-one matching (`find="unique"`, `find="mutual"`)
+
+`find="best"` reduces each primary row independently, so one secondary source
+can be the best counterpart of several primaries. `find="unique"` instead
+assigns the admitted pairs one-to-one. Every engine and scoring matcher runs
+as for `find="all"`; the pairs are then taken in order of the rank `find="best"`
+uses (separation for `sky`, $\theta/\min(R, N_\sigma(\sigma_1+\sigma_2))$ for
+`skyerr`, $d_{\text{M}}^2$ for `skyellipse`, $D$ for `extra_distance_cols`, the
+score, descending, for `lr`, `ml`, `xgb`, `auf` and `macauff`), with ties
+broken by separation, then the lower secondary row, then the lower primary
+row. A pair is kept when neither of its rows is already taken, so a primary
+whose best counterpart went to a better pair takes its best free one; the
+result does not depend on the engine (with `engine="stilts"`, STILTS supplies
+the admitted pairs and xmatcher assigns them).
+
+`find="mutual"` keeps only the pairs that are the best of both their rows,
+under the same ranks and tie-breaks: the first round below. This is STILTS
+`tmatch2 find=best` (TOPCAT's symmetric best match). A row whose best
+counterpart prefers another row stays unmatched, so `find="mutual"` is a subset
+of `find="unique"`, equal to it when no row has to fall back to a second-best
+counterpart.
+
+The greedy pass is computed in rounds: every pair that is the best remaining
+pair of both its rows is kept, and the pairs that share a row with a kept pair
+are removed. Under a strict order this gives exactly the greedy result, so the
+rounds can be vectorised. The partitioned native HATS path (serial or on Ray)
+gathers every pixel's admitted pairs and reduces them once, over all pixels, so
+a counterpart near a pixel boundary is never given to primaries in two pixels.
+`filter_expr` applies after the selection, and a rejected pair is not
+replaced. Neither mode is available for the $N$-way association, `ray-union`,
+`ray-anchor` or the bounded-memory path; both are rejected there.
+
 ---
 
 ## 4. Astrometric & distance matchers
@@ -215,13 +247,15 @@ $$
 
   using the first four parameters on the angular path. Target-epoch `skyerr` requires this covariance and, for the space-motion path, `release_metadata["radial_velocity_uncertainty"] = "deterministic"`; missing motion on rows away from the target epoch is an error.
 
-For matchers other than `skyerr`, a NaN proper motion on the angular path is treated as zero and a NaN reference epoch as the target epoch, and a catalogue without proper-motion columns or epoch is left at its stored positions (unless `pm_prior` applies).
+Epochs are Julian years $J$; an `epoch_column` in Julian Dates or Modified Julian Dates (`epoch_unit="jd"` or `"mjd"`) is converted with $J = 2000 + (\mathrm{JD} - 2451545)/365.25$ and $\mathrm{JD} = \mathrm{MJD} + 2400000.5$.
+
+For matchers other than `skyerr`, a NaN proper motion on the angular path is treated as zero and a NaN reference epoch as the target epoch, and a catalogue without proper-motion columns or epoch is left at its stored positions (unless `pm_prior` applies). Rows of a catalogue with proper-motion columns that lack a motion are counted and logged: a warning, or an information line when `pm_prior` gives them the drift prior. For target-epoch `skyerr` such rows are an error unless `pm_prior` is set. A catalogue without proper-motion columns is at the target epoch when its nominal `epoch` is, even if an `epoch_column` dates each row (2MASS from the registry, at J2000.0); `pm_prior` measures each row's drift from its own date.
 
 ---
 
 ### B. Assumed kinematic drift prior (`pm_prior=True`, Wilson 2023)
 
-Faint stars often lack measured proper motions. With `pm_prior=True` and a `target_epoch`, catalogues that declare an epoch but no proper-motion columns receive an assumed drift uncertainty, following the approach of Wilson (2023). The coefficients below are `xmatcher`'s own assumed model; they have not been checked against that paper.
+Faint stars often lack measured proper motions. With `pm_prior=True` and a `target_epoch`, catalogues that declare an epoch but no proper-motion columns, and the rows of a catalogue with proper-motion columns whose motion is missing, receive an assumed drift uncertainty, following the approach of Wilson (2023). Rows with a measured motion get none. The coefficients below are `xmatcher`'s own assumed model; they have not been checked against that paper.
 
 The assumed 1-D proper-motion dispersion at Galactic latitude $b$ (computed from the J2000 Galactic pole) is
 
@@ -242,6 +276,35 @@ $$
 $$
 
 It is added in quadrature to the radial error used by `skyerr`, `lr`, `ml`, `xgb`, `auf` and `p_match`, and as $\sigma_{\text{drift}}^2/2$ to each tangent-plane variance for `skyellipse` and the $N$-way association. A catalogue whose baselines are all below 0.01 yr is left unchanged. The bounded-memory (spill) path rejects `pm_prior`.
+
+---
+
+### C. Pairwise epochs and annual parallax (`pairwise_epochs=True`)
+
+A single-epoch survey observed each row $j$ at its own epoch $t_j$. With `pairwise_epochs`, the catalogue with proper motions and barycentric positions (the *moving* catalogue, left when both qualify) is compared with each row $j$ of the other (*fixed*) catalogue at $t_j$:
+
+$$
+\theta_{ij} = \angle\bigl(\hat{\mathbf u}_i(t_j),\ \hat{\mathbf v}_j\bigr),
+\qquad \theta_{ij} \le R
+$$
+
+where $\hat{\mathbf u}_i(t)$ is row $i$ propagated to $t$ as in [A](#a-epoch-propagation-target_epoch) (6D when complete) and $\hat{\mathbf v}_j$ is the fixed row's catalogue position. A fixed row without an epoch takes the catalogue's nominal `epoch` (an error when there is none), and epochs outside 1000–3000 as Julian years are rejected as a wrong `epoch_unit` or as placeholders.
+
+**Annual parallax.** A fixed catalogue with `observer="earth"` gives positions seen from the Earth on the night of observation, which carry each star's annual parallax. The moving star's barycentric direction $\hat{\mathbf u}$ is then replaced by the direction from the Earth,
+
+$$
+\hat{\mathbf u}' = \frac{\hat{\mathbf u} - \varpi\,\mathbf E(t_j)}{\lVert \hat{\mathbf u} - \varpi\,\mathbf E(t_j) \rVert}
+$$
+
+with $\varpi$ the parallax in radians and $\mathbf E$ the Earth's barycentric position in au (ERFA `epv00`). Rows without a positive parallax are not shifted. Aberration and light deflection are left out: the survey's astrometric calibration against a reference catalogue removes them.
+
+**Candidate search.** Row $i$ is first moved to the middle $t_0$ of the fixed epochs' range $[t_a, t_b]$. Over that range it can move at most
+
+$$
+s_i = 1.01\,\max\bigl(\theta(\hat{\mathbf u}_i(t_0), \hat{\mathbf u}_i(t_a)),\ \theta(\hat{\mathbf u}_i(t_0), \hat{\mathbf u}_i(t_b))\bigr) + 1.05\,\varpi_i + 0.1\ \text{mas}
+$$
+
+(the parallax term only for an Earth observer; the factors cover perspective curvature and the Earth's distance from the barycentre, at most 1.03 au). Rows are grouped by $s_i$ in powers of two from $\max(R/4, 1\ \text{mas})$, and each group is searched once with radius $R + s$ for its largest $s$, so slow rows keep a tight search. Every candidate is then tested exactly at its fixed row's epoch. `find="best"` keeps the smallest $\theta_{ij}$ per left row (ties: smaller right index); `"unique"` and `"mutual"` reduce the admitted pairs as in [section 3](#one-to-one-matching-findunique-findmutual).
 
 ---
 

@@ -15,7 +15,7 @@ import polars as pl
 import pyarrow.parquet as pq
 import pytest
 
-from xmatcher import community, hats_native, mirror, ray_anchor, ray_union
+from xmatcher import community, hats_native, mirror, ray_anchor, ray_cluster, ray_union
 from xmatcher.exceptions import CrossMatchError
 from xmatcher.mirror import _write_hats_native
 from xmatcher.sources import CatalogueSource
@@ -205,7 +205,9 @@ def _failing_ray(calls: list[str]) -> SimpleNamespace:
         calls.append(f"init:{kwargs['address']}")
         raise RuntimeError("version mismatch")
 
-    return SimpleNamespace(init=init, shutdown=lambda: calls.append("shutdown"))
+    return SimpleNamespace(
+        init=init, shutdown=lambda: calls.append("shutdown"), is_initialized=lambda: False
+    )
 
 
 def test_named_cluster_failure_is_fatal_and_cleaned_up(monkeypatch) -> None:
@@ -213,13 +215,13 @@ def test_named_cluster_failure_is_fatal_and_cleaned_up(monkeypatch) -> None:
     calls: list[str] = []
     monkeypatch.setenv("RAY_ADDRESS", "head:6379")
     with pytest.raises(CrossMatchError, match="RAY_ADDRESS=head:6379"):
-        ray_union._init_ray(_failing_ray(calls), engine="ray-union")
+        ray_cluster.connect(_failing_ray(calls), engine="ray-union")
     assert calls == ["init:head:6379", "shutdown"]
 
     calls.clear()
     monkeypatch.delenv("RAY_ADDRESS")
     with pytest.raises(CrossMatchError, match="local Ray cluster"):
-        ray_union._init_ray(_failing_ray(calls), engine="ray-union")
+        ray_cluster.connect(_failing_ray(calls), engine="ray-union")
     assert calls == ["init:local", "shutdown"]
 
 

@@ -58,6 +58,9 @@ flowchart LR
   and reading over HTTPS, S3 and Hugging Face.
 - [Gaia-anchored masters](ray-anchor.md): one row per anchor source, built on
   a Ray cluster from HATS inputs.
+- [Running on a Ray cluster](ray-cluster.md): how the Ray engines find a
+  CANFAR or other cluster, authenticate, get software onto the workers, check
+  them before the first task, and pace their tasks.
 
 ## Data contracts
 
@@ -70,6 +73,9 @@ flowchart LR
 
 ## Release notes and reports
 
+- [0.7.3](archive/release-0.7.3.md): one-to-one matching, pairwise epochs
+  with annual parallax, HATS checks and repair, Gaia DR4, the CANFAR Ray
+  cluster.
 - [0.7.2](archive/release-0.7.2.md) for HATS matching, union reliability,
   and resume performance.
 - [0.7.1](archive/release-0.7.1.md) for the CLI, shared HATS setup, and

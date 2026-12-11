@@ -18,8 +18,13 @@ tables are Polars and Arrow throughout.
   ellipses (`skyellipse`), Sutherland & Saunders likelihood ratios with
   magnitude or colour terms (`lr`), N-way Bayesian association, machine-learned
   scores (`ml`, `xgb`), and Friends-of-Friends grouping.
+- **Selection.** The best counterpart of each source, every counterpart, a
+  one-to-one assignment (`unique`), or only mutual best pairs (`mutual`, as
+  STILTS `find=best`).
 - **Epochs.** Positions can be propagated to a common epoch with proper
-  motions before matching.
+  motions before matching, or compared pair by pair at each observation's own
+  date, with the annual parallax for a survey observed from the Earth (2MASS
+  against Gaia).
 - **Outputs.** Inner, outer, left, right and anti joins, written to Parquet,
   CSV, FITS or a HATS tree.
 - **Scale.** In-memory matching on one machine, disk spilling when memory is
@@ -27,6 +32,8 @@ tables are Polars and Arrow throughout.
   master catalogues (`ray-anchor`).
 - **Conversion.** `xmatcher convert` streams catalogues between FITS,
   Parquet, HATS and CSV in any direction.
+- **HATS checks.** `xmatcher qa-hats` checks a HATS catalogue's structure,
+  coordinates, identifiers, astrometry and photometry in bounded memory.
 
 ## Installation
 
@@ -108,6 +115,7 @@ The [user guide](docs/usage.md) explains how to choose between them.
 | [Catalogue naming](docs/naming.md) | Catalogue names, aliases and explicit identifiers |
 | [HATS sources](docs/hats-sources.md) | Registry lookups, verified remote trees, mirroring |
 | [Gaia-anchored masters](docs/ray-anchor.md) | The `ray-anchor` engine and its output schema |
+| [Running on a Ray cluster](docs/ray-cluster.md) | Joining a CANFAR or other Ray cluster, the token, worker software, preflight checks, task pacing |
 | [Documentation index](docs/README.md) | All guides, data contracts and release notes |
 
 ## Contributing

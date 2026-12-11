@@ -286,6 +286,11 @@ otherwise their `access_identifier` (HTTPS or `vos:`) is mirrored.
 | `catwise2020_catalog` | `catwise/2020` | 1,890,715,640 | VOSpace identifier |
 | `hsc_pdr3_forced_{g,r,i,z,y}` | `hsc/pdr3/forced_*` | 731–784 M each | VOSpace identifier |
 | `euclid_dr1_mer_wide` | `euclid/dr1/mer_catalogue_wide_survey/…-hats` | 888,152,165 | VOSpace identifier |
+| `gaia_dr4` | `gaia/dr4` | 2,000,033,276 | LSDB HTTPS (HATS v1.0); see below |
+| `gaia_dr4_all_source` | `gaia/dr4_all_source` | 2,793,009,568 | LSDB HTTPS (HATS v1.0) |
+| `gaia_dr4_xp` | `gaia/dr4_xp_continuous` | 1,824,229,813 | LSDB HTTPS (HATS v1.0) |
+| `gaia_dr4_rvs` | `gaia/dr4_rvs_mean_spectrum` | 250,022,127 | LSDB HTTPS (HATS v1.0) |
+| `gaia_dr4_dr3_neighbourhood` | `gaia/dr4_dr3_neighbourhood` | 2,448,832,159 | LSDB HTTPS (HATS v1.0) |
 
 These are different releases or products from the CDS aliases
 (`sdss_dr16_hats`, `ps1_dr2_hats`, `vhs_dr5_hats`, ...), so they have their own
@@ -296,6 +301,22 @@ tree fails verification with a warning instead of matching silently. When a
 configured community root is mounted and `local_paths` fail verification, the
 run refuses to re-copy the same tree from VOSpace and asks for the entry to be
 updated. Each entry's comments list the fields that metadata could not confirm.
+
+### Gaia DR4
+
+The Gaia DR4 entries read LSDB's HATS v1.0 trees (`hats.properties`). Their
+positions are at J2017.5, and `gaia_dr4` (`gaia_source`, aliases `gaiadr4`,
+`gaia_dr4_hats`, `gaia4_hats`, `gaia_dr4_lsdb`) also dates each row with
+`ref_epoch` and declares its proper motions, parallax, radial velocity and
+astrometric errors, so it moves to a `target_epoch` or matches with
+`pairwise_epochs`. In `gaia_source` the sources with an acceleration solution,
+and some with a two-body orbit, have no proper motion: copy it from the
+non-single-star tables with
+[`fill_missing_motion`](usage.md#rows-without-proper-motion) before matching
+at another epoch. `gaia_dr4_all_source` is the superset with the fainter and
+less reliable sources; `gaia_dr4_xp` (alias `gaia_dr4_xp_continuous`) and
+`gaia_dr4_rvs` hold the mean spectra, and `gaia_dr4_dr3_neighbourhood` relates
+DR4 sources to DR3.
 
 ## Metadata the mirror needs
 
