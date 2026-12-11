@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.7.3] — 2026-12-11
+
 ### Added
 
 - `find="unique"` (CLI `--matches unique`): a one-to-one pairwise match. The
@@ -20,7 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   path assigns once over all pixels. The $N$-way association, `ray-union`,
   `ray-anchor` and the bounded-memory path reject it, the $N$-way association
   before it starts.
-
+- `find="mutual"` (CLI `--matches mutual`): only the pairs that are the best
+  match of both their sources, as STILTS `tmatch2 find=best` (TOPCAT's
+  symmetric best match) keeps them. A source whose best counterpart prefers
+  another source stays unmatched, so it is a subset of `find="unique"`. Same
+  ranks, engines, HATS pixel path and restrictions as `find="unique"`.
 - `pairwise_epochs=True` (CLI `--pairwise-epochs`): instead of moving both
   catalogues to one `target_epoch`, the catalogue with proper motions is
   compared with each row of the other at that row's own epoch, so a
@@ -28,32 +34,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   matched where each star was on the night it was observed. Candidates are
   searched around a reference epoch with each row's radius widened by how far
   it can move, then every pair is tested at its own epoch. `matcher="sky"`,
-  every `find` mode and in-memory engine; two catalogues only.
+  every `find` mode and in-memory engine; two catalogues only. Rows of the
+  dated catalogue without a date take its catalogue `epoch`.
 - Annual parallax: a catalogue declared `observer="earth"` (positions seen
   from the Earth on the night of observation) is compared, in pairwise-epoch
   matching, with the moving star's direction from the Earth on that date
   (ERFA `epv00` ephemeris). A nearby star otherwise stays off by up to its
-  parallax, 0.77" for Proxima Centauri.
+  parallax, 0.77" for Proxima Centauri. It applies only with `pairwise_epochs`.
 - `epoch_unit` (`"jyear"`, `"jd"` or `"mjd"`) says what a catalogue's
   `epoch_column` holds; JD and MJD columns are converted to Julian years
   everywhere epochs are read. Per-side keyword `epoch_unit_<n>`, YAML
   `epoch_unit`, CLI `--catalogue-option N epoch_unit=jd`.
 - The registry's `twomass_psc_hats` entry (2MASS from LSDB) dates each row
   (`jdate`, a Julian Date) and declares `observer: earth`, and keeps `jdate` in
-  its default projection. A target-epoch match still takes
-  a catalogue without motion columns at its nominal epoch (2MASS at J2000.0
+  its default projection; naming `epoch_column="jdate"` keeps the unit. A
+  target-epoch match still takes a catalogue without motion columns at its nominal epoch (2MASS at J2000.0
   is unchanged); `pm_prior` now counts each 2MASS row's drift from its own
   date.
 - `fill_missing_motion(frame, companion)` copies proper motions (and
   parallax) from a companion table into the rows that lack them, for example
   from Gaia DR4's non-single-star tables into `gaia_source`, where sources
   with an acceleration solution have no motion.
-- `find="mutual"` (CLI `--matches mutual`): only the pairs that are the best
-  match of both their sources, as STILTS `tmatch2 find=best` (TOPCAT's
-  symmetric best match) keeps them. A source whose best counterpart prefers
-  another source stays unmatched, so it is a subset of `find="unique"`. Same
-  ranks, engines, HATS pixel path and restrictions as `find="unique"`.
-
+- `xmatcher qa-hats` (and `xmatcher.qa_hats`, `QAConfig`) checks a local HATS
+  v0 or v1.0 catalogue in bounded memory, in six layers: structure,
+  coordinates and HEALPix indices, identifier uniqueness, astrometry and
+  epochs, photometry, and usability and access permissions. It writes
+  `qa_report.json` and `QA_REPORT.md` with a PASS, WARN or FAIL verdict per
+  layer and exits 1 on a failure. See the [CLI reference](docs/cli.md#xmatcher-qa-hats).
+- `xmatcher.repair_hats` repairs HATS trees by staging and verifying them:
+  string-typed photometry rebuilt as numbers (J-PLUS, J-PAS), identifier
+  deduplication, additive public permissions, additive HATS v1.0
+  `hats.properties` metadata, in-place rewrites of only the partitions with a
+  wrong `_healpix_29` or duplicate identifiers, and a swap of a staged tree
+  into place only after `qa_hats` passes. `scripts/canfar/repair_upstream_hats.py`
+  applies them to the shared CANFAR trees, as a dry run by default.
+- Registry entries for Gaia DR4 on LSDB (HATS v1.0, J2017.5): `gaia_dr4`
+  (`gaia_source`, with `ref_epoch`, motions and errors), `gaia_dr4_all_source`,
+  `gaia_dr4_xp`, `gaia_dr4_rvs` and `gaia_dr4_dr3_neighbourhood`.
+- `xmatcher sync --output-dir DIR` mirrors one remote HATS catalogue straight
+  into `DIR`, with `.part` downloads and resume, and HATS v1.0 trees
+  (`hats.properties`) are mirrored and resumed like v0 ones.
 - The Ray engines (`ray`, `ray-union`, `ray-anchor`, and the Ray path of the
   native HATS matcher) join the CANFAR Ray cluster that canfar-lab manages when
   `RAY_ADDRESS` is unset. They read the head from `CANFAR_RAY_JOBS_ADDRESS` or
@@ -86,6 +106,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Epochs outside 1000-3000 as Julian years are an error wherever epochs are
+  read: they come from a Julian Date or MJD column without `epoch_unit` (the
+  error names the unit to set) or from placeholders for unknown epochs (`0`,
+  `-999`), and used to move rows by millennia.
 - Rows of a catalogue with proper-motion columns that have no motion are no
   longer moved to the target epoch silently: their count is logged, as a
   warning, or as information when `pm_prior` covers them.
@@ -94,7 +118,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   with `pm_prior` now keeps such rows at their catalogue position with the
   drift in their errors instead of rejecting the whole catalogue; without
   `pm_prior` the error says how many rows lack motion and how to supply it.
-
 - Ray is pinned to `ray[default]==2.61.0`, the version of the CANFAR cluster
   images, in the Pixi environment and the `ray`, `hats-ray` and `all` extras.
 - A Ray cluster named by `RAY_ADDRESS` that cannot be joined (unreachable,
