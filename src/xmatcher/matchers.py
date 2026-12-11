@@ -50,7 +50,12 @@ import numpy as np
 import polars as pl
 
 from . import _torchsky
-from .astro_utils import epoch_to_jyear, validate_epoch_unit, validate_observer
+from .astro_utils import (
+    check_jyear_epochs,
+    epoch_to_jyear,
+    validate_epoch_unit,
+    validate_observer,
+)
 from .exceptions import CrossMatchError
 from .sources import (
     ASTROMETRIC_COVARIANCE_KEYS,
@@ -1120,11 +1125,16 @@ def _row_epochs_jyear(df: pl.DataFrame, src: CatalogueSource) -> np.ndarray | No
 
     The ``epoch_column`` (converted from its ``epoch_unit``) wins when the
     frame holds it; otherwise every row gets the catalogue-level ``epoch``.
+    Epochs that are no plausible Julian years (a JD column declared as
+    ``jyear``) raise :class:`CrossMatchError`.
     """
     if src.epoch_column and src.epoch_column in df.columns:
         values = df[src.epoch_column].cast(pl.Float64).to_numpy()
-        return epoch_to_jyear(values, src.epoch_unit)
+        epochs = epoch_to_jyear(values, src.epoch_unit)
+        check_jyear_epochs(epochs, name=src.name, unit=src.epoch_unit)
+        return epochs
     if src.epoch is not None:
+        check_jyear_epochs([float(src.epoch)], name=src.name, unit="jyear")
         return np.full(df.height, float(src.epoch), dtype=float)
     return None
 
@@ -1160,7 +1170,11 @@ def _report_missing_motion(
             total,
         )
         return
-    hint = "pm_prior widens their errors; " if pm_prior is False else ""
+    hint = (
+        "pm_prior widens their errors for matcher skyerr or skyellipse; "
+        if pm_prior is False
+        else ""
+    )
     logger.warning(
         "%s ('%s'): %d of %d rows have no proper motion and stay at their catalogue "
         "position; %sfill_missing_motion() copies motion from a companion table "
@@ -3912,11 +3926,22 @@ def _fixed_epochs(df: pl.DataFrame, src: CatalogueSource) -> np.ndarray:
         raise CrossMatchError(
             f"pairwise_epochs needs the epochs of '{src.name}': declare epoch or epoch_column."
         )
-    bad = ~np.isfinite(epochs) | (epochs <= 0.0)
+    bad = ~np.isfinite(epochs)
     if np.any(bad):
-        raise CrossMatchError(
-            f"'{src.name}' has {int(bad.sum())} rows with a missing or invalid epoch."
+        if src.epoch is None:
+            raise CrossMatchError(
+                f"'{src.name}' has {int(bad.sum())} rows with a missing epoch and no "
+                "catalogue epoch to date them."
+            )
+        logger.info(
+            "pairwise epochs: %d of %d rows of '%s' have no epoch and are matched at its "
+            "catalogue epoch %s.",
+            int(bad.sum()),
+            df.height,
+            src.name,
+            src.epoch,
         )
+        epochs = np.where(bad, float(src.epoch), epochs)
     return epochs
 
 
@@ -4179,6 +4204,13 @@ def sky_match(
         target_epoch = float(spec.target_epoch)
         if not math.isfinite(target_epoch) or target_epoch <= 0:
             raise CrossMatchError("target_epoch must be finite and positive (Julian year)")
+        for src in (left_src, right_src):
+            if validate_observer(src.observer) == "earth":
+                logger.info(
+                    "'%s' is observed from the Earth; annual parallax is applied only with "
+                    "pairwise_epochs, not at one target_epoch.",
+                    src.name,
+                )
         if spec.matcher == "skyerr":
             # One strict covariance path supplies eager search radii and spill halos.
             from .out_of_core import _align_epoch, _validate_sigma

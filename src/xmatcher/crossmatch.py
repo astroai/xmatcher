@@ -907,9 +907,13 @@ class CrossMatch:
             epoch=overrides.get("epoch") if "epoch" in overrides else cfg.get("epoch"),
             epoch_column=overrides.get("epoch_column") or cfg.get("epoch_column"),
             # A user's epoch column is in Julian years unless they say otherwise;
-            # the registry's unit describes only the registry's column.
+            # the registry's unit describes only the registry's own column.
             epoch_unit=overrides.get("epoch_unit")
-            or ("jyear" if overrides.get("epoch_column") else cfg.get("epoch_unit", "jyear")),
+            or (
+                cfg.get("epoch_unit", "jyear")
+                if overrides.get("epoch_column") in (None, cfg.get("epoch_column"))
+                else "jyear"
+            ),
             observer=overrides.get("observer") or cfg.get("observer", "barycentric"),
             pm_ra_column=overrides.get("pm_ra_column") or cfg.get("pm_ra_column"),
             pm_dec_column=overrides.get("pm_dec_column") or cfg.get("pm_dec_column"),

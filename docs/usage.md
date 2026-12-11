@@ -348,9 +348,10 @@ xmatcher match xray.fits optical.parquet --match-method scaled-positional-errors
 
 Accepted keys are `ra_column`, `dec_column`, `id_column`, `ra_err_column`,
 `dec_err_column`, `corr_column`, `pos_err_units` (`arcsec`, `mas`, `arcmin` or
-`deg`), `default_pos_error_arcsec`, `epoch`, `epoch_column`, `pm_ra_column`,
-`pm_dec_column`, `parallax_column`, `radial_velocity_column`, `frame` and
-`lr_magnitude_column`. They override YAML metadata and auto-detection for that
+`deg`), `default_pos_error_arcsec`, `epoch`, `epoch_column`, `epoch_unit`
+(`jyear`, `jd` or `mjd`), `observer` (`barycentric` or `earth`),
+`pm_ra_column`, `pm_dec_column`, `parallax_column`, `radial_velocity_column`,
+`frame` and `lr_magnitude_column`. They override YAML metadata and auto-detection for that
 catalogue only. In the Python multi-catalogue methods (`crossmatch_multi`,
 `union_match`, `fof_match`) the same keys are keyword arguments with a
 catalogue suffix, e.g. `ra_err_column_3="e_ra"`.
@@ -466,7 +467,12 @@ An `epoch_column` holds Julian years unless `epoch_unit` says otherwise:
 `"jd"` for Julian Dates (2MASS `jdate`) or `"mjd"` for Modified Julian Dates
 (`SideOverrides(epoch_column="mjd_obs", epoch_unit="mjd")`, CLI
 `--catalogue-option 2 epoch_column=mjd_obs,epoch_unit=mjd`). A catalogue-level
-`epoch` is always a Julian year.
+`epoch` is always a Julian year. Naming your own `epoch_column` for a
+registered catalogue resets the unit to Julian years, unless it is the
+registry's own column (`jdate` for `twomass_psc_hats` stays a Julian Date).
+Epochs outside 1000–3000 as Julian years are an error, since they come from a
+wrong unit (a Julian Date read as years) or from placeholders for unknown
+epochs (`0`, `-999`), which should be null.
 
 #### Rows without proper motion
 
@@ -537,7 +543,9 @@ parallax brings Proxima from 0.72″ to 0.04″ of its 2MASS position.
 
 The catalogue with proper motions and barycentric positions moves (the left
 one when both qualify); the other needs epochs and stays where it was
-observed. The output keeps catalogue positions, and `sep_arcsec` is the
+observed. Its rows without a date are matched at its catalogue `epoch`, and
+logged; without a catalogue `epoch` they are an error. `observer="earth"`
+matters only here: a match at one `target_epoch` applies no parallax. The output keeps catalogue positions, and `sep_arcsec` is the
 separation at each pair's date. Pairwise epochs work with `matcher="sky"`,
 every `find` mode and join type, and every in-memory engine (`fast`,
 `astropy`, `torchsky`, `zone`, `ray`; `engine="stilts"` falls back to `fast`).

@@ -73,6 +73,9 @@ flowchart LR
 
 ## Release notes and reports
 
+- [0.7.3](archive/release-0.7.3.md): one-to-one matching, pairwise epochs
+  with annual parallax, HATS checks and repair, Gaia DR4, the CANFAR Ray
+  cluster.
 - [0.7.2](archive/release-0.7.2.md) for HATS matching, union reliability,
   and resume performance.
 - [0.7.1](archive/release-0.7.1.md) for the CLI, shared HATS setup, and
