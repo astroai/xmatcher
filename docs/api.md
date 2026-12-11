@@ -746,6 +746,52 @@ def export_hats(
 
 ---
 
+## HATS quality checks and repair
+
+`xmatcher.qa_hats` runs the checks of [`xmatcher qa-hats`](cli.md#xmatcher-qa-hats)
+and returns the report it writes:
+
+```python
+def qa_hats(
+    hats_path: str | Path,
+    output_dir: str | Path,
+    *,
+    id_cols: Sequence[str] | None = None,
+    phot_cols: Sequence[str] | None = None,
+    err_cols: Sequence[str] | None = None,
+    epoch: float | None = None,
+    epoch_col: str | None = None,
+    epoch_format: str | None = None,  # "jyear", "mjd", "jd" or None to detect
+    gaia_ref: str | Path | None = None,
+    sample_parts: int | None = None,
+    expect_acl: str | None = None,  # "public", "private" or None
+    ps1_ndet_audit: bool = False,
+    ra_col: str | None = None,
+    dec_col: str | None = None,
+) -> dict[str, Any]
+```
+
+`report["overall_verdict"]` is `"PASS"`, `"WARN"` or `"FAIL"`, and the report
+holds each layer's checks. `QAConfig` is the same settings as a dataclass.
+
+`xmatcher.repair_hats` repairs a HATS tree without exposing a half-written
+one: each function writes to a staging directory, or rewrites only the files
+it must, atomically. They return a summary dict.
+
+| Function | What it does |
+|---|---|
+| `repair_string_photometry_tree(src_path, staging_dir, ...)` | Rebuilds the tree in `staging_dir` with string-typed photometry and morphology columns (scalar, or space- or comma-separated per band, as in J-PLUS and J-PAS) cast to numbers or numeric lists, and placeholder values (`99`, `-99`, `-999`, empty) made null. |
+| `deduplicate_hats_tree(src_path, staging_dir, *, id_cols, epoch=None)` | Writes the tree to `staging_dir` with one row per `id_cols` key, within and across partitions, keeping the row with the most finite values, and updates the row counts and metadata. |
+| `fix_acl_public(root_path, *, dry_run=False)` | Adds world read and traverse permission (`o+rX`) to a tree, leaving owner, group and special bits alone, and skips paths it may not change. |
+| `upgrade_hats_metadata_additive(root_path, *, epoch=None, survey_id=None, generate_parquet_metadata=False, dry_run=False)` | Writes or updates `hats.properties` (HATS v1.0, with `hats_coordinate_epoch` and `hats_cols_survey_id`) next to a legacy `properties` file, which stays, and optionally `_common_metadata` and `_metadata`; data files are not touched. |
+| `repair_partitions_surgical(root_path, *, recompute_hp29=False, dedup_id_cols=None, epoch=None, backup_dir=None, dry_run=False)` | Scans every partition in bounded batches and rewrites only those with a wrong `_healpix_29` or duplicate identifiers, after backing them up. |
+| `verify_and_swap_staged_tree(staged_path, target_path, *, qa_output_dir, ...)` | Runs `qa_hats` on a staged tree and swaps it into `target_path` atomically only if every layer passes (with `allow_warn=True`, if none fails), keeping a backup and rolling back on error. |
+
+`scripts/canfar/repair_upstream_hats.py` applies these to the shared trees on
+CANFAR, in batches, and defaults to a dry run.
+
+---
+
 ## Mirroring and caching (`xmatcher.mirror`)
 
 The mirror backs offline queries, `xmatcher sync`, and the `ray-union` and
