@@ -308,7 +308,7 @@ def test_ray_union_3catalogue_vs_oracle(tmp_path: Path) -> None:
     import hats  # noqa: PLC0415
 
     hats.read_hats(out)  # raises on overlapping trees
-    props = (out / "properties").read_text()
+    props = (out / "hats.properties").read_text()
     assert "obs_collection=" in props
     got_nrows = next(
         int(line.split("=", 1)[1]) for line in props.splitlines() if line.startswith("hats_nrows=")
@@ -1337,7 +1337,7 @@ def test_ray_union_output_is_a_strictly_valid_hats_catalogue(tmp_path: Path) -> 
         label="expected union routing",
     )
     np.testing.assert_array_equal(union["_healpix_29"].to_numpy(), expected_index)
-    assert "hats_col_healpix=_healpix_29" in (out / "properties").read_text()
+    assert "hats_col_healpix=_healpix_29" in (out / "hats.properties").read_text()
     assert pds.parquet_dataset(str(out / "dataset" / "_metadata")).count_rows() == rows
     assert pds.dataset(str(out / "dataset"), format="parquet").count_rows() == rows
 

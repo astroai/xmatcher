@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- HATS works with hats 0.12 and later: the `hats`, `hats-ray` and `all`
+  extras and the Pixi environment require `hats>=0.12`, with no upper bound.
+  The HATS writer (`ray-union`, `ray-anchor`, `write_hats`, mirrored
+  conversions) names the root properties file `hats.properties`, the HATS
+  v1.0 name and the only one hats 0.12 reads. xmatcher's own readers still
+  accept a legacy `properties`. Local conversions are cached as layout 3
+  (`local3-`), so trees from earlier releases, which carry only `properties`,
+  are converted again.
+
 ## [0.7.3] — 2026-12-11
 
 ### Added

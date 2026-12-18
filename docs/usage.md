@@ -247,7 +247,7 @@ lookup in shared releases. xmatcher can find a copy in two ways.
 - **`local_paths`.** A catalogue entry can list equivalent copies without a
   sync record.
 
-The copy must have `properties` and a partition index, a complete sync record
+The copy must have `hats.properties` (or a legacy `properties`) and a partition index, a complete sync record
 when it has one, and the `hats_nrows` / `obs_collection` / coordinate columns
 the entry pins. If it passes, it is read in place with the entry's metadata
 (epoch, motion, error and id columns, `default_columns`); if not, the warning

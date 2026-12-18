@@ -31,7 +31,7 @@ def _make_hats_v1_tree(
     mirror._write_hats_native(
         frame, root, ra_column=ra_col, dec_column=dec_col, threshold=threshold
     )
-    props_text = (root / "properties").read_text(encoding="utf-8")
+    props_text = (root / "hats.properties").read_text(encoding="utf-8")
     lines = [
         ln
         for ln in props_text.splitlines()
@@ -45,7 +45,6 @@ def _make_hats_v1_tree(
         ]
     )
     (root / "hats.properties").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    (root / "properties").unlink()
     if minimal_partition_info:
         # Match data.lsdb.io Gaia DR4 format: partition_info.csv with only Norder,Npix.
         info = pl.read_csv(root / "partition_info.csv").select(["Norder", "Npix"])

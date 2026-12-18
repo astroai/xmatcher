@@ -72,9 +72,9 @@ def _fake_tree(
             }
         )
         _write_hats_native(frame, path, ra_column=ra, dec_column=dec)
-        text = (path / "properties").read_text()
+        text = (path / "hats.properties").read_text()
         lines = [ln for ln in text.splitlines() if not ln.startswith("obs_collection")]
-        (path / "properties").write_text("\n".join([*lines, f"obs_collection={obs}"]) + "\n")
+        (path / "hats.properties").write_text("\n".join([*lines, f"obs_collection={obs}"]) + "\n")
         return path
     path.mkdir(parents=True)
     (path / "properties").write_text(
@@ -93,12 +93,13 @@ def _sync_record(
     **extra,
 ) -> None:
     src = _remote_src(access_identifier=url)
+    props = next(tree / n for n in ("hats.properties", "properties") if (tree / n).is_file())
     record = {
         "fetched_at": "2026-11-11T20:07:15Z",
         "source": url,
         "version": version or _version_dir(src),
         "files": {
-            "properties": {"size": (tree / "properties").stat().st_size},
+            props.name: {"size": props.stat().st_size},
             "partition_info.csv": {"size": (tree / "partition_info.csv").stat().st_size},
         },
     }
@@ -172,7 +173,9 @@ def test_mismatched_or_incomplete_community_tree_falls_back(
         (tree / "partition_info.csv").write_text("Norder,Npix\n0,0\n0,1\n")
     src = _remote_src(expected_hats_nrows=3, expected_obs_collection="two_mass")
     if case == "no_properties":
-        (tree / "properties").rename(tree / "properties.bak")
+        for name in ("hats.properties", "properties"):
+            if (tree / name).is_file():
+                (tree / name).rename(tree / f"{name}.bak")
         (tree / "sync.json").write_text(
             json.dumps({"source": URL, "version": _version_dir(src), "fetched_at": "x"})
         )

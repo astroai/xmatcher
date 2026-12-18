@@ -1879,7 +1879,8 @@ def _write_hats_tree(
     tree_props["hats_npix_suffix"] = ".parquet"
     if info.height:
         tree_props["hats_max_depth"] = str(int(info["Norder"].max()))  # type: ignore[arg-type]
-    _atomic_write_text(_props_text(tree_props), out / "properties")
+    # HATS v1.0 names the file hats.properties; hats 0.12 reads no other name.
+    _atomic_write_text(_props_text(tree_props), out / "hats.properties")
     if arrow_schema is not None:
         _atomic_write_metadata(arrow_schema, dataset / "_common_metadata")
         if create_metadata:

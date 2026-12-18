@@ -49,7 +49,7 @@ def test_project_hats_keeps_rows_and_selected_columns(wide_hats: Path, tmp_path:
     result = pl.read_parquet(next((out / "dataset").glob("Norder=*/*/*.parquet"))).sort("id")
     assert result.columns == ["id", "ra", "dec"]
     assert result["id"].to_list() == [1, 2, 3]
-    assert "hats_nrows=3" in (out / "properties").read_text()
+    assert "hats_nrows=3" in (out / "hats.properties").read_text()
     assert (out / "partition_info.csv").is_file()
 
 
@@ -91,7 +91,9 @@ def test_project_hats_reads_https_tree_without_full_mirror(wide_hats: Path, tmp_
 
 def _properties(out: Path) -> dict[str, str]:
     return dict(
-        line.split("=", 1) for line in (out / "properties").read_text().splitlines() if "=" in line
+        line.split("=", 1)
+        for line in (out / "hats.properties").read_text().splitlines()
+        if "=" in line
     )
 
 

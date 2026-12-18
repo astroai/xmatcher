@@ -167,7 +167,7 @@ xmatcher project-hats sdss_hats sdss_phot.hats \
 ```
 
 `project-hats` preserves the partition layout and row counts — including
-zero-row partitions — writes a valid HATS `properties`/`partition_info`, and
+zero-row partitions — writes a valid HATS `hats.properties`/`partition_info`, and
 refuses output that overlaps its input or already contains a tree, unless
 `--resume` is given. Resume requires the `project.state` fingerprint written
 by the interrupted run (same source and columns), skips partitions that are

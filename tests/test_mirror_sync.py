@@ -699,7 +699,7 @@ def test_remote_hats_zero_row_partition_is_mirrored_with_schema(tmp_path: Path) 
         pl.lit(0).alias("count"), pl.lit(partition.stat().st_size).alias("file_size")
     )
     info.write_csv(info_path)
-    properties = catalogue / "properties"
+    properties = catalogue / "hats.properties"
     properties.write_text(properties.read_text().replace("hats_nrows=1", "hats_nrows=0"))
 
     server = ThreadingHTTPServer(
@@ -1163,7 +1163,7 @@ def test_write_hats_native_empty_frame_produces_readable_catalogue(tmp_path: Pat
         "file_size",
         "count",
     ]
-    props = (out / "properties").read_text()
+    props = (out / "hats.properties").read_text()
     assert "hats_nrows=0" in props
     read = hats.read_hats(out)
     assert read.catalog_info.total_rows == 0

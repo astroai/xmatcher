@@ -42,7 +42,7 @@ def _write_hats_v1(
         dec = df[dec_col].cast(pl.Float64).to_numpy()
         df = df.with_columns(pl.Series("_healpix_29", _hp29(ra, dec)))
     mirror._write_hats_native(df, root, ra_column=ra_col, dec_column=dec_col, threshold=threshold)
-    props_text = (root / "properties").read_text(encoding="utf-8")
+    props_text = (root / "hats.properties").read_text(encoding="utf-8")
     lines = [
         ln
         for ln in props_text.splitlines()
@@ -59,7 +59,6 @@ def _write_hats_v1(
         ]
     )
     (root / "hats.properties").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    (root / "properties").unlink()
     return root
 
 
@@ -619,8 +618,8 @@ def test_qa_hats_legacy_properties_skips_hats_012_warn(tmp_path: Path, monkeypat
     )
     tree = tmp_path / "legacy_props"
     mirror._write_hats_native(df, tree, ra_column="ra", dec_column="dec", threshold=100)
-    assert (tree / "properties").is_file()
-    assert not (tree / "hats.properties").exists()
+    # a legacy v0 tree: only the old ``properties`` name
+    (tree / "hats.properties").rename(tree / "properties")
 
     def _fail_hats_012(_path: str):
         raise ValueError("Failed to read HATS at location (hats 0.12 requires hats.properties)")

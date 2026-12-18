@@ -35,9 +35,9 @@ pytorch = { version = "2.14.*", build = "cpu_generic*" }
 xmatcher = { path = ".", editable = true }
 # HATS-native Ray union engine: always in the dev env so CI runs the new tests.
 # (Optional extras `hats` / `hats-ray` / `ray` in pyproject.toml stay for pip users.)
-# hats 0.12 reads only `hats.properties`, not the `properties` file that xmatcher
-# and earlier hats releases write.
-hats = "<0.12"
+# hats 0.12 reads only `hats.properties`; xmatcher writes that name, and its own
+# readers still accept the legacy `properties` of older trees.
+hats = ">=0.12"
 # The CANFAR Ray cluster runs exactly this Ray (canfar-containers
 # config/ray-deps.txt); Ray refuses a driver on any other version.
 ray = { version = "==2.61.0", extras = ["default"] }

@@ -80,7 +80,9 @@ DEFAULT_ESTIMATED_SIZE = 500_000
 _TAP_CEILING_FACTOR = 1.5
 _MANIFEST_NAME = "sync.json"
 #: Version of the HATS layout ``_write_hats_native`` produces (see there).
-_HATS_LAYOUT = 2
+#: 3: the root properties file is ``hats.properties`` (hats 0.12 reads no
+#: other name); trees of layout 2 carry only the legacy ``properties``.
+_HATS_LAYOUT = 3
 #: HATS properties file names, in lookup order: HATS v1.0 first, so a tree
 #: that still carries a legacy v0 ``properties`` is read from its current file.
 PROPERTIES_NAMES = ("hats.properties", "properties")
@@ -2038,7 +2040,7 @@ def _write_hats_native(
     Adaptive NESTED tiling: any cell holding more than ``threshold`` rows is
     split until ``max_order``.  The pixel files are written as
     ``dataset/Norder=…/Dir=…/Npix=….parquet``; the metadata comes from
-    :func:`xmatcher.ray_union._write_hats_tree` (root ``properties`` and
+    :func:`xmatcher.ray_union._write_hats_tree` (root ``hats.properties`` and
     ``partition_info.csv``, ``dataset/_metadata`` with every footer).
 
     cdshealpix computes every row's pixel per level (O(N·orders));
@@ -2703,9 +2705,10 @@ def ensure_mirrored(
             raise CrossMatchError(
                 f"ray-union needs file-backed local inputs; '{src.name}' is an in-memory frame."
             )
-        # "local2-": layout 2 of _write_hats_native (earlier conversions put
-        # small frames entirely into pixel 0 and are not reused).
-        rel = f"{_safe_name(src.name)}/local2-{_sha1_str(str(src.path), 8)}"
+        # "local3-": layout 3 of _write_hats_native (layout 1 put small
+        # frames entirely into pixel 0; layout 2 wrote only the legacy
+        # ``properties``, which hats 0.12 cannot open). Neither is reused.
+        rel = f"{_safe_name(src.name)}/local3-{_sha1_str(str(src.path), 8)}"
         cache = open_storage(root)
         if force or not _has_hats_properties(cache, rel):
             frame = io_utils.scan_frame(src.path).collect()
