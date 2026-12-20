@@ -19,6 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   of the measurements are read, each once, without a margin cache; a fast
   star is found in whichever partition it sits at the reference epoch.
 
+### Fixed
+
+- `qa-hats` no longer takes columns whose names start with a band letter
+  and `m` for magnitudes: VizieR's element reference columns (`r_Mg1`,
+  `r_Mn1`, `r_Mo1` in Gaia-ESO) failed layer 5 as text magnitudes. A band
+  letter and `m` or `mag` must now end the name or a part of it (`j_m`,
+  `Gmag`, `j_m_ext`, `Vmag1`).
+
 ### Changed
 
 - HATS works with hats 0.12 and later: the `hats`, `hats-ray` and `all`

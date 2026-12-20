@@ -630,3 +630,20 @@ def test_qa_hats_legacy_properties_skips_hats_012_warn(tmp_path: Path, monkeypat
     assert l1["verdict"] == "PASS"
     assert l1["interop"]["hats_read_hats"]["status"] == "skipped_legacy_properties"
     assert l1["warnings"] == []
+
+
+def test_reference_columns_are_not_taken_for_magnitudes():
+    # VizieR's r_<element> reference columns (Gaia-ESO: r_Mg1, r_Mn1, r_Mo1) and words that
+    # start with a band letter and m are not magnitudes; 2MASS, Gaia and VizieR names are
+    import pyarrow as pa
+
+    from xmatcher.qa_hats import QAConfig, _select_phot_and_err_cols
+
+    numeric = ["j_m", "j_m_ext", "Gmag", "Vmag1", "phot_g_mean_mag", "r_Mass"]
+    text = ["r_Mg1", "r_Mn1", "r_Mo1", "h_merge", "Hmag"]
+    schema = pa.schema([(n, pa.float32()) for n in numeric] + [(n, pa.string()) for n in text])
+    phot, _, str_phot = _select_phot_and_err_cols(
+        QAConfig(hats_path=Path("x"), output_dir=Path("y")), schema
+    )
+    assert phot == ["j_m", "j_m_ext", "Gmag", "Vmag1", "phot_g_mean_mag"]
+    assert str_phot == ["Hmag"]
