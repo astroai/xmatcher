@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
+
 import numpy as np
 import polars as pl
 import pytest
 import torch
 
 from xmatcher import epoch_candidates
-from xmatcher.epoch_candidates import closest_approach
+from xmatcher.epoch_window import closest_approach
 from xmatcher.exceptions import InputError
 
 torchsky_catalogs = pytest.importorskip("torchsky.catalogs")
@@ -271,6 +274,15 @@ def test_errors_are_explicit(sky, tmp_path):
     # a static reference needs no motion bound; an explicit epoch replaces the property
     static = epoch_candidates(meas, bare, pm=None, reference_epoch=2016.0, **kw)
     assert static.is_empty() or static["epoch_closest"].is_between(1990, 2025).all()
+
+
+def test_the_package_name_is_the_function_whatever_is_imported_first():
+    code = (
+        "from xmatcher.epoch_window import closest_approach\n"
+        "from xmatcher import epoch_candidates\n"
+        "assert callable(epoch_candidates), epoch_candidates\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
 
 
 def test_no_positioned_rows_and_no_candidates(sky):

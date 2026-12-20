@@ -17,7 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   match that holds at every epoch of the window can be told from one that
   depends on when the measurement was taken. Only the partitions within reach
   of the measurements are read, each once, without a margin cache; a fast
-  star is found in whichever partition it sits at the reference epoch.
+  star is found in whichever partition it sits at the reference epoch. The
+  closed form is `xmatcher.epoch_window.closest_approach`.
 
 ### Changed
 
