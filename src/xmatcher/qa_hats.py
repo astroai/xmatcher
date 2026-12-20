@@ -141,7 +141,9 @@ _MORPH_CANDIDATES = (
 # Regexes to recognise photometric & error/ivar columns when not explicitly passed.
 _PHOT_NAME_RE = re.compile(
     r"(?:^|_)(?:mag|flux|phot|psfmag|kronmag|apermag|cmodel|w[1-4]mpro|"
-    r"[ugrizvyjhk]_?m(?:ag)?|[ugrizvyjhk]_psf|[ugrizvyjhk]_auto|fuv_mag|nuv_mag)"
+    # a band letter and m or mag must end the name or a part of it (j_m, Gmag,
+    # j_m_ext, Vmag1), not start a longer word (VizieR's r_Mg1, a reference column)
+    r"[ugrizvyjhk]_?m(?:ag)?(?=$|_|\d)|[ugrizvyjhk]_psf|[ugrizvyjhk]_auto|fuv_mag|nuv_mag)"
     r"|(?:mag|flux)(?:$|_)",
     re.IGNORECASE,
 )
