@@ -661,3 +661,133 @@ def test_permission_denied_resilience_in_acl_metadata_and_batch_a(
     assert len(clauds_meta) == 1 and clauds_meta[0]["status"] == "skipped_permission_denied"
     assert len(des_meta) == 1 and des_meta[0]["status"] == "ok"
     assert des_meta[0]["wrote_hats_properties"] is True
+
+
+def test_repair_partitions_surgical_preserves_non_nullable_arrow_schema_and_recovers_polars_mismatch(
+    tmp_path: Path,
+) -> None:
+    """Surgical repair preserves nullable=False / Arrow types / format_version so append_row_groups passes."""
+    tree = tmp_path / "euclid_nonnull"
+    dataset = tree / "dataset"
+
+    strict_schema = pa.schema(
+        [
+            pa.field("_healpix_29", pa.int64(), nullable=False),
+            pa.field("object_id", pa.int64(), nullable=False),
+            pa.field("ra", pa.float64(), nullable=True),
+            pa.field("dec", pa.float64(), nullable=True),
+            pa.field("gmag", pa.float32(), nullable=True),
+            pa.field("flag_u32", pa.uint32(), nullable=True),
+            pa.field("label", pa.string(), nullable=True),
+        ],
+        metadata={b"hats_test": b"euclid"},
+    )
+
+    # Create 2 order-0 partitions (pix 0 and pix 1) with exact strict_schema & Parquet v1.0.
+    coords = [
+        (0, np.array([45.0, 45.1]), np.array([20.0, 20.1]), [100, 101]),
+        (1, np.array([135.0, 135.1]), np.array([20.0, 20.1]), [200, 201]),
+    ]
+    part_paths: list[Path] = []
+    pinfo_rows: list[dict[str, int]] = []
+    combined_meta: pq.FileMetaData | None = None
+    for idx, (pix, ra, dec, oids) in enumerate(coords):
+        hp29 = _hp29(ra, dec)
+        if idx == 0:
+            hp29 = hp29.copy()
+            hp29[0] ^= 1  # 1-LSB mismatch on partition 0 only
+        pdir = dataset / "Norder=0" / "Dir=0"
+        pdir.mkdir(parents=True, exist_ok=True)
+        pfile = pdir / f"Npix={pix}.parquet"
+        tbl = pa.table(
+            {
+                "_healpix_29": pa.array(hp29, type=pa.int64()),
+                "object_id": pa.array(oids, type=pa.int64()),
+                "ra": pa.array(ra, type=pa.float64()),
+                "dec": pa.array(dec, type=pa.float64()),
+                "gmag": pa.array([18.5, 19.2], type=pa.float32()),
+                "flag_u32": pa.array([1, 2], type=pa.uint32()),
+                "label": pa.array(["a", "b"], type=pa.string()),
+            },
+            schema=strict_schema,
+        )
+        pq.write_table(tbl, pfile, version="1.0")
+        meta = pq.ParquetFile(pfile).metadata
+        meta.set_file_path(pfile.relative_to(dataset).as_posix())
+        if combined_meta is None:
+            combined_meta = meta
+        else:
+            combined_meta.append_row_groups(meta)
+        part_paths.append(pfile)
+        pinfo_rows.append({"Norder": 0, "Npix": pix})
+
+    assert combined_meta is not None
+    pq.write_metadata(strict_schema, dataset / "_common_metadata", version="1.0")
+    combined_meta.write_metadata_file(dataset / "_metadata")
+    pl.DataFrame(pinfo_rows).write_csv(tree / "partition_info.csv")
+    (tree / "hats.properties").write_text(
+        "\n".join(
+            [
+                "#HATS catalog",
+                "hats_version=v1.0",
+                "hats_ordering=NESTED",
+                "hats_nrows=4",
+                "hats_col_ra=ra",
+                "hats_col_dec=dec",
+                "hats_col_healpix=_healpix_29",
+                "hats_col_healpix_order=29",
+                "hats_coordinate_epoch=J2024.0",
+                "hats_cols_survey_id=object_id",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    p0, p1 = part_paths
+    p1_stat_before = (p1.stat().st_ino, p1.stat().st_mtime_ns)
+    backup_dir = tmp_path / "backups"
+
+    res = repair_partitions_surgical(
+        tree,
+        recompute_hp29=True,
+        dedup_id_cols=["object_id"],
+        epoch=2024.0,
+        backup_dir=backup_dir,
+        dry_run=False,
+    )
+    assert res["partitions_modified"] == 1
+    assert res["hp29_rows_fixed"] == 1
+    assert res["new_nrows"] == 4
+    # Clean partition 1 untouched.
+    assert (p1.stat().st_ino, p1.stat().st_mtime_ns) == p1_stat_before
+    # Rewritten partition 0 preserves exact Arrow & Parquet schema (nullable=False, v1.0, metadata).
+    p1_schema = pq.read_schema(p1)
+    assert pq.read_schema(p0).equals(p1_schema, check_metadata=True)
+    assert pq.read_schema(p0).field("_healpix_29").nullable is False
+    assert pq.read_schema(p0).metadata == {b"hats_test": b"euclid"}
+    assert pq.ParquetFile(p0).schema.equals(pq.ParquetFile(p1).schema)
+    assert pq.ParquetFile(p0).metadata.format_version == "1.0"
+    _chmod_tree(tree, 0o755, 0o644)
+    qa_rep = qa_hats(tree, tmp_path / "qa_strict", id_cols=["object_id"], expect_acl="public")
+    assert qa_rep["overall_verdict"] == "PASS", qa_rep["layers"]
+
+    # Simulate recovery from an earlier aborted Polars rewrite that left p0 with nullable=True
+    # while hp29 values are already clean: re-running surgical repair heals p0's schema only.
+    pl.read_parquet(p0).write_parquet(p0)
+    assert not pq.ParquetFile(p0).schema.equals(pq.ParquetFile(p1).schema)
+    res_recover = repair_partitions_surgical(
+        tree,
+        recompute_hp29=True,
+        dedup_id_cols=["object_id"],
+        epoch=2024.0,
+        backup_dir=backup_dir,
+        dry_run=False,
+    )
+    assert res_recover["partitions_modified"] == 1
+    assert res_recover["schema_files_fixed"] == 1
+    assert res_recover["hp29_rows_fixed"] == 0
+    assert (p1.stat().st_ino, p1.stat().st_mtime_ns) == p1_stat_before
+    assert pq.read_schema(p0).equals(p1_schema, check_metadata=True)
+    assert pq.read_schema(p0).field("_healpix_29").nullable is False
+    assert pq.ParquetFile(p0).schema.equals(pq.ParquetFile(p1).schema)

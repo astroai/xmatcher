@@ -87,11 +87,28 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
-def _atomic_write_parquet(df: pl.DataFrame, target: Path) -> None:
+def _normalize_parquet_version(version: str | None) -> str:
+    if version in {"1.0", "2.4", "2.6"}:
+        return version
+    return "2.6"
+
+
+def _atomic_write_parquet(
+    df: pl.DataFrame,
+    target: Path,
+    *,
+    arrow_schema: pa.Schema | None = None,
+    parquet_version: str | None = None,
+) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.parent / f".{target.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     try:
-        df.write_parquet(tmp)
+        if arrow_schema is not None:
+            table = df.select(arrow_schema.names).to_arrow().cast(arrow_schema)
+            table = table.replace_schema_metadata(arrow_schema.metadata)
+            pq.write_table(table, tmp, version=_normalize_parquet_version(parquet_version))
+        else:
+            df.write_parquet(tmp)
         _fsync_file(tmp)
         os.replace(tmp, target)
     except BaseException:
@@ -163,6 +180,7 @@ def _write_parquet_dataset_metadata(
     dataset_dir = root / "dataset"
     base_dir = dataset_dir if dataset_dir.is_dir() else root
     schema: pa.Schema | None = None
+    format_version: str | None = None
     combined_meta: pq.FileMetaData | None = None
     total_rows = 0
     n_files = 0
@@ -173,6 +191,7 @@ def _write_parquet_dataset_metadata(
             meta = pf.metadata
             if schema is None:
                 schema = pf.schema_arrow
+                format_version = meta.format_version
             rel_path = f.relative_to(base_dir).as_posix()
             meta.set_file_path(rel_path)
             if combined_meta is None:
@@ -190,7 +209,7 @@ def _write_parquet_dataset_metadata(
     md_target = base_dir / "_metadata"
     md_tmp = base_dir / f"._metadata.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     try:
-        pq.write_metadata(schema, cm_tmp)
+        pq.write_metadata(schema, cm_tmp, version=_normalize_parquet_version(format_version))
         _fsync_file(cm_tmp)
         os.replace(cm_tmp, cm_target)
 
@@ -918,11 +937,54 @@ def repair_partitions_surgical(
     touched_files: list[dict[str, Any]] = []
     total_hp29_fixed = 0
     total_dups_dropped = 0
+    total_schema_fixed = 0
+
+    # Resolve canonical reference Parquet/Arrow schema (from _common_metadata if it matches
+    # untouched leaf partitions) so any previously-aborted Polars rewrite with nullable mismatch
+    # is also healed automatically without touching clean partitions.
+    ref_arrow_schema: pa.Schema | None = None
+    ref_pq_schema: pq.ParquetSchema | None = None
+    ref_format_version: str | None = None
+    cm_candidates = (root / "dataset" / "_common_metadata", root / "_common_metadata")
+    for cm_path in cm_candidates:
+        if cm_path.is_file():
+            cm_pf = pq.ParquetFile(cm_path)
+            sample_files: list[Path] = []
+            for idx in (0, len(parts) - 1):
+                for sf in _pixel_parquet_files(parts[idx][2])[:1]:
+                    if sf not in sample_files:
+                        sample_files.append(sf)
+            if any(pq.ParquetFile(sf).schema.equals(cm_pf.schema) for sf in sample_files):
+                ref_arrow_schema = cm_pf.schema_arrow
+                ref_pq_schema = cm_pf.schema
+                ref_format_version = cm_pf.metadata.format_version
+            break
 
     for order, pix, ppath in parts:
         files = _pixel_parquet_files(ppath)
         for f in files:
             pf = pq.ParquetFile(f)
+            rel_str = f.relative_to(root).as_posix()
+            b_file = (bdir / rel_str) if bdir is not None else None
+
+            if b_file is not None and b_file.is_file():
+                bpf = pq.ParquetFile(b_file)
+                target_schema = bpf.schema_arrow
+                target_version = bpf.metadata.format_version
+                schema_mismatch = not pf.schema.equals(bpf.schema)
+            elif (
+                ref_arrow_schema is not None
+                and ref_pq_schema is not None
+                and set(ref_arrow_schema.names) == set(pf.schema_arrow.names)
+            ):
+                target_schema = ref_arrow_schema
+                target_version = ref_format_version
+                schema_mismatch = not pf.schema.equals(ref_pq_schema)
+            else:
+                target_schema = pf.schema_arrow
+                target_version = pf.metadata.format_version
+                schema_mismatch = False
+
             col_names = set(pf.schema_arrow.names)
             need_scan_cols: list[str] = []
             check_hp = (
@@ -940,67 +1002,69 @@ def repair_partitions_surgical(
                 for c in id_list:
                     if c not in need_scan_cols:
                         need_scan_cols.append(c)
-            if not need_scan_cols:
+            if not need_scan_cols and not schema_mismatch:
                 continue
 
             hp_bad_count = 0
             dup_found = False
             seen_hashes: set[int] = set()
-            for batch in pf.iter_batches(batch_size=_BATCH_SIZE, columns=need_scan_cols):
-                bdf = pl.from_arrow(batch)
-                assert isinstance(bdf, pl.DataFrame)
-                if bdf.height == 0:
-                    continue
-                if check_hp:
-                    ra = bdf[ra_col].cast(pl.Float64).to_numpy()
-                    dec = bdf[dec_col].cast(pl.Float64).to_numpy()
-                    valid = (
-                        np.isfinite(ra)
-                        & np.isfinite(dec)
-                        & (ra >= 0.0)
-                        & (ra < 360.0)
-                        & (dec >= -90.0)
-                        & (dec <= 90.0)
-                    )
-                    if np.any(valid):
-                        expected = cdshealpix.nested.lonlat_to_healpix(
-                            Longitude(ra[valid], unit="deg"),
-                            Latitude(dec[valid], unit="deg"),
-                            np.full(int(np.sum(valid)), hp_order, dtype=np.uint64),
+            if need_scan_cols:
+                for batch in pf.iter_batches(batch_size=_BATCH_SIZE, columns=need_scan_cols):
+                    bdf = pl.from_arrow(batch)
+                    assert isinstance(bdf, pl.DataFrame)
+                    if bdf.height == 0:
+                        continue
+                    if check_hp:
+                        ra = bdf[ra_col].cast(pl.Float64).to_numpy()
+                        dec = bdf[dec_col].cast(pl.Float64).to_numpy()
+                        valid = (
+                            np.isfinite(ra)
+                            & np.isfinite(dec)
+                            & (ra >= 0.0)
+                            & (ra < 360.0)
+                            & (dec >= -90.0)
+                            & (dec <= 90.0)
                         )
-                        actual = bdf[hp_col].to_numpy()[valid].astype(np.uint64)
-                        hp_bad_count += int(np.sum(actual != expected))
-                if check_dup and not dup_found:
-                    h_arr = bdf.select(id_list).hash_rows(seed=0).to_numpy()
-                    uniq = np.unique(h_arr)
-                    if uniq.size < h_arr.size:
-                        dup_found = True
-                    else:
-                        for hv in uniq.tolist():
-                            if hv in seen_hashes:
-                                dup_found = True
-                                break
-                            seen_hashes.add(hv)
+                        if np.any(valid):
+                            expected = cdshealpix.nested.lonlat_to_healpix(
+                                Longitude(ra[valid], unit="deg"),
+                                Latitude(dec[valid], unit="deg"),
+                                np.full(int(np.sum(valid)), hp_order, dtype=np.uint64),
+                            )
+                            actual = bdf[hp_col].to_numpy()[valid].astype(np.uint64)
+                            hp_bad_count += int(np.sum(actual != expected))
+                    if check_dup and not dup_found:
+                        h_arr = bdf.select(id_list).hash_rows(seed=0).to_numpy()
+                        uniq = np.unique(h_arr)
+                        if uniq.size < h_arr.size:
+                            dup_found = True
+                        else:
+                            for hv in uniq.tolist():
+                                if hv in seen_hashes:
+                                    dup_found = True
+                                    break
+                                seen_hashes.add(hv)
 
-            if hp_bad_count == 0 and not dup_found:
+            if hp_bad_count == 0 and not dup_found and not schema_mismatch:
                 continue
 
             # Partition needs surgical rewrite.
-            rel_str = f.relative_to(root).as_posix()
             entry_info: dict[str, Any] = {
                 "file": rel_str,
                 "order": order,
                 "pixel": pix,
                 "hp29_fixed": hp_bad_count,
                 "dups_dropped": 0,
+                "schema_fixed": schema_mismatch,
             }
             if dry_run:
                 touched_files.append(entry_info)
                 total_hp29_fixed += hp_bad_count
+                if schema_mismatch:
+                    total_schema_fixed += 1
                 continue
 
-            if bdir is not None:
-                b_file = bdir / rel_str
+            if b_file is not None:
                 b_file.parent.mkdir(parents=True, exist_ok=True)
                 if not b_file.exists():
                     shutil.copy2(f, b_file)
@@ -1034,7 +1098,15 @@ def repair_partitions_surgical(
                 entry_info["dups_dropped"] = n_drop
                 total_dups_dropped += n_drop
 
-            _atomic_write_parquet(df, f)
+            if schema_mismatch:
+                total_schema_fixed += 1
+
+            _atomic_write_parquet(
+                df,
+                f,
+                arrow_schema=target_schema,
+                parquet_version=target_version,
+            )
             os.chmod(f, orig_mode)
             touched_files.append(entry_info)
 
@@ -1048,7 +1120,11 @@ def repair_partitions_surgical(
                     (bdir / mf).parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(mp, bdir / mf)
         new_nrows, _ = _write_parquet_dataset_metadata(root, parts)
-        if total_dups_dropped > 0:
+        if (
+            total_dups_dropped > 0
+            or total_schema_fixed > 0
+            or str(new_nrows) != props.get("hats_nrows")
+        ):
             # Preserve minimal vs full partition_info.csv format.
             pinfo_path = root / "partition_info.csv"
             include_stats = True
@@ -1079,6 +1155,7 @@ def repair_partitions_surgical(
         "partitions_modified": len(touched_files),
         "hp29_rows_fixed": total_hp29_fixed,
         "duplicate_rows_dropped": total_dups_dropped,
+        "schema_files_fixed": total_schema_fixed,
         "new_nrows": new_nrows,
         "touched_files": touched_files,
         "elapsed_s": round(time.perf_counter() - t0, 2),
