@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `epoch_candidates`: every reference source of a HATS catalogue with proper
+  motions that comes within the radius of each measurement during its own
+  epoch, or during the window it was taken in when the epoch is only bounded.
+  The closest approach over the window is exact (closed form for linear motion
+  on the sphere) and returned with the largest separation and its epoch, so a
+  match that holds at every epoch of the window can be told from one that
+  depends on when the measurement was taken. Only the partitions within reach
+  of the measurements are read, each once, without a margin cache; a fast
+  star is found in whichever partition it sits at the reference epoch.
+
 ### Changed
 
 - HATS works with hats 0.12 and later: the `hats`, `hats-ray` and `all`

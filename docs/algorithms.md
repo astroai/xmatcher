@@ -53,6 +53,7 @@ Publishing evaluated pairs as content-addressed records is a separate step ([sec
 | `matcher="xgb"` | `ml_color_columns` | Gradient-boosted-tree score | `xgb_score` | As `ml`, with boosted trees. |
 | `matcher="auf"` | RA, Dec | Background-subtracted separation histogram | `auf_prob` | Empirical radial offset model. |
 | `matcher="macauff"` | RA, Dec; optional `macauff_flux_columns` | `auf` odds times magnitude-difference ratios | `macauff_prob` | `auf` with photometric re-weighting. |
+| `epoch_candidates()` | RA, Dec and an epoch or epoch window per row; a HATS reference with proper motions | Closest approach over the window $\le R$ | `sep_arcsec`, `sep_max_arcsec`, `epoch_closest`, `rank` | Survey or literature rows against Gaia, each at its own epoch. |
 | `fof_match()` | RA, Dec, $\ge 2$ catalogues | Connected components of the match graph | `bundle_id`, `n_cats`, `_src_cats` | Grouping blends or multi-catalogue bundles. |
 
 $R$ is `radius_arcsec` and $N_\sigma$ is `max_error` (default 3). `matcher="lr"` (two catalogues) requires `lr_magnitude_column`; `skyerr` and `skyellipse` without error metadata on both sides fall back to `sky` with a warning, or fail under `fallback_policy="error"` (and always for target-epoch `skyerr`).
@@ -305,6 +306,37 @@ s_i = 1.01\,\max\bigl(\theta(\hat{\mathbf u}_i(t_0), \hat{\mathbf u}_i(t_a)),\ \
 $$
 
 (the parallax term only for an Earth observer; the factors cover perspective curvature and the Earth's distance from the barycentre, at most 1.03 au). Rows are grouped by $s_i$ in powers of two from $\max(R/4, 1\ \text{mas})$, and each group is searched once with radius $R + s$ for its largest $s$, so slow rows keep a tight search. Every candidate is then tested exactly at its fixed row's epoch. `find="best"` keeps the smallest $\theta_{ij}$ per left row (ties: smaller right index); `"unique"` and `"mutual"` reduce the admitted pairs as in [section 3](#one-to-one-matching-findunique-findmutual).
+
+---
+
+### D. Epoch windows against a HATS reference (`epoch_candidates`)
+
+A measurement $i$ (a survey spectrum, a literature star) has a position $\hat{\mathbf q}_i$ taken at one epoch, or at an unknown time within $[t_{0,i}, t_{1,i}]$ (an unknown epoch is a window, for example 1990–2025). The reference is a HATS catalogue of positions $\hat{\mathbf p}_j$ at one epoch $T$ with proper motions, moved as in [A](#a-epoch-propagation-target_epoch) on the angular path:
+
+$$
+\hat{\mathbf u}_j(t) = \frac{\hat{\mathbf p}_j + t\,\mathbf v_j}{\lVert \hat{\mathbf p}_j + t\,\mathbf v_j \rVert},
+\qquad t \text{ in years from } T
+$$
+
+with $\mathbf v_j \perp \hat{\mathbf p}_j$ the proper motion as a tangent vector (a missing motion is zero). Source $j$ is a candidate of $i$ when it comes within $R_i$ during the window: $\min_{t \in [t_0, t_1]} \theta(\hat{\mathbf u}_j(t), \hat{\mathbf q}_i) \le R_i$.
+
+**Closest approach.** With $a = \hat{\mathbf p}\cdot\hat{\mathbf q}$, $b = \mathbf v\cdot\hat{\mathbf q}$ and $e = \mathbf v\cdot\mathbf v$,
+
+$$
+\hat{\mathbf u}(t)\cdot\hat{\mathbf q} = \frac{a + t\,b}{\sqrt{1 + t^2 e}}
+$$
+
+has one stationary point, a maximum at $t^* = b/(a e)$ when $a > 0$. The smallest separation over the window is therefore at $t^*$ clipped to the window, and the largest at one of its ends. Both are returned, as `sep_arcsec` and `sep_max_arcsec`, with the time of the closest approach (`epoch_closest`). For a known epoch ($t_0 = t_1$) they are the separation at that epoch. `sep_max_arcsec` $\le R$ means the source is within the radius at every epoch of the window, so the match does not depend on when the measurement was taken.
+
+**Search.** Over the window the source is never further than $\mu_j \Delta t_i$ from $\hat{\mathbf p}_j$, where $\Delta t_i = \max(|t_{0,i} - T|, |t_{1,i} - T|)$, since $\tan\theta(\hat{\mathbf u}_j(t), \hat{\mathbf p}_j) = \lVert t\,\mathbf v_j\rVert$. Given a bound $\mu_{\max}$ on the proper motions, a partition of radius $\rho$ about its centre $\hat{\mathbf c}$ can hold a candidate of $i$ only when
+
+$$
+\theta(\hat{\mathbf c}, \hat{\mathbf q}_i) \le \rho + R_i + \mu_{\max}\,\Delta t_i ,
+$$
+
+so only those partitions are read, each once, with only the requested columns. In a partition, the sources are grouped by their reach $\mu_j \Delta t$ ($\Delta t$ the partition's largest $\Delta t_i$) in powers of two from 1 arcsec, and each group is searched with the torchsky zone index within $R_i$ plus its largest reach; the closest approach then decides. A source's own motion sets its search, so slow stars keep a tight one, a fast star is found however far it moved, and a few fast stars do not widen the search of a dense partition. Every reference row is in one partition, so no margin cache is needed and no pair is found twice. A partition with a source faster than $\mu_{\max}$ is an error; the bound must also hold for partitions that are not read.
+
+The result has one row per candidate, ranked by `sep_arcsec` within each measurement. Adoption (nearest, unique, a likelihood) is the caller's choice.
 
 ---
 

@@ -628,6 +628,71 @@ acceleration solution (and some with an orbit) have no motion in
 `nss_two_body_orbit` and `all_source`. Raises `CrossMatchError` for a missing
 column, a companion key on several rows, or an existing `flag` column.
 
+### `epoch_candidates`
+
+```python
+from xmatcher import epoch_candidates
+
+epoch_candidates(
+    measurements,                # pl.DataFrame, ICRS ra/dec in degrees
+    reference,                   # str | Path: a local HATS tree
+    *,
+    radius,                      # arcsec: a column name or one value
+    epoch,                       # a known-epoch column, or (start, end) columns
+    max_pm_mas_yr=None,          # bound on the reference's proper motions
+    ra="ra",
+    dec="dec",
+    columns=None,                # reference columns to return
+    pm=("pmra", "pmdec"),        # None: a static reference
+    reference_epoch=None,        # default: hats_coordinate_epoch
+    workers=1,
+)  # -> pl.DataFrame
+```
+
+Every reference source that comes within `radius` of each measurement during
+its epoch window, the measurement's epoch or the interval it was taken in
+(Julian years). The reference positions are at `reference_epoch` with proper
+motions in the `pm` columns (mas/yr, the first including $\cos\delta$; a null
+motion is zero). Only the partitions within reach are read, each once
+([algorithms, 5D](algorithms.md#d-epoch-windows-against-a-hats-reference-epoch_candidates)).
+
+One row per candidate, sorted by `row` and `rank`:
+
+| Column | Meaning |
+|---|---|
+| `row` | The measurement's row number in `measurements` (from 0). |
+| `sep_arcsec` | Closest approach over the window; at a known epoch, the separation then. |
+| `sep_max_arcsec` | Largest separation over the window; `<= radius` means within it at every epoch. |
+| `epoch_closest` | Julian year of the closest approach. |
+| `rank` | 1 for the row's nearest candidate, then 2, ... |
+
+The `columns` follow (default: the reference's `hats_cols_survey_id`). A
+measurement without candidates, or without a finite position, has no row.
+`max_pm_mas_yr` is required with `pm` and must hold for the whole reference
+(Barnard's star moves 10393 mas/yr). `InputError` for a positioned row without a finite
+window ($t_0 \le t_1$) or positive radius, a reference partition with a faster
+source, a reference without the requested columns or a coordinate epoch, or
+`columns` that would shadow an output column. `workers` > 1 reads partitions
+in that many processes.
+
+```python
+# Literature stars at unknown epochs, survey spectra at their dates, against DR4
+meas = meas.with_columns(
+    pl.coalesce("epoch", pl.lit(1990.0)).alias("t0"),
+    pl.coalesce("epoch", pl.lit(2025.0)).alias("t1"),
+)
+cand = epoch_candidates(
+    meas,
+    "hats/gaia/dr4_all_source",
+    radius="radius_arcsec",
+    epoch=("t0", "t1"),
+    max_pm_mas_yr=12000,  # above Barnard's star
+    columns=["source_id", "phot_g_mean_mag", "in_gaia_source"],
+    workers=8,
+)
+best = cand.filter(pl.col("rank") == 1)
+```
+
 ### `xmatcher.convert.convert`
 
 Streaming conversion between FITS, Parquet, HATS and CSV. Not re-exported
