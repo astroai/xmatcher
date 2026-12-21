@@ -133,3 +133,80 @@ def test_release_verification_detects_shard_tampering(tmp_path) -> None:
     shard.write_bytes(original)
     (target / "manifest.json").write_text(json.dumps(manifest))
     assert verify_observation_release(target) == manifest
+
+
+def _count_hashed(monkeypatch) -> list[int]:
+    import xmatcher.observations as observations
+
+    hashed: list[int] = []
+    original = observations.sha256_hex
+
+    def counting(payloads: pl.Series) -> pl.Series:
+        hashed.append(len(payloads))
+        return original(payloads)
+
+    monkeypatch.setattr(observations, "sha256_hex", counting)
+    return hashed
+
+
+_BANDS = [{"passband": f"s:{band}", "value_column": band, "unit": "Jy"} for band in "gri"]
+_EVIDENCE = [{"property": "z", "value_column": "g", "category": "measured", "method": "m"}]
+
+
+def test_release_hashes_each_source_id_once(tmp_path, monkeypatch) -> None:
+    # Before: the inventory, every photometry mapping and every evidence
+    # mapping hashed the source IDs again (5n here, plus 4n record IDs).
+    n = 1000
+    hashed = _count_hashed(monkeypatch)
+    source = _source(
+        pl.DataFrame({"id": list(range(n)), **{band: [1.0] * n for band in "gri"}}),
+        photometry=_BANDS,
+        property_evidence=_EVIDENCE,
+    )
+    write_observation_release(tmp_path / "release", [source], provenance={})
+    assert sum(hashed) == n + n * (len(_BANDS) + len(_EVIDENCE))
+
+
+def test_photometry_hashes_each_source_id_once(monkeypatch) -> None:
+    n = 1000
+    hashed = _count_hashed(monkeypatch)
+    source = _source(
+        pl.DataFrame({"id": list(range(n)), **{band: [1.0] * n for band in "gri"}}),
+        photometry=_BANDS,
+    )
+    rows = normalize_photometry(source).collect(engine="streaming")
+    assert rows.height == 3 * n
+    assert sum(hashed) == n + 3 * n
+
+
+def test_text_ids_with_python_whitespace_are_refused() -> None:
+    # str.strip whitespace that Unicode does not call a space (\x1c-\x1f)
+    # must be refused exactly as namespaced_source_id refuses it.
+    for bad in ["\x1cid", "id\x1f", "\u00a0id", " id"]:
+        with pytest.raises(ValueError, match="native identifier"):
+            namespaced_source_id("ns", bad)
+        with pytest.raises(ValueError, match="native identifier"):
+            source_inventory(_source(pl.DataFrame({"id": ["ok", bad]}))).collect()
+
+
+def test_inventory_validation_spills_and_still_finds_repeats(tmp_path, monkeypatch) -> None:
+    from xmatcher import release_io
+    from xmatcher.observations import validate_source_inventory
+
+    path = tmp_path / "inventory.parquet"
+    ids = [f"xmatch.source.v1:{index:064x}" for index in range(5000)]
+    pl.DataFrame({"source_id": ids}).write_parquet(path, row_group_size=700)
+    original = release_io.DistinctKeys.__init__
+
+    def small(self, parent, *, bucket_rows=1 << 21, fanout=64):
+        original(self, parent, bucket_rows=600, fanout=4)
+
+    monkeypatch.setattr(release_io.DistinctKeys, "__init__", small)
+    validate_source_inventory(path)
+    pl.DataFrame({"source_id": [*ids, ids[1234]]}).write_parquet(path, row_group_size=700)
+    with pytest.raises(ValueError, match="duplicate"):
+        validate_source_inventory(path)
+    pl.DataFrame({"source_id": [*ids, None]}).write_parquet(path)
+    with pytest.raises(ValueError, match="null"):
+        validate_source_inventory(path)
+    assert sorted(item.name for item in tmp_path.iterdir()) == ["inventory.parquet"]

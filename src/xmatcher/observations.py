@@ -9,17 +9,23 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import sqlite3
-import tempfile
-from collections.abc import Callable, Iterable, Mapping
-from json.encoder import encode_basestring_ascii
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
 import polars as pl
 
 from .astro_utils import epoch_jyear_expr
-from .release_io import canonical_json, content_id, file_sha256, publish_directory, write_durable
+from .release_io import (
+    DistinctKeys,
+    canonical_json,
+    content_id,
+    file_sha256,
+    json_text,
+    publish_directory,
+    sha256_hex,
+    write_durable,
+)
 from .sources import CatalogueSource
 
 # Persisted v1 wire names stay fixed across the package rename to preserve IDs.
@@ -117,42 +123,31 @@ def namespaced_source_id(release_namespace: str, native_id: str | int) -> str:
     return f"{SOURCE_ID_SCHEMA_VERSION}:{_digest([release_namespace, type(native_id).__name__, native_id])}"
 
 
-def _hash_batches(expr: pl.Expr, digest: Callable[[pl.Series], list[str]]) -> pl.Expr:
+def _hashed(payload: pl.Expr, prefix: str) -> pl.Expr:
+    """``<prefix>:`` plus the hex SHA-256 of each payload string."""
     # Element-wise, so the streaming engine hashes each morsel independently.
-    return expr.map_batches(
-        lambda values: pl.Series(values.name, digest(values), dtype=pl.String),
-        return_dtype=pl.String,
-        is_elementwise=True,
-    )
+    digest = payload.map_batches(sha256_hex, return_dtype=pl.String, is_elementwise=True)
+    return pl.lit(f"{prefix}:") + digest
 
 
-def _source_ids(release_namespace: str, values: pl.Series) -> list[str]:
+def _source_ids(release_namespace: str, values: pl.Series) -> pl.Series:
     """Batch form of :func:`namespaced_source_id` with byte-identical payloads.
 
-    The canonical JSON ``[namespace, type, value]`` is assembled from a fixed
-    prefix and the value spelled exactly as ``json.dumps`` spells it, instead
-    of one ``json.dumps`` call per row.
+    The canonical JSON ``[namespace, type, value]`` is a fixed prefix plus the
+    value spelled exactly as ``json.dumps`` spells it, assembled by Polars.
     """
+    if values.null_count():
+        raise ValueError("native identifier must be a string or integer")
     text = values.dtype == pl.String
+    spelled = json_text(values, "native identifier") if text else values.cast(pl.String)
     prefix = json.dumps([release_namespace, "str" if text else "int"], separators=(",", ":"))
-    prefix = prefix[:-1] + ","
-    head = f"{SOURCE_ID_SCHEMA_VERSION}:"
-    sha256 = hashlib.sha256
-    ids = []
-    for value in values.to_list():
-        if value is None:
-            raise ValueError("native identifier must be a string or integer")
-        if text:
-            _text(value, "native identifier")
-            spelled = encode_basestring_ascii(value)
-        else:
-            spelled = int.__repr__(value)
-        ids.append(head + sha256(f"{prefix}{spelled}]".encode()).hexdigest())
-    return ids
+    payload = pl.lit(prefix[:-1] + ",") + pl.lit(spelled) + pl.lit("]")
+    return pl.select(_hashed(payload, SOURCE_ID_SCHEMA_VERSION)).to_series().rename(values.name)
 
 
-def _identity(source: CatalogueSource) -> tuple[pl.LazyFrame, pl.Expr]:
-    namespace = _text(source.release_namespace, "release_namespace")
+def _native(source: CatalogueSource) -> tuple[pl.LazyFrame, pl.Schema]:
+    """The source rows and schema, with a valid namespace and native ID column."""
+    _text(source.release_namespace, "release_namespace")
     _text(source.id_column, "id_column")
     frame = source.lazy()
     schema = frame.collect_schema()
@@ -161,21 +156,54 @@ def _identity(source: CatalogueSource) -> tuple[pl.LazyFrame, pl.Expr]:
     dtype = schema[source.id_column]
     if dtype != pl.String and not dtype.is_integer():
         raise ValueError("native id_column must have string or integer dtype")
+    return frame, schema
+
+
+def _source_id(source: CatalogueSource) -> pl.Expr:
     # SHA-256 over the typed native ID, never row numbers or float casts.
-    identity = _hash_batches(
-        pl.col(source.id_column), lambda values: _source_ids(namespace, values)
+    namespace = source.release_namespace
+    return pl.col(source.id_column).map_batches(
+        lambda values: _source_ids(namespace, values),
+        return_dtype=pl.String,
+        is_elementwise=True,
     )
-    return frame, identity
+
+
+def _key_column(schema: pl.Schema) -> str:
+    """A column name for the source ID that no source column uses."""
+    name = "source_id"
+    while name in schema:
+        name = f"_{name}"
+    return name
 
 
 def _column(
-    frame: pl.LazyFrame, name: str | None, dtype: pl.DataType | type[pl.DataType] = pl.Float64
+    schema: pl.Schema, name: str | None, dtype: pl.DataType | type[pl.DataType] = pl.Float64
 ) -> pl.Expr:
     if name is None:
         return pl.lit(None, dtype=dtype)
-    if name not in frame.collect_schema():
+    if name not in schema:
         raise ValueError(f"mapped column {name!r} is missing")
     return pl.col(name).cast(dtype)
+
+
+def _inventory(
+    source: CatalogueSource, schema: pl.Schema, source_id: pl.Expr, native: pl.Expr
+) -> list[pl.Expr]:
+    return [
+        source_id.alias("source_id"),
+        pl.lit(source.release_namespace).alias("release_namespace"),
+        pl.col(source.id_column).cast(pl.String).alias("native_id"),
+        pl.lit(str(schema[source.id_column])).alias("native_id_type"),
+        _column(schema, source.ra_column).alias("ra_deg"),
+        _column(schema, source.dec_column).alias("dec_deg"),
+        (
+            epoch_jyear_expr(_column(schema, source.epoch_column), source.epoch_unit)
+            if source.epoch_column
+            else pl.lit(source.epoch, dtype=pl.Float64)
+        ).alias("epoch_jyear"),
+        native.alias("native"),
+    ]
 
 
 def source_inventory(source: CatalogueSource) -> pl.LazyFrame:
@@ -184,21 +212,8 @@ def source_inventory(source: CatalogueSource) -> pl.LazyFrame:
     All original fields are retained in ``native``. Missing astrometry is null;
     epoch is the explicitly declared astrometric reference epoch, not equinox.
     """
-    frame, identity = _identity(source)
-    return frame.select(
-        identity.alias("source_id"),
-        pl.lit(source.release_namespace).alias("release_namespace"),
-        pl.col(source.id_column).cast(pl.String).alias("native_id"),
-        pl.lit(str(frame.collect_schema()[source.id_column])).alias("native_id_type"),
-        _column(frame, source.ra_column).alias("ra_deg"),
-        _column(frame, source.dec_column).alias("dec_deg"),
-        (
-            epoch_jyear_expr(_column(frame, source.epoch_column), source.epoch_unit)
-            if source.epoch_column
-            else pl.lit(source.epoch, dtype=pl.Float64)
-        ).alias("epoch_jyear"),
-        pl.struct(pl.all()).alias("native"),
-    )
+    frame, schema = _native(source)
+    return frame.select(_inventory(source, schema, _source_id(source), pl.struct(pl.all())))
 
 
 def required_observation_columns(source: CatalogueSource) -> list[str]:
@@ -271,9 +286,9 @@ def _mapping(
     return result
 
 
-def _time(frame: pl.LazyFrame, mapping: Mapping[str, Any]) -> pl.Expr:
+def _time(schema: pl.Schema, mapping: Mapping[str, Any]) -> pl.Expr:
     return (
-        _column(frame, mapping["observation_time_column"])
+        _column(schema, mapping["observation_time_column"])
         if mapping.get("observation_time_column")
         else pl.lit(mapping.get("observation_time"), dtype=pl.Float64)
     )
@@ -283,28 +298,41 @@ def _nullable_text(value: Any) -> pl.Expr:
     return pl.lit(value, dtype=pl.String)
 
 
-def _record_id(identity: pl.Expr, mapping: Mapping[str, Any], prefix: str) -> pl.Expr:
+def _record_id(key: str, mapping: Mapping[str, Any], prefix: str) -> pl.Expr:
     # f"{prefix}:{_digest([source_id, mapping_hash])}" without per-row json.dumps;
     # source IDs are ASCII "xmatch.source.v1:<hex>" so need no JSON escaping.
-    suffix = f',"{_digest(mapping)}"]'
-    sha256 = hashlib.sha256
+    payload = pl.lit('["') + pl.col(key) + pl.lit(f'","{_digest(mapping)}"]')
+    return _hashed(payload, prefix)
 
-    def digest(values: pl.Series) -> list[str]:
-        return [
-            f"{prefix}:{sha256(f'[{encode_basestring_ascii(value)}{suffix}'.encode()).hexdigest()}"
-            for value in values.to_list()
-        ]
 
-    return _hash_batches(identity, digest)
+def _concat(
+    frame: pl.LazyFrame, selects: list[list[pl.Expr]], schema: Mapping[str, Any]
+) -> pl.LazyFrame:
+    if not selects:
+        return pl.DataFrame(schema=schema).lazy()
+    return pl.concat([frame.select(columns) for columns in selects])
+
+
+def _keyed(source: CatalogueSource) -> tuple[pl.LazyFrame, pl.Schema, str]:
+    """The source rows with their source ID computed once, in a free column."""
+    frame, schema = _native(source)
+    key = _key_column(schema)
+    return frame.with_columns(_source_id(source).alias(key)), schema, key
 
 
 def normalize_photometry(source: CatalogueSource) -> pl.LazyFrame:
     """Long native photometry with supported flux-density conversions to Jy.
 
     Unknown units and Vega magnitudes without a supplied zero point remain
-    native-only. Upper limits are never generated from missing rows.
+    native-only. Upper limits are never generated from missing rows. Rows are
+    grouped by mapping, in mapping order; source IDs are hashed once.
     """
-    frame, identity = _identity(source)
+    frame, schema, key = _keyed(source)
+    return _concat(frame, _photometry(source, schema, key), _PHOTOMETRY_SCHEMA)
+
+
+def _photometry(source: CatalogueSource, schema: pl.Schema, key: str) -> list[list[pl.Expr]]:
+    """One validated select per photometry mapping, reading the source ID from ``key``."""
     rows = []
     seen = set()
     allowed = {
@@ -338,14 +366,14 @@ def normalize_photometry(source: CatalogueSource) -> pl.LazyFrame:
         if mapping_id in seen:
             raise ValueError("duplicate photometry mapping creates duplicate measurement identity")
         seen.add(mapping_id)
-        value = _column(frame, mapping["value_column"])
+        value = _column(schema, mapping["value_column"])
         missing = mapping.get("missing_values", [])
         if not isinstance(missing, list) or any(
             isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item)
             for item in missing
         ):
             raise ValueError("missing_values must be a list of finite numeric sentinels")
-        raw_error = _column(frame, mapping.get("error_column"))
+        raw_error = _column(schema, mapping.get("error_column"))
         error_kind = mapping.get("error_kind", "sigma")
         if error_kind not in ("sigma", "variance", "inverse_variance"):
             raise ValueError("error_kind must be sigma, variance or inverse_variance")
@@ -383,7 +411,7 @@ def normalize_photometry(source: CatalogueSource) -> pl.LazyFrame:
                 raise ValueError(
                     "status_column requires explicit status_values using canonical statuses"
                 )
-            status = _column(frame, mapping["status_column"], pl.String)
+            status = _column(schema, mapping["status_column"], pl.String)
             if status_char_index is not None:
                 status = status.str.slice(status_char_index, 1)
             status = status.replace_strict(status_values, default="invalid", return_dtype=pl.String)
@@ -466,10 +494,10 @@ def normalize_photometry(source: CatalogueSource) -> pl.LazyFrame:
             .otherwise(pl.lit(None, dtype=pl.String)),
         ).list.drop_nulls()
         rows.append(
-            frame.select(
-                identity.alias("source_id"),
+            [
+                pl.col(key).alias("source_id"),
                 pl.lit(source.release_namespace).alias("release_namespace"),
-                _record_id(identity, mapping, "xmatch.photometry.v1").alias("measurement_id"),
+                _record_id(key, mapping, "xmatch.photometry.v1").alias("measurement_id"),
                 pl.lit(mapping["passband"]).alias("passband"),
                 value.alias("native_value"),
                 error.alias("native_error"),
@@ -498,19 +526,19 @@ def normalize_photometry(source: CatalogueSource) -> pl.LazyFrame:
                 status.alias("status"),
                 pl.lit(mapping.get("method", "unknown")).alias("measurement_method"),
                 _nullable_text(mapping.get("calibration_id")).alias("calibration_id"),
-                _time(frame, mapping).alias("observation_time"),
+                _time(schema, mapping).alias("observation_time"),
                 _nullable_text(mapping.get("time_format")).alias("time_format"),
                 _nullable_text(mapping.get("time_scale")).alias("time_scale"),
-                _column(frame, mapping.get("quality_column"), pl.String).alias("quality"),
+                _column(schema, mapping.get("quality_column"), pl.String).alias("quality"),
                 flags.alias("flags"),
                 _nullable_text(mapping.get("passband_version")).alias("passband_version"),
                 _nullable_text(mapping.get("passband_uri")).alias("passband_uri"),
                 pl.lit(mapping.get("limit_sigma"), dtype=pl.Float64).alias("limit_sigma"),
                 pl.lit(mapping.get("limit_confidence"), dtype=pl.Float64).alias("limit_confidence"),
                 _nullable_text(mapping.get("limit_convention")).alias("limit_convention"),
-            )
+            ]
         )
-    return pl.concat(rows) if rows else pl.DataFrame(schema=_PHOTOMETRY_SCHEMA).lazy()
+    return rows
 
 
 def normalize_property_evidence(source: CatalogueSource) -> pl.LazyFrame:
@@ -519,7 +547,12 @@ def normalize_property_evidence(source: CatalogueSource) -> pl.LazyFrame:
     Values are typed native strings, including categorical codes; the complete
     native row remains in source_inventory. No unit/frame transformation occurs.
     """
-    frame, identity = _identity(source)
+    frame, schema, key = _keyed(source)
+    return _concat(frame, _evidence(source, schema, key), _EVIDENCE_SCHEMA)
+
+
+def _evidence(source: CatalogueSource, schema: pl.Schema, key: str) -> list[list[pl.Expr]]:
+    """One validated select per evidence mapping, reading the source ID from ``key``."""
     rows = []
     seen = set()
     allowed = {
@@ -552,9 +585,9 @@ def normalize_property_evidence(source: CatalogueSource) -> pl.LazyFrame:
         if mapping["category"] == "prediction":
             _text(mapping.get("model_id"), "prediction model_id")
         value_column = mapping["value_column"]
-        if value_column not in frame.collect_schema():
+        if value_column not in schema:
             raise ValueError(f"mapped column {value_column!r} is missing")
-        dtype = frame.collect_schema()[value_column]
+        dtype = schema[value_column]
         if dtype.is_nested():
             native_value = pl.col(value_column).map_elements(
                 lambda value: json.dumps(
@@ -563,60 +596,99 @@ def normalize_property_evidence(source: CatalogueSource) -> pl.LazyFrame:
                 return_dtype=pl.String,
             )
         else:
-            native_value = _column(frame, value_column, pl.String)
+            native_value = _column(schema, value_column, pl.String)
         rows.append(
-            frame.select(
-                identity.alias("source_id"),
+            [
+                pl.col(key).alias("source_id"),
                 pl.lit(source.release_namespace).alias("release_namespace"),
-                _record_id(identity, mapping, "xmatch.property.evidence.v1").alias("evidence_id"),
+                _record_id(key, mapping, "xmatch.property.evidence.v1").alias("evidence_id"),
                 pl.lit(mapping["property"]).alias("property"),
                 native_value.alias("native_value"),
-                pl.lit(str(frame.collect_schema()[mapping["value_column"]])).alias(
-                    "native_value_type"
-                ),
-                _column(frame, mapping.get("error_column")).alias("native_error"),
+                pl.lit(str(dtype)).alias("native_value_type"),
+                _column(schema, mapping.get("error_column")).alias("native_error"),
                 _nullable_text(mapping.get("unit")).alias("native_unit"),
                 pl.lit(mapping["category"]).alias("category"),
                 pl.lit(mapping["method"]).alias("method"),
-                _column(frame, mapping.get("quality_column"), pl.String).alias("quality"),
+                _column(schema, mapping.get("quality_column"), pl.String).alias("quality"),
                 pl.lit(mapping.get("reference_frame", "unknown")).alias("reference_frame"),
                 pl.lit(mapping.get("doppler_convention", "unknown")).alias("doppler_convention"),
-                _time(frame, mapping).alias("observation_time"),
+                _time(schema, mapping).alias("observation_time"),
                 _nullable_text(mapping.get("time_format")).alias("time_format"),
                 _nullable_text(mapping.get("time_scale")).alias("time_scale"),
                 _nullable_text(mapping.get("model_id")).alias("model_id"),
                 pl.lit(json.dumps(mapping.get("input_features", []), sort_keys=True)).alias(
                     "input_features_json"
                 ),
-                _column(frame, mapping.get("association_id_column"), pl.String).alias(
+                _column(schema, mapping.get("association_id_column"), pl.String).alias(
                     "association_id"
                 ),
-                _column(frame, mapping.get("upstream_evidence_id_column"), pl.String).alias(
+                _column(schema, mapping.get("upstream_evidence_id_column"), pl.String).alias(
                     "upstream_evidence_id"
                 ),
-            )
+            ]
         )
-    return pl.concat(rows) if rows else pl.DataFrame(schema=_EVIDENCE_SCHEMA).lazy()
+    return rows
 
 
 def validate_source_inventory(path: str | Path) -> None:
-    """Disk-backed uniqueness check with a bounded Arrow batch/cache size."""
+    """Refuse null or repeated ``source_id`` values, in bounded memory.
+
+    The column is read in Arrow batches; up to two million IDs are checked in
+    memory, and larger inventories are hash-partitioned into temporary spill
+    files beside ``path`` (see :class:`~xmatcher.release_io.DistinctKeys`).
+    """
     import pyarrow.parquet as pq
 
     path = Path(path)
-    with tempfile.TemporaryDirectory(prefix=".identity-", dir=path.parent) as directory:
-        database = Path(directory) / "ids.sqlite"
-        with sqlite3.connect(database) as connection:
-            connection.execute("PRAGMA cache_size = -8192")
-            connection.execute("CREATE TABLE ids (id TEXT PRIMARY KEY) WITHOUT ROWID")
-            for batch in pq.ParquetFile(path).iter_batches(batch_size=65536, columns=["source_id"]):
-                try:
-                    connection.executemany(
-                        "INSERT INTO ids VALUES (?)",
-                        ((value,) for value in batch.column(0).to_pylist()),
-                    )
-                except sqlite3.IntegrityError as exc:
-                    raise ValueError("duplicate native identity in release_namespace") from exc
+    with DistinctKeys(path.parent) as keys:
+        for batch in pq.ParquetFile(path).iter_batches(batch_size=65536, columns=["source_id"]):
+            ids = pl.DataFrame(pl.from_arrow(batch))
+            if ids["source_id"].null_count():
+                raise ValueError("null native identity in release_namespace")
+            keys.add(ids)
+        if keys.repeated():
+            raise ValueError("duplicate native identity in release_namespace")
+
+
+def _write_source_shards(source: CatalogueSource, shard: Path) -> dict[str, Path]:
+    """Write one source's inventory, photometry and evidence shards.
+
+    Source IDs are hashed once, in the pass that writes the inventory; the same
+    pass keeps the source ID and the mapped measurement columns in a narrow
+    scratch file, from which every photometry and evidence mapping is built.
+    """
+    frame, schema = _native(source)
+    key = _key_column(schema)
+    photometry = _photometry(source, schema, key)
+    evidence = _evidence(source, schema, key)
+    keyed = frame.with_columns(_source_id(source).alias(key))
+    paths = {kind: shard / f"{kind}.parquet" for kind in ("inventory", "photometry", "evidence")}
+    inventory = keyed.select(_inventory(source, schema, pl.col(key), pl.struct(schema.names())))
+    sinks = [inventory.sink_parquet(paths["inventory"], lazy=True)]
+    measured = shard / ".measured.parquet"
+    if photometry or evidence:
+        mapped = dict.fromkeys(
+            value
+            for mapping in (*source.photometry, *source.property_evidence)
+            for name, value in mapping.items()
+            if name.endswith("_column") and value is not None
+        )
+        sinks.append(keyed.select(key, *mapped).sink_parquet(measured, lazy=True))
+    pl.collect_all(sinks, engine="streaming")
+    validate_source_inventory(paths["inventory"])
+    if photometry or evidence:
+        base = pl.scan_parquet(measured)
+        _concat(base, photometry, _PHOTOMETRY_SCHEMA).sink_parquet(
+            paths["photometry"], engine="streaming"
+        )
+        _concat(base, evidence, _EVIDENCE_SCHEMA).sink_parquet(
+            paths["evidence"], engine="streaming"
+        )
+        measured.unlink()
+    else:
+        for kind, empty in (("photometry", _PHOTOMETRY_SCHEMA), ("evidence", _EVIDENCE_SCHEMA)):
+            pl.DataFrame(schema=empty).lazy().sink_parquet(paths[kind], engine="streaming")
+    return paths
 
 
 def write_observation_release(
@@ -682,16 +754,7 @@ def write_observation_release(
                 "photometry": source.photometry,
                 "property_evidence": source.property_evidence,
             }
-            inventory = source_inventory(source)
-            for kind, frame in (
-                ("inventory", inventory),
-                ("photometry", normalize_photometry(source)),
-                ("evidence", normalize_property_evidence(source)),
-            ):
-                destination = shard / f"{kind}.parquet"
-                frame.sink_parquet(destination, engine="streaming")
-                if kind == "inventory":
-                    validate_source_inventory(destination)
+            for kind, destination in _write_source_shards(source, shard).items():
                 count = pl.scan_parquet(destination).select(pl.len()).collect().item()
                 entry[f"{kind}_path"] = str(destination.relative_to(temporary))
                 entry[f"{kind}_count"] = count

@@ -151,6 +151,9 @@ the explicit no-match alternative.
 Existing association.v1 releases remain authoritative for evaluated pair
 records. `construct_association_components(..., additional_members=...)`, given
 `AssociationComponentMember` values built from the inventory, retains isolated
-sources under an explicit included-decision policy. Its
-union-find state is O(number of members); components are graph work units,
-not automatically adopted celestial objects.
+sources under an explicit included-decision policy. Edges and members are
+held as Polars columns, endpoints are encoded as integers, and components come
+from `scipy.sparse.csgraph.connected_components`, so memory grows with the
+number of members and edges but holds no Python object per member until the
+components are returned. Components are graph work units, not automatically
+adopted celestial objects.
