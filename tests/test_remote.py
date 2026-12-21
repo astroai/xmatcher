@@ -716,3 +716,72 @@ def test_unsynced_remote_hats_input_says_how_to_get_a_copy(cm):
             region_from=pl.DataFrame({"ra": [10.0], "dec": [5.0]}),
             local=local,
         )
+
+
+# ------------------------------------------- derived halos for remote epochs
+def _cone_radii(cm, monkeypatch, spec, rows, **remote_overrides):
+    """Radii of the cones downloaded around one local source at (42, 5)."""
+    from xmatcher import crossmatch
+
+    radii = []
+
+    def fake_cone(src, columns, ra, dec, radius_deg):
+        radii.append(radius_deg * 3600.0)
+        return rows
+
+    monkeypatch.setattr(crossmatch, "_try_mirrored_cone", fake_cone)
+    frame = pl.DataFrame({"ra": [42.0], "dec": [5.0]})
+    remote = cm.resolve_source("gaia_esa", remote_overrides)
+    local = cm.resolve_source(frame, {})
+    req = MatchRequest("a", "b", spec=spec)
+    cm._download_remote(remote, req, prefix="2", region_from=frame.lazy(), local=local)
+    return radii
+
+
+_GAIA_ROWS = pl.DataFrame({"ra": [42.0], "dec": [5.0], "ref_epoch": [2016.0]})
+
+
+@pytest.mark.parametrize("matcher", ["skyerr", "skyellipse"])
+def test_remote_uncertainty_match_downloads_within_the_radius_ceiling(cm, monkeypatch, matcher):
+    spec = MatchSpec(matcher=matcher, radius_arcsec=2.0)
+    assert _cone_radii(cm, monkeypatch, spec, _GAIA_ROWS) == [pytest.approx(2.0, abs=0.1)]
+
+
+def test_remote_target_epoch_widens_the_region_by_the_largest_proper_motion(cm, monkeypatch):
+    # Gaia (J2016, proper motions) at J2020: a row moves at most 10.4"/yr x 4 yr.
+    spec = MatchSpec(radius_arcsec=1.0, target_epoch=2020.0)
+    radii = _cone_radii(cm, monkeypatch, spec, _GAIA_ROWS)
+    assert radii == [pytest.approx(1.0 + 10.4 * 4, abs=0.1)]
+
+
+def test_remote_rows_away_from_the_declared_epoch_are_an_error(cm, monkeypatch):
+    rows = _GAIA_ROWS.with_columns(pl.lit(2015.5).alias("ref_epoch"))
+    spec = MatchSpec(radius_arcsec=1.0, target_epoch=2020.0)
+    with pytest.raises(CrossMatchError, match="dates its rows 2015.500.*declared epoch 2016"):
+        _cone_radii(cm, monkeypatch, spec, rows)
+
+
+def test_remote_dating_each_row_without_an_epoch_needs_a_region(cm, monkeypatch):
+    spec = MatchSpec(radius_arcsec=1.0, target_epoch=2020.0)
+    with pytest.raises(CrossMatchError, match="dates each row.*explicit region"):
+        _cone_radii(cm, monkeypatch, spec, _GAIA_ROWS, epoch=None)
+
+
+def test_pairwise_epochs_halo_spans_the_local_row_dates():
+    from xmatcher.crossmatch import _motion_halo_arcsec
+
+    remote = CatalogueSource(
+        name="gaia",
+        is_local=False,
+        ra_column="ra",
+        dec_column="dec",
+        epoch=2016.0,
+        pm_ra_column="pmra",
+        pm_dec_column="pmdec",
+    )
+    local = CatalogueSource(
+        name="mine", is_local=True, ra_column="ra", dec_column="dec", epoch_column="t"
+    )
+    frame = pl.DataFrame({"ra": [1.0, 2.0], "dec": [0.0, 0.0], "t": [1998.0, 2000.0]})
+    spec = MatchSpec(radius_arcsec=1.0, pairwise_epochs=True)
+    assert _motion_halo_arcsec(remote, local, frame.lazy(), spec) == pytest.approx(10.4 * 18 + 0.8)

@@ -34,6 +34,7 @@ import polars as pl
 from . import auth, io_utils
 from .astro_utils import (
     coord_arrays,
+    epoch_jyear_expr,
     find_coord_columns,
     require_finite_coordinates,
     sky_extent,
@@ -200,6 +201,77 @@ _MAX_REMOTE_CONES = 32
 # radius exceeds what its sources need by twice that, so a row on the server's
 # cone boundary is never the only copy of a row a match needs.
 _CONE_PAD_DEG = 1e-5
+
+
+# Bounds on how far a row can move between its catalogue epoch and the epoch
+# it is compared at: the largest proper motion of any known star (Barnard's
+# star, 10.39"/yr) and the largest parallax (Proxima Centauri, 0.77").
+_MAX_PROPER_MOTION_ARCSEC_YR = 10.4
+_MAX_PARALLAX_ARCSEC = 0.8
+
+
+def _motion_halo_arcsec(
+    remote: CatalogueSource, local: CatalogueSource, local_frame, spec: MatchSpec
+) -> float:
+    """How far a local-remote pair can drift apart over the epochs a match compares.
+
+    The epochs are ``target_epoch`` and each side's catalogue ``epoch`` or,
+    for the local side, the range of its ``epoch_column``. A remote catalogue
+    that dates each row stands for its declared ``epoch``, which
+    :func:`_check_remote_epochs` verifies on the rows downloaded. A remote
+    that dates each row with no declared epoch, or a moving side with no
+    epoch, needs an explicit region.
+    """
+    epochs = [] if spec.target_epoch is None else [float(spec.target_epoch)]
+    moving = 0
+    for src, frame in ((remote, None), (local, local_frame)):
+        if src.pm_ra_column and src.pm_dec_column:
+            moving += 1
+        if src.epoch_column and frame is not None and src is local:
+            expr = epoch_jyear_expr(pl.col(src.epoch_column).cast(pl.Float64), src.epoch_unit)
+            span = frame.select(expr.min().alias("lo"), expr.max().alias("hi"))
+            span = span.collect() if isinstance(span, pl.LazyFrame) else span
+            epochs += [v for v in span.row(0) if v is not None and math.isfinite(v)]
+        elif src.epoch_column and src.epoch is None:
+            raise CrossMatchError(
+                f"Remote catalogue '{src.name}' dates each row ({src.epoch_column}), so the "
+                "span of epochs to match over is unknown before the download: give an "
+                f"explicit region (ra, dec, radius_deg), or store a local copy first "
+                f"(xmatcher sync {src.name})."
+            )
+        elif src.epoch is not None:
+            epochs.append(float(src.epoch))
+        elif src.pm_ra_column and src.pm_dec_column:
+            raise CrossMatchError(
+                f"Catalogue '{src.name}' has proper motions but no epoch: set its epoch, "
+                "or give an explicit region (ra, dec, radius_deg)."
+            )
+    span_yr = max(epochs) - min(epochs) if epochs else 0.0
+    parallax = _MAX_PARALLAX_ARCSEC if spec.pairwise_epochs else 0.0
+    return moving * (_MAX_PROPER_MOTION_ARCSEC_YR * span_yr + parallax)
+
+
+def _check_remote_epochs(df: pl.DataFrame, src: CatalogueSource) -> None:
+    """Rows of a remote that dates each row must be at its declared epoch.
+
+    The automatic region around the local sources assumed them to be
+    (:func:`_motion_halo_arcsec`); rows at other epochs mean it may be too
+    small.
+    """
+    if not src.epoch_column or src.epoch is None or src.epoch_column not in df.columns:
+        return
+    expr = epoch_jyear_expr(pl.col(src.epoch_column).cast(pl.Float64), src.epoch_unit)
+    lo, hi = df.select(expr.min().alias("lo"), expr.max().alias("hi")).row(0)
+    if lo is None:
+        return
+    if max(abs(lo - src.epoch), abs(hi - src.epoch)) > 1e-3:
+        raise CrossMatchError(
+            f"Remote catalogue '{src.name}' dates its rows {lo:.3f} to {hi:.3f} "
+            f"({src.epoch_column}), not at its declared epoch {src.epoch}: the region "
+            "derived around the local sources may miss rows that move into the match. "
+            "Give an explicit region (ra, dec, radius_deg) wide enough for the motion, "
+            f"or store a local copy first (xmatcher sync {src.name})."
+        )
 
 
 def _cap_area(radius_deg: float) -> float:
@@ -3023,15 +3095,7 @@ class CrossMatch:
         ``region_from`` (the local catalogue), cones around its sources plus
         the match radius (:func:`_remote_regions`), each row kept once.
         """
-        moves = req.spec.target_epoch is not None or req.spec.pairwise_epochs
         explicit = (req.ra, req.dec, req.radius_deg)
-        if (req.spec.matcher in {"skyerr", "skyellipse"} or moves) and None in explicit:
-            raise CrossMatchError(
-                "Remote uncertainty/epoch matching needs an explicit region (ra, dec, "
-                "radius_deg): the remote errors and motions are unknown before the "
-                "download, so no automatic halo around the local sources is safe. Or "
-                f"store a local copy first (xmatcher sync {src.name})."
-            )
         regions: list[tuple[float, float, float]]
         if None not in explicit:
             regions = [(float(req.ra), float(req.dec), float(req.radius_deg))]  # type: ignore[arg-type]
@@ -3039,10 +3103,13 @@ class CrossMatch:
             ra_arr, dec_arr = coord_arrays(region_from, local.ra_column, local.dec_column)
             if ra_arr.size == 0:
                 raise CrossMatchError(f"The local catalogue '{local.name}' has no rows.")
+            # radius_arcsec caps every matcher's pair separation (skyerr and
+            # skyellipse included); epoch matching adds how far rows can move.
+            halo = req.spec.radius_arcsec
+            if req.spec.target_epoch is not None or req.spec.pairwise_epochs:
+                halo += _motion_halo_arcsec(src, local, region_from, req.spec)
             regions = _remote_regions(
-                np.asarray(ra_arr, dtype=float),
-                np.asarray(dec_arr, dtype=float),
-                req.spec.radius_arcsec,
+                np.asarray(ra_arr, dtype=float), np.asarray(dec_arr, dtype=float), halo
             )
         else:
             raise CrossMatchError(
@@ -3111,4 +3178,8 @@ class CrossMatch:
                     progress_cb=progress_cb,
                 )
             parts.append(part)
-        return parts[0] if len(parts) == 1 else _merge_cones(parts, src, regions)
+        downloaded = parts[0] if len(parts) == 1 else _merge_cones(parts, src, regions)
+        moves = req.spec.target_epoch is not None or req.spec.pairwise_epochs
+        if moves and None in explicit:
+            _check_remote_epochs(downloaded, src)
+        return downloaded

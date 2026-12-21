@@ -742,9 +742,10 @@ xmatcher match historical_catalog.csv gaia_field.parquet \
     -o propagated_matches.parquet
 ```
 
-For remote inputs with scaled errors, error ellipses or epoch propagation,
-supply the download cone with `--cone-ra-deg`, `--cone-dec-deg` and
-`--cone-radius-deg`.
+A remote input is downloaded around the local sources, widened for epoch
+propagation by the largest possible motion ([usage](usage.md#matching-against-a-remote-tap-catalogue));
+`--cone-ra-deg`, `--cone-dec-deg` and `--cone-radius-deg` choose the region
+instead.
 
 ### 5. Distributed multi-survey outer join (Ray union)
 

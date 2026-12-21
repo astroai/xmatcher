@@ -190,16 +190,25 @@ truncated at its row limit (`MAXREC` overflow) is an error rather than a
 silently short table: narrow the region, or mirror the table with
 `xmatcher sync`, which pages through it.
 
+The cones around the local sources reach `radius_arcsec` beyond them, which
+also bounds `skyerr` and `skyellipse` pairs. With `target_epoch` or
+`pairwise_epochs` they reach further, by how far a row can move over the
+epochs compared: 10.4″/yr (Barnard's star, the largest known proper motion)
+times the span between the target epoch and each catalogue's epoch (the
+local catalogue's own row dates when it has them), for each catalogue with
+proper motions, plus 0.8″ of parallax per catalogue with `pairwise_epochs`.
+For Gaia DR3 matched at J2000, that is 166″. A remote catalogue that dates
+each row (`epoch_column`) is taken to be at its declared `epoch`, and the
+downloaded rows are checked: rows at other dates are an error, since the
+region may then miss some.
+
 Explicit `ra`, `dec` and `radius_deg` (`--cone-ra-deg`, `--cone-dec-deg`,
-`--cone-radius-deg`) are
-required when:
+`--cone-radius-deg`) are required when:
 
 - both inputs are remote and the server-side join does not apply (there is no
   local catalogue to derive a region from);
-- the request uses `skyerr`, `skyellipse` or `target_epoch` with a remote
-  input, even when the other input is local: the remote catalogue's
-  uncertainty or motion halo is not known in advance, so no safe region can be
-  derived. Choose a cone that covers the match area plus that margin.
+- an epoch match involves a remote catalogue that dates each row and declares
+  no epoch, or a catalogue with proper motions and no epoch.
 
 ### Pre-computed crossmatch tables
 

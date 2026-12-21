@@ -776,23 +776,6 @@ def test_cached_remote_download_validates_region_before_cache(monkeypatch, ra, d
         cm._download_remote(source, req, prefix="1")
 
 
-@pytest.mark.parametrize(
-    "spec", [matchers.MatchSpec(matcher="skyerr"), matchers.MatchSpec(target_epoch=2020.0)]
-)
-def test_remote_variable_halos_require_explicit_region(monkeypatch, spec):
-    from xmatcher import CrossMatch, MatchRequest, crossmatch
-    from xmatcher.exceptions import CrossMatchError
-
-    cm = CrossMatch()
-    frame = pl.DataFrame({"ra": [42.0], "dec": [5.0]})
-    source = cm.resolve_source("gaia_esa", {})
-    local = cm.resolve_source(frame, {})
-    monkeypatch.setattr(crossmatch, "_try_mirrored_cone", lambda *a: frame)
-    req = MatchRequest("a", "b", spec=spec)
-    with pytest.raises(CrossMatchError, match="explicit region"):
-        cm._download_remote(source, req, prefix="2", region_from=frame.lazy(), local=local)
-
-
 @pytest.mark.parametrize("find", ["best", "all"])
 def test_ray_pixel_task_uses_one_cpu(monkeypatch, find):
     import ray
