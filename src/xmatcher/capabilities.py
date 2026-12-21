@@ -212,6 +212,12 @@ PATHS: dict[str, Path] = {
             instead="the match without a memory budget",
         ),
         Path(
+            "hats-input",
+            "matching HATS inputs",
+            "raise",
+            {"columns": _off("HATS pixels are read whole; select the columns of the result")},
+        ),
+        Path(
             "hats-native",
             "HATS-native partitioned matching",
             "reroute",

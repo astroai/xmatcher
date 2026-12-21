@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 
+import polars as pl
 import pytest
 
 from xmatcher import CrossMatch, MatchSpec, capabilities
@@ -202,3 +203,16 @@ def test_union_auto_route_is_one_decision(monkeypatch):
     assert route == "ray-union"
     with pytest.raises(CrossMatchError, match="Full-sky unions of remote surveys"):
         CrossMatch().union_match(["a.csv", "b.csv"])
+
+
+def test_columns_on_hats_inputs_are_an_option_error(tmp_path):
+    from xmatcher import mirror
+    from xmatcher.exceptions import OptionError
+
+    frame = pl.DataFrame({"id": [1], "ra": [10.0], "dec": [0.0]})
+    mirror._write_hats_native(frame, tmp_path / "t.hats", ra_column="ra", dec_column="dec")
+    frame.write_parquet(tmp_path / "f.parquet")
+    with pytest.raises(OptionError, match="matching HATS inputs cannot honor columns_N"):
+        CrossMatch().crossmatch(
+            str(tmp_path / "t.hats"), str(tmp_path / "f.parquet"), columns_1=["id"]
+        )

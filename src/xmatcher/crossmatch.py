@@ -2819,11 +2819,9 @@ class CrossMatch:
         if src1.access_method == "hats" or src2.access_method == "hats":
             from . import hats_native
 
-            if req.side1.columns or req.side2.columns:
-                raise CrossMatchError(
-                    "columns_1/columns_2 do not apply to HATS inputs yet; select the "
-                    "columns of the result instead"
-                )
+            capabilities.require(
+                "hats-input", {"columns": bool(req.side1.columns or req.side2.columns)}
+            )
             lf1 = src1.lazy() if src1.is_local else None
             lf2 = src2.lazy() if src2.is_local else None
             return hats_native.hats_native_crossmatch(
