@@ -314,7 +314,9 @@ def test_anchor_target_epoch_moves_coordinates_and_stamps_metadata(
     np.testing.assert_allclose(result["dec"].to_numpy(), expected_dec, rtol=0.0, atol=1e-9)
 
     props = dict(
-        line.split("=", 1) for line in (out / "properties").read_text().splitlines() if "=" in line
+        line.split("=", 1)
+        for line in (out / "hats.properties").read_text().splitlines()
+        if "=" in line
     )
     assert props["hats_epoch"] == "J2020.000"
     assert props["hats_nrows"] == "3"

@@ -363,7 +363,7 @@ def test_write_hats_of_an_empty_frame_keeps_its_schema(tmp_path: Path) -> None:
     out = tmp_path / "empty.hats"
     write_hats(frame, out)
     assert pq.read_schema(out / "dataset" / "_common_metadata").names == frame.columns
-    assert "hats_nrows=0" in (out / "properties").read_text()
+    assert "hats_nrows=0" in (out / "hats.properties").read_text()
 
 
 def _local_collection(tmp_path: Path, primary: str) -> Path:

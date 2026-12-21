@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `epoch_candidates`: every reference source of a HATS catalogue with proper
+  motions that comes within the radius of each measurement during its own
+  epoch, or during the window it was taken in when the epoch is only bounded.
+  The closest approach over the window is exact (closed form for linear motion
+  on the sphere) and returned with the largest separation and its epoch, so a
+  match that holds at every epoch of the window can be told from one that
+  depends on when the measurement was taken. Only the partitions within reach
+  of the measurements are read, each once, without a margin cache; a fast
+  star is found in whichever partition it sits at the reference epoch. The
+  closed form is `xmatcher.epoch_window.closest_approach`.
+
+### Fixed
+
+- `qa-hats` no longer takes columns whose names start with a band letter
+  and `m` for magnitudes: VizieR's element reference columns (`r_Mg1`,
+  `r_Mn1`, `r_Mo1` in Gaia-ESO) failed layer 5 as text magnitudes. A band
+  letter and `m` or `mag` must now end the name or a part of it (`j_m`,
+  `Gmag`, `j_m_ext`, `Vmag1`).
+- `qa-hats` layer 5 no longer warns on inverse variances of 0, the usual
+  "no measurement" (SDSS, DESI, Legacy Surveys): only a negative ivar is
+  invalid. Each error/ivar column reports `zero_count`; errors must still be
+  positive.
+
+### Changed
+
+- HATS works with hats 0.12 and later: the `hats`, `hats-ray` and `all`
+  extras and the Pixi environment require `hats>=0.12`, with no upper bound.
+  The HATS writer (`ray-union`, `ray-anchor`, `write_hats`, mirrored
+  conversions) names the root properties file `hats.properties`, the HATS
+  v1.0 name and the only one hats 0.12 reads. xmatcher's own readers still
+  accept a legacy `properties`. Local conversions are cached as layout 3
+  (`local3-`), so trees from earlier releases, which carry only `properties`,
+  are converted again.
+
 ## [0.7.3] — 2026-12-11
 
 ### Added

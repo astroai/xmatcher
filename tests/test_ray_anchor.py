@@ -135,9 +135,9 @@ def test_ray_anchor_match_writes_metadata(survey_tree: Path, monkeypatch) -> Non
     survey = _source("a", survey_tree / "a", id_column="sid")
     out = survey_tree / "out"
     ray_anchor_match(anchor, [survey], sep_arcsec=1.5, output_file=str(out))
-    assert (out / "properties").is_file()
+    assert (out / "hats.properties").is_file()
     assert (out / "partition_info.csv").is_file()
-    assert "hats_nrows=6" in (out / "properties").read_text()
+    assert "hats_nrows=6" in (out / "hats.properties").read_text()
     from hats.io.validation import is_valid_catalog
 
     assert is_valid_catalog(out, strict=True)
@@ -209,7 +209,7 @@ def test_anchor_cli_path_mirrors_remote_hats(
             radius_arcsec=1.5,
             cache_root=str(tmp_path / "cache"),
         )
-        assert (out / "properties").is_file()
+        assert (out / "hats.properties").is_file()
         result = pl.concat(
             [pl.read_parquet(p) for p in (out / "dataset").glob("Norder=*/*/*.parquet")]
         )
@@ -370,7 +370,7 @@ def test_invalid_survey_rows_are_dropped_and_counted(survey_tree: Path, monkeypa
     survey = _source("a", survey_tree / "a", id_column="sid")
     out = survey_tree / "out"
     ray_anchor_match(anchor, [survey], sep_arcsec=1.5, output_file=str(out))
-    props = (out / "properties").read_text()
+    props = (out / "hats.properties").read_text()
     assert "xmatcher_invalid_survey_rows=a:2" in props
     state = (out / "resume.state").read_text()
     assert '"invalid_rows"' in state
@@ -379,7 +379,7 @@ def test_invalid_survey_rows_are_dropped_and_counted(survey_tree: Path, monkeypa
     assert 901 not in rows["sid_a"].drop_nulls().to_list()
     # a resumed run (all partitions done) keeps the count
     ray_anchor_match(anchor, [survey], sep_arcsec=1.5, output_file=str(out))
-    assert "xmatcher_invalid_survey_rows=a:2" in (out / "properties").read_text()
+    assert "xmatcher_invalid_survey_rows=a:2" in (out / "hats.properties").read_text()
 
 
 def test_invalid_anchor_rows_still_abort(survey_tree: Path) -> None:
@@ -389,7 +389,7 @@ def test_invalid_anchor_rows_still_abort(survey_tree: Path) -> None:
     )
     # Keep the advertised row count honest: the anchor's inventory is checked
     # against hats_nrows before any partition runs.
-    props = survey_tree / "anchor" / "properties"
+    props = survey_tree / "anchor" / "hats.properties"
     props.write_text(props.read_text().replace("hats_nrows=6", "hats_nrows=7"))
     anchor = _source("anchor", survey_tree / "anchor")
     survey = _source("a", survey_tree / "a", id_column="sid")
@@ -430,7 +430,7 @@ def test_anchor_partition_subset_runs_only_those_partitions(survey_tree: Path, m
     assert [f.name for f in files] == [f"Npix={first.pix}.parquet"]
     rows = pl.read_parquet(files[0])
     assert rows.height == pl.read_parquet(survey_tree / "anchor" / first.rel).height
-    props = (out / "properties").read_text()
+    props = (out / "hats.properties").read_text()
     assert f"xmatcher_anchor_partitions={spec}" in props
     assert f"hats_nrows={rows.height}" in props
 
@@ -446,8 +446,8 @@ def test_anchor_partition_subset_runs_only_those_partitions(survey_tree: Path, m
 
     # the full run into the same directory is a different request: it starts over
     ray_anchor_match(anchor, [survey], sep_arcsec=1.5, output_file=str(out))
-    assert "xmatcher_anchor_partitions" not in (out / "properties").read_text()
-    assert "hats_nrows=6" in (out / "properties").read_text()
+    assert "xmatcher_anchor_partitions" not in (out / "hats.properties").read_text()
+    assert "hats_nrows=6" in (out / "hats.properties").read_text()
 
 
 def test_anchor_partition_subset_rejects_unknown_cells(survey_tree: Path) -> None:

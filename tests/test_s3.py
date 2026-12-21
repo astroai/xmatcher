@@ -375,7 +375,7 @@ def test_hats_over_s3_mirrors_directory_partitions_and_reads_back(
 
         root, rel = mirror.locate_mirrored(src, cache_root=cache)
         mirrored = Path(root) / rel
-        assert (mirrored / "properties").is_file()
+        assert (mirrored / "hats.properties").is_file()
         assert list(mirrored.glob("dataset/Norder=*/Dir=*/Npix=*/part*.parquet"))
 
         rows = hats_native.load_hats_all(

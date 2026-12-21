@@ -29,6 +29,7 @@ _EXPORTS = {
     "MatchRequest": "request",
     "SideOverrides": "request",
     "fill_missing_motion": "motion",
+    "epoch_candidates": "epoch_window",
     "source_inventory": "observations",
     "namespaced_source_id": "observations",
     "normalize_photometry": "observations",
@@ -72,6 +73,7 @@ __all__ = [
     "MatchRequest",
     "SideOverrides",
     "fill_missing_motion",
+    "epoch_candidates",
     "source_inventory",
     "namespaced_source_id",
     "normalize_photometry",
@@ -130,6 +132,7 @@ if TYPE_CHECKING:
         write_candidate_release,
     )
     from .crossmatch import CrossMatch
+    from .epoch_window import epoch_candidates
     from .exceptions import (
         ConfigError,
         CrossMatchError,

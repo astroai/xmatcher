@@ -196,7 +196,7 @@ def test_hats_needs_valid_positions_and_columns(tmp_path: Path) -> None:
     with pytest.raises(InputError, match="RA column"):
         convert(tmp_path / "nopos.parquet", tmp_path / "nopos.hats")
     convert(tmp_path / "nopos.parquet", tmp_path / "pos.hats", ra_column="x", dec_column="y")
-    assert (tmp_path / "pos.hats" / "properties").read_text().count("hats_col_ra=x") == 1
+    assert (tmp_path / "pos.hats" / "hats.properties").read_text().count("hats_col_ra=x") == 1
 
 
 def test_overwrite_rules(tmp_path: Path) -> None:

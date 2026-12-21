@@ -42,7 +42,7 @@ def _write_hats_v1(
         dec = df[dec_col].cast(pl.Float64).to_numpy()
         df = df.with_columns(pl.Series("_healpix_29", _hp29(ra, dec)))
     mirror._write_hats_native(df, root, ra_column=ra_col, dec_column=dec_col, threshold=threshold)
-    props_text = (root / "properties").read_text(encoding="utf-8")
+    props_text = (root / "hats.properties").read_text(encoding="utf-8")
     lines = [
         ln
         for ln in props_text.splitlines()
@@ -59,7 +59,6 @@ def _write_hats_v1(
         ]
     )
     (root / "hats.properties").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    (root / "properties").unlink()
     return root
 
 
@@ -379,6 +378,35 @@ def test_qa_hats_detects_duplicate_ids_and_non_pd_cov_and_ps1_ndet(tmp_path: Pat
     assert l5["errors_and_ivars"]["gMeanPSFMagErr"]["le_zero_count"] == 2
 
 
+def test_qa_hats_zero_ivar_is_no_measurement_but_negative_ivar_warns(tmp_path: Path) -> None:
+    """An inverse variance of 0 (no measurement) is counted, not warned; < 0 is; an error must be > 0."""
+    n = 40
+    df = pl.DataFrame(
+        {
+            "objID": list(range(n)),
+            "ra": np.linspace(45.0, 45.2, n),
+            "dec": np.linspace(20.0, 20.2, n),
+            "FLUX_G": [0.0] * 10 + [12.5] * (n - 10),
+            "FLUX_IVAR_G": [0.0] * 10 + [3.0] * (n - 10),
+            "FLUX_IVAR_R": [0.0] * 10 + [-1.0] * 2 + [3.0] * (n - 12),
+            "FLUX_G_ERR": [0.0] * 3 + [0.1] * (n - 3),
+        }
+    )
+    tree = _write_hats_v1(tmp_path / "ivar", df, survey_id="objID", threshold=100)
+    errs = ["FLUX_IVAR_G", "FLUX_IVAR_R", "FLUX_G_ERR"]
+    rep = qa_hats(
+        tree, tmp_path / "qa_ivar", id_cols=["objID"], phot_cols=["FLUX_G"], err_cols=errs
+    )
+    l5 = rep["layers"]["layer5_photometry"]
+    ev = l5["errors_and_ivars"]
+    assert (ev["FLUX_IVAR_G"]["zero_count"], ev["FLUX_IVAR_G"]["le_zero_count"]) == (10, 10)
+    assert (ev["FLUX_IVAR_R"]["zero_count"], ev["FLUX_IVAR_R"]["le_zero_count"]) == (10, 12)
+    assert not any("FLUX_IVAR_G" in w for w in l5["warnings"])
+    assert any("'FLUX_IVAR_R' has 2 values < 0" in w for w in l5["warnings"])
+    assert any("'FLUX_G_ERR' has 3 values <= 0" in w for w in l5["warnings"])
+    assert l5["verdict"] == "WARN"
+
+
 def test_qa_hats_acl_enforcement_and_sample_parts(tmp_path: Path) -> None:
     """Layer 6 enforces public (o+rX) and private (o-rwx) POSIX modes; sample_parts caps L2-L6."""
     df = pl.DataFrame(
@@ -619,8 +647,8 @@ def test_qa_hats_legacy_properties_skips_hats_012_warn(tmp_path: Path, monkeypat
     )
     tree = tmp_path / "legacy_props"
     mirror._write_hats_native(df, tree, ra_column="ra", dec_column="dec", threshold=100)
-    assert (tree / "properties").is_file()
-    assert not (tree / "hats.properties").exists()
+    # a legacy v0 tree: only the old ``properties`` name
+    (tree / "hats.properties").rename(tree / "properties")
 
     def _fail_hats_012(_path: str):
         raise ValueError("Failed to read HATS at location (hats 0.12 requires hats.properties)")
@@ -631,3 +659,20 @@ def test_qa_hats_legacy_properties_skips_hats_012_warn(tmp_path: Path, monkeypat
     assert l1["verdict"] == "PASS"
     assert l1["interop"]["hats_read_hats"]["status"] == "skipped_legacy_properties"
     assert l1["warnings"] == []
+
+
+def test_reference_columns_are_not_taken_for_magnitudes():
+    # VizieR's r_<element> reference columns (Gaia-ESO: r_Mg1, r_Mn1, r_Mo1) and words that
+    # start with a band letter and m are not magnitudes; 2MASS, Gaia and VizieR names are
+    import pyarrow as pa
+
+    from xmatcher.qa_hats import QAConfig, _select_phot_and_err_cols
+
+    numeric = ["j_m", "j_m_ext", "Gmag", "Vmag1", "phot_g_mean_mag", "r_Mass"]
+    text = ["r_Mg1", "r_Mn1", "r_Mo1", "h_merge", "Hmag"]
+    schema = pa.schema([(n, pa.float32()) for n in numeric] + [(n, pa.string()) for n in text])
+    phot, _, str_phot = _select_phot_and_err_cols(
+        QAConfig(hats_path=Path("x"), output_dir=Path("y")), schema
+    )
+    assert phot == ["j_m", "j_m_ext", "Gmag", "Vmag1", "phot_g_mean_mag"]
+    assert str_phot == ["Hmag"]

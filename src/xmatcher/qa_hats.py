@@ -25,7 +25,8 @@ Layers
    propagation sign verification.
 5. **Photometry, units, morphology & colour-locus**: per-band finite fraction,
    streaming quantiles (min/p01/p50/p99/max), sentinel audit (``-99``, ``99``,
-   ``-999``, ``<= 0`` errors/ivars), optional ``--ps1-ndet-audit``
+   ``-999``, errors ``<= 0``, ivars ``< 0``; an ivar of ``0`` is the usual
+   "no measurement" and is only counted), optional ``--ps1-ndet-audit``
    (``nDetections`` / ``nStackDetections`` finite-photometry matrix), and
    (with ``--gaia-ref``) bright-star (``15 < G < 18``) colour-locus median/MAD
    sanity check.
@@ -141,7 +142,9 @@ _MORPH_CANDIDATES = (
 # Regexes to recognise photometric & error/ivar columns when not explicitly passed.
 _PHOT_NAME_RE = re.compile(
     r"(?:^|_)(?:mag|flux|phot|psfmag|kronmag|apermag|cmodel|w[1-4]mpro|"
-    r"[ugrizvyjhk]_?m(?:ag)?|[ugrizvyjhk]_psf|[ugrizvyjhk]_auto|fuv_mag|nuv_mag)"
+    # a band letter and m or mag must end the name or a part of it (j_m, Gmag,
+    # j_m_ext, Vmag1), not start a longer word (VizieR's r_Mg1, a reference column)
+    r"[ugrizvyjhk]_?m(?:ag)?(?=$|_|\d)|[ugrizvyjhk]_psf|[ugrizvyjhk]_auto|fuv_mag|nuv_mag)"
     r"|(?:mag|flux)(?:$|_)",
     re.IGNORECASE,
 )
@@ -212,6 +215,7 @@ class _ReservoirStats:
         self.finite: int = 0
         self.non_finite: int = 0
         self.le_zero: int = 0
+        self.zero: int = 0
         self.gt_threshold: int = 0
         self.sentinels: dict[str, int] = {}
         self.min_val: float | None = None
@@ -244,6 +248,7 @@ class _ReservoirStats:
         self.max_val = cmax if self.max_val is None else max(self.max_val, cmax)
         if count_le_zero:
             self.le_zero += int(np.sum(fin <= 0.0))
+            self.zero += int(np.sum(fin == 0.0))
         if gt_threshold is not None:
             self.gt_threshold += int(np.sum(fin > gt_threshold))
         for s in sentinels:
@@ -2038,10 +2043,14 @@ def _run_layer5(
         s = st.summary()
         s["le_zero_count"] = st.le_zero
         s["le_zero_fraction"] = round(st.le_zero / max(1, st.finite), 6)
+        s["zero_count"] = st.zero
         err_report[c] = s
-        if st.le_zero > 0:
+        # An inverse variance of 0 is the usual "no measurement" (SDSS, DESI, Legacy Surveys);
+        # only a negative one is invalid. An error must be positive.
+        bad, rel = (st.le_zero - st.zero, "< 0") if "ivar" in c.lower() else (st.le_zero, "<= 0")
+        if bad > 0:
             warnings.append(
-                f"Error/ivar column {c!r} has {st.le_zero} values <= 0 ({s['le_zero_fraction']:.2%})"
+                f"Error/ivar column {c!r} has {bad} values {rel} ({bad / max(1, st.finite):.2%})"
             )
 
     morph_report: dict[str, Any] = {}

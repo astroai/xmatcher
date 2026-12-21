@@ -56,7 +56,7 @@ def _write_tree(
     mirror._write_hats_native(df, root, ra_column=ra_col, dec_column=dec_col, threshold=threshold)
     props_lines = [
         ln
-        for ln in (root / "properties").read_text(encoding="utf-8").splitlines()
+        for ln in (root / "hats.properties").read_text(encoding="utf-8").splitlines()
         if not ln.startswith(("hats_epoch=", "hats_coordinate_epoch="))
     ]
     props_lines.extend(["hats_col_healpix=_healpix_29", "hats_col_healpix_order=29"])
@@ -67,9 +67,9 @@ def _write_tree(
     if hats_v1:
         props_lines.append("hats_version=v1.0")
         (root / "hats.properties").write_text("\n".join(props_lines) + "\n", encoding="utf-8")
-        (root / "properties").unlink()
-    else:
+    else:  # a legacy v0 tree: only the old ``properties`` name
         (root / "properties").write_text("\n".join(props_lines) + "\n", encoding="utf-8")
+        (root / "hats.properties").unlink()
     return root
 
 
