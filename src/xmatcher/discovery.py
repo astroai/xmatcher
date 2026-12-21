@@ -286,16 +286,6 @@ def guess_endpoint(table_id: str) -> str | None:
     return None
 
 
-def endpoint_archive(endpoint: str) -> tuple[str | None, str, str]:
-    """Return ``(archive_name, service_id, tap_url)`` for a public endpoint."""
-    key = endpoint.lower().strip()
-    info = _PUBLIC_TAP_ENDPOINTS.get(key)
-    if info is None:
-        known = ", ".join(sorted(_PUBLIC_TAP_ENDPOINTS))
-        raise InputError(f"Unknown TAP endpoint '{endpoint}'; known public endpoints: {known}.")
-    return info.get("archive"), info.get("service_id", "tap_service"), info["url"]
-
-
 def discover_columns(
     tap_url: str,
     table_name: str,

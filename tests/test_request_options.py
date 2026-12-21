@@ -152,3 +152,38 @@ def test_option_errors_are_one_family():
     with pytest.raises(UnknownOptionError) as unknown:
         MatchRequest.from_params("a", "b", radius=1.0)
     assert isinstance(unknown.value, (CrossMatchError, TypeError))
+
+
+def test_tap_identifiers_resolve_configured_archives_and_their_credentials(monkeypatch):
+    import xmatcher.crossmatch as crossmatch
+
+    cm = CrossMatch()
+    sessions = []
+    monkeypatch.setattr(
+        cm.auth_config, "get_auth_session", lambda archive: sessions.append(archive)
+    )
+    monkeypatch.setattr(
+        crossmatch,
+        "get_table_schema",
+        lambda url, table, auth_session=None: {
+            "columns_count": 3,
+            "columns": ["objid", "ra", "dec"],
+            "ra_column": "ra",
+            "dec_column": "dec",
+            "id_column": "objid",
+            "tap_url": url,
+        },
+    )
+    # A configured archive name, which the public-endpoint table did not know.
+    src = cm.resolve_source("tap:noao_datalab/my_schema.my_table", {})
+    assert src.tap_url == "https://datalab.noirlab.edu/tap"
+    assert sessions == ["noao_datalab"]
+    with pytest.raises(InputError, match="Unknown TAP endpoint"):
+        cm.resolve_source("tap:nowhere/my_schema.my_table", {})
+
+
+def test_crossmatch_closes_its_archive_sessions(monkeypatch):
+    closed = []
+    with CrossMatch() as cm:
+        monkeypatch.setattr(cm.auth_config, "close", lambda: closed.append(True))
+    assert closed == [True]

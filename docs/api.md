@@ -44,6 +44,8 @@ CrossMatch(
   scratch directory; default to the `stilts_config` block of the registry.
 - `endpoint`: default TAP endpoint for bare table ids that do not name one.
 
+`cm.close()` closes the archive sessions' pooled connections; `with CrossMatch() as cm:` closes them on exit.
+
 The registry is validated on load: an alias that shadows a catalogue key,
 two aliases that differ only by case, an alias cycle, or an alias chain that
 does not end at a catalogue key raises `ConfigError`.

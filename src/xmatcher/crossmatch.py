@@ -41,11 +41,12 @@ from .astro_utils import (
     validate_observer,
 )
 from .discovery import (
+    archive_name_for_url,
     catalogue_entry_from_schema,
-    endpoint_archive,
     get_table_schema,
     guess_endpoint,
     looks_like_table_id,
+    resolve_tap_endpoint,
 )
 from .exceptions import ConfigError, CrossMatchError, InputError
 from .hats_registry import resolve_hats_short_name
@@ -402,6 +403,16 @@ class CrossMatch:
         register_read_only_roots(community_roots(self._cache_cfg()))
         logger.info("CrossMatch initialised from %s", self.config_file)
 
+    def close(self) -> None:
+        """Close the archive sessions' pooled connections."""
+        self.auth_config.close()
+
+    def __enter__(self) -> "CrossMatch":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
     def _cache_cfg(self) -> dict[str, Any]:
         cfg = self.config.get("cache", {}) if isinstance(self.config, dict) else {}
         return cfg if isinstance(cfg, dict) else {}
@@ -656,7 +667,7 @@ class CrossMatch:
                     source=text,
                 )
             table_id = table_id.strip()
-            archive_name, _, _ = endpoint_archive(tap_endpoint.strip())
+            archive_name = resolve_tap_endpoint(tap_endpoint, self.archives_config).archive
             configured = self._configured_table_source(table_id, archive_name, overrides)
             if configured is not None:
                 return configured
@@ -778,10 +789,13 @@ class CrossMatch:
     ) -> CatalogueSource:
         """Build a remote :class:`CatalogueSource` from a TAP table id (no YAML write)."""
         overrides = overrides or {}
-        archive_name, service_id, tap_url = endpoint_archive(endpoint)
-        if archive_name is None:
-            # Endpoint has no bundled archive (e.g. cadc) — still allow TAP download.
-            archive_name = endpoint.lower()
+        tap = resolve_tap_endpoint(endpoint, self.archives_config)
+        service_id, tap_url = tap.service_id, tap.url
+        # A service no configured archive serves (cadc, a bare URL) still
+        # downloads over TAP, under a synthesized archive name.
+        archive_name = tap.archive or (
+            archive_name_for_url(tap.url) if tap.name == tap.url else tap.name.lower()
+        )
         auth_session = self.auth_config.get_auth_session(archive_name)
         schema = get_table_schema(tap_url, table_id, auth_session=auth_session)
         if schema["columns_count"] == 0:
