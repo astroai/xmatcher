@@ -14,6 +14,7 @@ import numpy as np
 import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 from astropy.coordinates import Latitude, Longitude
 
 from xmatcher import cli, hats_native, mirror
@@ -839,3 +840,155 @@ def test_the_package_name_is_the_function_whatever_is_imported_first() -> None:
         "assert xmatcher.qa_hats is qa_hats, xmatcher.qa_hats\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_acl_check_walks_partitions_outside_the_sample_and_counts_exactly(
+    tmp_path: Path,
+) -> None:
+    """--sample-parts limits the row checks, never the ACL check, and violations are
+    counted exactly however many are listed."""
+    tree = _write_hats_v1(tmp_path / "t", _spread_frame(300), threshold=5)
+    _chmod_tree(tree, 0o755, 0o644)
+    files = sorted((tree / "dataset").rglob("Npix=*.parquet"))
+    assert len(files) > 25
+    # One unreadable file, in the last partition: not the one partition sampled.
+    os.chmod(files[-1], 0o600)
+    one = qa_hats(tree, tmp_path / "qa1", expect_acl="public", sample_parts=1)
+    l6 = one["layers"]["layer6_usability_acl"]
+    assert one["runtime"]["partitions_sampled"] == 1
+    assert l6["verdict"] == "FAIL"
+    assert l6["acl"]["n_violations"] == 1
+    assert l6["acl"]["violations"][0]["path"] == str(files[-1].relative_to(tree))
+    for f in files:
+        os.chmod(f, 0o600)
+    every = qa_hats(tree, tmp_path / "qa2", expect_acl="public", sample_parts=1)
+    acl = every["layers"]["layer6_usability_acl"]["acl"]
+    assert acl["n_violations"] == len(files)
+    assert len(acl["violations"]) == 20
+    assert f"failed on {len(files)} of" in every["layers"]["layer6_usability_acl"]["issues"][0]
+
+
+def test_photometric_error_columns_are_not_positional_errors(tmp_path: Path) -> None:
+    """err_cols are photometric: a flux inverse variance read as a positional one gave
+    'positional errors' of thousands of arcsec and failed layer 4."""
+    n = 40
+    df = _spread_frame(n, FLUX_G=np.full(n, 12.5), FLUX_IVAR_G=np.full(n, 3.0))
+    tree = _write_hats_v1(tmp_path / "t", df, threshold=100)
+    rep = qa_hats(tree, tmp_path / "qa", phot_cols=["FLUX_G"], err_cols=["FLUX_IVAR_G"])
+    l4 = rep["layers"]["layer4_astrometry"]
+    assert l4["positional_errors"] == {}
+    assert l4["verdict"] != "FAIL", l4["issues"]
+    assert "FLUX_IVAR_G" in rep["layers"]["layer5_photometry"]["errors_and_ivars"]
+
+
+def test_column_kinds_decide_the_checks_a_column_gets(tmp_path: Path) -> None:
+    from xmatcher.exceptions import CrossMatchError
+
+    n = 40
+    df = _spread_frame(
+        n,
+        gmag=np.full(n, 18.0),  # a magnitude by name, declared not to be one
+        sb_ring=np.full(n, 21.0),  # not a magnitude by name, declared one
+        pos_unc=np.full(n, 10.0),  # 10 mas
+        FLUX_IVAR_G=np.r_[np.zeros(3), np.full(n - 3, 3.0)],  # declared an error
+    )
+    tree = _write_hats_v1(tmp_path / "t", df, threshold=100)
+    kinds = {
+        "gmag": "ignore",
+        "sb_ring": "mag",
+        "pos_unc": "pos_error_mas",
+        "FLUX_IVAR_G": "phot_error",
+    }
+    rep = qa_hats(tree, tmp_path / "qa", column_kinds=kinds)
+    l5 = rep["layers"]["layer5_photometry"]
+    assert set(l5["photometry"]) == {"sb_ring"}
+    assert set(l5["errors_and_ivars"]) == {"FLUX_IVAR_G"}
+    # Declared an error, a 0 is a bad error, not an inverse variance with no measurement.
+    assert any("'FLUX_IVAR_G' has 3 values <= 0" in w for w in l5["warnings"])
+    pos = rep["layers"]["layer4_astrometry"]["positional_errors"]
+    assert set(pos) == {"pos_unc"}
+    assert pos["pos_unc"]["unit_in"] == "mas"
+    assert pos["pos_unc"]["p50"] == pytest.approx(0.01)
+    with pytest.raises(CrossMatchError, match="Invalid column kind"):
+        qa_hats(tree, tmp_path / "bad", column_kinds={"gmag": "magnitude"})
+
+
+def test_gaia_check_thresholds_come_from_the_config(tmp_path: Path) -> None:
+    from xmatcher.exceptions import CrossMatchError
+    from xmatcher.hats_qa import GaiaChecks
+
+    gaia_dir, target_dir = _make_gaia_and_target(tmp_path)
+    kw: dict[str, Any] = {
+        "id_cols": ["objID"],
+        "phot_cols": ["rmag"],
+        "epoch_col": "epochMean",
+        "epoch_format": "mjd",
+        "gaia_ref": gaia_dir,
+    }
+    default = qa_hats(target_dir, tmp_path / "qa0", **kw)
+    assert default["layers"]["layer5_photometry"]["gaia_colour_locus"]["status"] == "pass"
+    assert default["layers"]["layer4_astrometry"]["gaia_pm_sign_check"]["status"] == "pass"
+    strict = GaiaChecks(locus_max_mad=1e-6, pm_min_mas_yr=1000.0)
+    rep = qa_hats(target_dir, tmp_path / "qa1", gaia_checks=strict, **kw)
+    locus = rep["layers"]["layer5_photometry"]["gaia_colour_locus"]
+    assert locus["status"] == "warn" and "rmag - G looks anomalous" in locus["warnings"][0]
+    pm = rep["layers"]["layer4_astrometry"]["gaia_pm_sign_check"]
+    assert pm["status"] == "warn" and "mu > 1000 mas/yr" in pm["reason"]
+    capped = qa_hats(target_dir, tmp_path / "qa2", gaia_checks=GaiaChecks(max_matches=3), **kw)
+    assert capped["layers"]["layer5_photometry"]["gaia_colour_locus"]["capped"] is True
+    with pytest.raises(CrossMatchError, match="locus_g_min < locus_g_max"):
+        GaiaChecks(locus_g_min=18.0, locus_g_max=15.0)
+    with pytest.raises(CrossMatchError, match="max_matches"):
+        GaiaChecks(max_matches=0)
+
+
+def test_colour_locus_moves_gaia_to_each_rows_epoch(tmp_path: Path) -> None:
+    """Target rows observed at two epochs, 30 years apart, with a static epoch in the
+    properties that is neither: the locus must use the per-row epochs to find them."""
+    rng = np.random.default_rng(5)
+    n = 60
+    ra_g = rng.uniform(150.0, 155.0, n)
+    dec_g = rng.uniform(10.0, 15.0, n)
+    pmra = rng.choice([-1.0, 1.0], n) * rng.uniform(150.0, 300.0, n)
+    pmdec = rng.choice([-1.0, 1.0], n) * rng.uniform(150.0, 300.0, n)
+    g_mag = rng.uniform(15.5, 17.5, n)
+    gaia = pl.DataFrame(
+        {
+            "source_id": np.arange(n, dtype=np.int64),
+            "ra": ra_g,
+            "dec": dec_g,
+            "pmra": pmra,
+            "pmdec": pmdec,
+            "phot_g_mean_mag": g_mag,
+        }
+    )
+    gaia_dir = _write_hats_v1(tmp_path / "gaia", gaia, epoch="J2016.0", threshold=30)
+    obs = np.where(np.arange(n) % 2 == 0, 2000.0, 2030.0)
+    vec = _propagate_unit_vec(ra_g, dec_g, pmra, pmdec, obs - 2016.0)
+    target = pl.DataFrame(
+        {
+            "objID": np.arange(n, dtype=np.int64),
+            "ra": (np.rad2deg(np.arctan2(vec[:, 1], vec[:, 0])) + 360.0) % 360.0,
+            "dec": np.rad2deg(np.arcsin(np.clip(vec[:, 2], -1.0, 1.0))),
+            "obs_epoch": obs,
+            "rmag": g_mag + 0.35,
+        }
+    )
+    target_dir = _write_hats_v1(
+        tmp_path / "target", target, epoch="J2016.0", survey_id="objID", threshold=30
+    )
+    rep = qa_hats(
+        target_dir,
+        tmp_path / "qa",
+        id_cols=["objID"],
+        phot_cols=["rmag"],
+        epoch_col="obs_epoch",
+        epoch_format="jyear",
+        gaia_ref=gaia_dir,
+    )
+    locus = rep["layers"]["layer5_photometry"]["gaia_colour_locus"]
+    assert locus["status"] == "pass", locus
+    assert locus["n_matched"] == n
+    assert locus["proper_motion_applied"] is True
+    assert locus["median_abs_dt_yr"] == pytest.approx(15.0, abs=0.01)
+    assert locus["bands"]["rmag"]["median_band_minus_G"] == pytest.approx(0.35, abs=1e-3)

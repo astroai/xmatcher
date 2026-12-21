@@ -878,11 +878,37 @@ def qa_hats(
     ps1_ndet_audit: bool = False,
     ra_col: str | None = None,
     dec_col: str | None = None,
+    column_kinds: Mapping[str, str] | None = None,
+    gaia_checks: GaiaChecks | None = None,
 ) -> dict[str, Any]
 ```
 
 `report["overall_verdict"]` is `"PASS"`, `"WARN"` or `"FAIL"`, and the report
 holds each layer's checks. `QAConfig` is the same settings as a dataclass.
+
+- `err_cols` are photometric error or inverse-variance columns (layer 5).
+  Positional errors (layer 4) are the first known RA/Dec error pair
+  (`ra_error`/`dec_error`, `raMeanErr`/`decMeanErr`, ...) or the columns
+  `column_kinds` gives a positional kind.
+- `column_kinds` maps a column to what it is, overriding name detection,
+  `phot_cols` and `err_cols` for that column: `mag` or `flux` (photometry;
+  a `mag` column is also in the Gaia colour locus), `phot_error` (must be
+  positive), `phot_ivar` (0 is no measurement), `pos_error_mas`,
+  `pos_error_arcsec`, `pos_error_deg`, `pos_ivar_deg2`, or `ignore`
+  (`xmatcher.hats_qa.COLUMN_KINDS`). Another kind raises `CrossMatchError`.
+- `gaia_checks` (`xmatcher.hats_qa.GaiaChecks`, a frozen dataclass) holds the
+  thresholds of the `gaia_ref` checks: `pm_min_mas_yr=50`,
+  `pm_radius_arcsec=1.5`, `pm_unknown_epoch_radius_arcsec=5`,
+  `locus_radius_arcsec=1`, `locus_g_min=15`, `locus_g_max=18`,
+  `locus_max_abs_median=10` and `locus_max_mad=5` (magnitudes), and
+  `max_matches=50_000` stars per check (the report says `capped` when it is
+  reached). The colour locus moves each Gaia star to the epoch of the row it
+  is compared with (the epoch column, else the catalogue's epoch); a star
+  without proper motion stays where it is.
+- `sample_parts` limits the row-level checks of layers 2 to 6, not the
+  structure checks of layer 1 or the access check of layer 6, which walks
+  every directory and file and reports the exact number of violations
+  (`acl.n_violations`; the first 20 are listed).
 
 `xmatcher.repair_hats` repairs a HATS tree without exposing a half-written
 one: each function writes to a staging directory, or rewrites only the files
