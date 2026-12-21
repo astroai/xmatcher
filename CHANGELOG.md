@@ -79,6 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   engine, output, rows, pairs, matched fraction, separation percentiles and
   checks, wall seconds and warnings. `-q/--quiet`, `--no-clobber`, and the
   elapsed time in the summary line.
+- `scripts/bench_releases.py` times observation, candidate and association
+  release building on synthetic data, with peak memory per step.
 - One per-catalogue option syntax for any number of catalogues: `--KEY-N
   VALUE` is the keyword `KEY_N` (`--ra-column-3 RAdeg`).
 - `xmatcher match --help` shows the common options; `--help-all` (also
@@ -224,6 +226,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `sep_arcsec` and `p_match`, each pair column holds the latest step's value.
 - An empty `auf`, `macauff`, `ml` or `xgb` match keeps its score column.
 - `convert` reports invalid option values as `OptionError` (CLI exit 2).
+- A `ray-anchor` tree's `_metadata` and `_common_metadata` no longer carry one
+  partition's dropped-row counts and writer record as if they described the
+  tree; each partition keeps its own.
 
 ### Changed
 
@@ -286,6 +291,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `OptionError`/`UnknownOptionError` now exit 2 (they exited 1).
 - `discover` on an unconfigured public endpoint uses the credentials `adopt`
   uses.
+- `qa-hats` moves Gaia positions and converts epochs with the matcher's
+  functions (`propagate_proper_motion`, `epoch_to_jyear`), so its checks
+  validate the positions a match uses.
+- Observation releases hash each source ID once, read each source once, and
+  check inventory uniqueness with hash-partitioned Arrow spill files instead
+  of SQLite: a 3-band release of 1M rows takes about 8 s instead of 16 s.
+  Candidate releases write each source inventory once. Release bytes and IDs
+  are unchanged.
+- Association components are built from Polars columns with
+  `scipy.sparse.csgraph.connected_components` instead of a Python
+  union-find: at 1M edges, construction takes about 4 s instead of 16 s and
+  a delta release 8 s instead of 24 s. Component, delta and equivalence IDs
+  and release bytes are unchanged (pinned by `tests/test_release_pins.py`).
+  Member uniqueness and the one-to-one equivalence checks run in bounded
+  memory (spill files past 2M keys).
 
 ### Removed
 
