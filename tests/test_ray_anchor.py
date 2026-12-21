@@ -7,6 +7,7 @@ from dataclasses import replace
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 import pytest
 
@@ -217,16 +218,13 @@ def test_rows_made_non_finite_by_propagation_are_not_kept(tmp_path: Path, monkey
     (np.nanmax skipped it, so it reached the matcher and the output.)"""
     from xmatcher import matchers, ray_anchor
 
-    real = matchers._apply_proper_motion
+    real = matchers._propagate_rows
 
-    def broken(left, *args, **kwargs):
-        moved, right = real(left, *args, **kwargs)
-        bad = moved["pmra"] > 50.0
-        return moved.with_columns(
-            pl.when(bad).then(float("nan")).otherwise("ra").alias("ra")
-        ), right
+    def broken(rows, *args, **kwargs):
+        ra, dec, covariance = real(rows, *args, **kwargs)
+        return np.where(rows["pmra"].to_numpy() > 50.0, np.nan, ra), dec, covariance
 
-    monkeypatch.setattr(matchers, "_apply_proper_motion", broken)
+    monkeypatch.setattr(matchers, "_propagate_rows", broken)
     rows = {"dec": [5.0, 5.0], "pmdec": [0.0, 0.0]}
     plan, cat = _moving_plan(
         tmp_path,
@@ -811,13 +809,13 @@ def test_surveys_without_motion_skip_propagation(survey_tree: Path, monkeypatch)
         anchor, [survey], sep_arcsec=1.5, out_dir=str(survey_tree / "out"), target_epoch=2016.0
     )
     calls: list[str] = []
-    real = matchers._apply_proper_motion
+    real = matchers.align_to_epoch
 
-    def spy(left, right, left_src, *args, **kwargs):
-        calls.append(left_src.name)
-        return real(left, right, left_src, *args, **kwargs)
+    def spy(frame, src, *args, **kwargs):
+        calls.append(src.name)
+        return real(frame, src, *args, **kwargs)
 
-    monkeypatch.setattr(matchers, "_apply_proper_motion", spy)
+    monkeypatch.setattr(matchers, "align_to_epoch", spy)
     cat = plan.surveys[0]
     _read_frame(cat, list(range(len(cat.partitions))), plan, invalid={})
     assert calls == []  # no motion columns: nothing to propagate

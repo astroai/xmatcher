@@ -1017,46 +1017,16 @@ def _align(frame: pl.DataFrame, cat: CataloguePlan, plan: UnionPlan) -> pl.DataF
     _check_coords(frame, cat.ra, cat.dec, what)
     if plan.target_epoch is None or not frame.height:
         return frame
-    src_meta = _plan_source(cat)
     target_epoch = float(plan.target_epoch)
-    if plan.matcher == "skyerr":
-        from .out_of_core import _align_epoch, _validate_sigma  # noqa: PLC0415
-
-        frame = _align_epoch(
-            frame.lazy(),
-            src_meta,
-            target_epoch,
-            propagate_covariance=True,
-            pm_prior=plan.pm_prior,
-            magnitude_column=plan.pm_prior_magnitude_column,
-        ).collect()
-        _validate_sigma(frame.lazy(), matchers._EPOCH_SIGMA, src_meta)
-    else:
-        empty_src = CatalogueSource(
-            name="_empty", is_local=True, ra_column="_ra", dec_column="_dec"
-        )
-        empty_df = pl.DataFrame(
-            {"_ra": pl.Series([], dtype=pl.Float64), "_dec": pl.Series([], dtype=pl.Float64)}
-        )
-        frame, _ = matchers._apply_proper_motion(
-            frame,
-            empty_df,
-            src_meta,
-            empty_src,
-            target_epoch,
-            propagate_covariance=plan.matcher == "skyellipse",
-            fallback_policy=plan.fallback_policy,
-            pm_prior=plan.pm_prior,
-        )
-        if plan.pm_prior:
-            frame, _, _, _ = matchers._apply_pm_drift_prior(
-                src_meta,
-                empty_src,
-                frame,
-                empty_df,
-                target_epoch,
-                magnitude_column=plan.pm_prior_magnitude_column,
-            )
+    frame = matchers.align_to_epoch(
+        frame,
+        _plan_source(cat),
+        target_epoch,
+        matcher=plan.matcher,
+        pm_prior=plan.pm_prior,
+        magnitude_column=plan.pm_prior_magnitude_column,
+        fallback_policy=plan.fallback_policy,
+    )
     _check_coords(frame, cat.ra, cat.dec, f"{what} at epoch {target_epoch}")
     return frame
 

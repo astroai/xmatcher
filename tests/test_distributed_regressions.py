@@ -342,13 +342,13 @@ def test_union_rejects_positions_that_propagation_makes_non_finite(tmp_path, mon
     never a NaN that the motion bound or the matcher skips."""
     from xmatcher.exceptions import CrossMatchError
 
-    real = matchers._apply_proper_motion
+    real = matchers._propagate_rows
 
-    def broken(left, *args, **kwargs):
-        moved, right = real(left, *args, **kwargs)
-        return moved.with_columns(pl.lit(float("nan")).alias("ra")), right
+    def broken(rows, *args, **kwargs):
+        ra, dec, covariance = real(rows, *args, **kwargs)
+        return np.full_like(ra, np.nan), dec, covariance
 
-    monkeypatch.setattr(matchers, "_apply_proper_motion", broken)
+    monkeypatch.setattr(matchers, "_propagate_rows", broken)
     moving = _pixeled_catalogue(
         tmp_path / "a",
         "a",
@@ -708,17 +708,29 @@ def test_nway_scores_use_propagated_covariance(monkeypatch):
 
     captured = _capture_nway_covariances(monkeypatch)
 
-    def propagate(left, right, *args, propagate_covariance=False, **kwargs):
-        assert propagate_covariance
-        return left.with_columns(
-            pl.lit(4.0).alias(matchers._PROPAGATED_COV_EE),
-            pl.lit(16.0).alias(matchers._PROPAGATED_COV_NN),
-            pl.lit(0.0).alias(matchers._PROPAGATED_COV_EN),
-        ), right
+    from xmatcher.sources import ASTROMETRIC_COVARIANCE_KEYS
 
-    monkeypatch.setattr(matchers, "_apply_proper_motion", propagate)
-    frame = pl.DataFrame({"ra": [42.0], "dec": [5.0], "err": [1.0]})
-    params = {f"{coord}_err_column_{side}": "err" for side in (1, 2) for coord in ("ra", "dec")}
+    def propagate(rows, src, *args, covariance=False, **kwargs):
+        assert covariance
+        transported = np.zeros((rows.height, 2, 2))
+        transported[:, 0, 0], transported[:, 1, 1] = 4.0, 16.0
+        return rows[src.ra_column].to_numpy(), rows[src.dec_column].to_numpy(), transported
+
+    monkeypatch.setattr(matchers, "_propagate_rows", propagate)
+    frame = pl.DataFrame(
+        {"ra": [42.0], "dec": [5.0], "pmra": [1.0], "pmdec": [0.0]}
+        | {key: [1.0] for key in ASTROMETRIC_COVARIANCE_KEYS[:5]}
+        | {key: [0.0] for key in ASTROMETRIC_COVARIANCE_KEYS[5:]}
+    )
+    covariance = {key: key for key in ASTROMETRIC_COVARIANCE_KEYS}
+    params: dict = {}
+    for side in (1, 2):
+        params |= {
+            f"astrometric_covariance_columns_{side}": covariance,
+            f"pm_ra_column_{side}": "pmra",
+            f"pm_dec_column_{side}": "pmdec",
+            f"epoch_{side}": 2016.0,
+        }
     CrossMatch().nway_match([frame, frame], target_epoch=2020.0, **params)
     # The full propagated covariance (4 and 16 arcsec^2), not an isotropic average.
     np.testing.assert_allclose(captured, np.full((2, 1, 2, 2), np.diag([4e6, 16e6])))

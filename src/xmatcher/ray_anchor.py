@@ -720,23 +720,13 @@ def _read_frame(
     # A catalogue without motion metadata cannot move: skip the propagation and
     # its full-size coordinate copies.
     if _moves(cat, plan.target_epoch) and frame.height:
-        src_meta = _plan_source(cat)
-        empty_src = CatalogueSource(
-            name="_empty", is_local=True, ra_column="_ra", dec_column="_dec"
-        )
-        empty = pl.DataFrame(
-            {"_ra": pl.Series([], dtype=pl.Float64), "_dec": pl.Series([], dtype=pl.Float64)}
-        )
         before = matchers._radec_to_xyz(
             frame[cat.ra].cast(pl.Float64).to_numpy(), frame[cat.dec].cast(pl.Float64).to_numpy()
         )
-        frame, _ = matchers._apply_proper_motion(
+        frame = matchers.align_to_epoch(
             frame,
-            empty,
-            src_meta,
-            empty_src,
+            _plan_source(cat),
             float(plan.target_epoch),
-            propagate_covariance=False,
             fallback_policy=plan.fallback_policy,
         )
         # Propagation of a row with broken astrometry can leave a non-finite

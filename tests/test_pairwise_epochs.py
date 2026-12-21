@@ -19,11 +19,9 @@ from xmatcher.exceptions import ConfigError, CrossMatchError
 from xmatcher.matchers import (
     _PM_DRIFT_COLUMN,
     SEP_COLUMN,
-    _apply_pm_drift_prior,
-    _apply_proper_motion,
+    align_to_epoch,
     sky_match,
 )
-from xmatcher.out_of_core import _align_epoch
 from xmatcher.sources import CatalogueSource
 
 J2000 = 2451545.0
@@ -427,21 +425,14 @@ def test_target_epoch_converts_the_epoch_column(unit):
     jyear = gaia.with_columns(pl.lit(2016.0).alias("epoch"))
     value = _jd(2016.0) - (2400000.5 if unit == "mjd" else 0.0)
     dated = gaia.with_columns(pl.lit(value).alias("epoch"))
-    expected, _ = _apply_proper_motion(
-        jyear, jyear.head(0), _mover(epoch=None, epoch_column="epoch"), _mover(), 2000.0
-    )
-    got, _ = _apply_proper_motion(
-        dated,
-        dated.head(0),
-        _mover(epoch=None, epoch_column="epoch", epoch_unit=unit),
-        _mover(),
-        2000.0,
-    )
-    np.testing.assert_allclose(got["ra"].to_numpy(), expected["ra"].to_numpy(), atol=1e-12)
-    aligned = _align_epoch(
+    expected = align_to_epoch(
+        jyear.lazy(), _mover(epoch=None, epoch_column="epoch"), 2000.0
+    ).collect()
+    got = align_to_epoch(
         dated.lazy(), _mover(epoch=None, epoch_column="epoch", epoch_unit=unit), 2000.0
     ).collect()
-    np.testing.assert_allclose(aligned["dec"].to_numpy(), expected["dec"].to_numpy(), atol=1e-12)
+    np.testing.assert_allclose(got["ra"].to_numpy(), expected["ra"].to_numpy(), atol=1e-12)
+    np.testing.assert_allclose(got["dec"].to_numpy(), expected["dec"].to_numpy(), atol=1e-12)
 
 
 def test_observation_inventory_converts_epochs():
@@ -485,25 +476,24 @@ def test_target_epoch_notes_that_the_earth_observer_needs_pairwise_epochs(caplog
 def test_target_epoch_reports_rows_without_motion(caplog):
     gaia = _with_gaps()
     with caplog.at_level(logging.INFO, logger="xmatcher.matchers"):
-        _apply_proper_motion(gaia, gaia.head(0), _mover(), _mover(), 2000.0)
+        align_to_epoch(gaia.lazy(), _mover(), 2000.0).collect()
     assert "2 of 6 rows have no proper motion" in caplog.text
     assert "WARNING" in [r.levelname for r in caplog.records if "no proper motion" in r.message]
     caplog.clear()
     with caplog.at_level(logging.INFO, logger="xmatcher.matchers"):
-        _apply_proper_motion(gaia, gaia.head(0), _mover(), _mover(), 2000.0, pm_prior=True)
+        align_to_epoch(gaia.lazy(), _mover(), 2000.0, pm_prior=True).collect()
     levels = {r.levelname for r in caplog.records if "no proper motion" in r.message}
     assert levels == {"INFO"}
 
 
 def test_drift_prior_inflates_only_rows_without_motion():
     gaia = _with_gaps()
-    out, _, _, _ = _apply_pm_drift_prior(_mover(), _mover(), gaia, gaia.head(0), 2000.0)
+    out = align_to_epoch(gaia.lazy(), _mover(), 2000.0, pm_prior=True).collect()
     drift = out[_PM_DRIFT_COLUMN].to_numpy()
     assert np.all(drift[:2] > 0.0) and np.all(drift[2:] == 0.0)
+    assert out["ra"][:2].to_list() == gaia["ra"][:2].to_list()  # kept, not moved
     complete = gaia.filter(pl.col("source_id") >= 2)
-    unchanged, _, _, _ = _apply_pm_drift_prior(
-        _mover(), _mover(), complete, complete.head(0), 2000.0
-    )
+    unchanged = align_to_epoch(complete.lazy(), _mover(), 2000.0, pm_prior=True).collect()
     assert _PM_DRIFT_COLUMN not in unchanged.columns
 
 
@@ -517,12 +507,11 @@ def test_skyerr_alignment_gives_rows_without_motion_the_drift_prior(monkeypatch)
     )
     source = _mover(ra_err_column="ra_error", dec_err_column="dec_error", parallax_column=None)
     with pytest.raises(CrossMatchError, match=r"\(1 rows have none\); set pm_prior"):
-        _align_epoch(gaia.lazy(), source, 1916.0, propagate_covariance=True).collect()
-    aligned = _align_epoch(
+        align_to_epoch(gaia.lazy(), source, 1916.0, matcher="skyerr").collect()
+    aligned = align_to_epoch(
         gaia.lazy().drop("parallax"),
         source,
         1916.0,
-        propagate_covariance=False,
         pm_prior=True,
     ).collect()
     assert aligned["ra"].to_list() == gaia["ra"].to_list()  # zero motion, NaN row kept
@@ -547,8 +536,8 @@ def test_skyerr_drift_prior_matches_the_documented_radial_rms(monkeypatch):
     source = _mover(
         epoch=1900.0, parallax_column=None, ra_err_column="ra_error", dec_err_column="dec_error"
     )
-    evaluated = _align_epoch(
-        frame.lazy(), source, 2000.0, propagate_covariance=True, pm_prior=True
+    evaluated = align_to_epoch(
+        frame.lazy(), source, 2000.0, matcher="skyerr", pm_prior=True
     ).collect()
     # 5 arcsec radial RMS plus 10 mas/yr over 100 years, in quadrature.
     assert evaluated["_xmatcher_spill_epoch_sigma"].item() == pytest.approx(np.sqrt(26))
@@ -573,13 +562,11 @@ def test_dated_catalogue_without_motion_aligns_at_its_nominal_epoch(monkeypatch)
     )
     source = _fixed(ra_err_column="e_pos", dec_err_column="e_pos")
     sigma = "_xmatcher_spill_epoch_sigma"
-    kept = _align_epoch(frame.lazy(), source, 2000.0, propagate_covariance=True).collect()
+    kept = align_to_epoch(frame.lazy(), source, 2000.0, matcher="skyerr").collect()
     assert kept["RAJ2000"].to_list() == [10.0, 11.0]
     with pytest.raises(CrossMatchError, match="needs finite proper motion"):
-        _align_epoch(frame.lazy(), source, 2016.0, propagate_covariance=True).collect()
-    prior = _align_epoch(
-        frame.lazy(), source, 2000.0, propagate_covariance=True, pm_prior=True
-    ).collect()
+        align_to_epoch(frame.lazy(), source, 2016.0, matcher="skyerr").collect()
+    prior = align_to_epoch(frame.lazy(), source, 2000.0, matcher="skyerr", pm_prior=True).collect()
     assert prior[sigma][0] > kept[sigma][0]  # 1998: two years of drift
     assert prior[sigma][1] == pytest.approx(kept[sigma][1])  # observed at J2000.0
     spec = MatchSpec(matcher="skyerr", radius_arcsec=1.0, target_epoch=2000.0)
@@ -657,10 +644,8 @@ def test_filled_motion_moves_rows_at_target_epoch():
     gaia = _with_gaps()
     companion = _survey(n=6, n_fast=0)[0].select("source_id", "pmra", "pmdec", "parallax")
     filled = fill_missing_motion(gaia, companion)
-    moved, _ = _apply_proper_motion(filled, filled.head(0), _mover(), _mover(), 2000.0)
-    full, _ = _apply_proper_motion(
-        _survey(n=6, n_fast=0)[0], gaia.head(0), _mover(), _mover(), 2000.0
-    )
+    moved = align_to_epoch(filled.lazy(), _mover(), 2000.0).collect()
+    full = align_to_epoch(_survey(n=6, n_fast=0)[0].lazy(), _mover(), 2000.0).collect()
     np.testing.assert_allclose(moved["ra"].to_numpy(), full["ra"].to_numpy())
 
 
@@ -694,12 +679,11 @@ def test_julian_dates_read_as_julian_years_are_rejected():
     gaia, twomass, _ = _survey(n=8, n_fast=0)
     as_years = _mover(epoch=None, epoch_column="jdate")
     with pytest.raises(CrossMatchError, match='set epoch_unit="jd"'):
-        _apply_proper_motion(
-            gaia.with_columns(twomass["jdate"]), gaia.head(0), as_years, _mover(), 2000.0
-        )
-    # The bounded-memory and skyerr alignment checks the same.
+        align_to_epoch(gaia.with_columns(twomass["jdate"]).lazy(), as_years, 2000.0)
     with pytest.raises(CrossMatchError, match='set epoch_unit="jd"'):
-        _align_epoch(gaia.with_columns(twomass["jdate"]).lazy(), as_years, 2000.0)
+        align_to_epoch(
+            gaia.with_columns(twomass["jdate"]).lazy(), as_years, 2000.0, matcher="skyerr"
+        )
 
 
 def test_config_rejects_unknown_epoch_unit_or_observer(tmp_path):

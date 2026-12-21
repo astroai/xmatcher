@@ -1538,48 +1538,20 @@ class CrossMatch:
         frames = [s.lazy().collect() for s in sources]
         orig_cols = [list(f.columns) for f in frames]
         if req.spec.target_epoch is not None:
-            from . import matchers as _matchers
+            from .matchers import align_to_epoch
 
-            target_ep = float(req.spec.target_epoch)
-            empty_src = CatalogueSource(
-                name="_empty", is_local=True, ra_column="_ra", dec_column="_dec"
-            )
-            empty_df = pl.DataFrame(
-                {"_ra": pl.Series([], dtype=pl.Float64), "_dec": pl.Series([], dtype=pl.Float64)}
-            )
-            for i in range(n_total):
-                if req.spec.matcher == "skyerr":
-                    from .out_of_core import _align_epoch, _validate_sigma
-
-                    frames[i] = _align_epoch(
-                        frames[i].lazy(),
-                        sources[i],
-                        target_ep,
-                        propagate_covariance=True,
-                        pm_prior=req.spec.pm_prior,
-                        magnitude_column=req.spec.pm_prior_magnitude_column,
-                    ).collect()
-                    _validate_sigma(frames[i].lazy(), _matchers._EPOCH_SIGMA, sources[i])
-                else:
-                    frames[i], _ = _matchers._apply_proper_motion(
-                        frames[i],
-                        empty_df,
-                        sources[i],
-                        empty_src,
-                        target_ep,
-                        propagate_covariance=req.spec.matcher == "skyellipse",
-                        fallback_policy=req.spec.fallback_policy,
-                        pm_prior=req.spec.pm_prior,
-                    )
-                    if req.spec.pm_prior:
-                        frames[i], _, sources[i], _ = _matchers._apply_pm_drift_prior(
-                            sources[i],
-                            empty_src,
-                            frames[i],
-                            empty_df,
-                            target_ep,
-                            magnitude_column=req.spec.pm_prior_magnitude_column,
-                        )
+            frames = [
+                align_to_epoch(
+                    frame,
+                    source,
+                    req.spec.target_epoch,
+                    matcher=req.spec.matcher,
+                    pm_prior=req.spec.pm_prior,
+                    magnitude_column=req.spec.pm_prior_magnitude_column,
+                    fallback_policy=req.spec.fallback_policy,
+                )
+                for frame, source in zip(frames, sources, strict=True)
+            ]
 
         for frame, source in zip(frames, sources, strict=True):
             require_finite_coordinates(
@@ -2460,8 +2432,13 @@ class CrossMatch:
                 first_src,
                 ra_column="_accum_ra",
                 dec_column="_accum_dec",
-                # Every member position was already processed on entry to the
-                # accumulator. Original epoch/PM fields are input measurements.
+                # Every member position was already aligned on entry to the
+                # accumulator: it stands at the target epoch.  Original
+                # epoch/PM fields are input measurements.
+                epoch=req.spec.target_epoch
+                if req.spec.target_epoch is not None
+                else first_src.epoch,
+                epoch_column=None if req.spec.target_epoch is not None else first_src.epoch_column,
                 pm_ra_column=None,
                 pm_dec_column=None,
                 access_method=None,
@@ -2715,33 +2692,19 @@ class CrossMatch:
         frames = [s.lazy().collect() for s in sources]
 
         if target_epoch is not None:
-            target_ep = float(target_epoch)
-            empty_src = CatalogueSource(
-                name="_empty", is_local=True, ra_column="_ra", dec_column="_dec"
-            )
-            empty_df = pl.DataFrame(
-                {"_ra": pl.Series([], dtype=pl.Float64), "_dec": pl.Series([], dtype=pl.Float64)}
-            )
-            for i in range(n_cats):
-                frames[i], _ = _matchers._apply_proper_motion(
-                    frames[i],
-                    empty_df,
-                    sources[i],
-                    empty_src,
-                    target_ep,
-                    propagate_covariance=True,
-                    fallback_policy=fallback_policy,
+            # N-way association scores with full covariances: transport them.
+            frames = [
+                _matchers.align_to_epoch(
+                    frame,
+                    source,
+                    float(target_epoch),
+                    matcher="skyellipse",
                     pm_prior=pm_prior,
+                    magnitude_column=pm_prior_magnitude_column,
+                    fallback_policy=fallback_policy,
                 )
-                if pm_prior:
-                    frames[i], _, sources[i], _ = _matchers._apply_pm_drift_prior(
-                        sources[i],
-                        empty_src,
-                        frames[i],
-                        empty_df,
-                        target_ep,
-                        magnitude_column=pm_prior_magnitude_column,
-                    )
+                for frame, source in zip(frames, sources, strict=True)
+            ]
 
         for frame, source in zip(frames, sources, strict=True):
             require_finite_coordinates(

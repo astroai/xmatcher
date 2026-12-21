@@ -13,28 +13,23 @@ import tempfile
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
-import numpy as np
 import polars as pl
 
 from . import io_utils
-from .astro_utils import JYEAR_PLAUSIBLE_RANGE, epoch_jyear_expr, implausible_epochs_error
 from .exceptions import CrossMatchError
 from .matchers import (
     _EPOCH_SIGMA,
-    _PROPAGATED_COV_EE,
-    _PROPAGATED_COV_NN,
     MatchSpec,
-    _apply_pm_drift_prior,
-    _apply_proper_motion,
-    _astrometric_covariance_mas,
-    _pos_sigma_arcsec,
     _right_column_renames,
+    _sigma_expr,
     _validate_coordinate_frames,
+    _validate_sigma,
+    align_to_epoch,
     match_columns,
     sky_match,
 )
 from .request import MatchRequest, SideOverrides
-from .sources import CatalogueSource, position_error_to_arcsec_factor
+from .sources import CatalogueSource
 
 logger = logging.getLogger(__name__)
 
@@ -438,26 +433,6 @@ def _required_columns(
     return selected
 
 
-def _sigma_expr(src: CatalogueSource, alias: str) -> pl.Expr:
-    factor = position_error_to_arcsec_factor(src.pos_err_units)
-    floor = (
-        float(src.default_pos_error_arcsec) * math.sqrt(2.0)
-        if src.default_pos_error_arcsec is not None
-        else None
-    )
-    if src.ra_err_column and src.dec_err_column:
-        sigma = (
-            (pl.col(src.ra_err_column).cast(pl.Float64) * factor) ** 2
-            + (pl.col(src.dec_err_column).cast(pl.Float64) * factor) ** 2
-        ).sqrt()
-        if floor is not None:
-            sigma = sigma.fill_nan(floor).fill_null(floor).clip(lower_bound=floor)
-        return sigma.alias(alias)
-    if floor is not None:
-        return pl.lit(floor, dtype=pl.Float64).alias(alias)
-    return pl.lit(None, dtype=pl.Float64).alias(alias)
-
-
 def _has_errors(src: CatalogueSource) -> bool:
     return bool(src.ra_err_column and src.dec_err_column) or (
         src.default_pos_error_arcsec is not None
@@ -487,11 +462,15 @@ def _prepare_inputs(
     _validate_coordinates(lf2, src2)
     if spec.target_epoch is not None:
         # Repartition the moved positions, rather than guessing a motion halo.
-        lf1 = _align_epoch(
-            lf1, src1, spec.target_epoch, propagate_covariance=spec.matcher == "skyerr"
-        )
-        lf2 = _align_epoch(
-            lf2, src2, spec.target_epoch, propagate_covariance=spec.matcher == "skyerr"
+        lf1, lf2 = (
+            align_to_epoch(
+                lf,
+                src,
+                spec.target_epoch,
+                matcher=spec.matcher,
+                fallback_policy=spec.fallback_policy,
+            )
+            for lf, src in ((lf1, src1), (lf2, src2))
         )
     if spec.matcher == "sky":
         return spec, lf1, lf2, float(spec.radius_arcsec)
@@ -517,188 +496,6 @@ def _prepare_inputs(
     return spec, lf1, lf2, max_halo
 
 
-def _align_epoch(
-    lf: pl.LazyFrame,
-    src: CatalogueSource,
-    epoch: float,
-    *,
-    propagate_covariance: bool = False,
-    pm_prior: bool = False,
-    magnitude_column: str | None = None,
-) -> pl.LazyFrame:
-    """Align batches with measured motion and optional evaluated uncertainty.
-
-    ``skyerr`` uses sqrt(trace(C_position)) from the existing local Jacobian.
-    Five-parameter physical covariance conditions on a declared deterministic
-    radial velocity; uncertain RV is rejected instead of silently dropping its
-    variance. Reference-epoch rows retain their declared positional errors.
-    Explicit ``pm_prior`` supports the existing radial RMS drift model on
-    sides with no measured PM columns, and on the rows of a PM catalogue whose
-    motion is missing (e.g. Gaia DR4 acceleration solutions): those rows keep
-    their position and get the drift prior in their errors.  Without
-    ``pm_prior`` a moving row with no motion is an error.
-    """
-    if src.frame.lower() != "icrs":
-        raise CrossMatchError("Epoch alignment requires ICRS coordinates.")
-    if not math.isfinite(epoch) or epoch <= 0:
-        raise CrossMatchError("target_epoch must be a finite positive Julian year.")
-    assert src.ra_column and src.dec_column
-    lf = lf.with_columns(pl.col(src.ra_column, src.dec_column).cast(pl.Float64))
-    if propagate_covariance:
-        lf = lf.with_columns(_sigma_expr(src, _EPOCH_SIGMA))
-    prior_only = pm_prior and not (src.pm_ra_column or src.pm_dec_column)
-    has_motion = bool(src.pm_ra_column and src.pm_dec_column)
-    dated_by_column = bool(src.epoch_column and (has_motion or pm_prior or src.epoch is None))
-    if dated_by_column:
-        reference = epoch_jyear_expr(pl.col(src.epoch_column).cast(pl.Float64), src.epoch_unit)
-    elif src.epoch is not None:
-        # Without motion columns or the prior nothing moves, so the nominal
-        # epoch decides, even when each row is dated (2MASS at J2000.0).
-        reference = pl.repeat(float(src.epoch), pl.len(), dtype=pl.Float64)
-    else:
-        raise CrossMatchError(f"'{src.name}' needs a known epoch for proper motion alignment.")
-    invalid_epoch = reference.is_null() | ~reference.is_finite() | (reference <= 0)
-    # A JD or MJD column declared in Julian years dates its rows millennia away.
-    low, high = JYEAR_PLAUSIBLE_RANGE
-    outside = (reference < low) | (reference > high)
-    invalid, count, median = (
-        lf.select(
-            invalid_epoch.sum().alias("invalid"),
-            outside.sum().alias("outside"),
-            reference.filter(outside).median().alias("median"),
-        )
-        .collect(engine="streaming")
-        .row(0)
-    )
-    if invalid:
-        raise CrossMatchError(f"'{src.name}' contains invalid proper motion reference epochs.")
-    if count:
-        raise implausible_epochs_error(
-            src.name, src.epoch_unit if dated_by_column else "jyear", int(count), float(median)
-        )
-    moving = reference != epoch
-    if has_motion:
-        assert src.pm_ra_column and src.pm_dec_column
-        pmra = pl.col(src.pm_ra_column).cast(pl.Float64)
-        pmdec = pl.col(src.pm_dec_column).cast(pl.Float64)
-        no_motion = pmra.is_null() | pmdec.is_null() | ~pmra.is_finite() | ~pmdec.is_finite()
-        invalid_motion = moving & no_motion
-    else:
-        no_motion = pl.lit(True)
-        invalid_motion = moving & pl.lit(not prior_only)
-    stranded = lf.select(invalid_motion.sum()).collect(engine="streaming").item()
-    if stranded and not (pm_prior and has_motion):
-        raise CrossMatchError(
-            f"'{src.name}' needs finite proper motion for rows away from target_epoch "
-            f"({stranded} rows have none); set pm_prior to give them the drift prior, "
-            "fill their motion with fill_missing_motion(), or supply an explicitly "
-            "stationary model."
-        )
-    if stranded:
-        logger.info(
-            "'%s': %d rows away from target_epoch have no proper motion; they keep their "
-            "position and pm_prior adds the drift prior to their errors.",
-            src.name,
-            stranded,
-        )
-    if not lf.select(moving.any()).collect(engine="streaming").item():
-        return lf
-
-    def prior_sigma(rows: pl.DataFrame) -> np.ndarray:
-        """Declared errors plus the drift prior, for rows that cannot be moved."""
-        inflated = _apply_pm_drift_prior(
-            src, src, rows, rows.head(0), epoch, magnitude_column=magnitude_column
-        )[0]
-        sigma = _pos_sigma_arcsec(inflated, src)
-        if sigma is None:
-            raise CrossMatchError(f"'{src.name}' needs positional errors for a motion prior.")
-        return sigma
-
-    def propagate(batch: pl.DataFrame) -> pl.DataFrame:
-        changed = batch.select(moving).to_series().to_numpy()
-        if not changed.any():
-            return batch
-        if prior_only:
-            if _EPOCH_SIGMA not in batch.columns:
-                return batch  # plain sky: the rows simply keep their positions
-            return batch.with_columns(pl.Series(_EPOCH_SIGMA, prior_sigma(batch)))
-        if pm_prior and has_motion:
-            # Rows with no motion keep their position and take the drift prior.
-            unmoved = changed & batch.select(no_motion).to_series().to_numpy()
-            changed &= ~unmoved
-            if unmoved.any() and _EPOCH_SIGMA in batch.columns:
-                sigma = batch[_EPOCH_SIGMA].to_numpy().copy()
-                sigma[unmoved] = prior_sigma(batch.filter(pl.Series(unmoved)))
-                batch = batch.with_columns(pl.Series(_EPOCH_SIGMA, sigma))
-            if not changed.any():
-                return batch
-        subset = batch.filter(pl.Series(changed))
-        if propagate_covariance:
-            covariance = _astrometric_covariance_mas(subset, src)
-            if covariance is None:
-                raise CrossMatchError(
-                    f"'{src.name}' needs measured astrometric covariance for target-epoch skyerr."
-                )
-            _, valid_physical, valid_angular = covariance
-            complete = np.zeros(subset.height, dtype=bool)
-            if src.parallax_column and src.radial_velocity_column:
-                parallax = subset[src.parallax_column].to_numpy().astype(float)
-                rv = subset[src.radial_velocity_column].to_numpy().astype(float)
-                complete = np.isfinite(parallax) & (parallax > 0) & np.isfinite(rv)
-            if (
-                complete.any()
-                and src.release_metadata.get("radial_velocity_uncertainty") != "deterministic"
-            ):
-                raise CrossMatchError(
-                    "target-epoch skyerr radial-velocity uncertainty must be explicitly deterministic; five-parameter covariance omits RV uncertainty."
-                )
-            if not np.where(complete, valid_physical, valid_angular).all():
-                raise CrossMatchError(
-                    f"'{src.name}' contains missing or invalid target-epoch astrometric covariance."
-                )
-        moved = _apply_proper_motion(
-            subset,
-            subset.head(0),
-            src,
-            src,
-            epoch,
-            propagate_covariance=propagate_covariance,
-            fallback_policy="error",
-        )[0]
-        columns = []
-        for name in (src.ra_column, src.dec_column):
-            values = batch[name].to_numpy().copy()
-            values[changed] = moved[name].to_numpy()
-            columns.append(pl.Series(name, values))
-        if propagate_covariance:
-            if _PROPAGATED_COV_EE not in moved or _PROPAGATED_COV_NN not in moved:
-                raise CrossMatchError(
-                    "Torchsky target-epoch covariance propagation is unavailable."
-                )
-            east = moved[_PROPAGATED_COV_EE].to_numpy()
-            north = moved[_PROPAGATED_COV_NN].to_numpy()
-            if not (np.isfinite(east) & np.isfinite(north) & (east >= 0) & (north >= 0)).all():
-                raise CrossMatchError("target-epoch positional covariance is invalid.")
-            sigma = batch[_EPOCH_SIGMA].to_numpy().copy()
-            evaluated = np.sqrt(east + north)
-            if src.default_pos_error_arcsec is not None:
-                evaluated = np.maximum(evaluated, src.default_pos_error_arcsec * math.sqrt(2))
-            sigma[changed] = evaluated
-            columns.append(pl.Series(_EPOCH_SIGMA, sigma))
-        return batch.with_columns(columns)
-
-    # This operation preserves row order, schema and identity. Blocking predicate
-    # pushdown ensures every motion row is validated before spatial filtering.
-    return lf.map_batches(
-        propagate,
-        schema=lf.collect_schema(),
-        streamable=True,
-        predicate_pushdown=False,
-        projection_pushdown=False,
-        slice_pushdown=False,
-    )
-
-
 def _validate_coordinates(lf: pl.LazyFrame, src: CatalogueSource) -> None:
     assert src.ra_column and src.dec_column
     ra = pl.col(src.ra_column).cast(pl.Float64)
@@ -721,19 +518,6 @@ def _validate_coordinates(lf: pl.LazyFrame, src: CatalogueSource) -> None:
         raise CrossMatchError(
             f"'{src.name}' contains {invalid} invalid RA/Dec row(s); coordinates must be "
             "finite and declination must lie in [-90, 90] degrees."
-        )
-
-
-def _validate_sigma(lf: pl.LazyFrame, column: str, src: CatalogueSource) -> None:
-    sigma = pl.col(column)
-    invalid = (
-        lf.select((sigma.is_null() | ~sigma.is_finite() | (sigma < 0.0)).sum())
-        .collect(engine="streaming")
-        .item()
-    )
-    if invalid:
-        raise CrossMatchError(
-            f"'{src.name}' contains {invalid} invalid positional-uncertainty row(s)."
         )
 
 

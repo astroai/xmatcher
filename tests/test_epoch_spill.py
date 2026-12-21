@@ -6,7 +6,8 @@ import pytest
 
 from xmatcher import CatalogueSource, MatchRequest, MatchSpec, SideOverrides, astro_utils
 from xmatcher.exceptions import CrossMatchError
-from xmatcher.out_of_core import _align_epoch, match_to_output
+from xmatcher.matchers import align_to_epoch
+from xmatcher.out_of_core import match_to_output
 from xmatcher.sources import ASTROMETRIC_COVARIANCE_KEYS
 
 
@@ -68,7 +69,7 @@ def test_epoch_alignment_accepts_integer_and_float32_coordinates(dtype):
     frame = pl.DataFrame(
         {"id": [1], "ra": [10], "dec": [0], "pmra": [100.0], "pmdec": [0.0]}
     ).with_columns(pl.col("ra", "dec").cast(dtype))
-    aligned = _align_epoch(frame.lazy(), _source(frame), 2010.0).collect()
+    aligned = align_to_epoch(frame.lazy(), _source(frame), 2010.0).collect()
     assert aligned.schema["ra"] == aligned.schema["dec"] == pl.Float64
     assert aligned["ra"].item() == pytest.approx(10.0 + 1.0 / 3600, abs=1e-9)
 
@@ -130,11 +131,11 @@ def test_epoch_covariance_alignment_rejects_missing_or_invalid_covariance():
         frame, ra_err_column="ra_error", dec_err_column="dec_error", pos_err_units="mas"
     )
     with pytest.raises(CrossMatchError, match="covariance"):
-        _align_epoch(frame.lazy(), no_mapping, 2010.0, propagate_covariance=True).collect()
+        align_to_epoch(frame.lazy(), no_mapping, 2010.0, matcher="skyerr").collect()
     invalid = frame.with_columns(pl.lit(None, dtype=pl.Float64).alias("pmra_error"))
     with pytest.raises(CrossMatchError, match="covariance"):
-        _align_epoch(
-            invalid.lazy(), _covariance_source(invalid), 2010.0, propagate_covariance=True
+        align_to_epoch(
+            invalid.lazy(), _covariance_source(invalid), 2010.0, matcher="skyerr"
         ).collect()
 
 
@@ -154,7 +155,7 @@ def test_epoch_covariance_alignment_keeps_static_rows_without_motion_or_covarian
         dec_err_column="dec_error",
         pos_err_units="mas",
     )
-    result = _align_epoch(frame.lazy(), source, 2010.0, propagate_covariance=True).collect()
+    result = align_to_epoch(frame.lazy(), source, 2010.0, matcher="skyerr").collect()
     assert result["ra"].to_list() == [10.0]
 
 
@@ -164,7 +165,7 @@ def test_epoch_covariance_alignment_refuses_undeclared_rv_uncertainty():
     )
     source = _covariance_source(frame, parallax_column="parallax", radial_velocity_column="rv")
     with pytest.raises(CrossMatchError, match="radial.velocity.*deterministic"):
-        _align_epoch(frame.lazy(), source, 2010.0, propagate_covariance=True).collect()
+        align_to_epoch(frame.lazy(), source, 2010.0, matcher="skyerr").collect()
 
 
 def test_epoch_covariance_mixed_rows_preserve_static_uncertainty_and_identity(monkeypatch):
@@ -178,7 +179,7 @@ def test_epoch_covariance_mixed_rows_preserve_static_uncertainty_and_identity(mo
     )
     frame = pl.concat([static, moving])
     source = _covariance_source(frame, epoch_column="epoch")
-    result = _align_epoch(frame.lazy(), source, 2010.0, propagate_covariance=True).collect()
+    result = align_to_epoch(frame.lazy(), source, 2010.0, matcher="skyerr").collect()
     assert result["id"].to_list() == [2**60 + 1, 1]
     assert result["_xmatcher_spill_epoch_sigma"].to_list() == pytest.approx(
         [
@@ -207,15 +208,15 @@ def test_epoch_covariance_physical_path_accepts_explicit_deterministic_rv(monkey
         radial_velocity_column="rv",
         release_metadata={"radial_velocity_uncertainty": "deterministic"},
     )
-    result = _align_epoch(frame.lazy(), source, 2010.0, propagate_covariance=True).collect()
+    result = align_to_epoch(frame.lazy(), source, 2010.0, matcher="skyerr").collect()
     assert result["_xmatcher_spill_epoch_sigma"].item() == pytest.approx(np.sqrt(500002) / 1000)
 
 
 def test_epoch_covariance_matches_real_torchsky_zero_motion_jacobian():
     pytest.importorskip("torchsky.wcs")
     frame = _covariance_frame()
-    result = _align_epoch(
-        frame.lazy(), _covariance_source(frame), 2010.0, propagate_covariance=True
+    result = align_to_epoch(
+        frame.lazy(), _covariance_source(frame), 2010.0, matcher="skyerr"
     ).collect()
     sigma = result["_xmatcher_spill_epoch_sigma"].item()
     assert sigma == pytest.approx(np.sqrt(2 * (1 + 10**2 * 50**2)) / 1000, rel=1e-10)
@@ -229,8 +230,8 @@ def test_epoch_covariance_scalar_epoch_broadcasts_over_multiple_rows(monkeypatch
             _covariance_frame().with_columns(pl.lit(2, dtype=pl.Int64).alias("id")),
         ]
     )
-    result = _align_epoch(
-        frame.lazy(), _covariance_source(frame), 2010.0, propagate_covariance=True
+    result = align_to_epoch(
+        frame.lazy(), _covariance_source(frame), 2010.0, matcher="skyerr"
     ).collect()
     assert result["id"].to_list() == [1, 2]
     assert result["_xmatcher_spill_epoch_sigma"].to_list() == pytest.approx(
@@ -368,8 +369,8 @@ def test_epoch_uncertainty_prior_uses_existing_radial_rms_convention(monkeypatch
         ra_err_column="ra_error",
         dec_err_column="dec_error",
     )
-    evaluated = _align_epoch(
-        frame.lazy(), source, 2000.0, propagate_covariance=True, pm_prior=True
+    evaluated = align_to_epoch(
+        frame.lazy(), source, 2000.0, matcher="skyerr", pm_prior=True
     ).collect()
     # Reference radial RMS is 5 arcsec; the declared model adds 10 mas/yr
     # * 100 years = 1 arcsec radial RMS, once: sqrt(5**2 + 1**2).
@@ -429,7 +430,7 @@ def test_epoch_alignment_preserves_empty_catalogue_without_imputing_motion():
         ra_err_column="ra_error",
         dec_err_column="dec_error",
     )
-    result = _align_epoch(frame.lazy(), source, 2010.0, propagate_covariance=True).collect()
+    result = align_to_epoch(frame.lazy(), source, 2010.0, matcher="skyerr").collect()
     assert result.is_empty()
 
 
@@ -445,7 +446,7 @@ def test_epoch_skyerr_refuses_physically_inconsistent_velocity(monkeypatch):
         release_metadata={"radial_velocity_uncertainty": "deterministic"},
     )
     with pytest.raises(CrossMatchError, match="physically"):
-        _align_epoch(frame.lazy(), source, 2010.0, propagate_covariance=True).collect()
+        align_to_epoch(frame.lazy(), source, 2010.0, matcher="skyerr").collect()
 
 
 @pytest.mark.parametrize("target_epoch", [None, 2000.0])
@@ -501,3 +502,76 @@ def test_direct_spill_match_rejects_mixed_coordinate_frames(tmp_path):
     with pytest.raises(CrossMatchError, match="frame"):
         match_to_output(request, left, right)
     assert not request.output_file.exists()
+
+
+def _sky_epoch_paths(tmp_path, fallback_policy):
+    """One aligned sky match, in memory and through the bounded-memory spill."""
+    from xmatcher.matchers import sky_match
+
+    # Row 1 moves 2 arcsec in 20 years; row 2 has no motion; the right
+    # catalogue has no motion columns and stays at its J2000 position.
+    left = pl.DataFrame(
+        {
+            "id": [1, 2],
+            "ra": [10.0, 20.0],
+            "dec": [0.0, 0.0],
+            "pmra": [100.0, None],
+            "pmdec": [0.0, None],
+        }
+    )
+    right = pl.DataFrame({"id": [7, 8], "ra": [10.0 + 2.0 / 3600, 20.0], "dec": [0.0, 0.0]})
+    left_path, right_path = tmp_path / "left.parquet", tmp_path / "right.parquet"
+    left.write_parquet(left_path)
+    right.write_parquet(right_path)
+    source_left = _source(left)
+    source_left.path, source_left._frame = left_path, None
+    source_right = CatalogueSource(
+        name="static",
+        is_local=True,
+        path=right_path,
+        ra_column="ra",
+        dec_column="dec",
+        id_column="id",
+        epoch=2000.0,
+    )
+    spec = MatchSpec(radius_arcsec=0.5, target_epoch=2020.0, fallback_policy=fallback_policy)
+
+    def eager():
+        return sky_match(source_left, source_right, left.lazy(), right.lazy(), spec).collect()
+
+    def spill():
+        request = MatchRequest(
+            left_path,
+            right_path,
+            spec=spec,
+            memory_budget_bytes=2048,
+            partition_order=4,
+            output_file=tmp_path / "spill.parquet",
+        )
+        match_to_output(request, source_left, source_right)
+        return pl.read_parquet(request.output_file)
+
+    return eager, spill
+
+
+def test_sky_epoch_alignment_is_one_rule_in_memory_and_spilled(tmp_path, caplog):
+    """Rows that cannot move (no finite motion, or a dated catalogue without
+    motion columns) stay put with a warning on both paths: the spill used to
+    refuse them under "warn", the in-memory match kept the catalogue silently."""
+    eager, spill = _sky_epoch_paths(tmp_path, "warn")
+    with caplog.at_level("WARNING", logger="xmatcher.matchers"):
+        in_memory = eager()
+        spilled = spill()
+    for result in (in_memory, spilled):
+        assert sorted(zip(result["id"], result["id_2"], strict=True)) == [(1, 7), (2, 8)]
+    assert caplog.text.count("'motion'): 1 of 2 rows have no proper motion") == 2
+    assert caplog.text.count("'static'): 2 of 2 rows have no proper motion") == 2
+
+
+def test_sky_epoch_alignment_refuses_rows_without_motion_under_error(tmp_path):
+    """fallback_policy='error' refuses a row that cannot move on both paths (the
+    in-memory match used to keep it at its catalogue position)."""
+    eager, spill = _sky_epoch_paths(tmp_path, "error")
+    for run in (eager, spill):
+        with pytest.raises(CrossMatchError, match=r"needs finite proper motion.*\(1 rows"):
+            run()

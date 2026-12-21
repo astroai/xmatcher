@@ -43,6 +43,7 @@ import logging
 import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from typing import overload
 
 import numpy as np
 import polars as pl
@@ -1249,20 +1250,6 @@ def _row_epochs_jyear(df: pl.DataFrame, src: CatalogueSource) -> np.ndarray | No
     return None
 
 
-def _missing_motion(df: pl.DataFrame, src: CatalogueSource) -> np.ndarray | None:
-    """Rows of a catalogue with proper-motion columns whose motion is unknown.
-
-    ``None`` when the frame has no proper-motion columns at all.
-    """
-    if not (src.pm_ra_column and src.pm_dec_column):
-        return None
-    if src.pm_ra_column not in df.columns or src.pm_dec_column not in df.columns:
-        return None
-    pmra = df[src.pm_ra_column].cast(pl.Float64).to_numpy()
-    pmdec = df[src.pm_dec_column].cast(pl.Float64).to_numpy()
-    return ~(np.isfinite(pmra) & np.isfinite(pmdec))
-
-
 def _report_missing_motion(
     src: CatalogueSource, label: str, count: int, total: int, *, pm_prior: bool | None
 ) -> None:
@@ -1354,23 +1341,23 @@ def _space_motion_rows(
     return complete & admissible, parallax, radial_velocity
 
 
-def _apply_proper_motion(
-    left: pl.DataFrame,
-    right: pl.DataFrame,
-    left_src: CatalogueSource,
-    right_src: CatalogueSource,
+def _propagate_rows(
+    df: pl.DataFrame,
+    src: CatalogueSource,
     target_epoch: float,
+    epochs: np.ndarray,
     *,
-    propagate_covariance: bool = False,
-    fallback_policy: str = "warn",
-    pm_prior: bool = False,
-) -> tuple[pl.DataFrame, pl.DataFrame]:
-    """Propagate coordinates to ``target_epoch`` using per-row PM + epoch.
+    covariance: bool,
+    fallback_policy: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Positions of ``df``'s rows at ``target_epoch``, and their 2x2 covariance.
 
-    Mutates *left* and/or *right* in-place when both PM columns and epoch
-    information are available on a side.  Returns the (possibly modified)
-    pair.  Rows with no measured motion stay put and are reported: a warning,
-    or an info line when ``pm_prior`` gives them the drift prior afterwards.
+    Every row has finite proper motion and a finite epoch (``epochs``, Julian
+    years): :func:`align_to_epoch` picks them.  Complete rows (finite positive
+    parallax and radial velocity) move in 6D, the others with their angular
+    motion.  With ``covariance`` and a declared five-parameter covariance the
+    positional covariance (arcsec², east/north) is transported; it is NaN for
+    rows whose covariance is invalid, and ``None`` without the columns.
     """
     from .astro_utils import (
         propagate_proper_motion,
@@ -1379,311 +1366,485 @@ def _apply_proper_motion(
         propagate_space_motion_with_jacobian,
     )
 
-    has_left_pm = bool(
-        left_src.pm_ra_column
-        and left_src.pm_dec_column
-        and (left_src.epoch_column or left_src.epoch is not None)
+    assert src.ra_column and src.dec_column and src.pm_ra_column and src.pm_dec_column
+    ra_arr = df[src.ra_column].cast(pl.Float64).to_numpy()
+    dec_arr = df[src.dec_column].cast(pl.Float64).to_numpy()
+    pmra = df[src.pm_ra_column].cast(pl.Float64).to_numpy()
+    pmde = df[src.pm_dec_column].cast(pl.Float64).to_numpy()
+    complete, parallax, radial_velocity = _space_motion_rows(
+        df,
+        src,
+        ra_arr,
+        dec_arr,
+        pmra,
+        pmde,
+        epochs,
+        label=f"'{src.name}'",
+        fallback_policy=fallback_policy,
     )
-    has_right_pm = bool(
-        right_src.pm_ra_column
-        and right_src.pm_dec_column
-        and (right_src.epoch_column or right_src.epoch is not None)
-    )
-    if not has_left_pm and not has_right_pm:
-        logger.debug("No PM+epoch info on either side; skipping PM propagation.")
-        return left, right
-
-    def _propagate_side(df: pl.DataFrame, src: CatalogueSource, label: str) -> pl.DataFrame:
-        if df.is_empty():
-            return df
-        if not (src.pm_ra_column and src.pm_dec_column):
-            logger.debug("No PM columns on %s side; skipping.", label)
-            return df
-        if src.pm_ra_column not in df.columns or src.pm_dec_column not in df.columns:
-            logger.debug("PM columns missing from %s data; skipping.", label)
-            return df
-
-        epoch_arr = _row_epochs_jyear(df, src)
-        if epoch_arr is None:
-            logger.debug("No epoch info on %s side; skipping.", label)
-            return df
-
-        ra_arr = df[src.ra_column].to_numpy().astype(float, copy=False)
-        dec_arr = df[src.dec_column].to_numpy().astype(float, copy=False)
-        pmra = df[src.pm_ra_column].to_numpy().astype(float, copy=False)
-        pmde = df[src.pm_dec_column].to_numpy().astype(float, copy=False)
-        stranded = (
-            ~(np.isfinite(pmra) & np.isfinite(pmde))
-            & np.isfinite(epoch_arr)
-            & (epoch_arr != target_epoch)
-        )
-        if np.any(stranded):
-            _report_missing_motion(
-                src,
-                f"PM propagation {label}",
-                int(stranded.sum()),
-                df.height,
-                pm_prior=pm_prior,
-            )
-
-        complete, parallax, radial_velocity = _space_motion_rows(
-            df,
-            src,
-            ra_arr,
-            dec_arr,
-            pmra,
-            pmde,
-            epoch_arr,
-            label=label,
-            fallback_policy=fallback_policy,
-        )
-
-        # Ensure we own a writeable copy to avoid mutating the original dataframe.
-        # .astype(..., copy=False) returns a read-only view if the column is already float64.
-        new_ra = ra_arr if ra_arr.flags.writeable else ra_arr.copy()
-        new_dec = dec_arr if dec_arr.flags.writeable else dec_arr.copy()
-        covariance_done = np.zeros(df.height, dtype=bool)
-        propagated_covariance = None
-        covariance_data = _astrometric_covariance_mas(df, src) if propagate_covariance else None
-        if covariance_data is not None:
-            covariance, covariance_valid_6d, covariance_valid_angular = covariance_data
-            covariance_rows_6d = complete & covariance_valid_6d
-            if np.any(covariance_rows_6d):
-                result = propagate_space_motion_with_jacobian(
-                    ra_arr[covariance_rows_6d],
-                    dec_arr[covariance_rows_6d],
-                    pmra[covariance_rows_6d],
-                    pmde[covariance_rows_6d],
-                    parallax[covariance_rows_6d],
-                    radial_velocity[covariance_rows_6d],
-                    epoch_arr[covariance_rows_6d],
-                    target_epoch,
-                )
-                moved_ra, moved_dec, jacobian = result
-                new_ra[covariance_rows_6d] = moved_ra
-                new_dec[covariance_rows_6d] = moved_dec
-                covariance_done[covariance_rows_6d] = True
-                position_jacobian = jacobian[:, :2, :5]
-                target_covariance = (
-                    position_jacobian
-                    @ covariance[covariance_rows_6d]
-                    @ np.swapaxes(position_jacobian, -1, -2)
-                )
-                target_covariance = 0.5 * (
-                    target_covariance + np.swapaxes(target_covariance, -1, -2)
-                )
-                target_covariance /= 1_000_000.0  # mas² to arcsec²
-                propagated_covariance = np.full((df.height, 2, 2), np.nan)
-                propagated_covariance[covariance_rows_6d] = target_covariance
-
-            angular_state_valid = (
-                ~complete
-                & covariance_valid_angular
-                & np.isfinite(ra_arr)
-                & np.isfinite(dec_arr)
-                & np.isfinite(pmra)
-                & np.isfinite(pmde)
-                & np.isfinite(epoch_arr)
-            )
-            if np.any(angular_state_valid):
-                result = propagate_proper_motion_with_jacobian(
-                    ra_arr[angular_state_valid],
-                    dec_arr[angular_state_valid],
-                    pmra[angular_state_valid],
-                    pmde[angular_state_valid],
-                    epoch_arr[angular_state_valid],
-                    target_epoch,
-                )
-                moved_ra, moved_dec, position_jacobian = result
-                new_ra[angular_state_valid] = moved_ra
-                new_dec[angular_state_valid] = moved_dec
-                covariance_done[angular_state_valid] = True
-                target_covariance = (
-                    position_jacobian
-                    @ covariance[angular_state_valid, :4, :4]
-                    @ np.swapaxes(position_jacobian, -1, -2)
-                )
-                target_covariance = 0.5 * (
-                    target_covariance + np.swapaxes(target_covariance, -1, -2)
-                )
-                target_covariance /= 1_000_000.0
-                if propagated_covariance is None:
-                    propagated_covariance = np.full((df.height, 2, 2), np.nan)
-                propagated_covariance[angular_state_valid] = target_covariance
-
-        angular = ~complete & ~covariance_done
-        if np.any(angular):
-            moved_ra, moved_dec = propagate_proper_motion(
-                ra_arr[angular],
-                dec_arr[angular],
-                pmra[angular],
-                pmde[angular],
-                epoch_arr[angular],
+    new_ra = ra_arr.copy()
+    new_dec = dec_arr.copy()
+    done = np.zeros(df.height, dtype=bool)
+    transported = None
+    covariance_data = _astrometric_covariance_mas(df, src) if covariance else None
+    if covariance_data is not None:
+        matrix, valid_6d, valid_angular = covariance_data
+        transported = np.full((df.height, 2, 2), np.nan)
+        rows = complete & valid_6d
+        if np.any(rows):
+            assert parallax is not None and radial_velocity is not None
+            new_ra[rows], new_dec[rows], jacobian = propagate_space_motion_with_jacobian(
+                ra_arr[rows],
+                dec_arr[rows],
+                pmra[rows],
+                pmde[rows],
+                parallax[rows],
+                radial_velocity[rows],
+                epochs[rows],
                 target_epoch,
             )
-            new_ra[angular] = moved_ra
-            new_dec[angular] = moved_dec
-        complete_without_covariance = complete & ~covariance_done
-        if np.any(complete_without_covariance):
-            assert parallax is not None and radial_velocity is not None
-            try:
-                moved_ra, moved_dec = propagate_space_motion(
-                    ra_arr[complete_without_covariance],
-                    dec_arr[complete_without_covariance],
-                    pmra[complete_without_covariance],
-                    pmde[complete_without_covariance],
-                    parallax[complete_without_covariance],
-                    radial_velocity[complete_without_covariance],
-                    epoch_arr[complete_without_covariance],
-                    target_epoch,
-                )
-            except ValueError as exc:
-                raise CrossMatchError(
-                    f"6D space-motion propagation failed for "
-                    f"{int(complete_without_covariance.sum())} "
-                    f"complete {label} rows: {exc}"
-                ) from exc
-            new_ra[complete_without_covariance] = moved_ra
-            new_dec[complete_without_covariance] = moved_dec
-            logger.debug(
-                "6D space-motion propagation %s: %d/%d rows",
-                label,
-                int(complete.sum()),
-                df.height,
+            position = jacobian[:, :2, :5]
+            transported[rows] = position @ matrix[rows] @ np.swapaxes(position, -1, -2)
+            done |= rows
+        rows = ~complete & valid_angular
+        if np.any(rows):
+            new_ra[rows], new_dec[rows], position = propagate_proper_motion_with_jacobian(
+                ra_arr[rows], dec_arr[rows], pmra[rows], pmde[rows], epochs[rows], target_epoch
             )
-
-        # Use read-only original array directly from dataframe to avoid copies when computing delta
-        orig_ra = df[src.ra_column].to_numpy()
-        orig_dec = df[src.dec_column].to_numpy()
-        logger.info(
-            "PM propagation %s: max ΔRA=%.4f arcsec, max ΔDec=%.4f arcsec",
-            label,
-            float(np.nanmax(np.abs((new_ra - orig_ra + 180.0) % 360.0 - 180.0))) * 3600.0,
-            float(np.nanmax(np.abs(new_dec - orig_dec))) * 3600.0,
+            transported[rows] = position @ matrix[rows, :4, :4] @ np.swapaxes(position, -1, -2)
+            done |= rows
+        # Symmetrise, and mas² to arcsec².
+        transported = 0.5 * (transported + np.swapaxes(transported, -1, -2)) / 1_000_000.0
+    rows = ~complete & ~done
+    if np.any(rows):
+        new_ra[rows], new_dec[rows] = propagate_proper_motion(
+            ra_arr[rows], dec_arr[rows], pmra[rows], pmde[rows], epochs[rows], target_epoch
         )
-        columns = [
-            pl.Series(src.ra_column, new_ra),
-            pl.Series(src.dec_column, new_dec),
-        ]
-        if propagated_covariance is not None:
-            columns.extend(
-                (
-                    pl.Series(_PROPAGATED_COV_EE, propagated_covariance[:, 0, 0]),
-                    pl.Series(_PROPAGATED_COV_NN, propagated_covariance[:, 1, 1]),
-                    pl.Series(_PROPAGATED_COV_EN, propagated_covariance[:, 0, 1]),
-                )
+    rows = complete & ~done
+    if np.any(rows):
+        assert parallax is not None and radial_velocity is not None
+        try:
+            new_ra[rows], new_dec[rows] = propagate_space_motion(
+                ra_arr[rows],
+                dec_arr[rows],
+                pmra[rows],
+                pmde[rows],
+                parallax[rows],
+                radial_velocity[rows],
+                epochs[rows],
+                target_epoch,
             )
-        return df.with_columns(columns)
-
-    left = _propagate_side(left, left_src, "left")
-    right = _propagate_side(right, right_src, "right")
-    return left, right
+        except ValueError as exc:
+            raise CrossMatchError(
+                f"6D space-motion propagation failed for {int(rows.sum())} complete rows "
+                f"of '{src.name}': {exc}"
+            ) from exc
+    logger.debug(
+        "'%s': %d rows moved to epoch %s (%d in 6D).",
+        src.name,
+        df.height,
+        target_epoch,
+        int(complete.sum()),
+    )
+    return new_ra, new_dec, transported
 
 
 _PM_DRIFT_COLUMN = "_pm_drift_arcsec"
+_PROPAGATED_COLUMNS = (_PROPAGATED_COV_EE, _PROPAGATED_COV_NN, _PROPAGATED_COV_EN)
+# Rows aligned by ``align_to_epoch`` carry their epoch here while they are moved.
+_ALIGN_EPOCH = "_xmatcher_align_epoch"
 
 
-def _apply_pm_drift_prior(
-    left_src: CatalogueSource,
-    right_src: CatalogueSource,
-    left: pl.DataFrame,
-    right: pl.DataFrame,
-    target_epoch: float,
+def _pm_drift_arcsec(
+    df: pl.DataFrame,
+    src: CatalogueSource,
+    delta_t: np.ndarray,
     magnitude_column: str | None = None,
-) -> tuple[pl.DataFrame, pl.DataFrame, CatalogueSource, CatalogueSource]:
-    """Inflate positional errors for sources lacking measured proper motions.
+) -> np.ndarray:
+    """Radial RMS drift (arcsec) of rows with no measured motion over ``delta_t`` years.
 
-    When a catalogue has epoch information but no PM columns, the Wilson (2023)
-    probabilistic drift model estimates the expected proper-motion dispersion
-    from Galactic latitude and appends a per-row ``_pm_drift_arcsec`` column
-    to the DataFrame.  :func:`_pos_sigma_arcsec` and
-    :func:`_pos_covariance` then add the drift in quadrature to each row's
-    astrometric errors.  In a catalogue with PM columns only the rows whose
-    motion is missing (e.g. Gaia DR4 acceleration solutions) get a drift; rows
-    with measured motion get zero, and a side with no such rows is unchanged.
-
-    When *magnitude_column* is set, ``σ_μ`` is scaled by a distance proxy
-    ``10^{-0.2 (mag - 15)}`` (clipped to [0.3, 3.0]) — brighter stars get
-    larger PM dispersion because they are statistically closer.
-
-    Returns ``(left, right, left_src, right_src)`` — DataFrames may carry
-    a ``_pm_drift_arcsec`` column; source-level error floors are unchanged.
-
-    The empirical dispersion is the existing scalar radial RMS budget, added
-    once to ``hypot(ra_err, dec_err)``; it is not a per-axis covariance model.
+    The probabilistic model of Wilson (2023, RASTI 2, 1): the proper-motion
+    dispersion from Galactic latitude, σ_μ = 3 + 7 exp(-|b| / 20°) mas/yr, and,
+    with ``magnitude_column`` (when ``df`` holds it), scaled by the distance
+    proxy ``10^{-0.2 (mag - 15)}`` clipped to [0.3, 3.0]: brighter stars are
+    statistically closer.  The drift is a scalar radial RMS budget, added once
+    in quadrature to ``hypot(ra_err, dec_err)`` (:func:`_pos_sigma_arcsec`) or
+    spread over both axes (:func:`_pos_covariance`), not a per-axis model.
     """
-
-    def _inflate_side(
-        src: CatalogueSource, df: pl.DataFrame, label: str
-    ) -> tuple[pl.DataFrame, CatalogueSource]:
-        # Rows with measured motion are propagated, not inflated.
-        missing = _missing_motion(df, src)
-        if missing is not None and not missing.any():
-            return df, src
-
-        # Need epoch info to compute time baseline.
-        epoch_arr = _row_epochs_jyear(df, src)
-        if epoch_arr is None:
-            logger.debug(
-                "pm_prior: no epoch on %s side; skipping drift inflation.",
-                label,
-            )
-            return df, src
-
-        delta_t = np.abs(epoch_arr - target_epoch)  # years
-        if missing is not None:
-            delta_t = np.where(missing, delta_t, 0.0)
-        if np.all(delta_t < 0.01):
-            return df, src  # negligible baseline
-
-        # --- estimate proper-motion dispersion from Galactic latitude -------
-        ra = df[src.ra_column].to_numpy().astype(float)
-        dec = df[src.dec_column].to_numpy().astype(float)
-        gal_b = _galactic_latitude(ra, dec)
-
-        # Simple model: σ_μ ≈ 3 mas/yr at poles, ~10 mas/yr at plane.
-        # Exponential falloff from plane: σ(b) = 3 + 7 exp(-|b| / 20°).
-        abs_b = np.abs(gal_b)
-        sigma_mu_mas_yr = 3.0 + 7.0 * np.exp(-abs_b / 20.0)
-
-        # Optionally scale by magnitude: brighter = closer = larger PM.
-        # σ_μ ∝ 10^{-0.2 (m - 15)} — a distance-proxy from the distance modulus.
-        if magnitude_column and magnitude_column in df.columns:
-            mag = np.nan_to_num(
-                df[magnitude_column].to_numpy().astype(float),
-                nan=15.0,
-            )
-            mag_scale = 10.0 ** (-0.2 * (mag - 15.0))
-            mag_scale = np.clip(mag_scale, 0.3, 3.0)
-            sigma_mu_mas_yr = sigma_mu_mas_yr * mag_scale
-
-        # σ_drift (arcsec) = σ_μ (mas/yr) × Δt (yr) / 1000.
-        sigma_drift_arcsec = sigma_mu_mas_yr * delta_t / 1000.0
-
-        # Per-row drift is stored as a DataFrame column (_pm_drift_arcsec)
-        # and added in quadrature by _pos_sigma_arcsec / _pos_covariance.
-        # No need to inflate default_pos_error_arcsec — per-row drift is
-        # more precise and avoids double-counting the median drift.
-        inflated = missing if missing is not None else np.ones(df.height, dtype=bool)
+    ra = df[src.ra_column].cast(pl.Float64).to_numpy()
+    dec = df[src.dec_column].cast(pl.Float64).to_numpy()
+    sigma_mu = 3.0 + 7.0 * np.exp(-np.abs(_galactic_latitude(ra, dec)) / 20.0)
+    if magnitude_column and magnitude_column in df.columns:
+        mag = np.nan_to_num(df[magnitude_column].cast(pl.Float64).to_numpy(), nan=15.0)
+        sigma_mu = sigma_mu * np.clip(10.0 ** (-0.2 * (mag - 15.0)), 0.3, 3.0)
+    drift = sigma_mu * np.abs(delta_t) / 1000.0
+    if drift.size:
         logger.info(
-            "pm_prior %s: %d rows without proper motion, median σ_μ=%.1f mas/yr, "
+            "pm_prior '%s': %d rows without proper motion, median σ_μ=%.1f mas/yr, "
             "median Δt=%.0f yr, median drift=%.3f arcsec.",
-            label,
-            int(inflated.sum()),
-            float(np.median(sigma_mu_mas_yr[inflated])),
-            float(np.median(delta_t[inflated])),
-            float(np.median(sigma_drift_arcsec[inflated])),
+            src.name,
+            drift.size,
+            float(np.median(sigma_mu)),
+            float(np.median(np.abs(delta_t))),
+            float(np.median(drift)),
         )
-        # Per-row drift is handled by _pos_sigma_arcsec / _pos_covariance
-        # which add it in quadrature to per-row astrometric errors.
-        if _PM_DRIFT_COLUMN in df.columns:
-            df = df.drop(_PM_DRIFT_COLUMN)
-        df = df.with_columns(pl.Series(_PM_DRIFT_COLUMN, sigma_drift_arcsec))
-        return df, src
+    return drift
 
-    left, new_left = _inflate_side(left_src, left, "left")
-    right, new_right = _inflate_side(right_src, right, "right")
-    return left, right, new_left, new_right
+
+def _sigma_expr(src: CatalogueSource, alias: str) -> pl.Expr:
+    """Each row's declared radial positional error (arcsec), floored, as an expression.
+
+    The polars form of :func:`_pos_sigma_arcsec` without a motion term: null
+    when the catalogue declares no error column and no default error.
+    """
+    factor = position_error_to_arcsec_factor(src.pos_err_units)
+    floor = (
+        float(src.default_pos_error_arcsec) * math.sqrt(2.0)
+        if src.default_pos_error_arcsec is not None
+        else None
+    )
+    if src.ra_err_column and src.dec_err_column:
+        sigma = (
+            (pl.col(src.ra_err_column).cast(pl.Float64) * factor) ** 2
+            + (pl.col(src.dec_err_column).cast(pl.Float64) * factor) ** 2
+        ).sqrt()
+        if floor is not None:
+            sigma = sigma.fill_nan(floor).fill_null(floor).clip(lower_bound=floor)
+        return sigma.alias(alias)
+    if floor is not None:
+        return pl.lit(floor, dtype=pl.Float64).alias(alias)
+    return pl.lit(None, dtype=pl.Float64).alias(alias)
+
+
+def _validate_sigma(lf: pl.LazyFrame, column: str, src: CatalogueSource) -> None:
+    """Raise when a row's positional uncertainty in ``column`` is null, NaN or negative."""
+    sigma = pl.col(column)
+    invalid = (
+        lf.select((sigma.is_null() | ~sigma.is_finite() | (sigma < 0.0)).sum())
+        .collect(engine="streaming")
+        .item()
+    )
+    if invalid:
+        raise CrossMatchError(
+            f"'{src.name}' contains {invalid} invalid positional-uncertainty row(s)."
+        )
+
+
+def _stranded_error(src: CatalogueSource, count: int) -> CrossMatchError:
+    return CrossMatchError(
+        f"'{src.name}' needs finite proper motion for rows away from target_epoch "
+        f"({count} rows have none); set pm_prior to give them the drift prior, "
+        "fill their motion with fill_missing_motion(), or supply an explicitly "
+        "stationary model."
+    )
+
+
+def _undated_error(src: CatalogueSource, count: int) -> CrossMatchError:
+    return CrossMatchError(
+        f"'{src.name}' has {count} rows without an epoch and no catalogue epoch to date "
+        "them, so they cannot be moved to target_epoch: declare epoch or epoch_column."
+    )
+
+
+@overload
+def align_to_epoch(
+    frame: pl.DataFrame,
+    src: CatalogueSource,
+    target_epoch: float,
+    *,
+    matcher: str = ...,
+    pm_prior: bool = ...,
+    magnitude_column: str | None = ...,
+    fallback_policy: str = ...,
+) -> pl.DataFrame: ...
+
+
+@overload
+def align_to_epoch(
+    frame: pl.LazyFrame,
+    src: CatalogueSource,
+    target_epoch: float,
+    *,
+    matcher: str = ...,
+    pm_prior: bool = ...,
+    magnitude_column: str | None = ...,
+    fallback_policy: str = ...,
+) -> pl.LazyFrame: ...
+
+
+def align_to_epoch(
+    frame: pl.DataFrame | pl.LazyFrame,
+    src: CatalogueSource,
+    target_epoch: float,
+    *,
+    matcher: str = "sky",
+    pm_prior: bool = False,
+    magnitude_column: str | None = None,
+    fallback_policy: str = "warn",
+) -> pl.DataFrame | pl.LazyFrame:
+    """Move one catalogue's positions to ``target_epoch``.
+
+    The one epoch alignment of every path: in-memory matches, the
+    bounded-memory path, HATS-native pixel tasks, FoF, N-way association,
+    ``ray-union`` and ``ray-anchor`` all move positions here, so they agree
+    row for row.  Its epochs and motions are checked in one pass first.  A
+    ``DataFrame`` is moved at once; a ``LazyFrame`` stays lazy and streams,
+    each batch moved in turn.  Row order, schema and identity are kept.
+
+    A row with finite proper motion and an epoch moves (in 6D where parallax
+    and radial velocity are complete).  A row of a dated catalogue without an
+    epoch takes the catalogue ``epoch`` (logged).  Epochs that are no
+    plausible Julian years are an error.
+
+    ``matcher`` is the matcher the frame is aligned for:
+
+    * ``"skyerr"`` adds ``_EPOCH_SIGMA``, each row's radial positional
+      uncertainty at the target epoch (sqrt of the trace of its transported
+      five-parameter covariance, floored at the declared default error; the
+      declared errors for rows that do not move).  A moving row needs a valid
+      covariance, and a deterministic radial velocity for 6D rows.  Every row
+      away from the target epoch must move: a catalogue or row without motion
+      is an error unless ``pm_prior``.
+    * ``"skyellipse"`` (and the N-way association) adds the transported 2x2
+      positional covariance (``_PROPAGATED_COV_*``, NaN for rows without one)
+      when the catalogue declares the five-parameter covariance.
+    * other matchers move positions only.
+
+    Except for ``skyerr``, a catalogue that declares neither an epoch nor
+    proper motions is taken to be at the target epoch.  Any other row away
+    from the target epoch that cannot move (no finite motion, no motion
+    columns, or no epoch at all) keeps its catalogue position: a warning, or
+    an error under ``fallback_policy="error"``.  ``pm_prior`` instead gives
+    every dated row that cannot move the drift prior of
+    :func:`_pm_drift_arcsec`, in ``_PM_DRIFT_COLUMN`` or, for ``skyerr``, in
+    ``_EPOCH_SIGMA``.
+    """
+    from .astro_utils import JYEAR_PLAUSIBLE_RANGE, epoch_jyear_expr, implausible_epochs_error
+
+    if src.frame.lower() != "icrs":
+        raise CrossMatchError("Epoch alignment requires ICRS coordinates.")
+    target = float(target_epoch)
+    if not math.isfinite(target) or target <= 0:
+        raise CrossMatchError("target_epoch must be a finite positive Julian year.")
+    assert src.ra_column and src.dec_column
+    strict = matcher == "skyerr"
+    eager = isinstance(frame, pl.DataFrame)
+    lf = frame.lazy().with_columns(pl.col(src.ra_column, src.dec_column).cast(pl.Float64))
+    if strict:
+        lf = lf.with_columns(_sigma_expr(src, _EPOCH_SIGMA))
+    has_motion = bool(src.pm_ra_column and src.pm_dec_column)
+    if not (has_motion or pm_prior or strict or src.epoch is not None or src.epoch_column):
+        # Neither an epoch nor a motion declared: taken to be at the target epoch.
+        return lf.collect() if eager else lf
+
+    # Each row's epoch: its own when the catalogue can move (the catalogue
+    # epoch for rows without one); a dated catalogue without motion columns
+    # or the prior stands at its nominal epoch (2MASS at J2000.0).
+    if src.epoch_column and (has_motion or pm_prior or src.epoch is None):
+        own = epoch_jyear_expr(pl.col(src.epoch_column).cast(pl.Float64), src.epoch_unit)
+        own = pl.when(own.is_finite()).then(own)
+        epoch = own if src.epoch is None else own.fill_null(float(src.epoch))
+        undated_own = own.is_null()
+    else:
+        epoch = pl.lit(None if src.epoch is None else float(src.epoch), dtype=pl.Float64)
+        undated_own = pl.lit(src.epoch is None)
+    lf = lf.with_columns(epoch.alias(_ALIGN_EPOCH))
+    epoch = pl.col(_ALIGN_EPOCH)
+    dated = epoch.is_not_null()
+    low, high = JYEAR_PLAUSIBLE_RANGE
+    outside = dated & ((epoch < low) | (epoch > high))
+    away = ~dated | (epoch != target)
+    if has_motion:
+        assert src.pm_ra_column and src.pm_dec_column
+        motion = (
+            pl.col(src.pm_ra_column).cast(pl.Float64).is_finite()
+            & pl.col(src.pm_dec_column).cast(pl.Float64).is_finite()
+        ).fill_null(False)
+    else:
+        motion = pl.lit(False)
+    stats = (
+        lf.select(
+            pl.len().alias("rows"),
+            outside.sum().alias("outside"),
+            epoch.filter(outside).median().alias("median"),
+            (undated_own & dated).sum().alias("filled"),
+            (~dated).sum().alias("undated"),
+            (dated & away & ~motion).sum().alias("still"),
+            (dated & away & motion).sum().alias("moving"),
+        )
+        .collect(engine="streaming")
+        .row(0, named=True)
+    )
+    if stats["outside"]:
+        unit = src.epoch_unit if src.epoch_column else "jyear"
+        raise implausible_epochs_error(
+            src.name, unit, int(stats["outside"]), float(stats["median"])
+        )
+    if stats["filled"]:
+        logger.info(
+            "'%s': %d of %d rows have no epoch and are moved from its catalogue epoch %s.",
+            src.name,
+            stats["filled"],
+            stats["rows"],
+            src.epoch,
+        )
+    # Rows that should move but cannot: without an epoch, or (unless the
+    # drift prior stands in for their motion) without finite motion.
+    undated, still = int(stats["undated"]), 0 if pm_prior else int(stats["still"])
+    if undated or still:
+        if strict or fallback_policy == "error":
+            raise _undated_error(src, undated) if undated else _stranded_error(src, still)
+        if still:
+            _report_missing_motion(src, "target epoch", still, int(stats["rows"]), pm_prior=False)
+        if undated:
+            logger.warning(
+                "'%s': %d of %d rows have no epoch and stay at their catalogue position.",
+                src.name,
+                undated,
+                stats["rows"],
+            )
+    elif pm_prior and has_motion and stats["still"]:
+        _report_missing_motion(
+            src, "target epoch", int(stats["still"]), int(stats["rows"]), pm_prior=True
+        )
+    drifting = pm_prior and bool(stats["still"])
+    if not (stats["moving"] or drifting or strict):
+        lf = lf.drop(_ALIGN_EPOCH)
+        return lf.collect() if eager else lf
+
+    schema = lf.collect_schema()
+    declared = src.astrometric_covariance_columns or {}
+    transported = (
+        matcher == "skyellipse"
+        and set(declared) == set(ASTROMETRIC_COVARIANCE_KEYS)
+        and all(name in schema for name in declared.values())
+    )
+    added = [*(_PROPAGATED_COLUMNS if transported else ())]
+    if drifting and not strict:
+        added.append(_PM_DRIFT_COLUMN)
+    out_schema = pl.Schema(
+        {
+            **{name: dtype for name, dtype in schema.items() if name != _ALIGN_EPOCH},
+            **dict.fromkeys(added, pl.Float64),
+        }
+    )
+
+    def align(batch: pl.DataFrame) -> pl.DataFrame:
+        epochs = batch[_ALIGN_EPOCH].to_numpy().astype(float)
+        dated_rows = np.isfinite(epochs)
+        away_rows = dated_rows & (epochs != target)
+        if has_motion:
+            assert src.pm_ra_column and src.pm_dec_column
+            moving_rows = away_rows & (
+                np.isfinite(batch[src.pm_ra_column].cast(pl.Float64).to_numpy())
+                & np.isfinite(batch[src.pm_dec_column].cast(pl.Float64).to_numpy())
+            )
+        else:
+            moving_rows = np.zeros(batch.height, dtype=bool)
+        drift_rows = away_rows & ~moving_rows if pm_prior else np.zeros(batch.height, bool)
+        ra = batch[src.ra_column].to_numpy().copy()
+        dec = batch[src.dec_column].to_numpy().copy()
+        sigma = batch[_EPOCH_SIGMA].to_numpy().astype(float).copy() if strict else None
+        cov = np.full((batch.height, 2, 2), np.nan) if transported else None
+        if moving_rows.any():
+            subset = batch.filter(pl.Series(moving_rows))
+            if strict:
+                _require_epoch_covariance(subset, src)
+            moved_ra, moved_dec, moved_cov = _propagate_rows(
+                subset,
+                src,
+                target,
+                epochs[moving_rows],
+                covariance=strict or bool(transported),
+                # A skyerr uncertainty cannot keep a physically inconsistent row.
+                fallback_policy="error" if strict else fallback_policy,
+            )
+            ra[moving_rows], dec[moving_rows] = moved_ra, moved_dec
+            if strict:
+                assert sigma is not None
+                sigma[moving_rows] = _epoch_sigma(moved_cov, src)
+            elif cov is not None and moved_cov is not None:
+                cov[moving_rows] = moved_cov
+        columns = [pl.Series(src.ra_column, ra), pl.Series(src.dec_column, dec)]
+        if drift_rows.any() or (drifting and not strict):
+            drift = np.zeros(batch.height)
+            drift[drift_rows] = _pm_drift_arcsec(
+                batch.filter(pl.Series(drift_rows)),
+                src,
+                epochs[drift_rows] - target,
+                magnitude_column,
+            )
+            if strict:
+                assert sigma is not None
+                sigma[drift_rows] = np.hypot(sigma[drift_rows], drift[drift_rows])
+            else:
+                columns.append(pl.Series(_PM_DRIFT_COLUMN, drift))
+        if sigma is not None:
+            bad = ~np.isfinite(sigma) | (sigma < 0.0)
+            if bad.any():
+                raise CrossMatchError(
+                    f"'{src.name}' contains {int(bad.sum())} invalid positional-uncertainty row(s)."
+                )
+            columns.append(pl.Series(_EPOCH_SIGMA, sigma))
+        if cov is not None:
+            columns += [
+                pl.Series(_PROPAGATED_COV_EE, cov[:, 0, 0]),
+                pl.Series(_PROPAGATED_COV_NN, cov[:, 1, 1]),
+                pl.Series(_PROPAGATED_COV_EN, cov[:, 0, 1]),
+            ]
+        return batch.with_columns(columns).drop(_ALIGN_EPOCH).select(out_schema.names())
+
+    if eager:
+        return align(lf.collect())
+    # No predicate pushdown: every row is checked and moved before a spatial
+    # filter sees it.
+    return lf.map_batches(
+        align,
+        schema=out_schema,
+        streamable=True,
+        predicate_pushdown=False,
+        projection_pushdown=False,
+        slice_pushdown=False,
+    )
+
+
+def _require_epoch_covariance(rows: pl.DataFrame, src: CatalogueSource) -> None:
+    """A target-epoch ``skyerr`` uncertainty needs every moving row's covariance."""
+    covariance = _astrometric_covariance_mas(rows, src)
+    if covariance is None:
+        raise CrossMatchError(
+            f"'{src.name}' needs measured astrometric covariance for target-epoch skyerr."
+        )
+    _, valid_physical, valid_angular = covariance
+    complete = np.zeros(rows.height, dtype=bool)
+    if src.parallax_column and src.radial_velocity_column:
+        parallax = rows[src.parallax_column].cast(pl.Float64).to_numpy()
+        rv = rows[src.radial_velocity_column].cast(pl.Float64).to_numpy()
+        complete = np.isfinite(parallax) & (parallax > 0) & np.isfinite(rv)
+    if complete.any() and src.release_metadata.get("radial_velocity_uncertainty") != (
+        "deterministic"
+    ):
+        raise CrossMatchError(
+            "target-epoch skyerr radial-velocity uncertainty must be explicitly "
+            "deterministic; five-parameter covariance omits RV uncertainty."
+        )
+    if not np.where(complete, valid_physical, valid_angular).all():
+        raise CrossMatchError(
+            f"'{src.name}' contains missing or invalid target-epoch astrometric covariance."
+        )
+
+
+def _epoch_sigma(covariance: np.ndarray | None, src: CatalogueSource) -> np.ndarray:
+    """Radial RMS (arcsec) of transported positional covariances, floored."""
+    if covariance is None:
+        raise CrossMatchError("Torchsky target-epoch covariance propagation is unavailable.")
+    east, north = covariance[:, 0, 0], covariance[:, 1, 1]
+    if not (np.isfinite(east) & np.isfinite(north) & (east >= 0) & (north >= 0)).all():
+        raise CrossMatchError("target-epoch positional covariance is invalid.")
+    sigma = np.sqrt(east + north)
+    if src.default_pos_error_arcsec is not None:
+        sigma = np.maximum(sigma, src.default_pos_error_arcsec * math.sqrt(2))
+    return sigma
 
 
 def _galactic_latitude(ra_deg: np.ndarray, dec_deg: np.ndarray) -> np.ndarray:
@@ -3936,47 +4097,18 @@ def sky_match(
                     "pairwise_epochs, not at one target_epoch.",
                     src.name,
                 )
-        if spec.matcher == "skyerr":
-            # One strict covariance path supplies eager search radii and spill halos.
-            from .out_of_core import _align_epoch, _validate_sigma
-
-            def align(lf: pl.LazyFrame, src: CatalogueSource) -> pl.DataFrame:
-                frame = _align_epoch(
-                    lf,
-                    src,
-                    target_epoch,
-                    propagate_covariance=True,
-                    pm_prior=spec.pm_prior,
-                    magnitude_column=spec.pm_prior_magnitude_column,
-                ).collect()
-                _validate_sigma(frame.lazy(), _EPOCH_SIGMA, src)
-                return frame
-
-            left_eager = align(left_lf, left_src)
-            right_eager = align(right_lf, right_src)
-        else:
-            left_eager, right_eager = _apply_proper_motion(
-                left_lf.collect(),
-                right_lf.collect(),
-                left_src,
-                right_src,
-                float(spec.target_epoch),
-                propagate_covariance=spec.matcher == "skyellipse",
-                fallback_policy=spec.fallback_policy,
+        left_lf, right_lf = (
+            align_to_epoch(
+                lf.collect(),
+                src,
+                target_epoch,
+                matcher=spec.matcher,
                 pm_prior=spec.pm_prior,
-            )
-        # PM drift prior: inflate errors for sides without measured PMs.
-        if spec.pm_prior and spec.matcher != "skyerr":
-            left_eager, right_eager, left_src, right_src = _apply_pm_drift_prior(
-                left_src,
-                right_src,
-                left_eager,
-                right_eager,
-                float(spec.target_epoch),
                 magnitude_column=spec.pm_prior_magnitude_column,
-            )
-        left_lf = left_eager.lazy()
-        right_lf = right_eager.lazy()
+                fallback_policy=spec.fallback_policy,
+            ).lazy()
+            for lf, src in ((left_lf, left_src), (right_lf, right_src))
+        )
 
     def _collect_side(lf: pl.LazyFrame, src: CatalogueSource, side: str) -> pl.DataFrame:
         """Materialise one side and validate coordinates before engine dispatch."""
