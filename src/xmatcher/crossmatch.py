@@ -1191,9 +1191,9 @@ class CrossMatch:
         throughout the chain.  Column-name collisions on each successive right
         side are disambiguated with ``_2``, ``_3``, … suffixes.
 
-        Only local files/frames are fully supported for catalogues beyond the
-        first two; remote catalogues in positions 3+ require ``ra``, ``dec``,
-        and ``radius_deg`` in ``params`` so they can be downloaded.
+        A remote first catalogue is downloaded over ``ra``, ``dec`` and
+        ``radius_deg`` from ``params``; later remote catalogues are downloaded
+        around the first catalogue's sources, or over that region when given.
         """
         check_match_params(params, method="crossmatch_multi", n_catalogues=len(catalogues))
         return self._multi_match_impl(
