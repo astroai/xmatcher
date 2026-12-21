@@ -337,14 +337,16 @@ xmatcher adopt hats <path-or-url> [--name NAME] [--alias ALIAS] [--dry-run]
 - `endpoint`: short name (`vizier`, `noirlab`, `gaia`), a known public TAP
   name, or `hats`.
 - `table`: table id (e.g. `II/349/ps1` or `ls_dr10.tractor`); with `hats`, a
-  local tree path or an `http(s)` HATS URL.
+  local tree path or a remote HATS tree (`http(s)://`, `vos:`, `s3://` or
+  `hf://`).
 
 With `hats`, the entry is drafted from the tree's `properties` (coordinate,
 id and epoch columns, `hats_nrows`, `obs_collection`) and, for a local tree,
 its `dataset/_common_metadata` schema (motion, parallax and positional-error
 columns). A local tree with a sync record gets the upstream URL as
 `access_identifier` and the path in `local_paths`; otherwise the path is the
-`access_identifier`. Fields that metadata cannot confirm (units, epochs) are
+`access_identifier`; a local tree whose sync record shows an unfinished
+re-sync is refused. Fields that metadata cannot confirm (units, epochs) are
 printed as `# unverified:` lines. Nothing is written to the tree.
 
 ### Options

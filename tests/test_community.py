@@ -523,3 +523,47 @@ def test_anchor_reads_survey_from_community_tree(
     ).sort("source_id")
     assert result["j_m_twomass_psc_hats"].to_list() == [12.0, 14.0]
     assert _snapshot(community_root) == before
+
+
+# --------------------------------------------------------------------------- #
+# Audit 2026-12-21 C10: adopt hats reads every remote scheme, refuses half syncs
+# --------------------------------------------------------------------------- #
+class _TreeReader:
+    """A ``s3://``/``hf://``/``vos:``-like tree reader over a local directory."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def exists(self, rel: str = "") -> bool:
+        return (self.root / rel).exists()
+
+    def stage_in(self, rel: str, dest: Path) -> None:
+        dest.write_bytes((self.root / rel).read_bytes())
+
+
+@pytest.mark.parametrize("uri", ["s3://bucket/2mass/psc", "hf://datasets/x/2mass", "vos:hats/psc"])
+def test_draft_hats_entry_reads_remote_trees_through_the_mirror_readers(
+    tmp_path: Path, monkeypatch, uri: str
+) -> None:
+    from xmatcher import mirror
+
+    tree = _fake_tree(tmp_path / "psc", real=True)
+    seen: list[str] = []
+
+    def reader(ident: str, bucket=None):
+        seen.append(ident)
+        return _TreeReader(tree)
+
+    monkeypatch.setattr(mirror, "_remote_reader", reader)
+    name, entry, notes = draft_hats_entry(uri)
+    assert seen == [uri]
+    assert name == "two_mass"
+    assert entry["access_identifier"] == uri
+    assert entry["dec_column"] == "decl"
+
+
+def test_draft_hats_entry_refuses_an_unfinished_sync(tmp_path: Path) -> None:
+    tree = _fake_tree(tmp_path / "2mass" / "psc", real=True)
+    _sync_record(tree, fetched_at=None)
+    with pytest.raises(ValueError, match="no fetched_at"):
+        draft_hats_entry(str(tree))

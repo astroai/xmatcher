@@ -483,12 +483,35 @@ def _parse_properties_text(text: str) -> dict[str, str]:
     return out
 
 
-def _remote_properties(url: str) -> dict[str, str] | None:
+def _remote_properties(location: str) -> dict[str, str] | None:
+    """The HATS properties of a remote tree, or ``None`` when it has none.
+
+    ``vos:``, ``s3://`` and ``hf://`` trees are read through the mirror's tree
+    readers, as ``xmatcher sync`` reads them; http(s) trees over HTTP.
+    """
+    import tempfile  # noqa: PLC0415
+
+    from .mirror import (  # noqa: PLC0415 - avoid an import cycle
+        _properties_dict,
+        _remote_reader,
+        _tree_properties_rel,
+    )
+
+    reader = _remote_reader(location)
+    if reader is not None:
+        rel = _tree_properties_rel(reader)
+        if rel is None:
+            return None
+        with tempfile.TemporaryDirectory(prefix="xmatcher-adopt-") as directory:
+            local = Path(directory) / "properties"
+            reader.stage_in(rel, local)
+            return _properties_dict(local.read_bytes())
+
     import urllib.request  # noqa: PLC0415
 
     for rel in PROPERTIES_NAMES:
         try:
-            with urllib.request.urlopen(f"{url.rstrip('/')}/{rel}", timeout=30) as resp:
+            with urllib.request.urlopen(f"{location.rstrip('/')}/{rel}", timeout=30) as resp:
                 body = resp.read(1 << 20).decode("utf-8", errors="replace")
         except Exception:  # noqa: BLE001 - try the next name
             continue
@@ -515,7 +538,9 @@ def draft_hats_entry(
 ) -> tuple[str, dict[str, Any], list[str]]:
     """Draft a catalogue entry from a HATS tree's properties (and schema).
 
-    ``location`` is a local tree path or a remote HATS URL.  Returns
+    ``location`` is a local tree path or a remote HATS URL (``http(s)://``,
+    ``vos:``, ``s3://``, ``hf://``). A local tree whose sync record says a
+    re-sync did not finish raises ``ValueError``. Returns
     ``(name, entry, notes)``; ``notes`` lists the fields that could not be
     verified from metadata and need checking by hand (units, epochs).
     """
@@ -526,8 +551,6 @@ def draft_hats_entry(
     schema: list[str] | None = None
     record: dict[str, Any] | None = None
     if remote:
-        if not location.startswith(("http://", "https://")):
-            raise ValueError("adopt hats reads remote properties over http(s) only")
         props = _remote_properties(location)
         if props is None:
             raise ValueError(f"no HATS properties at {location}")
@@ -537,6 +560,10 @@ def draft_hats_entry(
         props = read_properties(tree)
         if props is None:
             raise ValueError(f"no HATS properties under {tree}")
+        try:  # a tree a failed re-sync left half-written mixes two releases
+            assert_sync_complete(tree)
+        except CrossMatchError as exc:
+            raise ValueError(str(exc)) from exc
         schema = _local_schema(tree)
         if schema is None:
             notes.append("schema not read (no dataset/_common_metadata)")
