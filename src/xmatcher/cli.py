@@ -3187,12 +3187,6 @@ def _run_project_hats(argv: Sequence[str]) -> int:
 
         columns = [c.strip() for c in args.columns.split(",") if c.strip()]
         source = cm.resolve_source(args.source, {})
-        if source.is_local and source.access_method != "hats":
-            raise InputError(
-                f"project-hats reads a HATS catalogue; '{args.source}' is a plain file. "
-                f"Convert it first: xmatcher convert {args.source} OUT.hats "
-                f"[--columns {args.columns}]"
-            )
         progress = Progress(f"Projecting {args.source}", enabled=console.enabled)
         with progress:
             stats = project_hats(

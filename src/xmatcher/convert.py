@@ -720,6 +720,16 @@ def convert(
     ``overwrite`` replaces an existing output, once the new one is complete:
     a failed conversion leaves the old output in place.
     """
+    for name, value, low in (
+        ("hats_max_rows", hats_max_rows, 1),
+        ("hats_max_order", hats_max_order, 0),
+        ("batch_rows", batch_rows, 1),
+        ("spill_rows", spill_rows, 1),
+    ):
+        if isinstance(value, bool) or not isinstance(value, int) or value < low:
+            raise InputError(f"{name} must be an integer >= {low}; got {value!r}.")
+    if hats_max_order > 29:
+        raise InputError(f"hats_max_order must be at most 29; got {hats_max_order}.")
     src_p, dst_p = Path(src), Path(dst)
     if not src_p.exists():
         raise InputError(f"Input '{src}' does not exist.")

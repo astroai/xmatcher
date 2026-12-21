@@ -391,3 +391,22 @@ def test_fits_input_falls_back_to_astropy(tmp_path: Path, monkeypatch) -> None:
     back = pq.read_table(tmp_path / "b.parquet")
     assert back.column_names == ["id", "ra", "nint"]
     assert back.column("nint").to_pylist() == t.column("nint").to_pylist()
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        {"hats_max_rows": 0},
+        {"hats_max_order": -1},
+        {"hats_max_order": 30},
+        {"batch_rows": 0},
+        {"spill_rows": 2.5},
+        {"batch_rows": True},
+    ],
+)
+def test_convert_rejects_invalid_numeric_options_before_reading(tmp_path, option):
+    from xmatcher.convert import convert
+    from xmatcher.exceptions import InputError
+
+    with pytest.raises(InputError, match=next(iter(option))):
+        convert(tmp_path / "missing.parquet", tmp_path / "out.hats", **option)

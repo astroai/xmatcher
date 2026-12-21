@@ -25,7 +25,7 @@ from typing import Any, cast
 
 import polars as pl
 
-from .exceptions import CrossMatchError
+from .exceptions import CrossMatchError, InputError
 from .hats_properties import EPOCH_KEYS, hats_properties, properties_epoch
 from .healpix import HEALPIX29, ORDER29
 from .ray_union import (
@@ -291,6 +291,12 @@ def project_hats(
     from .mirror import _mirrored_source, ensure_mirrored, locate_mirrored
     from .storage import assert_writable
 
+    if source.is_local and source.access_method != "hats":
+        raise InputError(
+            f"project-hats reads a HATS catalogue; '{source.name}' is a plain file. Convert "
+            f"it first: xmatcher convert {source.path or source.name} OUT.hats "
+            f"[--columns {','.join(columns)}]"
+        )
     out = Path(output).expanduser()
     assert_writable(out, "project-hats output")
     # A verified read-only community/local copy is projected in place.

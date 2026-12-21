@@ -478,3 +478,15 @@ def test_search_human_output_names_failed_endpoints(cm, monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "1 of 2 endpoint(s) failed: broken" in err
     assert "No matching tables found" in err
+
+
+def test_project_hats_library_rejects_a_plain_file(tmp_path):
+    from xmatcher.exceptions import InputError
+    from xmatcher.hats_project import project_hats
+
+    plain = tmp_path / "plain.parquet"
+    pl.DataFrame({"ra": [1.0], "dec": [2.0]}).write_parquet(plain)
+    source = CrossMatch().resolve_source(str(plain), {})
+    with pytest.raises(InputError, match="plain file.*xmatcher convert"):
+        project_hats(source, tmp_path / "out", ["ra", "dec"])
+    assert not (tmp_path / "out").exists()
