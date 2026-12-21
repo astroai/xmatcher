@@ -18,12 +18,16 @@ Steps (rows = ``--rows``):
   ``--association-records`` records, a child release of the same size with
   a parent component release, the child's components with lineage, and the
   delta release between the two.
+
+Each line also prints the process's peak resident memory so far. The peak
+only grows, so the step that raises it is the one that needed more.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import resource
 import shutil
 import sys
 import tempfile
@@ -60,11 +64,17 @@ from xmatcher.sources import CatalogueSource
 _BANDS = "gri"
 
 
+def _peak_mib() -> float:
+    """The process's peak resident memory so far (ru_maxrss is bytes on macOS)."""
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak / 2**20 if sys.platform == "darwin" else peak / 2**10
+
+
 def _timed(results: dict[str, float], name: str, step: Callable[[], Any]) -> Any:
     start = time.perf_counter()
     value = step()
     results[name] = round(time.perf_counter() - start, 3)
-    print(f"{name:42s} {results[name]:9.3f} s", flush=True)
+    print(f"{name:42s} {results[name]:9.3f} s  peak {_peak_mib():7.0f} MiB", flush=True)
     return value
 
 
