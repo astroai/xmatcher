@@ -584,7 +584,7 @@ def test_dated_catalogue_without_motion_aligns_at_its_nominal_epoch(monkeypatch)
     assert prior[sigma][1] == pytest.approx(kept[sigma][1])  # observed at J2000.0
     spec = MatchSpec(matcher="skyerr", radius_arcsec=1.0, target_epoch=2000.0)
     names = ["designation", "RAJ2000", "DEJ2000", "e_pos"]
-    assert _required_columns(names, source, SideOverrides(), spec) == names
+    assert _required_columns(names, source, SideOverrides(), spec, side=1) == names
 
 
 # --------------------------------------------------------------------------- #
