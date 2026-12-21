@@ -729,6 +729,8 @@ def test_repair_partitions_surgical_preserves_non_nullable_arrow_schema_and_reco
         "\n".join(
             [
                 "#HATS catalog",
+                "obs_collection=euclid_nonnull",
+                "dataproduct_type=object",
                 "hats_version=v1.0",
                 "hats_ordering=NESTED",
                 "hats_nrows=4",
