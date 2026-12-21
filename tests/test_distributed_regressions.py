@@ -1136,8 +1136,138 @@ def test_native_hats_ray_task_checks_the_worker_and_limits_threads(monkeypatch):
     calls = []
     monkeypatch.setattr(ray_cluster, "start_task", lambda expected: calls.append(expected))
     monkeypatch.setattr(hats_native, "_pixel_task_payload", lambda *args: args)
-    assert hats_native._checked_pixel_task({"python": "3.13"}, 1, 2) == (1, 2)
+    assert hats_native._checked_pixel_task({"python": "3.13"}, [], 1, 2, 3, 4, 5, None, 7) == (
+        1,
+        2,
+        3,
+        4,
+        5,
+        [],
+        7,
+    )
     assert calls == [{"python": "3.13"}]
+
+
+def _native_pair(tmp_path, right_is_hats=False, threshold=20):
+    from xmatcher.mirror import _write_hats_native
+    from xmatcher.sources import CatalogueSource
+
+    rng = np.random.default_rng(17)
+    n = 300
+    ra = rng.uniform(0, 360, n)
+    dec = np.degrees(np.arcsin(rng.uniform(-1, 1, n)))
+    left = pl.DataFrame({"id": range(n), "ra": ra, "dec": dec})
+    # a twin of every left row 0.5" away, plus a second one for ties
+    right = pl.DataFrame(
+        {
+            "rid": range(2 * n),
+            "ra": np.concatenate([ra, ra]) + 0.5 / 3600,
+            "dec": np.concatenate([dec, dec]),
+        }
+    )
+    _write_hats_native(
+        left, tmp_path / "left", ra_column="ra", dec_column="dec", threshold=threshold
+    )
+    src1 = CatalogueSource(name="L", is_local=True, path=tmp_path / "left", access_method="hats")
+    if right_is_hats:
+        _write_hats_native(
+            right, tmp_path / "right", ra_column="ra", dec_column="dec", threshold=threshold
+        )
+        src2 = CatalogueSource(
+            name="R", is_local=True, path=tmp_path / "right", access_method="hats"
+        )
+        return src1, src2, None
+    right.write_parquet(tmp_path / "right.parquet")
+    src2 = CatalogueSource(
+        name="R", is_local=True, path=tmp_path / "right.parquet", ra_column="ra", dec_column="dec"
+    )
+    return src1, src2, right
+
+
+def test_native_hats_pixel_tasks_read_only_their_right_margin(tmp_path, monkeypatch):
+    """A local right catalogue is sharded by pixel: each left pixel's task
+    gets the rows of its margin, not the whole catalogue, and the result
+    (ties included) is the global match's."""
+    from xmatcher.matchers import MatchSpec
+
+    src1, src2, right = _native_pair(tmp_path)
+    spec = MatchSpec(radius_arcsec=2.0, find="best")
+    expected = hats_native.hats_native_crossmatch(src1, src2, spec, engine="fast")
+    seen = []
+    real = hats_native._pixel_task_payload
+
+    def recorded(order, pix, path, index, right_hats, payload, *rest):
+        seen.append(sum(shard.height for shard in payload))
+        return real(order, pix, path, index, right_hats, payload, *rest)
+
+    monkeypatch.setattr(hats_native, "_pixel_task_payload", recorded)
+    got = hats_native.hats_native_crossmatch(src1, src2, spec, engine="fast")
+    assert len(seen) > 1 and max(seen) < right.height
+    assert got.sort("id").equals(expected.sort("id"))
+    # ties go to the lowest right row, as in one global match
+    assert (got["rid"] < 300).all()
+
+
+def test_native_hats_right_index_keeps_the_order(tmp_path):
+    """The right pixel index is keyed by (order, pixel): a pixel number alone
+    names a different cell at every order."""
+    from xmatcher.matchers import MatchSpec
+
+    src1, src2, _ = _native_pair(tmp_path, right_is_hats=True, threshold=10_000)
+    (left_order, left_pix, left_path), *_ = hats_native.list_hats_pixels(src1.path)
+    right_pixels = hats_native.list_hats_pixels(src2.path)
+    assert {order for order, _, _ in right_pixels} == {left_order}
+    index = {(order, pix): str(path) for order, pix, path in right_pixels}
+    frame = hats_native._pixel_task_payload(
+        left_order,
+        left_pix,
+        str(left_path),
+        index,
+        True,
+        [],
+        dataclasses.replace(src1, ra_column="ra", dec_column="dec"),
+        dataclasses.replace(src2, ra_column="ra", dec_column="dec"),
+        MatchSpec(radius_arcsec=2.0),
+        "_2",
+    )
+    assert frame.height > 0
+
+
+def test_native_hats_ray_preflight_checks_the_input_trees(tmp_path, monkeypatch):
+    """Ray pixel tasks read the HATS trees from the workers: the preflight
+    checks the workers can see them."""
+    import ray
+
+    from xmatcher import ray_cluster
+    from xmatcher.matchers import MatchSpec
+
+    src1, src2, _ = _native_pair(tmp_path)
+    seen = []
+    monkeypatch.setattr(
+        ray_cluster, "preflight", lambda ray, session, **kw: seen.append(kw.get("paths"))
+    )
+    monkeypatch.setattr(
+        ray_cluster,
+        "connect",
+        lambda ray, **kw: ray_cluster.RaySession(
+            ray_cluster.LOCAL, ray_cluster.RaySettings(), owns=False
+        ),
+    )
+    monkeypatch.setattr(ray_cluster, "run_bounded", lambda *a, **k: 0)
+    monkeypatch.setattr(ray, "put", lambda value: value)
+    left_pixels = hats_native.list_hats_pixels(src1.path)
+    args = ({}, False, {}, src1, src2, MatchSpec(), "_2", "ray")
+    from xmatcher.exceptions import CrossMatchError
+
+    with pytest.raises(CrossMatchError, match="execution failed"):  # no task ran
+        hats_native._pixel_tasks_on_ray(
+            left_pixels,
+            args,
+            None,
+            MatchSpec(fallback_policy="error"),
+            paths=[src1.path],
+        )
+    assert seen == [[src1.path]]
 
 
 @pytest.mark.parametrize("backend", ["pair", "union"])
