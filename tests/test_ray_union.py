@@ -17,7 +17,7 @@ import numpy as np
 import polars as pl
 import pytest
 
-from xmatcher import hats_native, matchers, mirror, ray_union
+from xmatcher import hats_native, mirror, ray_union
 from xmatcher.exceptions import CrossMatchError
 from xmatcher.healpix import healpix29
 from xmatcher.sources import CatalogueSource
@@ -610,7 +610,7 @@ def test_block_combos_gates_rows_with_lower_indexed_mate() -> None:
     (regression: the canonical filter only dropped combos *selecting* a
     lower partner, so a mated B row still emitted its {B, C} sets and
     participated twice; the sequential oracle emits one '1+2+3' row)."""
-    chord = matchers._arcsec_to_chord(5.0)
+    radius = 5.0
     centre_ra = np.array([0.0])
     centre_dec = np.array([0.0005])  # 1.8" from the lower-indexed mate
     cat_sel, seps, srcs, _ = ray_union._block_combos(
@@ -621,7 +621,7 @@ def test_block_combos_gates_rows_with_lower_indexed_mate() -> None:
             (np.array([0.0]), np.array([0.0])),  # catalogue 1 (LOWER)
             (np.array([0.0010]), np.array([0.0])),  # catalogue 3 (higher)
         ],
-        chord,
+        radius,
         max_tuples=10_000,
         centre_label=2,
         cat_labels=[1, 3],
@@ -637,7 +637,7 @@ def test_block_combos_gates_rows_with_lower_indexed_mate() -> None:
             (np.array([], dtype=float), np.array([], dtype=float)),  # no A row
             (np.array([0.0010]), np.array([0.0])),
         ],
-        chord,
+        radius,
         max_tuples=10_000,
         centre_label=2,
         cat_labels=[1, 3],
@@ -654,7 +654,7 @@ def test_max_tuples_cap_full_product_under_cap_and_sep_cut() -> None:
     n = 40
     ra = (0.00002 * np.arange(n)).round(9)  # 0.072" spacing, 2.9" span
     dec = np.zeros(n)
-    chord = matchers._arcsec_to_chord(5.0)
+    radius = 5.0
     centre = (np.zeros(1), np.zeros(1))
 
     # product = 41 <= cap: every combo, in pool-index order, no singles
@@ -663,7 +663,7 @@ def test_max_tuples_cap_full_product_under_cap_and_sep_cut() -> None:
         centre[1],
         np.array([0], dtype=np.int64),
         [(ra, dec), (np.array([], dtype=float), np.array([], dtype=float))],
-        chord,
+        radius,
         max_tuples=10_000,
         centre_label=1,
         cat_labels=[2, 3],
@@ -678,7 +678,7 @@ def test_max_tuples_cap_full_product_under_cap_and_sep_cut() -> None:
         centre[1],
         np.array([0], dtype=np.int64),
         [(ra, dec), (np.array([], dtype=float), np.array([], dtype=float))],
-        chord,
+        radius,
         max_tuples=10,
         centre_label=1,
         cat_labels=[2, 3],
@@ -693,7 +693,7 @@ def test_max_tuples_cap_full_product_under_cap_and_sep_cut() -> None:
             centre[1],
             np.array([0], dtype=np.int64),
             [(ra, dec)],
-            chord,
+            radius,
             max_tuples=10,
             centre_label=1,
             cat_labels=[2],
@@ -1303,14 +1303,13 @@ def test_block_combos_stops_before_a_dense_expansion(monkeypatch) -> None:
     """
     ra = np.linspace(10.0, 10.0 + 1e-4, 40)
     dec = np.zeros(40)
-    chord = 2 * math.sin(math.radians(2.0 / 3600.0) / 2)
     with pytest.raises(ray_union.BlockOverflow, match="chunk c0-00000 rows 0-40"):
         ray_union._block_combos(
             ra,
             dec,
             np.arange(40, dtype=np.int64),
             [(ra.copy(), dec.copy()), (ra.copy(), dec.copy())],
-            chord,
+            2.0,
             10_000,
             centre_label=1,
             cat_labels=(2, 3),

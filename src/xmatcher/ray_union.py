@@ -35,9 +35,9 @@ that chunk's pool, so every row set is enumerated exactly once.  Partitions
 of catalogue *k* that no earlier catalogue's cone ever covers are emitted
 as single-``k`` rows by a "rest" task instead of a centre chunk.
 
-Per-row neighbourhoods are resolved with a scipy :class:`cKDTree` (dense
-cone matrices would blow the memory guard); combos per centre row are
-capped by ``max_tuples``.
+Neighbourhoods are resolved with torchsky's exact sky index
+(:class:`matchers._SkySearch`, one per pool and task, queried a block of
+centre rows at a time); combos per centre row are capped by ``max_tuples``.
 
 Output: ``<out>/dataset/Norder=…/Dir=…/Npix=….parquet`` — one disjoint NESTED tiling
 based on the hub footprint, plus
@@ -943,9 +943,9 @@ def build_union_plan(
 # task internals (run inside Ray workers; the plan arrives via ray.put)
 # --------------------------------------------------------------------------- #
 def _check_coords(frame: pl.DataFrame, ra: str, dec: str, what: str) -> None:
-    """Reject non-finite or out-of-range coordinates before they reach
-    scipy's cKDTree (raises ValueError) or the cdshealpix Rust core (panics
-    with pyo3_runtime.PanicException)."""
+    """Reject non-finite or out-of-range coordinates before they reach the
+    sky index or the cdshealpix Rust core (which panics with
+    pyo3_runtime.PanicException)."""
     if not frame.height:
         return
     ra_v = frame[ra].cast(pl.Float64).to_numpy()
@@ -1160,27 +1160,27 @@ def _extract_matcher_err(frame: pl.DataFrame, cat: CataloguePlan, matcher: str) 
     return None
 
 
-def _effective_pair_chord(
+def _pair_radius_arcsec(
     plan: UnionPlan,
     centre_err: Any,
     pool_errs: Sequence[Any],
 ) -> float:
-    """Spatial upper-bound chord for cKDTree pre-filtering in chunk/rest workers.
+    """Search radius, arcsec, for the candidate pairs of chunk and rest tasks.
 
     ``sep_arcsec`` is the hard ceiling for every matcher, as in the serial
     engines; positional errors can only narrow the search.  The chunk cone
     (``max(2, N-1) * sep``) relies on that bound to hold every chain of mates.
     """
-    base_chord = matchers._arcsec_to_chord(float(plan.sep_arcsec))
+    base = float(plan.sep_arcsec)
     if plan.matcher == "skyerr" and centre_err is not None:
         c_max = float(np.nanmax(centre_err)) if len(centre_err) else 0.0
         p_max = max(
             (float(np.nanmax(pe)) for pe in pool_errs if pe is not None and len(pe)),
             default=0.0,
         )
-        bound_arcsec = float(plan.max_error) * (c_max + p_max)
-        if np.isfinite(bound_arcsec) and bound_arcsec > 0.0:
-            return min(base_chord, matchers._arcsec_to_chord(bound_arcsec))
+        bound = float(plan.max_error) * (c_max + p_max)
+        if np.isfinite(bound) and bound > 0.0:
+            return min(base, bound)
     elif plan.matcher == "skyellipse" and centre_err is not None:
         chords = [
             matchers._skyellipse_search_chord_max(
@@ -1189,26 +1189,45 @@ def _effective_pair_chord(
             for pe in pool_errs
             if pe is not None and len(pe[0])
         ]
-        return min(base_chord, max(chords)) if chords else base_chord
-    return base_chord
+        if chords:
+            return min(base, float(matchers._chord_to_arcsec(max(chords))))
+    return base
 
 
-def _err_row(err: Any, matcher: str, row: int) -> Any:
-    """One row of a ``skyerr`` sigma array or ``skyellipse`` covariance tuple."""
+def _sky_search(ra: np.ndarray, dec: np.ndarray) -> matchers._SkySearch | None:
+    """A torchsky sky index over ``(ra, dec)`` (``None`` for no rows)."""
+    return matchers._SkySearch(ra, dec) if len(ra) else None
+
+
+def _pairs_within(
+    search: matchers._SkySearch | None,
+    ra: np.ndarray,
+    dec: np.ndarray,
+    radius_arcsec: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``(row, pool row, sep)`` of every pair within the radius, by (row, pool row)."""
+    if search is None or not len(ra):
+        empty = np.zeros(0, dtype=np.int64)
+        return empty, empty, np.zeros(0, dtype=float)
+    return search.within(ra, dec, radius_arcsec)
+
+
+def _err_take(err: Any, matcher: str, rows: np.ndarray) -> Any:
+    """Rows of a ``skyerr`` sigma array or ``skyellipse`` covariance tuple."""
     if err is None:
         return None
     if matcher == "skyerr":
-        return float(err[row])
+        return np.asarray(err, dtype=float)[rows]
     if matcher == "skyellipse":
-        return tuple(float(part[row]) for part in err)
+        return tuple(np.asarray(part)[rows] for part in err)
     return None
 
 
 def _pair_keep(
     matcher: str,
     max_error: float,
-    c_ra: float,
-    c_dec: float,
+    c_ra: np.ndarray,
+    c_dec: np.ndarray,
     c_err: Any,
     ra: np.ndarray,
     dec: np.ndarray,
@@ -1216,25 +1235,53 @@ def _pair_keep(
     idx: np.ndarray,
     seps: np.ndarray,
 ) -> np.ndarray:
-    """Which spatial candidates ``idx`` (separations ``seps``) pass the pair criterion."""
+    """Which candidate pairs pass the matcher's pair criterion.
+
+    Pair ``i`` joins a centre at ``(c_ra[i], c_dec[i])`` with errors
+    ``c_err`` (already taken per pair, see :func:`_err_take`) to pool row
+    ``idx[i]`` at separation ``seps[i]``.
+    """
     if matcher == "skyerr" and c_err is not None and p_err is not None:
         limit = float(max_error) * (c_err + np.asarray(p_err, dtype=float)[idx])
         return np.isfinite(limit) & np.isfinite(seps) & (seps <= limit)
     if matcher == "skyellipse" and c_err is not None and p_err is not None:
         sra2_p, sde2_p, rho_p = p_err
-        n = idx.size
         # Exact tangent-plane offset and rotated covariances: ΔRA·cos(mean Dec)
         # is wrong near the poles, where a close pair can differ by 180° in RA.
         d2 = matchers._skyellipse_d2(
-            np.full(n, c_ra),
-            np.full(n, c_dec),
-            ra[idx],
-            dec[idx],
-            tuple(np.full(n, part) for part in c_err),
-            (sra2_p[idx], sde2_p[idx], rho_p[idx]),
+            c_ra, c_dec, ra[idx], dec[idx], c_err, (sra2_p[idx], sde2_p[idx], rho_p[idx])
         )
         return np.isfinite(d2) & (d2 <= float(max_error) ** 2)
     return np.ones(idx.size, dtype=bool)
+
+
+def _kept_pairs(
+    matcher: str,
+    max_error: float,
+    c_ra: np.ndarray,
+    c_dec: np.ndarray,
+    c_err: Any,
+    pool: tuple[np.ndarray, np.ndarray],
+    p_err: Any,
+    pairs: tuple[np.ndarray, np.ndarray, np.ndarray],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The ``pairs`` (centre row, pool row, sep) that pass :func:`_pair_keep`."""
+    li, rj, sep = pairs
+    if not li.size or matcher == "sky":
+        return pairs
+    keep = _pair_keep(
+        matcher,
+        max_error,
+        c_ra[li],
+        c_dec[li],
+        _err_take(c_err, matcher, li),
+        pool[0],
+        pool[1],
+        p_err,
+        rj,
+        sep,
+    )
+    return li[keep], rj[keep], sep[keep]
 
 
 def _lower_position_rows(
@@ -1258,45 +1305,33 @@ def _lower_position_rows(
     covers ``centre_cat`` such hops, so every status reached from a centre row
     is decided from complete neighbourhoods.  Higher catalogues get ``None``.
     """
-    from scipy.spatial import cKDTree  # noqa: PLC0415
-
     masks: list[np.ndarray | None] = [None] * len(partner_globals)
     lower = [kk for kk, k in enumerate(partner_globals) if k < centre_cat]
+    leader_search: dict[int, tuple[np.ndarray, matchers._SkySearch | None]] = {}
     for kk in lower:
         ra, dec = pools[kk]
         lead = np.ones(len(ra), dtype=bool)
-        if not len(ra):
-            masks[kk] = lead
-            continue
-        xyz = matchers._radec_to_xyz(ra, dec)
         for jj in lower:
-            if partner_globals[jj] >= partner_globals[kk]:
+            if not len(ra) or partner_globals[jj] >= partner_globals[kk]:
                 break
-            leaders = np.flatnonzero(masks[jj])
-            if not leaders.size:
-                continue
-            j_ra, j_dec = pools[jj]
-            j_xyz = matchers._radec_to_xyz(j_ra[leaders], j_dec[leaders])
-            chord = _effective_pair_chord(plan, pool_errs[kk], [pool_errs[jj]])
-            hits = cKDTree(j_xyz).query_ball_point(xyz, chord)
-            for i, hs in enumerate(hits):
-                if not hs or not lead[i]:
-                    continue
-                idx = leaders[np.asarray(hs, dtype=np.int64)]
-                seps = matchers._chord_to_arcsec(np.linalg.norm(j_xyz[hs] - xyz[i], axis=1))
-                if _pair_keep(
-                    plan.matcher,
-                    plan.max_error,
-                    float(ra[i]),
-                    float(dec[i]),
-                    _err_row(pool_errs[kk], plan.matcher, i),
-                    j_ra,
-                    j_dec,
-                    pool_errs[jj],
-                    idx,
-                    seps,
-                ).any():
-                    lead[i] = False
+            if jj not in leader_search:
+                leaders = np.flatnonzero(masks[jj])
+                j_ra, j_dec = pools[jj]
+                leader_search[jj] = (leaders, _sky_search(j_ra[leaders], j_dec[leaders]))
+            leaders, search = leader_search[jj]
+            radius = _pair_radius_arcsec(plan, pool_errs[kk], [pool_errs[jj]])
+            li, rj, sep = _pairs_within(search, ra, dec, radius)
+            li, _, _ = _kept_pairs(
+                plan.matcher,
+                plan.max_error,
+                ra,
+                dec,
+                pool_errs[kk],
+                pools[jj],
+                pool_errs[jj],
+                (li, leaders[rj], sep),
+            )
+            lead[li] = False
         masks[kk] = lead
     return masks
 
@@ -1391,7 +1426,7 @@ def _block_combos(
     centre_dec: np.ndarray,
     centre_row: np.ndarray,  # global centre row ids (same length)
     pools: Sequence[tuple[np.ndarray, np.ndarray]],
-    sep_chord: float,
+    radius_arcsec: float,
     max_tuples: int,
     centre_label: int,
     cat_labels: Sequence[int],
@@ -1405,6 +1440,7 @@ def _block_combos(
     block_label: str = "",
     pool_leads: Sequence[np.ndarray | None] | None = None,
     require_source_coverage: bool = False,
+    searches: Sequence[matchers._SkySearch | None] | None = None,
 ) -> tuple[dict[int, np.ndarray], np.ndarray, list[str], np.ndarray]:
     """Enumerate star-shaped row sets for one block of centre rows.
 
@@ -1426,21 +1462,35 @@ def _block_combos(
     centre-only combos: the rest task emits those rows instead.
 
     ``max_block_rows`` bounds the rows this block may emit (each row emits
-    at most ``min(product, max_tuples)`` sets).  It is raised *before* the
-    combinations are materialised, so a dense field fails with an actionable
-    error — narrow the radius, lower ``max_tuples``, or raise
-    ``--chunk-memory-gb`` — instead of exhausting the worker's memory.
+    at most ``min(product, max_tuples)`` sets).  :class:`BlockOverflow` is
+    raised *before* the combinations are materialised, so the caller can
+    split the block instead of exhausting the worker's memory.
+
+    ``searches[k]`` is a sky index over ``pools[k]``, built once per task
+    and reused for every block (built here when not given).  The pairs of
+    the whole block are found in one query per pool.
     """
-    from scipy.spatial import cKDTree  # noqa: PLC0415
-
     n_partner = len(pools)
-    sep_chord = float(sep_chord)
-    h_xyz = matchers._radec_to_xyz(centre_ra, centre_dec)
+    radius_arcsec = float(radius_arcsec)
+    if searches is None:
+        searches = [_sky_search(ra, dec) for ra, dec in pools]
 
-    trees: list[Any | None] = []
+    # (centre row, pool row, sep) of every kept pair, sorted by centre row,
+    # and each centre row's slice of them.
+    found: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    rows = np.arange(len(centre_ra) + 1)
     for k in range(n_partner):
-        ra, dec = pools[k]
-        trees.append(cKDTree(matchers._radec_to_xyz(ra, dec)) if len(ra) else None)
+        li, rj, pair_sep = _kept_pairs(
+            matcher,
+            max_error,
+            centre_ra,
+            centre_dec,
+            centre_err,
+            pools[k],
+            pool_errs[k] if pool_errs is not None else None,
+            _pairs_within(searches[k], centre_ra, centre_dec, radius_arcsec),
+        )
+        found.append((li, rj, pair_sep, np.searchsorted(li, rows)))
 
     cat_sel: dict[int, list[int]] = {k: [] for k in range(n_partner)}
     centre_out: list[int] = []
@@ -1450,35 +1500,9 @@ def _block_combos(
 
     for bi in range(len(centre_ra)):
         nbrs: list[tuple[np.ndarray, np.ndarray]] = []  # (sorted idx, sep)
-        for k in range(n_partner):
-            tree = trees[k]
-            if tree is None:
-                nbrs.append((np.array([], dtype=np.int64), np.array([], dtype=float)))
-                continue
-            hit = tree.query_ball_point(h_xyz[bi], sep_chord)
-            idx = np.sort(np.asarray(hit, dtype=np.int64))
-            if idx.size:
-                ra, dec = pools[k]
-                xyz_c = matchers._radec_to_xyz(ra[idx], dec[idx])
-                chord = np.linalg.norm(xyz_c - h_xyz[bi], axis=1)
-                seps_k = matchers._chord_to_arcsec(chord)
-                keep_k = _pair_keep(
-                    matcher,
-                    max_error,
-                    float(centre_ra[bi]),
-                    float(centre_dec[bi]),
-                    _err_row(centre_err, matcher, bi),
-                    ra,
-                    dec,
-                    pool_errs[k] if pool_errs is not None else None,
-                    idx,
-                    seps_k,
-                )
-                idx = idx[keep_k]
-                seps_k = seps_k[keep_k]
-                nbrs.append((idx, seps_k))
-            else:
-                nbrs.append((idx, np.array([], dtype=float)))
+        for _, pool_rows, pool_seps, bounds in found:
+            lo, hi = bounds[bi], bounds[bi + 1]
+            nbrs.append((pool_rows[lo:hi], pool_seps[lo:hi]))
 
         # ---- row-level ownership gate ----------------------------------------
         # A centre row of a non-hub catalogue with a mate that LEADS a lower
@@ -1708,8 +1732,9 @@ def _run_chunk(plan: UnionPlan, chunk: ChunkPlan) -> dict[str, Any]:
         )
         labels.append(k + 1)
 
-    sep_chord = _effective_pair_chord(plan, centre_err, pool_errs)
+    radius = _pair_radius_arcsec(plan, centre_err, pool_errs)
     pool_leads = _lower_position_rows(plan, chunk.center, partner_globals, pools, pool_errs)
+    searches = [_sky_search(ra, dec) for ra, dec in pools]
     drop_singles = (chunk.center, chunk.center_idx) in plan.rest_keys
     # A dense field can expand a block's OUTPUT far past its inputs (every
     # centre row times thousands of mates).  The rows a block will emit are
@@ -1734,7 +1759,7 @@ def _run_chunk(plan: UnionPlan, chunk: ChunkPlan) -> dict[str, Any]:
             centre_dec[b0:b1],
             np.arange(b0, b1, dtype=np.int64),
             pools,
-            sep_chord,
+            radius,
             plan.max_tuples,
             centre_label=chunk.center + 1,
             cat_labels=labels,
@@ -1748,6 +1773,7 @@ def _run_chunk(plan: UnionPlan, chunk: ChunkPlan) -> dict[str, Any]:
             block_label=f"chunk {chunk.key} rows {b0}-{b1}",
             pool_leads=pool_leads,
             require_source_coverage=True,
+            searches=searches,
         )
         if not len(seps):
             return None
@@ -1865,40 +1891,23 @@ def _run_rest(plan: UnionPlan, rest: RestPlan) -> dict[str, Any]:
     stats["pool_rows"] = {
         str(k + 1): int(len(pools[kk][0])) for kk, k in enumerate(partner_globals)
     }
-    sep_chord = _effective_pair_chord(plan, centre_err, pool_errs)
-    from scipy.spatial import cKDTree  # noqa: PLC0415
-
+    radius = _pair_radius_arcsec(plan, centre_err, pool_errs)
     keep = np.ones(m, dtype=bool)
-    for pk, (ra, dec) in enumerate(pools):
-        if not len(ra):
-            continue
-        p_xyz = matchers._radec_to_xyz(ra, dec)
-        tree = cKDTree(p_xyz)
+    for pool, p_err in zip(pools, pool_errs, strict=True):
+        search = _sky_search(*pool)
         for b0 in range(0, m, _HUB_BLOCK):
-            b1 = min(b0 + _HUB_BLOCK, m)
-            active = np.flatnonzero(keep[b0:b1]) + b0
-            if not active.size:
-                continue
-            h_xyz = matchers._radec_to_xyz(ra_full[active], dec_full[active])
-            hits = tree.query_ball_point(h_xyz, sep_chord)
-            for i, (row, hs) in enumerate(zip(active, hits, strict=True)):
-                if not hs:
-                    continue
-                idx = np.asarray(hs, dtype=np.int64)
-                seps_k = matchers._chord_to_arcsec(np.linalg.norm(p_xyz[idx] - h_xyz[i], axis=1))
-                if _pair_keep(
-                    plan.matcher,
-                    plan.max_error,
-                    float(ra_full[row]),
-                    float(dec_full[row]),
-                    _err_row(centre_err, plan.matcher, row),
-                    ra,
-                    dec,
-                    pool_errs[pk],
-                    idx,
-                    seps_k,
-                ).any():
-                    keep[row] = False
+            active = np.flatnonzero(keep[b0 : b0 + _HUB_BLOCK]) + b0
+            li, _, _ = _kept_pairs(
+                plan.matcher,
+                plan.max_error,
+                ra_full[active],
+                dec_full[active],
+                _err_take(centre_err, plan.matcher, active),
+                pool,
+                p_err,
+                _pairs_within(search, ra_full[active], dec_full[active], radius),
+            )
+            keep[active[li]] = False
         if not keep.any():
             break
 
@@ -2662,12 +2671,12 @@ def _run_union(
     _LAST_PLAN = plan
     fingerprint: dict[str, Any] = {
         # Only what changes the output: --task-rows, --chunk-memory-gb and
-        # --hats-threshold are sizing guards, and the run-time guard asks the
-        # user to raise --chunk-memory-gb, which must not discard finished
-        # chunks.  est_rows depends on --hats-threshold for remote roots.
+        # --hats-threshold are sizing guards, and the planner asks the user to
+        # raise them, which must not discard finished chunks.  est_rows
+        # depends on --hats-threshold for remote roots.
         "sep_arcsec": sep_arcsec,
         "max_tuples": max_tuples,
-        "plan_version": 6,
+        "plan_version": 7,
         "fallback_policy": fallback_policy,
         "inputs": [
             {

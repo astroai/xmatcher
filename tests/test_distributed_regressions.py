@@ -17,13 +17,61 @@ def _combos(pools, *, max_tuples=10000, matcher="sky", **kwargs):
         np.array([0.0]),
         np.array([0]),
         pools,
-        matchers._arcsec_to_chord(10.0),
+        10.0,
         max_tuples,
         centre_label=1,
         cat_labels=list(range(2, len(pools) + 2)),
         matcher=matcher,
         **kwargs,
     )
+
+
+def test_union_chunk_builds_each_pool_index_once(tmp_path, monkeypatch, counted_search):
+    """One torchsky index per pool and task, queried once per block of centre
+    rows (scipy's cKDTree was rebuilt per block and queried row by row)."""
+    rng = np.random.default_rng(5)
+    frame = pl.DataFrame({"ra": rng.uniform(42, 42.01, 30), "dec": rng.uniform(5, 5.01, 30)})
+    sources = [_pixeled_catalogue(tmp_path / str(i), str(i), frame, 6) for i in range(3)]
+    plan = _plan(sources, tmp_path / "out")
+    monkeypatch.setattr(ray_union, "_HUB_BLOCK", 10)
+    chunk = next(c for c in plan.chunks if c.center == 2)
+    ray_union._run_chunk(plan, chunk)
+    # two lower pools: one leader index for catalogue 1 (queried by 2's pool),
+    # then one index per pool for the centre blocks
+    assert counted_search.built == [30, 30, 30]
+    assert counted_search.queries == [30, 10, 10, 10, 10, 10, 10]
+
+
+def test_union_pairs_use_torchsky_separations_and_radius_rule():
+    """Union pairs follow the same search as every other engine: torchsky's
+    exact great-circle separations and its inclusive radius, so a pair at
+    exactly the radius joins its row set."""
+    import torch
+    from torchsky.catalogs import match_within
+
+    ra = np.array([1.234567e-4, 2.0e-4, 3.0e-4])
+    dec = np.array([0.0, 1.1e-4, -2.0e-4])
+    seps = match_within(
+        torch.zeros(1, dtype=torch.float64),
+        torch.zeros(1, dtype=torch.float64),
+        torch.tensor(ra),
+        torch.tensor(dec),
+        10.0,
+    )
+    order = np.argsort(seps.right_index.numpy())
+    exact = seps.separation_arcsec.numpy()[order]
+    sels, got, _, _ = ray_union._block_combos(
+        np.array([0.0]),
+        np.array([0.0]),
+        np.array([0]),
+        [(ra, dec)],
+        float(exact[1]),  # the middle pair sits exactly on the radius
+        10,
+        centre_label=1,
+        cat_labels=[2],
+    )
+    assert sels[0].tolist() == [0, 1]
+    assert got.tolist() == exact[:2].tolist()  # bit-identical separations
 
 
 def test_union_cap_uses_actual_separations_with_sparse_pool_ids():
@@ -809,25 +857,41 @@ def test_partition_fingerprint_tracks_individual_files_inside_pixel_directory(tm
     assert ray_union._input_fingerprint([cat]) != first
 
 
-def test_union_rest_reuses_partner_tree_and_writes_empty_checkpoint(tmp_path, monkeypatch):
-    import scipy.spatial
+class _CountedSearch(matchers._SkySearch):
+    """A sky index that records its size when built and each query's size."""
 
+    built: list[int] = []
+    queries: list[int] = []
+
+    def __init__(self, r_ra, r_dec):
+        type(self).built.append(len(r_ra))
+        super().__init__(r_ra, r_dec)
+
+    def within(self, l_ra, l_dec, radius_arcsec):
+        type(self).queries.append(len(l_ra))
+        return super().within(l_ra, l_dec, radius_arcsec)
+
+
+@pytest.fixture()
+def counted_search(monkeypatch):
+    _CountedSearch.built = []
+    _CountedSearch.queries = []
+    monkeypatch.setattr(matchers, "_SkySearch", _CountedSearch)
+    return _CountedSearch
+
+
+def test_union_rest_reuses_partner_index_and_writes_empty_checkpoint(
+    tmp_path, monkeypatch, counted_search
+):
     frame = pl.DataFrame({"ra": [42.0, 42.0001, 42.0002], "dec": [5.0, 5.0, 5.0]})
     sources = [_pixeled_catalogue(tmp_path / str(i), str(i), frame, 6) for i in range(2)]
     plan = _plan(sources, tmp_path / "out")
     rest = ray_union.RestPlan(0, 0, {1: [0]})
-    real_tree = scipy.spatial.cKDTree
-    calls = []
-
-    def count_tree(points):
-        calls.append(len(points))
-        return real_tree(points)
-
     monkeypatch.setattr(ray_union, "_HUB_BLOCK", 1)
-    monkeypatch.setattr(scipy.spatial, "cKDTree", count_tree)
 
     assert ray_union._run_rest(plan, rest)["rows"] == 0
-    assert calls == [3]
+    assert counted_search.built == [3]  # one torchsky index, reused across blocks
+    assert counted_search.queries == [1, 1, 1]  # one query per block
     checkpoint = tmp_path / "out" / "chunks" / f"{rest.key}.parquet"
     assert pl.read_parquet(checkpoint).schema == ray_union._empty_union(plan).schema
 
