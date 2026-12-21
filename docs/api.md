@@ -942,7 +942,11 @@ from xmatcher.storage import open_storage
   `CatalogueSource`; `ensure_mirrored(src, ...) -> CatalogueSource` mirrors
   when needed and returns a source pointing at the local copy.
   `open_storage(root)` returns a storage backend for a POSIX path or a `vos:`
-  URI.
+  URI. Its `parquet_footers(rel)`, `parquet_row_count(rel)` and
+  `parquet_schema(rel)` read only the Parquet footers of a file or an
+  `Npix=N/` partition: on `vos:` through HTTP range requests of the python
+  `vos` client (one or two per file), or, with the `vos` command-line tools,
+  which cannot read a range, by staging the file once.
 - **Cache root.** `XMATCHER_CACHE_ROOT`, then `cache.root`, then
   `~/.cache/xmatcher`. A catalogue is stored under
   `<cache>/<name>/<version>/`.
