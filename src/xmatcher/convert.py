@@ -20,9 +20,10 @@ directions, and memory stays bounded by the batch size:
   1. count rows per HEALPix cell at ``max_order``;
   2. choose an adaptive tiling (split cells holding more than ``max_rows``
      rows) and spill each batch's rows to their partition;
-  3. write each partition sorted by ``_healpix_29``, then the spec-conformant
-     metadata (``properties``, ``partition_info.csv``, ``_metadata`` with
-     every footer, ``_common_metadata``).
+  3. write each partition sorted by ``_healpix_29``, then the metadata every
+     xmatcher tree has (:func:`xmatcher.hats_properties.write_hats_metadata`:
+     ``hats.properties``, ``partition_info.csv``, ``_metadata`` with every
+     footer, ``_common_metadata``).
 - **CSV** (``.csv``, ``.tsv``) is a convenience in both directions.
 
 Reading a HATS tree drops its ``_healpix_29`` index column unless
@@ -49,6 +50,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from .exceptions import InputError
+from .hats_properties import hats_properties, partition_rel, write_hats_metadata
 from .healpix import HEALPIX29, healpix29
 from .io_utils import FITS_SUFFIXES
 
@@ -546,7 +548,7 @@ def _write_hats(
             if buffered >= spill_rows:
                 flush()
         # Pass 3: one sorted Parquet file per leaf, then the metadata.
-        info: list[dict[str, Any]] = []
+        info: list[tuple[int, int, int]] = []
         total = 0
         for i, (order, pix) in enumerate(leaves):
             parts = list(buffers.get(i, []))
@@ -555,36 +557,19 @@ def _write_hats(
                     parts.extend(r.get_batch(k) for k in range(r.num_record_batches))
             table = pa.Table.from_batches(parts, schema=out_schema)
             table = table.take(pc.sort_indices(table, [(HEALPIX29, "ascending")]))
-            dirtree = (pix // 10000) * 10000
-            rel = f"Norder={order}/Dir={dirtree}/Npix={pix}.parquet"
-            dest = dataset / rel
+            dest = dataset / partition_rel(order, pix)
             dest.parent.mkdir(parents=True, exist_ok=True)
             pq.write_table(table, dest)
-            info.append(
-                {
-                    "Norder": order,
-                    "Dir": dirtree,
-                    "Npix": pix,
-                    "Nfiles": 1,
-                    "file_loc": rel.removesuffix(".parquet"),
-                    "file_size": dest.stat().st_size,
-                    "count": table.num_rows,
-                }
-            )
+            info.append((order, pix, table.num_rows))
             total += table.num_rows
     finally:
         shutil.rmtree(spill, ignore_errors=True)
-    from .hats_properties import hats_properties
-    from .ray_union import _write_hats_tree
-
     # The input carries no coordinate epoch, so none is recorded.
     props = hats_properties(
         name=name, ra_column=ra, dec_column=dec, epoch=None, healpix_column=HEALPIX29
     )
     props["hats_max_rows"] = str(max_rows)
-    _write_hats_tree(out, info, props)
-    if not info:
-        pq.write_metadata(out_schema, dataset / "_common_metadata")
+    write_hats_metadata(out, info, props, schema=out_schema)
     return total, len(info)
 
 
