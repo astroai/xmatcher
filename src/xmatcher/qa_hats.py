@@ -159,14 +159,38 @@ _PHOT_EXCLUDE_RE = re.compile(
 _PS1_MAG_COL_RE = re.compile(r"^[grizy]Mean(?:PSF|Kron|Ap)Mag$")
 _ERR_NAME_RE = re.compile(r"(?:err|sig|ivar)", re.IGNORECASE)
 _ERR_EXCLUDE_RE = re.compile(r"(?:over_error)", re.IGNORECASE)
-_STRING_PHOT_SUSPECT_RE = re.compile(
-    r"(?:^|_)(?:mag|flux|psfmag|kronmag|apermag|cmodel|class_star)(?:$|_)",
-    re.IGNORECASE,
-)
-_STRING_PHOT_ALLOW_RE = re.compile(
-    r"(?:flag|qual|sys|name|id|type|band|filter|comment|note)",
-    re.IGNORECASE,
-)
+#: Words that mark a photometric quantity; a word ending in ``mag`` (``gmag``) does too.
+_PHOT_TOKENS = ("flux", "fluxerr", "magerr", "cmodel")
+#: Words of a column name that mark descriptive text (``MAG_NAME``, ``FLUX_UNIT``,
+#: ``PHOT_ID``, ``MAG_BAND``), never a number stored as text.
+_TEXT_TOKENS = ("name", "id", "type", "band", "filter", "comment", "note", "unit", "desc")
+_STRING_PHOT_ALLOW_TOKENS = ("flag", "qual", "sys", *_TEXT_TOKENS)
+
+
+def _name_tokens(name: str) -> list[str]:
+    """Lower-case words of a column name, split at non-letters and camelCase humps.
+
+    ``FLUX_IVAR_G`` and ``psfFluxIvar`` both hold the word ``ivar``;
+    ``DERIVATIVE`` does not.
+    """
+    return [t.lower() for t in re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+", name)]
+
+
+def _is_ivar(name: str) -> bool:
+    """True when ``name`` is an inverse variance (the word ``ivar``)."""
+    return "ivar" in _name_tokens(name)
+
+
+def _is_string_photometry(name: str) -> bool:
+    """True when a string column named ``name`` looks like photometry stored as text.
+
+    Layer 1 flags these columns, and ``repair_string_photometry_tree`` casts them.
+    """
+    tokens = _name_tokens(name)
+    phot = "class_star" in name.lower() or any(
+        t.endswith("mag") or t in _PHOT_TOKENS for t in tokens
+    )
+    return phot and not any(t.startswith(_STRING_PHOT_ALLOW_TOKENS) for t in tokens)
 
 
 def _is_mag_column(name: str) -> bool:
@@ -610,12 +634,7 @@ def _run_layer1(
         for fld in ref_schema:
             if not _is_arrow_string_or_binary(fld.type):
                 continue
-            is_explicit = fld.name in explicit_phot
-            is_auto_phot = bool(
-                _STRING_PHOT_SUSPECT_RE.search(fld.name)
-                and not _STRING_PHOT_ALLOW_RE.search(fld.name)
-            )
-            if is_explicit or is_auto_phot:
+            if fld.name in explicit_phot or _is_string_photometry(fld.name):
                 string_phot_cols.append({"column": fld.name, "arrow_type": str(fld.type)})
     if string_phot_cols:
         names = ", ".join(item["column"] for item in string_phot_cols[:10])

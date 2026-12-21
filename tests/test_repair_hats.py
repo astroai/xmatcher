@@ -876,3 +876,192 @@ def test_repair_writes_refuse_a_read_only_root(tmp_path: Path, monkeypatch) -> N
     assert fix_acl_public(tree, dry_run=True)["paths_changed"] > 0
     assert qa_hats(tree, tmp_path / "qa_ro")["overall_verdict"] in ("PASS", "WARN", "FAIL")
     assert _listing(community) == listing
+
+
+# --------------------------------------------------------------------------- #
+# Audit 2026-12-21 Q4: column kinds, schema scan, uniform schema, dedup, index
+# --------------------------------------------------------------------------- #
+def _four_partition_frame(**extra: list) -> pl.DataFrame:
+    """Eight rows in four order-0 pixels (two rows each)."""
+    return pl.DataFrame(
+        {
+            "object_id": np.arange(1, 9, dtype=np.int64),
+            "ra": [45.0, 45.1, 135.0, 135.1, 225.0, 225.1, 315.0, 315.1],
+            "dec": [20.0, 20.1, 20.0, 20.1, -20.0, -20.1, -20.0, -20.1],
+            **extra,
+        }
+    )
+
+
+def test_string_repair_cleans_only_magnitude_like_columns(tmp_path: Path) -> None:
+    """Fluxes and ivars keep -99/99; metadata text (``*_ID``, ``*_UNIT``) is never cast."""
+    df = pl.DataFrame(
+        {
+            "ra": [10.0, 10.1, 10.2, 10.3],
+            "dec": [5.0, 5.1, 5.2, 5.3],
+            "FLUX_AUTO": ["-99.0", "99", "12.5", "NaN"],
+            "FLUX_IVAR_G": ["99", "-99", "0.5", ""],
+            "psfFluxIvar": ["-99", "1e3", "2", "3"],
+            "MAG_AUTO": ["-99", "18.5", "99", "20"],
+            "MAGERR_AUTO": ["0.1", "-0.05", "0.2", "99"],
+            "e_Gmag": ["0.01", "0", "-99", "0.02"],
+            "CLASS_STAR": ["0.98", "99.0", "", "NaN"],
+            "MAG_ID": ["1", "2", "3", "4"],
+            "FLUX_UNIT": ["1", "1", "1", "1"],
+            "MAG_BAND": ["1", "2", "3", "4"],
+            "MAG_LABEL": ["AB", "AB", "", "AB"],
+        }
+    )
+    src = _write_tree(tmp_path / "raw", df, threshold=100)
+    res = repair_string_photometry_tree(src, tmp_path / "staged")
+    out = hats_native.load_hats_all(
+        mirror.CatalogueSource(name="s", is_local=True, path=tmp_path / "staged")
+    ).sort("ra")
+
+    assert out["FLUX_AUTO"].to_list() == [-99.0, 99.0, 12.5, None]
+    assert out["FLUX_IVAR_G"].to_list() == [99.0, -99.0, 0.5, None]
+    assert out["psfFluxIvar"].to_list() == [-99.0, 1000.0, 2.0, 3.0]
+    assert out["MAG_AUTO"].to_list() == [None, 18.5, None, 20.0]
+    assert out["MAGERR_AUTO"].to_list() == pytest.approx([0.1, None, 0.2, None])
+    assert out["e_Gmag"].to_list() == pytest.approx([0.01, None, None, 0.02])
+    assert out["CLASS_STAR"].to_list() == pytest.approx([0.98, None, None, None])
+    for text in ("MAG_ID", "FLUX_UNIT", "MAG_BAND", "MAG_LABEL"):
+        assert out[text].dtype == pl.String, text
+        assert text not in res["cast_columns"]
+    assert out["MAG_ID"].to_list() == ["1", "2", "3", "4"]
+    assert res["not_numeric_columns"] == ["MAG_LABEL"]
+
+
+def test_string_repair_reads_every_partition_and_never_drops_vector_values(
+    tmp_path: Path,
+) -> None:
+    """A vector column empty in the first partition is still a list; a scalar cast that would
+    drop numbers raises."""
+    vec = ["", "", "", "", "18 19 20", "18.5 99 21", "", "17 17 17"]
+    src = _write_tree(tmp_path / "raw", _four_partition_frame(MAG_APER=vec), threshold=2)
+    assert len(hats_native.list_hats_pixels(src)) == 4
+    res = repair_string_photometry_tree(src, tmp_path / "staged")
+    assert res["cast_columns"]["MAG_APER"] == "list_float"
+    out = hats_native.load_hats_all(
+        mirror.CatalogueSource(name="s", is_local=True, path=tmp_path / "staged")
+    ).sort("object_id")
+    assert out["MAG_APER"].to_list()[4:6] == [[18.0, 19.0, 20.0], [18.5, None, 21.0]]
+    assert out["MAG_APER"].to_list()[0] is None
+
+    with pytest.raises(CrossMatchError, match="holds several numbers in one value"):
+        repair_string_photometry_tree(src, tmp_path / "staged2", scalar_float_cols=["MAG_APER"])
+    with pytest.raises(CrossMatchError, match="not in the tree"):
+        repair_string_photometry_tree(src, tmp_path / "staged3", scalar_float_cols=["NOPE"])
+
+
+def test_dataset_metadata_refuses_files_with_different_schemas(tmp_path: Path) -> None:
+    tree = _write_tree(tmp_path / "tree", _four_partition_frame(gmag=[18.0] * 8), threshold=2)
+    parts = hats_native.list_hats_pixels(tree)
+    odd = parts[2][2]
+    pl.read_parquet(odd).with_columns(pl.col("gmag").cast(pl.Float32)).write_parquet(odd)
+    for meta in (tree / "dataset").glob("_*metadata"):
+        meta.unlink()
+    with pytest.raises(CrossMatchError, match="different schema") as err:
+        upgrade_hats_metadata_additive(tree, generate_parquet_metadata=True)
+    assert odd.name in str(err.value) and parts[0][2].name in str(err.value)
+
+
+def _split_partition(path: Path, first_rows: int) -> Path:
+    """Turn a leaf ``Npix=N.parquet`` into an ``Npix=N/`` directory of two files."""
+    table = pq.read_table(path)
+    path.unlink()
+    folder = path.with_suffix("")
+    folder.mkdir()
+    pq.write_table(table.slice(0, first_rows), folder / "part0.parquet")
+    pq.write_table(table.slice(first_rows), folder / "part1.parquet")
+    return folder
+
+
+def test_surgical_dedup_spans_the_files_of_one_partition(tmp_path: Path) -> None:
+    df = _four_partition_frame(gmag=[18.0, 18.1, 19.0, float("nan"), 20.0, 20.1, 21.0, 21.1])
+    df = df.with_columns(
+        pl.when(pl.col("object_id") == 4).then(3).otherwise(pl.col("object_id")).alias("object_id")
+    )
+    tree = _write_tree(tmp_path / "tree", df, threshold=2)
+    pix = next(
+        p
+        for _, _, p in hats_native.list_hats_pixels(tree)
+        if pl.read_parquet(p)["object_id"].to_list().count(3) == 2
+    )
+    folder = _split_partition(pix, 1)
+    assert len(list(folder.glob("*.parquet"))) == 2
+
+    dry = repair_partitions_surgical(tree, dedup_id_cols=["object_id"], dry_run=True)
+    assert dry["duplicate_rows_dropped"] == 1
+    res = repair_partitions_surgical(tree, dedup_id_cols=["object_id"])
+    assert res["duplicate_rows_dropped"] == 1
+    assert res["new_nrows"] == 7
+    kept = pl.read_parquet(sorted(folder.glob("*.parquet")))
+    assert kept["object_id"].to_list() == [3]
+    assert kept["gmag"].to_list() == [19.0]  # the complete row wins
+    info = pl.read_csv(tree / "partition_info.csv")
+    assert info["count"].sum() == 7
+
+
+def test_surgical_fixes_null_healpix_and_updates_a_parquet_index(tmp_path: Path) -> None:
+    tree = _write_tree(tmp_path / "tree", _four_partition_frame(gmag=[18.0] * 8), threshold=2)
+    target = hats_native.list_hats_pixels(tree)[1][2]
+    table = pq.read_table(target)
+    good = table.column("_healpix_29").to_pylist()
+    hp = pa.array([None, *good[1:]], type=pa.int64())
+    ids = pa.array([table.column("object_id")[0].as_py()] * table.num_rows, type=pa.int64())
+    table = table.set_column(table.schema.get_field_index("_healpix_29"), "_healpix_29", hp)
+    table = table.set_column(table.schema.get_field_index("object_id"), "object_id", ids)
+    pq.write_table(table, target)
+    # A tree indexed by partition_info.parquet only.
+    pl.read_csv(tree / "partition_info.csv").write_parquet(tree / "partition_info.parquet")
+    (tree / "partition_info.csv").unlink()
+
+    res = repair_partitions_surgical(tree, recompute_hp29=True, dedup_id_cols=["object_id"])
+    assert res["hp29_rows_fixed"] == 1
+    assert res["duplicate_rows_dropped"] == 1
+    assert pq.read_table(target).column("_healpix_29").to_pylist() == [good[0]]
+    assert not (tree / "partition_info.csv").exists()
+    info = pl.read_parquet(tree / "partition_info.parquet")
+    assert info["count"].sum() == 7
+    for row in info.iter_rows(named=True):
+        files = hats_native.list_hats_pixels(tree)
+        path = next(p for o, n, p in files if (o, n) == (row["Norder"], row["Npix"]))
+        assert row["count"] == pq.ParquetFile(path).metadata.num_rows
+        assert row["file_size"] == path.stat().st_size
+
+
+def test_dedup_external_buckets_keep_the_complete_row(tmp_path: Path, monkeypatch) -> None:
+    """Many tiny hash buckets give the same result: one complete row per id."""
+    from xmatcher import repair_hats
+
+    rng = np.random.default_rng(3)
+    n = 120
+    ids = rng.integers(0, 40, size=n)
+    ra = rng.choice([45.0, 135.0, 225.0, 315.0], size=n) + rng.uniform(0, 1, n)
+    dec = rng.choice([20.0, -20.0], size=n) + rng.uniform(0, 1, n)
+    # Row i is "complete" only when it is the first occurrence of its id.
+    first = np.zeros(n, dtype=bool)
+    first[np.unique(ids, return_index=True)[1]] = True
+    order = rng.permutation(n)  # shuffle so the complete row is anywhere
+    df = pl.DataFrame(
+        {
+            "source_id": ids[order],
+            "ra": ra[order],
+            "dec": dec[order],
+            "g": np.where(first, 18.0, np.nan)[order],
+            "row": np.arange(n)[order],
+        }
+    )
+    src = _write_tree(tmp_path / "raw", df, threshold=20, survey_id="source_id")
+    monkeypatch.setattr(repair_hats, "_DEDUP_BUCKET_ROWS", 3)
+    res = deduplicate_hats_tree(src, tmp_path / "staged", id_cols=["source_id"])
+    n_ids = len(np.unique(ids))
+    assert res["rows_after"] == n_ids
+    assert res["dropped_within_partition"] + res["dropped_cross_partition"] == n - n_ids
+    out = hats_native.load_hats_all(
+        mirror.CatalogueSource(name="s", is_local=True, path=tmp_path / "staged")
+    )
+    assert out["source_id"].n_unique() == n_ids
+    assert out["g"].to_list() == [18.0] * n_ids
+    assert not list((tmp_path / "staged").glob(".dedup-keys*"))
