@@ -228,3 +228,170 @@ def test_cli_convert(tmp_path: Path) -> None:
     assert main(["convert", str(tmp_path / "a.hats"), str(tmp_path / "a.fits")]) == 0
     assert main(["convert", str(tmp_path / "a.hats"), str(tmp_path / "a.fits")]) == 1  # exists
     _same_rows(pq.read_table(tmp_path / "a.parquet"), _read_fits(tmp_path / "a.fits"))
+
+
+# ------------------------------------------------- audit 2026-12-21 (I1-I4, I7)
+
+
+def test_failed_overwrite_keeps_the_old_output(tmp_path: Path) -> None:
+    """A bad source or a failed conversion must not destroy the existing output."""
+    pq.write_table(_catalogue(10), tmp_path / "a.parquet")
+    (tmp_path / "a.csv").write_text("id,ra,dec\n1,10.0,0.0\n")
+    convert(tmp_path / "a.parquet", tmp_path / "out.parquet")
+    before = (tmp_path / "out.parquet").read_bytes()
+    with pytest.raises(InputError, match="nope"):
+        convert(tmp_path / "a.csv", tmp_path / "out.parquet", columns=["nope"], overwrite=True)
+    assert (tmp_path / "out.parquet").read_bytes() == before
+    # A HATS output that fails half-way leaves the old tree in place.
+    convert(tmp_path / "a.parquet", tmp_path / "out.hats")
+    tree = sorted(p.relative_to(tmp_path) for p in (tmp_path / "out.hats").rglob("*"))
+    pq.write_table(
+        pa.table({"id": [0, 1], "ra": [10.0, float("nan")], "dec": [0.0, 1.0]}),
+        tmp_path / "bad.parquet",
+    )
+    with pytest.raises(InputError, match="invalid coordinates"):
+        convert(tmp_path / "bad.parquet", tmp_path / "out.hats", overwrite=True)
+    assert sorted(p.relative_to(tmp_path) for p in (tmp_path / "out.hats").rglob("*")) == tree
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith(".")]
+
+
+def test_overwrite_replaces_trees_and_directories(tmp_path: Path) -> None:
+    pq.write_table(_catalogue(300), tmp_path / "a.parquet")
+    pq.write_table(_catalogue(200, seed=9), tmp_path / "b.parquet")
+    convert(tmp_path / "a.parquet", tmp_path / "out.hats")
+    report = convert(tmp_path / "b.parquet", tmp_path / "out.hats", overwrite=True)
+    assert report.rows == 200
+    convert(tmp_path / "out.hats", tmp_path / "back.parquet")
+    assert pq.read_table(tmp_path / "back.parquet").num_rows == 200
+    # A Parquet dataset directory is replaced by a single file.
+    (tmp_path / "ds.parquet").mkdir()
+    pq.write_table(_catalogue(10), tmp_path / "ds.parquet" / "part.parquet")
+    convert(tmp_path / "a.parquet", tmp_path / "ds.parquet", overwrite=True)
+    assert (tmp_path / "ds.parquet").is_file()
+    assert pq.read_table(tmp_path / "ds.parquet").num_rows == 300
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith(".")]
+
+
+@pytest.mark.parametrize(
+    ("dtype", "values"),
+    [
+        (pa.int16(), [-(2**15), None, 5]),
+        (pa.int64(), [-(2**63), None, 7]),
+        (pa.int32(), [2**31 - 1, None, -3]),
+        (pa.uint16(), [0, None, 65534]),
+        (pa.uint8(), [0, None, 254]),
+        (pa.int8(), [-128, None, 3]),
+        (pa.uint64(), [0, None, 2**63]),
+    ],
+)
+def test_fits_integer_nulls_never_mask_real_values(
+    tmp_path: Path, dtype: pa.DataType, values: list
+) -> None:
+    """TNULL is a value the column does not use, so the extremes survive."""
+    t = pa.table({"x": pa.array(values, dtype), "full": pa.array([1, 2, 3], dtype)})
+    pq.write_table(t, tmp_path / "a.parquet")
+    convert(tmp_path / "a.parquet", tmp_path / "a.fits")
+    from astropy.io import fits
+
+    header = fits.getheader(tmp_path / "a.fits", 1)
+    assert "TNULL1" in header and "TNULL2" not in header  # only the column with nulls
+    convert(tmp_path / "a.fits", tmp_path / "b.parquet")
+    back = pq.read_table(tmp_path / "b.parquet")
+    assert back.column("x").to_pylist() == values
+    assert back.column("full").to_pylist() == [1, 2, 3]
+
+
+def test_fits_integer_without_nulls_round_trips_the_minimum(tmp_path: Path) -> None:
+    t = pa.table(
+        {
+            "i16": pa.array([-(2**15), 1], pa.int16()),
+            "i64": pa.array([-(2**63), 1], pa.int64()),
+        }
+    )
+    pq.write_table(t, tmp_path / "a.parquet")
+    convert(tmp_path / "a.parquet", tmp_path / "a.fits")
+    from astropy.io import fits
+
+    assert not [k for k in fits.getheader(tmp_path / "a.fits", 1) if k.startswith("TNULL")]
+    convert(tmp_path / "a.fits", tmp_path / "b.parquet")
+    assert pq.read_table(tmp_path / "b.parquet").equals(t)
+
+
+def test_fits_integer_nulls_need_a_free_value(tmp_path: Path) -> None:
+    t = pa.table({"x": pa.array([-(2**15), 2**15 - 1, None], pa.int16())})
+    pq.write_table(t, tmp_path / "a.parquet")
+    with pytest.raises(InputError, match="no free null value"):
+        convert(tmp_path / "a.parquet", tmp_path / "a.fits")
+    assert not (tmp_path / "a.fits").exists()
+
+
+def _directory_partitions(tree: Path) -> None:
+    """Rewrite each ``Npix=N.parquet`` as ``Npix=N/part0.parquet`` (hats-import layout)."""
+    for f in list((tree / "dataset").glob("Norder=*/Dir=*/Npix=*.parquet")):
+        target = f.with_suffix("")
+        target.mkdir()
+        f.rename(target / "part0.parquet")
+    (tree / "partition_info.csv").unlink()
+
+
+def test_hats_input_with_directory_partitions(tmp_path: Path) -> None:
+    t = _catalogue(2000)
+    pq.write_table(t, tmp_path / "a.parquet")
+    convert(tmp_path / "a.parquet", tmp_path / "a.hats", hats_max_rows=150)
+    _directory_partitions(tmp_path / "a.hats")
+    report = convert(tmp_path / "a.hats", tmp_path / "back.parquet")
+    assert report.rows == t.num_rows
+    back = pq.read_table(tmp_path / "back.parquet")
+    _same_rows(t, back)
+    # Partitions are read in (order, pixel) order, not path order.
+    from xmatcher.hats_native import list_hats_pixels
+
+    pixels = sorted((o, p) for o, p, _ in list_hats_pixels(tmp_path / "a.hats"))
+    first = pq.read_table(
+        next((tmp_path / "a.hats" / "dataset").glob(f"Norder={pixels[0][0]}/*/Npix={pixels[0][1]}"))
+    )
+    assert back.column("id").to_pylist()[: first.num_rows] == first.column("id").to_pylist()
+
+
+def test_header_only_csv_keeps_its_columns(tmp_path: Path) -> None:
+    (tmp_path / "empty.csv").write_text("id,ra,dec\n")
+    report = convert(tmp_path / "empty.csv", tmp_path / "empty.parquet")
+    assert (report.rows, report.columns) == (0, ["id", "ra", "dec"])
+    assert pq.read_schema(tmp_path / "empty.parquet").names == ["id", "ra", "dec"]
+    report = convert(tmp_path / "empty.csv", tmp_path / "two.parquet", columns=["dec", "id"])
+    assert pq.read_schema(tmp_path / "two.parquet").names == ["dec", "id"]
+
+
+def test_fits_input_with_astropy_masks_reads_nulls(tmp_path: Path) -> None:
+    """A FITS table Astropy wrote with ``data_mask`` masks converts with its nulls."""
+    from astropy.table import MaskedColumn, Table
+
+    Table(
+        {
+            "id": [1, 2, 3],
+            "count": MaskedColumn([7, 8, 9], mask=[False, True, False]),
+            "mag": MaskedColumn([1.5, 2.5, 3.5], mask=[False, False, True]),
+        }
+    ).write(tmp_path / "masked.fits", serialize_method="data_mask")
+    convert(tmp_path / "masked.fits", tmp_path / "masked.parquet")
+    back = pq.read_table(tmp_path / "masked.parquet")
+    assert back.column_names == ["id", "count", "mag"]
+    assert back.column("count").to_pylist() == [7, None, 9]
+    assert back.column("mag").to_pylist() == [1.5, 2.5, None]
+
+
+def test_fits_input_falls_back_to_astropy(tmp_path: Path, monkeypatch) -> None:
+    from torchfits import table as fits_table
+
+    t = _catalogue(50).drop_columns(["vec"])
+    pq.write_table(t, tmp_path / "a.parquet")
+    convert(tmp_path / "a.parquet", tmp_path / "a.fits")
+
+    def reject(*args, **kwargs):
+        raise RuntimeError("unsupported FITS variant")
+
+    monkeypatch.setattr(fits_table, "read_arrow", reject)
+    convert(tmp_path / "a.fits", tmp_path / "b.parquet", columns=["id", "ra", "nint"])
+    back = pq.read_table(tmp_path / "b.parquet")
+    assert back.column_names == ["id", "ra", "nint"]
+    assert back.column("nint").to_pylist() == t.column("nint").to_pylist()

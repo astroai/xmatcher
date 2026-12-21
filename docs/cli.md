@@ -524,10 +524,12 @@ identifiers and does not read `xmatcher.yaml`; use
 [`xmatcher export-hats`](#xmatcher-export-hats) to flatten a configured or
 synced HATS catalogue.
 
-The format comes from each path: `.fits`/`.fit`, `.parquet` (or a directory
-of Parquet files), `.hats` (or any HATS directory as input), and `.csv`/`.tsv`.
-Rows stream in batches, so memory stays bounded whatever the catalogue size.
-An existing output is refused unless `--overwrite` is given.
+The format comes from each path: `.fits`/`.fit`/`.fts`, `.parquet` (or a
+directory of Parquet files), `.hats` (or any HATS directory as input), and
+`.csv`/`.tsv`. Rows stream in batches, so memory stays bounded whatever the
+catalogue size. An existing output is refused unless `--overwrite` is given;
+the source is read and the new output written in full before the old one is
+replaced, so a failed conversion leaves the old output in place.
 
 ```bash
 xmatcher convert <source> <output> [options]
@@ -564,16 +566,28 @@ xmatcher convert survey.hats survey.fits --overwrite
 
   The tree passes `hats` strict validation and also reads as a plain Parquet
   dataset. Every row needs a finite position.
-- **Reading a HATS tree.** Partitions are read in (order, pixel) order. The
+- **Reading a HATS tree.** Partitions are read in (order, pixel) order, from
+  `Npix=N.parquet` files or `Npix=N/` directories of Parquet files. The
   `_healpix_29` column is dropped unless `--keep-healpix29` is given.
+- **Reading FITS.** Torchfits streams the table; `TNULL` integers become
+  nulls. A table Astropy wrote with serialized masks (`<name>.mask` columns),
+  or one Torchfits cannot read, is read by Astropy instead, whole, with a
+  warning. NaN floats and blank strings are kept as they are stored.
+- **Reading CSV.** The columns come from the header, so a header-only file
+  converts to an empty table with its columns.
 - **FITS output.** The output is a standard binary table, written in one
   streaming pass:
   - Unsigned and `int8` integers use `TZERO`.
   - Fixed-size vectors become repeat counts.
-  - Integer nulls use `TNULL`.
+  - Integer nulls use `TNULL`, written only for a column that holds nulls.
+    Its value is the type's minimum, or its maximum when the minimum is a
+    real value, so no value reads back as null. A column with nulls that
+    uses both extremes is refused: fill its nulls or cast it first.
   - Float nulls become NaN, because FITS has no other float null.
-  - String widths come from the source FITS `TFORM`, or from one extra pass
-    over the string columns.
+  - String nulls are written blank: a binary table has no string null.
+  - String widths come from the source FITS `TFORM`. Widths not known that
+    way, and the integer null values, take one extra pass over the string
+    and integer columns.
 
 ---
 
