@@ -22,7 +22,7 @@ import numpy as np
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT / "src"))
 
-from xmatcher import matchers, ray_union  # noqa: E402
+from xmatcher import ray_union  # noqa: E402
 
 
 def _angular_sep_arcsec(ra_deg: float, dec_deg: float) -> float:
@@ -58,7 +58,7 @@ def _capped_combinations(
         np.array([0.0]),
         np.array([0], dtype=np.int64),
         pools,
-        matchers._arcsec_to_chord(radius),
+        radius,
         cap,
         centre_label=1,
         cat_labels=list(range(2, len(pools) + 2)),

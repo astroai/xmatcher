@@ -33,6 +33,10 @@ _LPIX, _LROW = "__xm_left_pix", "__xm_left_row"
 _RPIX, _RROW = "__xm_right_pix", "__xm_right_row"
 _RANK = "__xm_unique_rank"
 _UNIQUE_COLUMNS = (_LPIX, _LROW, _RPIX, _RROW, _RANK)
+# A local (non-HATS) right catalogue is sharded by HEALPix pixel; each shard
+# row keeps its original row number here, so a task restores the original
+# row order (and with it every tie-break) of the shards it reads.
+_RORDER = "__xm_right_order"
 
 
 def _hats_root(src: CatalogueSource, *, task: str = "match") -> Path:
@@ -343,12 +347,63 @@ def _match_frames(
     return result.collect()
 
 
-def _checked_pixel_task(expected: dict[str, Any] | None, *args: Any) -> pl.DataFrame:
-    """:func:`_pixel_task_payload` on a worker checked against the driver."""
+def _shard_right(
+    right_all: pl.DataFrame, src: CatalogueSource, order: int
+) -> dict[int, pl.DataFrame]:
+    """A local right catalogue split by its rows' NESTED pixel at ``order``.
+
+    Each row keeps its original row number in ``_RORDER``.  Non-finite
+    coordinates raise here, as a pixel task would.
+    """
+    from .healpix import healpix  # noqa: PLC0415
+
+    ra = right_all[src.ra_column or "ra"].cast(pl.Float64).to_numpy()
+    dec = right_all[src.dec_column or "dec"].cast(pl.Float64).to_numpy()
+    pix = healpix(ra, dec, order, label=f"catalogue '{src.name}' (right side)")
+    tagged = right_all.with_columns(
+        pl.int_range(pl.len(), dtype=pl.Int64).alias(_RORDER), pl.Series("__xm_shard", pix)
+    )
+    return {
+        int(key[0]): shard.drop("__xm_shard")
+        for key, shard in tagged.partition_by("__xm_shard", as_dict=True).items()
+    }
+
+
+def _right_shards_for(
+    shards: dict[int, Any], shard_order: int, order: int, pix: int, radius_arcsec: float
+) -> list[Any]:
+    """The shards a left pixel can match: those covering a cap of the match
+    radius around its ancestor cell at ``shard_order``."""
+    ancestor = int(pix) >> (2 * (int(order) - int(shard_order)))
+    cover = _healpix_neighbors(shard_order, ancestor, radius_arcsec=radius_arcsec)
+    return [shards[p] for p in cover if p in shards]
+
+
+def _merge_shards(shards: Sequence[pl.DataFrame], schema: pl.Schema | None) -> pl.DataFrame:
+    """Rows of ``shards`` in their original order, without ``_RORDER``."""
+    if not shards:
+        return pl.DataFrame(schema=schema)
+    return pl.concat(shards, how="vertical").sort(_RORDER).drop(_RORDER)
+
+
+def _checked_pixel_task(
+    expected: dict[str, Any] | None, shard_refs: Sequence[Any], *args: Any
+) -> pl.DataFrame:
+    """:func:`_pixel_task_payload` on a worker checked against the driver,
+    with PyTorch limited to the one CPU the task reserves.
+
+    ``shard_refs`` are object refs to the right shards this pixel can match
+    (a local right catalogue); Ray resolves only top-level refs, so they are
+    fetched here and passed on as the right payload.
+    """
+    import ray  # noqa: PLC0415
+
     from . import ray_cluster  # noqa: PLC0415
 
-    ray_cluster.check_worker(expected)
-    return _pixel_task_payload(*args)
+    ray_cluster.start_task(expected)
+    order, pix, path, right_index, right_hats, _, *rest = args
+    shards = ray.get(list(shard_refs)) if shard_refs else []
+    return _pixel_task_payload(order, pix, path, right_index, right_hats, shards, *rest)
 
 
 def _pixel_tasks_on_ray(
@@ -357,11 +412,17 @@ def _pixel_tasks_on_ray(
     right_empty_schema: pl.Schema | None,
     spec: MatchSpec,
     pair_ids: bool = False,
+    paths: Sequence[Path] = (),
+    shard_order: int = 0,
 ) -> pl.DataFrame | None:
     """Match each left pixel as a Ray task; ``None`` to run them serially here.
 
     Only a private local Ray may fall back to the serial path (and only under
     ``fallback_policy='warn'``): a named cluster that fails is an error.
+    ``paths`` are the HATS roots the tasks read, checked by the preflight.  A
+    local right catalogue arrives as shards (``args[2]``, see
+    :func:`_shard_right`): each is put in the object store once and a task
+    receives only those of its own margin, not the whole catalogue.
     """
     try:
         import ray as ray_mod  # noqa: PLC0415
@@ -380,23 +441,29 @@ def _pixel_tasks_on_ray(
         logger.warning("HATS native Ray unavailable (%s); serial pixel tasks", exc)
         return None
     try:
-        ray_cluster.preflight(ray_mod, session, engine="ray")
-        right_index, right_hats, right_all, *rest = args
+        ray_cluster.preflight(ray_mod, session, engine="ray", paths=paths)
+        right_index, right_hats, right_shards, *rest = args
         remote_fn: Any = ray_mod.remote(_checked_pixel_task)
         index_ref = ray_mod.put(right_index)
-        frame_ref = ray_mod.put(right_all)
+        shard_refs = {pix: ray_mod.put(shard) for pix, shard in (right_shards or {}).items()}
         frames: dict[int, pl.DataFrame] = {}
 
         def submit(item: tuple[int, tuple[int, int, Path]]) -> Any:
             _, (order, pix, path) = item
+            margin = (
+                []
+                if right_hats
+                else _right_shards_for(shard_refs, shard_order, order, pix, spec.radius_arcsec)
+            )
             return remote_fn.remote(
                 session.expected,
+                margin,
                 order,
                 pix,
                 str(path),
                 index_ref,
                 right_hats,
-                frame_ref,
+                None,
                 *rest,
                 right_empty_schema,
                 pair_ids,
@@ -430,9 +497,9 @@ def _pixel_task_payload(
     order: int,
     pix: int,
     left_path: str,
-    right_index: dict[int, str],
+    right_index: dict[tuple[int, int], str],
     right_hats: bool,
-    right_payload,
+    right_payload: Sequence[pl.DataFrame],
     src1: CatalogueSource,
     src2: CatalogueSource,
     spec: MatchSpec,
@@ -450,9 +517,9 @@ def _pixel_task_payload(
         )
         frames = []
         for p in marg:
-            if p not in right_index:
+            if (order, p) not in right_index:
                 continue
-            frame = _load_pixel_path(Path(right_index[p]))
+            frame = _load_pixel_path(Path(right_index[(order, p)]))
             if frame.height > 0:
                 frames.append(_with_row_ids(frame, p, _RPIX, _RROW) if pair_ids else frame)
         if frames:
@@ -462,8 +529,10 @@ def _pixel_task_payload(
             if pair_ids:
                 right_df = _with_row_ids(right_df, -1, _RPIX, _RROW)
     else:
-        # A local right catalogue carries its row identities from the driver.
-        right_df = right_payload
+        # The shards of a local right catalogue around this pixel, in the
+        # catalogue's row order; they carry their row identities from the
+        # driver.
+        right_df = _merge_shards(right_payload, right_empty_schema)
     return _match_frames(
         src1,
         src2,
@@ -578,6 +647,8 @@ def hats_native_crossmatch(
     )
     right_all = None
     right_empty_schema = None
+    right_shards: dict[int, pl.DataFrame] | None = None
+    shard_order = min(order for order, _, _ in left_pixels) if left_pixels else 0
     if right_root is not None:
         right_empty_schema = _pixel_schema(right_root, right_pixels)
     else:
@@ -634,7 +705,11 @@ def hats_native_crossmatch(
         )
         return empty.drop([c for c in _UNIQUE_COLUMNS if c in empty.columns])
 
-    right_idx_str = {pix: str(path) for _, pix, path in right_pixels}
+    right_idx_str = {(order, pix): str(path) for order, pix, path in right_pixels}
+    if right_all is not None:
+        right_empty_schema = right_all.schema
+        right_shards = _shard_right(right_all, src2, shard_order)
+        right_all = None  # the shards hold the rows now
 
     def finish(frame: pl.DataFrame) -> pl.DataFrame:
         if not unique:
@@ -643,9 +718,15 @@ def hats_native_crossmatch(
         return _unique_over_pixels(frame, spec, left_columns)
 
     if eng == "ray":
-        args = (right_idx_str, right_hats, right_all, src1, src2, pixel_spec, right_suffix, eng)
+        args = (right_idx_str, right_hats, right_shards, src1, src2, pixel_spec, right_suffix, eng)
         on_ray = _pixel_tasks_on_ray(
-            left_pixels, args, right_empty_schema, pixel_spec, pair_ids=unique
+            left_pixels,
+            args,
+            right_empty_schema,
+            pixel_spec,
+            pair_ids=unique,
+            paths=[root for root in (left_root, right_root) if root is not None],
+            shard_order=shard_order,
         )
         if on_ray is not None:
             return finish(on_ray)
@@ -657,7 +738,9 @@ def hats_native_crossmatch(
             str(path),
             right_idx_str,
             right_hats,
-            right_all,
+            []
+            if right_shards is None
+            else _right_shards_for(right_shards, shard_order, order, pix, spec.radius_arcsec),
             src1,
             src2,
             pixel_spec,

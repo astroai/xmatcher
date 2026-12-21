@@ -17,7 +17,7 @@ import numpy as np
 import polars as pl
 import pytest
 
-from xmatcher import hats_native, matchers, mirror, ray_union
+from xmatcher import hats_native, mirror, ray_union
 from xmatcher.exceptions import CrossMatchError
 from xmatcher.healpix import healpix29
 from xmatcher.sources import CatalogueSource
@@ -610,7 +610,7 @@ def test_block_combos_gates_rows_with_lower_indexed_mate() -> None:
     (regression: the canonical filter only dropped combos *selecting* a
     lower partner, so a mated B row still emitted its {B, C} sets and
     participated twice; the sequential oracle emits one '1+2+3' row)."""
-    chord = matchers._arcsec_to_chord(5.0)
+    radius = 5.0
     centre_ra = np.array([0.0])
     centre_dec = np.array([0.0005])  # 1.8" from the lower-indexed mate
     cat_sel, seps, srcs, _ = ray_union._block_combos(
@@ -621,7 +621,7 @@ def test_block_combos_gates_rows_with_lower_indexed_mate() -> None:
             (np.array([0.0]), np.array([0.0])),  # catalogue 1 (LOWER)
             (np.array([0.0010]), np.array([0.0])),  # catalogue 3 (higher)
         ],
-        chord,
+        radius,
         max_tuples=10_000,
         centre_label=2,
         cat_labels=[1, 3],
@@ -637,7 +637,7 @@ def test_block_combos_gates_rows_with_lower_indexed_mate() -> None:
             (np.array([], dtype=float), np.array([], dtype=float)),  # no A row
             (np.array([0.0010]), np.array([0.0])),
         ],
-        chord,
+        radius,
         max_tuples=10_000,
         centre_label=2,
         cat_labels=[1, 3],
@@ -654,7 +654,7 @@ def test_max_tuples_cap_full_product_under_cap_and_sep_cut() -> None:
     n = 40
     ra = (0.00002 * np.arange(n)).round(9)  # 0.072" spacing, 2.9" span
     dec = np.zeros(n)
-    chord = matchers._arcsec_to_chord(5.0)
+    radius = 5.0
     centre = (np.zeros(1), np.zeros(1))
 
     # product = 41 <= cap: every combo, in pool-index order, no singles
@@ -663,7 +663,7 @@ def test_max_tuples_cap_full_product_under_cap_and_sep_cut() -> None:
         centre[1],
         np.array([0], dtype=np.int64),
         [(ra, dec), (np.array([], dtype=float), np.array([], dtype=float))],
-        chord,
+        radius,
         max_tuples=10_000,
         centre_label=1,
         cat_labels=[2, 3],
@@ -678,7 +678,7 @@ def test_max_tuples_cap_full_product_under_cap_and_sep_cut() -> None:
         centre[1],
         np.array([0], dtype=np.int64),
         [(ra, dec), (np.array([], dtype=float), np.array([], dtype=float))],
-        chord,
+        radius,
         max_tuples=10,
         centre_label=1,
         cat_labels=[2, 3],
@@ -693,7 +693,7 @@ def test_max_tuples_cap_full_product_under_cap_and_sep_cut() -> None:
             centre[1],
             np.array([0], dtype=np.int64),
             [(ra, dec)],
-            chord,
+            radius,
             max_tuples=10,
             centre_label=1,
             cat_labels=[2],
@@ -760,6 +760,96 @@ def test_driver_progress_state_and_run_log(tmp_path: Path) -> None:
 
     joined = _read_output(out)
     assert {c for c in ("ra", "dec", "m", "n", "_src_cats", "sep_arcsec")} <= set(joined.columns)
+
+    # Every task's telemetry is kept, keyed like its chunk file.
+    plan = ray_union.last_plan()
+    assert plan is not None
+    keys = {c.key for c in plan.chunks} | {r.key for r in plan.rest}
+    assert set(state["task_stats"]) == keys
+    for stats in state["task_stats"].values():
+        assert stats["seconds"] >= 0 and stats["peak_rss_gib"] > 0
+        assert "centre_rows" in stats and "pool_rows" in stats
+
+    # The end-of-run QA summary counts rows by membership.
+    by_sources = joined["_src_cats"].value_counts().iter_rows()
+    assert state["qa"]["rows_by_sources"] == dict(sorted(by_sources))
+    assert state["qa"]["matched_rows"] == 2
+    assert state["qa"]["ambiguous_centre_rows"] == 0
+    # the pipeline's done event carries it too (the driver wrapper logs its own)
+    assert [e["qa"] for e in events if e["event"] == "done" and "qa" in e] == [state["qa"]]
+
+
+def test_union_counts_centre_rows_with_several_mates(tmp_path: Path) -> None:
+    """A centre row with two candidate mates in one catalogue leads two row
+    sets: the chunk reports it as ambiguous."""
+    sources = [
+        _pixeled_catalogue(tmp_path / "a", "a", pl.DataFrame({"ra": [10.0], "dec": [0.0]}), 6),
+        _pixeled_catalogue(
+            tmp_path / "b",
+            "b",
+            pl.DataFrame({"ra": [10.0, 10.0 + 0.5 / 3600], "dec": [0.0, 0.0]}),
+            6,
+        ),
+    ]
+    plan = ray_union.build_union_plan(
+        sources,
+        sep_arcsec=1.0,
+        hats_threshold=100,
+        task_rows=100,
+        chunk_memory_gb=1.0,
+        max_tuples=10,
+        out_dir=str(tmp_path / "out"),
+    )
+    result = ray_union._run_chunk(plan, plan.chunks[0])
+    assert result["rows"] == 2
+    assert result["stats"]["ambiguous_centre_rows"] == 1
+
+
+def test_union_tasks_run_one_per_worker_process(monkeypatch) -> None:
+    """A fresh worker per task returns the pools' memory and makes the peak
+    RSS in task_stats the task's own; each task checks its worker and limits
+    its threads first."""
+    from xmatcher import ray_cluster
+
+    chunk_fn = ray_union._chunk_task_factory()
+    rest_fn = ray_union._rest_task_factory()
+    assert chunk_fn._default_options["max_calls"] == 1
+    assert rest_fn._default_options["max_calls"] == 1
+    calls: list[object] = []
+    monkeypatch.setattr(ray_cluster, "start_task", lambda expected: calls.append(expected))
+    monkeypatch.setattr(ray_union, "_run_chunk", lambda plan, chunk: {"key": "c", "rows": 1})
+    monkeypatch.setattr(ray_union, "_run_rest", lambda plan, rest: {"key": "r", "rows": 0})
+    result = chunk_fn._function(None, None, {"python": "3.13"})
+    assert result["stats"]["seconds"] >= 0 and result["stats"]["peak_rss_gib"] > 0
+    assert rest_fn._function(None, None, None)["key"] == "r"
+    assert calls == [{"python": "3.13"}, None]
+
+
+def test_union_joins_the_cluster_before_it_plans(tmp_path: Path, monkeypatch) -> None:
+    """A cluster that cannot be joined is reported before the planner reads
+    every partition footer."""
+    from xmatcher import ray_cluster
+
+    source = _catalogue(tmp_path / "a", "a", pl.DataFrame({"ra": [1.0], "dec": [2.0]}))
+    planned: list[bool] = []
+    monkeypatch.setattr(ray_union, "build_union_plan", lambda *a, **k: planned.append(True))
+
+    def refuse(ray, *, engine, settings=None):
+        raise ray_cluster.RayInitError("cluster stopped", target=ray_cluster.LOCAL)
+
+    monkeypatch.setattr(ray_cluster, "connect", refuse)
+    with pytest.raises(CrossMatchError, match="cluster stopped"):
+        ray_union.ray_union_match([source, source], sep_arcsec=1.0, output_file=str(tmp_path / "o"))
+    assert planned == []
+
+
+def test_union_without_ray_names_the_extra(tmp_path: Path, monkeypatch) -> None:
+    import sys
+
+    source = _catalogue(tmp_path / "a", "a", pl.DataFrame({"ra": [1.0], "dec": [2.0]}))
+    monkeypatch.setitem(sys.modules, "ray", None)
+    with pytest.raises(CrossMatchError, match=r"needs Ray: install xmatcher with the 'ray' extra"):
+        ray_union.ray_union_match([source, source], sep_arcsec=1.0, output_file=str(tmp_path / "o"))
 
 
 # --------------------------------------------------------------------------- #
@@ -1193,6 +1283,12 @@ def test_ray_union_target_epoch_and_pm_prior(tmp_path: Path) -> None:
     df = _read_output(out)
     assert df.height == 1
     assert df["_src_cats"][0] == "1+2"
+    # The planner measured the move on the cluster and kept it per partition.
+    plan = ray_union.last_plan()
+    assert plan is not None
+    moved = plan.catalogues[0].partitions[0].motion_deg * 3600.0
+    assert moved == pytest.approx(1.6, rel=1e-3)
+    assert plan.catalogues[1].partitions[0].motion_deg == 0.0  # no proper motion
 
 
 def test_resume_invalidates_changed_input_and_preserves_existing_ray(tmp_path):
@@ -1237,63 +1333,130 @@ def test_resume_rejects_missing_or_corrupt_fingerprint(tmp_path):
 def test_block_combos_stops_before_a_dense_expansion(monkeypatch) -> None:
     """Two pools of 40 coincident rows expand to 40 * 41 * 41 = 67k row sets.
 
-    The budget is checked per row before any combination is materialised, so
-    the error names the block and the knobs that would fix it.
+    The budget is checked per row before any combination is materialised.
     """
     ra = np.linspace(10.0, 10.0 + 1e-4, 40)
     dec = np.zeros(40)
-    chord = 2 * math.sin(math.radians(2.0 / 3600.0) / 2)
-    with pytest.raises(CrossMatchError) as excinfo:
+    with pytest.raises(ray_union.BlockOverflow, match="chunk c0-00000 rows 0-40"):
         ray_union._block_combos(
             ra,
             dec,
             np.arange(40, dtype=np.int64),
             [(ra.copy(), dec.copy()), (ra.copy(), dec.copy())],
-            chord,
+            2.0,
             10_000,
             centre_label=1,
             cat_labels=(2, 3),
             max_block_rows=1_000,
             block_label="chunk c0-00000 rows 0-40",
         )
-    message = str(excinfo.value)
-    assert "chunk c0-00000 rows 0-40" in message
-    assert "--chunk-memory-gb" in message
-    assert "lower --max-tuples" in message
 
 
-def test_dense_union_fails_at_run_time_with_the_memory_knob(tmp_path: Path) -> None:
-    """A plan that passes the pool guard still stops when output explodes."""
+def _dense_pair(tmp_path: Path) -> list[CatalogueSource]:
     step = 0.1 / 3600.0  # 0.1 arcsec grid: every row has ~50 mates inside 2"
     rows = [(10.0 + (i % 10) * step, 5.0 + (i // 10) * step) for i in range(50)]
-    left = _catalogue(
-        tmp_path / "left",
-        "left",
-        pl.DataFrame(
-            {"ra": [r[0] for r in rows], "dec": [r[1] for r in rows], "id": list(range(50))}
+    ra = [r[0] for r in rows]
+    dec = [r[1] for r in rows]
+    return [
+        _catalogue(
+            tmp_path / "left", "left", pl.DataFrame({"ra": ra, "dec": dec, "id": range(50)})
         ),
-    )
-    right = _catalogue(
-        tmp_path / "right",
-        "right",
-        pl.DataFrame(
-            {"ra": [r[0] for r in rows], "dec": [r[1] for r in rows], "id2": list(range(50))}
+        _catalogue(
+            tmp_path / "right", "right", pl.DataFrame({"ra": ra, "dec": dec, "id2": range(50)})
         ),
-    )
-    with pytest.raises(CrossMatchError) as excinfo:
-        ray_union.ray_union_match(
-            [left, right],
+    ]
+
+
+def test_dense_block_is_split_to_fit_the_task_estimate(tmp_path: Path, monkeypatch) -> None:
+    """A dense field expands a block far past its inputs.  The block is split
+    until its output fits the allowance the task's memory estimate holds, and
+    the rows are those of one unsplit block, in the same order."""
+    sources = _dense_pair(tmp_path)
+
+    def run(out: Path) -> pl.DataFrame:
+        plan = ray_union.build_union_plan(
+            sources,
             sep_arcsec=2.0,
-            output_file=str(tmp_path / "out.hats"),
-            # The pool is ~100 rows (well under this budget); the 50x50 row
-            # sets per hub row are not, so the run-time guard must stop them.
-            chunk_memory_gb=1e-5,
-            task_rows=10_000,
             hats_threshold=10_000,
+            task_rows=10_000,
+            chunk_memory_gb=1.0,
+            max_tuples=100,
+            out_dir=str(out),
         )
-    message = str(excinfo.value)
-    assert "--chunk-memory-gb" in message
-    assert "output rows" in message
+        (chunk,) = [c for c in plan.chunks if c.center == 0]
+        ray_union._run_chunk(plan, chunk)
+        return pl.read_parquet(out / "chunks" / f"{chunk.key}.parquet")
+
+    sizes: list[int] = []
+    real = ray_union._block_combos
+
+    def recorded(centre_ra, *args, **kwargs):
+        sizes.append(len(centre_ra))
+        return real(centre_ra, *args, **kwargs)
+
+    monkeypatch.setattr(ray_union, "_block_combos", recorded)
+    split = run(tmp_path / "split")
+    # 50 centre rows emit one set per mate: far over a 50 * 4 + 100 budget
+    assert split.height > ray_union._block_rows(50, 100)
+    assert sizes[0] == 50 and min(sizes) < 50
+    monkeypatch.setattr(ray_union, "_BLOCK_ROWS_PER_CENTRE", 1000)
+    sizes.clear()
+    whole = run(tmp_path / "whole")
+    assert sizes == [50]
+    assert split.equals(whole)
+
+
+def test_union_refuses_a_budget_below_one_output_block(tmp_path: Path) -> None:
+    """Each task's estimate includes one output block, so a budget that
+    cannot hold it is refused while planning, before any task runs."""
+    with pytest.raises(CrossMatchError, match="--chunk-memory-gb"):
+        ray_union.build_union_plan(
+            _dense_pair(tmp_path),
+            sep_arcsec=2.0,
+            hats_threshold=10_000,
+            task_rows=10_000,
+            chunk_memory_gb=1e-5,
+            max_tuples=10_000,
+            out_dir=str(tmp_path / "out"),
+        )
+
+
+def test_union_reserves_each_tasks_own_estimate(tmp_path: Path, monkeypatch) -> None:
+    """Every task reserves the worker baseline plus its own data estimate
+    (not a flat --chunk-memory-gb), and a task no worker can hold stops the
+    run before anything is submitted."""
+    from xmatcher import ray_cluster
+
+    rng = np.random.default_rng(3)
+    big = pl.DataFrame({"ra": rng.uniform(10, 10.5, 300), "dec": rng.uniform(5, 5.5, 300)})
+    small = pl.DataFrame({"ra": [200.0], "dec": [-40.0]})
+    sources = [
+        _tiled_catalogue(tmp_path / "a", "a", pl.concat([big, small]), threshold=200),
+        _tiled_catalogue(tmp_path / "b", "b", big, threshold=200),
+    ]
+    seen: dict[str, float] = {}
+
+    def capture(ray, items, submit, on_result, *, request_of, **kwargs):
+        for item in items:
+            seen[item[1].key] = request_of(item)["memory"]
+        raise RuntimeError("captured")
+
+    monkeypatch.setattr(ray_cluster, "run_bounded", capture)
+    with pytest.raises(RuntimeError, match="captured"):
+        ray_union.ray_union_match(sources, sep_arcsec=1.0, output_file=str(tmp_path / "o1"))
+    plan = ray_union.last_plan()
+    assert plan is not None
+    tasks = {t.key: t for t in [*plan.chunks, *plan.rest]}
+    assert seen == {k: float(ray_union._TASK_BASE_BYTES + t.memory_bytes) for k, t in tasks.items()}
+    assert len(set(seen.values())) > 1  # sized per task
+
+    monkeypatch.setattr(ray_cluster, "largest_worker_memory", lambda ray, target: 1024**3)
+    seen.clear()
+    with pytest.raises(
+        CrossMatchError, match=r"reserves 2\.\d GiB of memory, more than any worker"
+    ):
+        ray_union.ray_union_match(sources, sep_arcsec=1.0, output_file=str(tmp_path / "o2"))
+    assert seen == {}
 
 
 def test_ray_union_output_is_a_strictly_valid_hats_catalogue(tmp_path: Path) -> None:

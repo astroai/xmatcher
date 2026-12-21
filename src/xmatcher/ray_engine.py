@@ -32,6 +32,9 @@ logger = logging.getLogger(__name__)
 
 # Lazy-initialised Ray remote function (avoids import-time @ray.remote failure).
 _RAY_PIXEL_BATCH = None
+#: Most left rows one pixel-batch task matches: a denser pixel is split into
+#: several tasks so it does not become the run's one long straggler.
+_MAX_BATCH_ROWS = 200_000
 
 
 def ray_available() -> bool:
@@ -58,7 +61,6 @@ def _get_ray_pixel_batch():
 
     @ray.remote  # type: ignore[name-defined]
     def _ray_pixel_batch(
-        l_pix_int: int,
         indices_arr: np.ndarray,
         l_xyz_ref,
         r_xyz_refs: dict,
@@ -67,7 +69,8 @@ def _get_ray_pixel_batch():
         chord_max: float,
         expected: dict | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Process one left HEALPix pixel batch as a Ray task.
+        """Process one batch of left rows (one HEALPix pixel, or a slice of a
+        dense one) as a Ray task.
 
         ``r_xyz_refs``/``r_groups_ref`` hold *only* this batch's neighbouring
         right pixels (the driver scopes them with a cone search), so a worker
@@ -77,7 +80,8 @@ def _get_ray_pixel_batch():
         """
         from .matchers import _chord_to_arcsec, _SkySearch
 
-        ray_cluster.check_worker(expected)
+        # One torch thread per Ray task; tasks parallelise across pixels.
+        ray_cluster.start_task(expected)
         empty = (
             np.array([], dtype=np.int64),
             np.array([], dtype=np.int64),
@@ -109,10 +113,6 @@ def _get_ray_pixel_batch():
             dec = np.degrees(np.arctan2(xyz[:, 2], np.hypot(xyz[:, 0], xyz[:, 1])))
             return ra, dec
 
-        # One torch thread per Ray task; tasks parallelise across pixels.
-        import torch  # noqa: PLC0415
-
-        torch.set_num_threads(1)
         search = _SkySearch(*radec(margin_xyz))
         local_l, local_r, seps = search.within(
             *radec(batch_xyz), float(_chord_to_arcsec(chord_max))
@@ -261,13 +261,15 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
     l_sort_idx = np.argsort(l_pix, kind="stable")
     l_sorted_pix = l_pix[l_sort_idx]
     l_unique_indices = _first_occurrence_indices(l_sorted_pix)
-    l_unique_pix = l_sorted_pix[l_unique_indices]
-    l_splits = np.split(l_sort_idx, l_unique_indices[1:])
-    # Keep numpy arrays (not Python int lists) — a full-sky catalogue has
-    # millions of row indices and ``.tolist()`` triples their footprint.
-    l_by_pix: dict[int, np.ndarray] = {
-        int(k): v for k, v in zip(l_unique_pix, l_splits, strict=False)
-    }
+    # One batch per left pixel, a dense pixel split into slices of at most
+    # _MAX_BATCH_ROWS rows.  Keep numpy arrays (not Python int lists): a
+    # full-sky catalogue has millions of row indices and ``.tolist()`` triples
+    # their footprint.
+    batches = [
+        rows[start : start + _MAX_BATCH_ROWS]
+        for rows in np.split(l_sort_idx, l_unique_indices[1:])
+        for start in range(0, len(rows), _MAX_BATCH_ROWS)
+    ]
 
     # Group right by pixel.
     r_sort_idx = np.argsort(r_pix, kind="stable")
@@ -303,8 +305,7 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
     # pairs are never missed.
     pixel_batch_fn = _get_ray_pixel_batch()
 
-    def submit(batch: tuple[int, np.ndarray]):
-        l_pix_int, left_indices = batch
+    def submit(left_indices: np.ndarray):
         indices_arr = np.asarray(left_indices, dtype=np.int64)
         rep_i = int(indices_arr[indices_arr.shape[0] // 2])
         batch_xyz = l_xyz[indices_arr]
@@ -324,7 +325,6 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
         task_refs = {int(p): r_xyz_refs[int(p)] for p in npix if int(p) in r_xyz_refs}
         task_groups = {int(p): r_groups[int(p)] for p in npix if int(p) in r_groups}
         return pixel_batch_fn.remote(
-            l_pix_int,
             indices_arr,
             l_xyz_ref,
             task_refs,
@@ -334,36 +334,45 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
             session.expected,
         )
 
-    total_batches = len(l_by_pix)
+    total_batches = len(batches)
     logger.info(
         "Running %d pixel batches on Ray workers (at most %d at once).",
         total_batches,
         session.settings.max_in_flight,
     )
-    results: list = []
+    # Non-empty results only, by column; a finished batch's tuple is not kept.
+    l_parts: list[np.ndarray] = []
+    r_parts: list[np.ndarray] = []
+    sep_parts: list[np.ndarray] = []
+    done = 0
     start_time = time.time()
     last_log = start_time
 
     def finished(_batch, result) -> None:
-        nonlocal last_log
-        results.append(result)
+        nonlocal last_log, done
+        done += 1
+        l_idx, r_idx, batch_seps = result
+        if l_idx.size:
+            l_parts.append(l_idx)
+            r_parts.append(r_idx)
+            sep_parts.append(batch_seps)
         now = time.time()
         # At most one progress line per second.
-        if len(results) == total_batches or now - last_log >= 1.0:
-            rate = len(results) / max(now - start_time, 1e-6)
+        if done == total_batches or now - last_log >= 1.0:
+            rate = done / max(now - start_time, 1e-6)
             logger.info(
                 "Ray progress: %d/%d batches (%.0f%%, %.1f/s, ETA %.0fs)",
-                len(results),
+                done,
                 total_batches,
-                100.0 * len(results) / total_batches,
+                100.0 * done / total_batches,
                 rate,
-                (total_batches - len(results)) / rate if rate > 0 else 0,
+                (total_batches - done) / rate if rate > 0 else 0,
             )
             last_log = now
 
     ray_cluster.run_bounded(
         ray,
-        list(l_by_pix.items()),
+        batches,
         submit,
         finished,
         settings=session.settings,
@@ -372,20 +381,16 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
         target=session.target,
     )
 
-    # Concatenate per-pixel batch results.
-    l_parts, r_parts, sep_parts = [], [], []
-    for l_idx, r_idx, seps in results:
-        if l_idx.size == 0:
-            continue
-        l_parts.append(l_idx)
-        r_parts.append(r_idx)
-        sep_parts.append(seps)
-
     if not l_parts:
         return empty
+    # One column at a time, freeing its parts: the driver never holds two
+    # full copies of every column.
     left_idx = np.concatenate(l_parts)
+    l_parts.clear()
     right_idx = np.concatenate(r_parts)
+    r_parts.clear()
     seps = np.concatenate(sep_parts)
+    sep_parts.clear()
 
     # Sort deterministically by (left_idx, right_idx) to match _local_match order.
     order = np.lexsort((right_idx, left_idx))

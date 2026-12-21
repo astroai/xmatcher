@@ -41,8 +41,10 @@ at the token file `RAY_AUTH_TOKEN_PATH`, or `~/.ray/auth_token` by default.
 A canfar-lab manager writes that file into the `/arc` home when the cluster
 starts, so sessions of the cluster's owner already have it.
 
-A missing token stops the run before it connects, and the message names the
-file it looked for. A refused token means the file is not the one the
+xmatcher sets `RAY_AUTH_TOKEN_PATH` only while it connects and then restores
+the value the calling process had, so later Ray sessions of the same process
+are not pointed at the file. A missing token stops the run before it connects,
+and the message names the file it looked for. A refused token means the file is not the one the
 cluster started with. Restart the cluster
 (`canfar lab cluster stop -y && canfar lab cluster start`) if the token
 changed. For a cluster without token authentication, set
@@ -101,6 +103,11 @@ image, from a `py_executable` that exists on the head, or through a `uv` or
 
 ## Preflight checks
 
+`ray-union` and `ray-anchor` join the cluster and run these checks before
+they plan, so a stopped cluster, a refused token, a missing Ray install or
+a worker with other software is reported before the planner reads every
+partition footer.
+
 On a remote cluster, before the first task, the driver runs one probe on
 every worker node (a head started without CPUs runs no tasks and is skipped).
 If no worker is up, it runs one probe, which makes an autoscaling cluster
@@ -135,14 +142,34 @@ rather than match options:
 | `XMATCHER_RAY_STALL_SECONDS` | `900` | How long without a finished task before the driver logs why. |
 | `XMATCHER_RAY_RUNTIME_ENV` | unset | The runtime_env for the nodes (see [above](#software-on-the-workers)). |
 
-Each task asks for one CPU. `ray-union` and `ray-anchor` tasks also reserve
-Ray memory. When no task has finished for `XMATCHER_RAY_STALL_SECONDS`, the
+Each task asks for one CPU and limits PyTorch to one thread, so tasks
+parallelise across CPUs without oversubscribing them. `ray-union` and
+`ray-anchor` tasks run in a fresh worker process each (`max_calls=1`): the
+process returns its memory when the task ends, and the peak resident memory
+each task reports is its own. The driver logs each task's wall time and
+peak memory (`-v`) and keeps them under `task_stats` in `resume.state`.
+
+`ray-union` and `ray-anchor` tasks also reserve Ray memory: a 2 GiB worker
+baseline plus the task's own estimate, computed while planning from its row
+counts and column types (see [Gaia-anchored masters](ray-anchor.md#resume-and-scheduling)
+and the `ray-union` section of the [user guide](usage.md#distributed-full-sky-union-ray-union)).
+Small tasks therefore share a node, and a node never takes more large ones
+than its memory holds. A reservation is never lowered to fit a node. When the
+largest one exceeds the memory of every running worker and of every pool the
+canfar-lab autoscaler can start, the run stops before any task is submitted
+and names the task. When no worker size is known yet, the run starts and
+the stall diagnosis below reports a task that cannot be placed.
+
+When no task has finished for `XMATCHER_RAY_STALL_SECONDS`, the
 driver logs one of three diagnoses. The tasks may be infeasible, because no
 pool of the CANFAR cluster can hold the largest request. They may be waiting
 for a worker that the autoscaler should add. When the canfar-lab
 autoscaler keeps failing to start that worker (for example, Skaha cannot pull
 the worker image), the message quotes its last launch error. Or, when the
-cluster has room, they may simply be long. Nothing is cancelled.
+cluster has room, they may simply be long. A stall cancels nothing, and a
+diagnosis that fails (for example, a malformed `cluster.json`) is logged
+rather than ending the run. When the driver itself fails (a task error,
+Ctrl-C), it cancels the tasks it submitted and has not collected yet.
 
 ## Who wrote an output
 

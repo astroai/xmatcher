@@ -8,6 +8,7 @@ import pytest
 
 from tests.test_ray_union import _pixeled_catalogue
 from xmatcher import hats_native, matchers, ray_union
+from xmatcher.healpix import healpix
 
 
 def _combos(pools, *, max_tuples=10000, matcher="sky", **kwargs):
@@ -16,13 +17,61 @@ def _combos(pools, *, max_tuples=10000, matcher="sky", **kwargs):
         np.array([0.0]),
         np.array([0]),
         pools,
-        matchers._arcsec_to_chord(10.0),
+        10.0,
         max_tuples,
         centre_label=1,
         cat_labels=list(range(2, len(pools) + 2)),
         matcher=matcher,
         **kwargs,
     )
+
+
+def test_union_chunk_builds_each_pool_index_once(tmp_path, monkeypatch, counted_search):
+    """One torchsky index per pool and task, queried once per block of centre
+    rows (scipy's cKDTree was rebuilt per block and queried row by row)."""
+    rng = np.random.default_rng(5)
+    frame = pl.DataFrame({"ra": rng.uniform(42, 42.01, 30), "dec": rng.uniform(5, 5.01, 30)})
+    sources = [_pixeled_catalogue(tmp_path / str(i), str(i), frame, 6) for i in range(3)]
+    plan = _plan(sources, tmp_path / "out")
+    monkeypatch.setattr(ray_union, "_HUB_BLOCK", 10)
+    chunk = next(c for c in plan.chunks if c.center == 2)
+    ray_union._run_chunk(plan, chunk)
+    # two lower pools: one leader index for catalogue 1 (queried by 2's pool),
+    # then one index per pool for the centre blocks
+    assert counted_search.built == [30, 30, 30]
+    assert counted_search.queries == [30, 10, 10, 10, 10, 10, 10]
+
+
+def test_union_pairs_use_torchsky_separations_and_radius_rule():
+    """Union pairs follow the same search as every other engine: torchsky's
+    exact great-circle separations and its inclusive radius, so a pair at
+    exactly the radius joins its row set."""
+    import torch
+    from torchsky.catalogs import match_within
+
+    ra = np.array([1.234567e-4, 2.0e-4, 3.0e-4])
+    dec = np.array([0.0, 1.1e-4, -2.0e-4])
+    seps = match_within(
+        torch.zeros(1, dtype=torch.float64),
+        torch.zeros(1, dtype=torch.float64),
+        torch.tensor(ra),
+        torch.tensor(dec),
+        10.0,
+    )
+    order = np.argsort(seps.right_index.numpy())
+    exact = seps.separation_arcsec.numpy()[order]
+    sels, got, _, _ = ray_union._block_combos(
+        np.array([0.0]),
+        np.array([0.0]),
+        np.array([0]),
+        [(ra, dec)],
+        float(exact[1]),  # the middle pair sits exactly on the radius
+        10,
+        centre_label=1,
+        cat_labels=[2],
+    )
+    assert sels[0].tolist() == [0, 1]
+    assert got.tolist() == exact[:2].tolist()  # bit-identical separations
 
 
 def test_union_cap_uses_actual_separations_with_sparse_pool_ids():
@@ -60,56 +109,72 @@ def test_union_ellipse_handles_ra_wrap():
 
 
 def _plan(sources, out, **kwargs):
-    return ray_union.build_union_plan(
-        sources,
-        sep_arcsec=1.0,
-        hats_threshold=1000,
-        task_rows=10000,
-        chunk_memory_gb=1.0,
-        max_tuples=1000,
-        out_dir=str(out),
-        **kwargs,
-    )
+    options = {
+        "sep_arcsec": 1.0,
+        "hats_threshold": 1000,
+        "task_rows": 10000,
+        "chunk_memory_gb": 1.0,
+        "max_tuples": 1000,
+        "out_dir": str(out),
+    }
+    return ray_union.build_union_plan(sources, **(options | kwargs))
 
 
-def test_union_memory_guard_uses_binary_gibibytes(tmp_path, monkeypatch):
-    from xmatcher.exceptions import CrossMatchError
-
-    sources = [
+def _wide_pair(tmp_path, columns):
+    extra = {f"c{i}": [float(i)] for i in range(columns)}
+    return [
         _pixeled_catalogue(
-            tmp_path / str(i),
-            str(i),
-            pl.DataFrame({"ra": [10.0], "dec": [0.0]}),
+            tmp_path / f"{columns}-{i}",
+            f"w{i}",
+            pl.DataFrame({"ra": [10.0], "dec": [0.0]} | extra),
             6,
         )
         for i in range(2)
     ]
-    # Two matching one-row partitions form a 2-row pool. 1e9 bytes is below
-    # 0.95 GiB, while the exact 1 GiB estimate must fit a 1 GiB budget.
-    for bytes_per_row, budget_gib in ((500_000_000, 0.95), (512 * 1024**2, 1.0)):
-        monkeypatch.setattr(ray_union, "_BYTES_PER_ROW", bytes_per_row)
-        plan = ray_union.build_union_plan(
-            sources,
-            sep_arcsec=1.0,
-            hats_threshold=1000,
-            task_rows=10000,
-            chunk_memory_gb=budget_gib,
-            max_tuples=1000,
-            out_dir=str(tmp_path / "out"),
-        )
-        assert plan.chunks[0].est_rows == 2
 
-    # A row count below task_rows must still respect the independent memory budget.
-    with pytest.raises(CrossMatchError, match="chunk-memory-gb"):
-        ray_union.build_union_plan(
-            sources,
-            sep_arcsec=1.0,
-            hats_threshold=1000,
-            task_rows=10000,
-            chunk_memory_gb=0.99,
-            max_tuples=1000,
-            out_dir=str(tmp_path / "out"),
+
+def test_union_memory_estimates_read_the_column_types(tmp_path):
+    """Each task's estimate comes from its own rows and column types, not a
+    fixed 64 bytes per row: a wide schema costs more, and the guard compares
+    the estimate with --chunk-memory-gb in GiB."""
+    from xmatcher.exceptions import CrossMatchError
+
+    narrow = _plan(_wide_pair(tmp_path, 0), tmp_path / "out")
+    wide = _plan(_wide_pair(tmp_path, 400), tmp_path / "out")
+    chunk = wide.chunks[0]
+    assert chunk.est_rows == 2
+    # two 1-row pools of 402 float columns, held twice, and one output block
+    assert chunk.memory_bytes > 2 * 2 * 402 * 8
+    assert chunk.memory_bytes > 10 * narrow.chunks[0].memory_bytes
+    largest = max(t.memory_bytes for t in [*wide.chunks, *wide.rest])
+    _plan(_wide_pair(tmp_path, 400), tmp_path / "out", chunk_memory_gb=largest / 1024**3)
+    with pytest.raises(CrossMatchError, match="from the column types"):
+        _plan(
+            _wide_pair(tmp_path, 400),
+            tmp_path / "out",
+            chunk_memory_gb=0.999 * largest / 1024**3,
         )
+
+
+def test_union_rest_estimate_counts_only_the_partner_positions(tmp_path):
+    """A rest task reads its partners' positions only, so a wide partner
+    adds little to its estimate (and the task reads only those columns)."""
+    narrow = _pixeled_catalogue(tmp_path / "n", "n", pl.DataFrame({"ra": [10.0], "dec": [0.0]}), 6)
+    wide = _pixeled_catalogue(
+        tmp_path / "w",
+        "w",
+        pl.DataFrame(
+            {"ra": [10.0, 50.0], "dec": [0.0, 0.0]} | {f"c{i}": [1.0, 2.0] for i in range(400)}
+        ),
+        6,
+    )
+    third = _pixeled_catalogue(tmp_path / "t", "t", pl.DataFrame({"ra": [50.0], "dec": [0.0]}), 6)
+    plan = _plan([narrow, third, wide], tmp_path / "out")
+    rest = next(r for r in plan.rest if r.cat == 1)
+    assert rest.cand_idx == {2: [1]}
+    chunk = next(c for c in plan.chunks if c.key == f"c1-{rest.part_idx:05d}")
+    assert rest.memory_bytes < chunk.memory_bytes / 10
+    assert ray_union._run_rest(plan, rest)["rows"] == 0  # its one row pairs with w
 
 
 def test_assemble_block_does_not_allocate_unused_null_frame(monkeypatch):
@@ -152,17 +217,32 @@ def test_assemble_block_does_not_allocate_unused_null_frame(monkeypatch):
     assert result.select("id", "id_2").rows() == [(1, 2)]
 
 
-def test_union_plan_covers_actual_uncertainties(tmp_path):
+@pytest.mark.parametrize("matcher", ["skyerr", "skyellipse"])
+def test_union_plan_errors_never_widen_the_cone(tmp_path, monkeypatch, matcher):
+    """The radius is the hard ceiling of every matcher's pair test, so large
+    (or corrupt) positional errors cannot reach a pair beyond it: the plan
+    reads no partition to measure them and cones stay at the radius."""
+    from xmatcher.storage import LocalStorage
+
     sources = []
     for i, ra in enumerate([0.0, 0.15]):
         src = _pixeled_catalogue(
             tmp_path / str(i), str(i), pl.DataFrame({"ra": [ra], "dec": [0.0], "err": [400.0]}), 12
         )
         sources.append(dataclasses.replace(src, ra_err_column="err", dec_err_column="err"))
-    plan = _plan(sources, tmp_path / "out", matcher="skyerr")
-    assert plan.chunks[0].cand_idx.get(1) == [0]
+    reads = []
+    real_read = LocalStorage.read_parquet
+
+    def counted(self, rel, columns=None):
+        reads.append(rel)
+        return real_read(self, rel, columns)
+
+    monkeypatch.setattr(LocalStorage, "read_parquet", counted)
+    plan = _plan(sources, tmp_path / "out", matcher=matcher)
+    assert reads == []  # no data read while planning
+    assert plan.chunks[0].cand_idx.get(1) is None  # 540" away, radius 1"
     result = ray_union._run_chunk(plan, plan.chunks[0])
-    assert result["rows"] == 1
+    assert result["rows"] == 1  # the centre row alone
 
 
 def test_union_plan_covers_actual_motion(tmp_path):
@@ -179,6 +259,153 @@ def test_union_plan_covers_actual_motion(tmp_path):
     plan = _plan([moving, fixed], tmp_path / "out", target_epoch=2010.0)
     assert plan.chunks[0].cand_idx.get(1) == [0]
     assert ray_union._run_chunk(plan, plan.chunks[0])["rows"] == 1
+
+
+def test_union_motion_widens_only_the_moving_partitions_cone(tmp_path):
+    """Motion is measured per partition: one fast mover reaches its own
+    counterpart, but a static partition elsewhere keeps its narrow cone
+    instead of one widened by the catalogue-wide maximum."""
+    moving = _pixeled_catalogue(
+        tmp_path / "a",
+        "a",
+        pl.DataFrame(
+            {"ra": [0.0, 30.0], "dec": [0.0, 0.0], "pmra": [360000.0, 0.0], "pmdec": [0.0, 0.0]}
+        ),
+        10,
+    )
+    moving = dataclasses.replace(moving, epoch=2000.0, pm_ra_column="pmra", pm_dec_column="pmdec")
+    fixed = _pixeled_catalogue(
+        tmp_path / "b", "b", pl.DataFrame({"ra": [0.9998984794, 30.5], "dec": [0.0, 0.0]}), 10
+    )
+    plan = _plan([moving, fixed], tmp_path / "out", target_epoch=2010.0)
+
+    def index_of(cat, ra):
+        pix = int(healpix(np.array([ra]), np.array([0.0]), 10)[0])
+        return next(i for i, p in enumerate(cat.partitions) if p.pix == pix)
+
+    a, b = plan.catalogues
+    fast, static = index_of(a, 0.0), index_of(a, 30.0)
+    assert a.partitions[fast].motion_deg == pytest.approx(1.0, rel=1e-3)
+    assert a.partitions[static].motion_deg == 0.0
+    assert [p.motion_deg for p in b.partitions] == [0.0, 0.0]
+    by_centre = {c.center_idx: c for c in plan.chunks if c.center == 0}
+    # the fast mover reaches its counterpart; a static row 0.5 deg away does not
+    assert by_centre[fast].cand_idx.get(1) == [index_of(b, 0.9998984794)]
+    assert by_centre[static].cand_idx.get(1) is None
+    result = ray_union._run_chunk(plan, by_centre[fast])
+    assert result["rows"] == 1
+    out = pl.read_parquet(tmp_path / "out" / "chunks" / f"{by_centre[fast].key}.parquet")
+    assert out["_src_cats"].to_list() == ["1+2"]
+
+
+def test_union_motion_bounds_read_only_the_propagation_columns(tmp_path, monkeypatch):
+    from xmatcher.storage import LocalStorage
+
+    moving = _pixeled_catalogue(
+        tmp_path / "a",
+        "a",
+        pl.DataFrame(
+            {
+                "ra": [0.0],
+                "dec": [0.0],
+                "pmra": [1000.0],
+                "pmdec": [0.0],
+                "payload": ["x" * 1000],
+            }
+        ),
+        10,
+    )
+    moving = dataclasses.replace(moving, epoch=2000.0, pm_ra_column="pmra", pm_dec_column="pmdec")
+    fixed = _pixeled_catalogue(tmp_path / "b", "b", pl.DataFrame({"ra": [0.0], "dec": [0.0]}), 10)
+    reads = []
+    real_read = LocalStorage.read_parquet
+
+    def recorded(self, rel, columns=None):
+        reads.append(columns)
+        return real_read(self, rel, columns)
+
+    monkeypatch.setattr(LocalStorage, "read_parquet", recorded)
+    seen = []
+
+    def bounds(plan, items):
+        seen.extend(items)
+        return ray_union._local_motion_bounds(plan, items)
+
+    plan = _plan([moving, fixed], tmp_path / "out", target_epoch=2010.0, motion_bounds=bounds)
+    assert seen == [(0, 0)]  # the catalogue without proper motion is not read
+    assert reads == [["ra", "dec", "pmra", "pmdec"]]
+    assert plan.catalogues[0].partitions[0].motion_deg == pytest.approx(10.0 / 3600.0)
+
+
+def test_union_rejects_positions_that_propagation_makes_non_finite(tmp_path, monkeypatch):
+    """A non-finite propagated position is an error (as before propagation),
+    never a NaN that the motion bound or the matcher skips."""
+    from xmatcher.exceptions import CrossMatchError
+
+    real = matchers._apply_proper_motion
+
+    def broken(left, *args, **kwargs):
+        moved, right = real(left, *args, **kwargs)
+        return moved.with_columns(pl.lit(float("nan")).alias("ra")), right
+
+    monkeypatch.setattr(matchers, "_apply_proper_motion", broken)
+    moving = _pixeled_catalogue(
+        tmp_path / "a",
+        "a",
+        pl.DataFrame({"ra": [0.0], "dec": [0.0], "pmra": [10.0], "pmdec": [0.0]}),
+        10,
+    )
+    moving = dataclasses.replace(moving, epoch=2000.0, pm_ra_column="pmra", pm_dec_column="pmdec")
+    fixed = _pixeled_catalogue(tmp_path / "b", "b", pl.DataFrame({"ra": [0.0], "dec": [0.0]}), 10)
+    with pytest.raises(CrossMatchError, match="at epoch 2010.0"):
+        _plan([moving, fixed], tmp_path / "out", target_epoch=2010.0)
+
+
+def _spread_catalogue(path, name, n=24, order=4):
+    ra = np.linspace(5.0, 355.0, n)
+    dec = np.linspace(-60.0, 60.0, n)
+    return _pixeled_catalogue(path, name, pl.DataFrame({"ra": ra, "dec": dec}), order)
+
+
+def test_union_planner_reads_footers_concurrently(tmp_path, monkeypatch):
+    """Footers are read on a thread pool: a planner reading them one after
+    another never has two readers in flight and the barrier breaks."""
+    import threading
+
+    source = _spread_catalogue(tmp_path / "a", "a")
+    barrier = threading.Barrier(2, timeout=10)
+    real = ray_union._footer_row_count
+
+    def paired(storage, rel):
+        barrier.wait()
+        return real(storage, rel)
+
+    monkeypatch.setattr(ray_union, "_footer_row_count", paired)
+    plan = _plan([source, source], tmp_path / "out")
+    assert sum(p.est_rows for p in plan.catalogues[0].partitions) == 24
+
+
+def test_union_planner_computes_cell_geometry_per_order(tmp_path, monkeypatch):
+    """One cdshealpix call per order, not one per partition."""
+    import cdshealpix
+
+    source = _spread_catalogue(tmp_path / "a", "a")
+    calls = []
+
+    class Counting:
+        def __getattr__(self, name):
+            return getattr(cdshealpix, name)
+
+        @staticmethod
+        def vertices(pixels, order):
+            calls.append(len(pixels))
+            return cdshealpix.vertices(pixels, order)
+
+    monkeypatch.setattr(ray_union, "_cdshealpix", lambda: Counting())
+    plan = _plan([source, source], tmp_path / "out")
+    assert calls == [24, 24]
+    expected = max(ray_union._pixel_diagonal_deg(4, p.pix) for p in plan.catalogues[0].partitions)
+    assert plan.delta_deg == pytest.approx(expected, rel=1e-12)
 
 
 def test_native_hats_handles_different_partition_orders(tmp_path):
@@ -389,8 +616,7 @@ def test_sparse_deep_cone_does_not_expand_full_sky(monkeypatch):
         "dec",
         partitions=[ray_union.PartitionPlan(29, pix, "") for pix in [0, 100, 2**58]],
     )
-    index = ray_union._partition_index(cat, 29)
-    got = ray_union._cone_candidate_idx(cat.partitions[0], [cat], [29], 180.0, pix_index=[index])
+    got = ray_union._cone_candidate_idx(cat.partitions[0], [cat], [29], 180.0)
     assert got == {0: [0, 1, 2]}
 
 
@@ -614,25 +840,41 @@ def test_partition_fingerprint_tracks_individual_files_inside_pixel_directory(tm
     assert ray_union._input_fingerprint([cat]) != first
 
 
-def test_union_rest_reuses_partner_tree_and_writes_empty_checkpoint(tmp_path, monkeypatch):
-    import scipy.spatial
+class _CountedSearch(matchers._SkySearch):
+    """A sky index that records its size when built and each query's size."""
 
+    built: list[int] = []
+    queries: list[int] = []
+
+    def __init__(self, r_ra, r_dec):
+        type(self).built.append(len(r_ra))
+        super().__init__(r_ra, r_dec)
+
+    def within(self, l_ra, l_dec, radius_arcsec):
+        type(self).queries.append(len(l_ra))
+        return super().within(l_ra, l_dec, radius_arcsec)
+
+
+@pytest.fixture()
+def counted_search(monkeypatch):
+    _CountedSearch.built = []
+    _CountedSearch.queries = []
+    monkeypatch.setattr(matchers, "_SkySearch", _CountedSearch)
+    return _CountedSearch
+
+
+def test_union_rest_reuses_partner_index_and_writes_empty_checkpoint(
+    tmp_path, monkeypatch, counted_search
+):
     frame = pl.DataFrame({"ra": [42.0, 42.0001, 42.0002], "dec": [5.0, 5.0, 5.0]})
     sources = [_pixeled_catalogue(tmp_path / str(i), str(i), frame, 6) for i in range(2)]
     plan = _plan(sources, tmp_path / "out")
     rest = ray_union.RestPlan(0, 0, {1: [0]})
-    real_tree = scipy.spatial.cKDTree
-    calls = []
-
-    def count_tree(points):
-        calls.append(len(points))
-        return real_tree(points)
-
     monkeypatch.setattr(ray_union, "_HUB_BLOCK", 1)
-    monkeypatch.setattr(scipy.spatial, "cKDTree", count_tree)
 
     assert ray_union._run_rest(plan, rest)["rows"] == 0
-    assert calls == [3]
+    assert counted_search.built == [3]  # one torchsky index, reused across blocks
+    assert counted_search.queries == [1, 1, 1]  # one query per block
     checkpoint = tmp_path / "out" / "chunks" / f"{rest.key}.parquet"
     assert pl.read_parquet(checkpoint).schema == ray_union._empty_union(plan).schema
 
@@ -781,7 +1023,6 @@ def test_ray_pixel_task_uses_one_cpu(monkeypatch, find):
     xyz = np.array([[1.0, 0.0, 0.0]])
     try:
         left, right, _ = function(
-            0,
             np.array([0]),
             xyz,
             {0: xyz},
@@ -794,6 +1035,44 @@ def test_ray_pixel_task_uses_one_cpu(monkeypatch, find):
     assert left.tolist() == right.tolist() == [0]
     # One torch thread per Ray task: tasks parallelise across pixels.
     assert calls == [1]
+
+
+def test_ray_engine_splits_a_dense_pixel_and_keeps_every_pair(monkeypatch):
+    """A pixel denser than _MAX_BATCH_ROWS becomes several tasks (one dense
+    pixel was one straggler task), and every pair still comes back once."""
+    from types import SimpleNamespace
+
+    import ray
+
+    from tests.test_ray_cluster import FakeRay
+    from xmatcher import ray_cluster, ray_engine
+    from xmatcher.sources import CatalogueSource
+
+    real_fn = ray_engine._get_ray_pixel_batch()._function
+    sizes = []
+
+    def recorded(indices, *args):
+        sizes.append(len(indices))
+        return real_fn(indices, *args)
+
+    fake = FakeRay()
+    monkeypatch.setattr(ray, "get", lambda value: value)  # the task's nested refs
+    monkeypatch.setattr(ray_engine, "_get_ray_pixel_batch", lambda: fake.remote(recorded))
+    monkeypatch.setattr(ray_engine, "_MAX_BATCH_ROWS", 4)
+    rng = np.random.default_rng(11)
+    ra = 10.0 + rng.uniform(0, 1e-3, 10)
+    dec = rng.uniform(0, 1e-3, 10)
+    left = pl.DataFrame({"ra": ra, "dec": dec})
+    right = pl.DataFrame({"ra": ra + 1e-5, "dec": dec})
+    src = CatalogueSource(name="l", is_local=True, ra_column="ra", dec_column="dec")
+    session = SimpleNamespace(
+        settings=ray_cluster.RaySettings(), expected=None, target=ray_cluster.LOCAL
+    )
+    spec = matchers.MatchSpec(radius_arcsec=10.0, find="all")
+    li, rj, _ = ray_engine._ray_zone_dispatch(fake, session, left, right, src, src, spec)
+    assert sorted(sizes) == [2, 4, 4]
+    expected_l, expected_r, _ = matchers._local_match(left, right, src, src, spec)
+    assert li.tolist() == expected_l.tolist() and rj.tolist() == expected_r.tolist()
 
 
 def test_native_hats_ray_worker_limits_tree_threads(monkeypatch):
@@ -815,6 +1094,146 @@ def test_native_hats_ray_worker_limits_tree_threads(monkeypatch):
     )
     assert result.height == 1
     assert calls == [1]
+
+
+def test_native_hats_ray_task_checks_the_worker_and_limits_threads(monkeypatch):
+    from xmatcher import hats_native, ray_cluster
+
+    calls = []
+    monkeypatch.setattr(ray_cluster, "start_task", lambda expected: calls.append(expected))
+    monkeypatch.setattr(hats_native, "_pixel_task_payload", lambda *args: args)
+    assert hats_native._checked_pixel_task({"python": "3.13"}, [], 1, 2, 3, 4, 5, None, 7) == (
+        1,
+        2,
+        3,
+        4,
+        5,
+        [],
+        7,
+    )
+    assert calls == [{"python": "3.13"}]
+
+
+def _native_pair(tmp_path, right_is_hats=False, threshold=20):
+    from xmatcher.mirror import _write_hats_native
+    from xmatcher.sources import CatalogueSource
+
+    rng = np.random.default_rng(17)
+    n = 300
+    ra = rng.uniform(0, 360, n)
+    dec = np.degrees(np.arcsin(rng.uniform(-1, 1, n)))
+    left = pl.DataFrame({"id": range(n), "ra": ra, "dec": dec})
+    # a twin of every left row 0.5" away, plus a second one for ties
+    right = pl.DataFrame(
+        {
+            "rid": range(2 * n),
+            "ra": np.concatenate([ra, ra]) + 0.5 / 3600,
+            "dec": np.concatenate([dec, dec]),
+        }
+    )
+    _write_hats_native(
+        left, tmp_path / "left", ra_column="ra", dec_column="dec", threshold=threshold
+    )
+    src1 = CatalogueSource(name="L", is_local=True, path=tmp_path / "left", access_method="hats")
+    if right_is_hats:
+        _write_hats_native(
+            right, tmp_path / "right", ra_column="ra", dec_column="dec", threshold=threshold
+        )
+        src2 = CatalogueSource(
+            name="R", is_local=True, path=tmp_path / "right", access_method="hats"
+        )
+        return src1, src2, None
+    right.write_parquet(tmp_path / "right.parquet")
+    src2 = CatalogueSource(
+        name="R", is_local=True, path=tmp_path / "right.parquet", ra_column="ra", dec_column="dec"
+    )
+    return src1, src2, right
+
+
+def test_native_hats_pixel_tasks_read_only_their_right_margin(tmp_path, monkeypatch):
+    """A local right catalogue is sharded by pixel: each left pixel's task
+    gets the rows of its margin, not the whole catalogue, and the result
+    (ties included) is the global match's."""
+    from xmatcher.matchers import MatchSpec
+
+    src1, src2, right = _native_pair(tmp_path)
+    spec = MatchSpec(radius_arcsec=2.0, find="best")
+    expected = hats_native.hats_native_crossmatch(src1, src2, spec, engine="fast")
+    seen = []
+    real = hats_native._pixel_task_payload
+
+    def recorded(order, pix, path, index, right_hats, payload, *rest):
+        seen.append(sum(shard.height for shard in payload))
+        return real(order, pix, path, index, right_hats, payload, *rest)
+
+    monkeypatch.setattr(hats_native, "_pixel_task_payload", recorded)
+    got = hats_native.hats_native_crossmatch(src1, src2, spec, engine="fast")
+    assert len(seen) > 1 and max(seen) < right.height
+    assert got.sort("id").equals(expected.sort("id"))
+    # ties go to the lowest right row, as in one global match
+    assert (got["rid"] < 300).all()
+
+
+def test_native_hats_right_index_keeps_the_order(tmp_path):
+    """The right pixel index is keyed by (order, pixel): a pixel number alone
+    names a different cell at every order."""
+    from xmatcher.matchers import MatchSpec
+
+    src1, src2, _ = _native_pair(tmp_path, right_is_hats=True, threshold=10_000)
+    (left_order, left_pix, left_path), *_ = hats_native.list_hats_pixels(src1.path)
+    right_pixels = hats_native.list_hats_pixels(src2.path)
+    assert {order for order, _, _ in right_pixels} == {left_order}
+    index = {(order, pix): str(path) for order, pix, path in right_pixels}
+    frame = hats_native._pixel_task_payload(
+        left_order,
+        left_pix,
+        str(left_path),
+        index,
+        True,
+        [],
+        dataclasses.replace(src1, ra_column="ra", dec_column="dec"),
+        dataclasses.replace(src2, ra_column="ra", dec_column="dec"),
+        MatchSpec(radius_arcsec=2.0),
+        "_2",
+    )
+    assert frame.height > 0
+
+
+def test_native_hats_ray_preflight_checks_the_input_trees(tmp_path, monkeypatch):
+    """Ray pixel tasks read the HATS trees from the workers: the preflight
+    checks the workers can see them."""
+    import ray
+
+    from xmatcher import ray_cluster
+    from xmatcher.matchers import MatchSpec
+
+    src1, src2, _ = _native_pair(tmp_path)
+    seen = []
+    monkeypatch.setattr(
+        ray_cluster, "preflight", lambda ray, session, **kw: seen.append(kw.get("paths"))
+    )
+    monkeypatch.setattr(
+        ray_cluster,
+        "connect",
+        lambda ray, **kw: ray_cluster.RaySession(
+            ray_cluster.LOCAL, ray_cluster.RaySettings(), owns=False
+        ),
+    )
+    monkeypatch.setattr(ray_cluster, "run_bounded", lambda *a, **k: 0)
+    monkeypatch.setattr(ray, "put", lambda value: value)
+    left_pixels = hats_native.list_hats_pixels(src1.path)
+    args = ({}, False, {}, src1, src2, MatchSpec(), "_2", "ray")
+    from xmatcher.exceptions import CrossMatchError
+
+    with pytest.raises(CrossMatchError, match="execution failed"):  # no task ran
+        hats_native._pixel_tasks_on_ray(
+            left_pixels,
+            args,
+            None,
+            MatchSpec(fallback_policy="error"),
+            paths=[src1.path],
+        )
+    assert seen == [[src1.path]]
 
 
 @pytest.mark.parametrize("backend", ["pair", "union"])

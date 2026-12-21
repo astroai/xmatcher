@@ -65,10 +65,10 @@ def _isolate_ray_cluster(
     for var in isolated:
         monkeypatch.delenv(var, raising=False)
     yield
-    # use_ray_token() sets RAY_AUTH_TOKEN_PATH directly, which monkeypatch
-    # does not undo.  Left set, it reached the next module-scoped ray.init()
-    # (set up before this fixture), whose cluster then expected the test
-    # token while this process sent the one Ray had cached: InvalidAuthToken.
+    # A test may set these directly, which monkeypatch does not undo.  Left
+    # set, a token path reached the next module-scoped ray.init() (set up
+    # before this fixture), whose cluster then expected the test token while
+    # this process sent the one Ray had cached: InvalidAuthToken.
     # monkeypatch, torn down after this, restores any value set beforehand.
     for var in isolated:
         os.environ.pop(var, None)

@@ -226,8 +226,57 @@ def test_token_file_is_passed_to_ray_explicitly(monkeypatch) -> None:
     path = ray_cluster.use_ray_token(target)
     assert path == ray_cluster.ray_token_path()
     assert path is not None and path.read_text() == "test-token"
-    assert os.environ["RAY_AUTH_TOKEN_PATH"] == str(path)
+    # Finding the token changes nothing; connect() points Ray at it.
+    assert "RAY_AUTH_TOKEN_PATH" not in os.environ
+    assert resets == []
+
+
+def test_connect_points_ray_at_the_token_only_while_it_connects(monkeypatch) -> None:
+    """The token path is set for ray.init and removed again, so a later Ray in
+    this process is not handed this cluster's token."""
+    _cluster("c1")
+    resets: list[bool] = []
+    monkeypatch.setattr(ray_cluster, "_reset_ray_token_cache", lambda: resets.append(True))
+    seen: list[str | None] = []
+    fake = FakeRay()
+    real_init = fake.init
+
+    def init(**kwargs: Any) -> None:
+        seen.append(os.environ.get("RAY_AUTH_TOKEN_PATH"))
+        real_init(**kwargs)
+
+    fake.init = init  # type: ignore[method-assign]
+    ray_cluster.connect(fake, engine="ray-union")
+    assert seen == [str(ray_cluster.ray_token_path())]
     assert resets == [True]
+    assert "RAY_AUTH_TOKEN_PATH" not in os.environ
+
+
+def test_connect_restores_a_token_path_the_caller_set(monkeypatch, tmp_path) -> None:
+    _cluster("c1")
+    monkeypatch.setenv("RAY_AUTH_TOKEN_PATH", "/caller/token")
+    fake = FakeRay()
+    fake.init_error = ConnectionError("unreachable")
+    with pytest.raises(CrossMatchError):
+        ray_cluster.connect(fake, engine="ray-anchor")
+    assert os.environ["RAY_AUTH_TOKEN_PATH"] == "/caller/token"
+
+
+def test_check_target_reports_problems_without_connecting(monkeypatch, tmp_path) -> None:
+    """A stopped cluster, a missing token or a missing Ray are found before any
+    long preparatory work, without a connection."""
+    assert ray_cluster.check_target("ray-union") == ray_cluster.LOCAL
+    _cluster("c1", heartbeat_age=10_000.0)
+    with pytest.raises(CrossMatchError, match="looks stopped"):
+        ray_cluster.check_target("ray-union")
+    _cluster("c1")
+    missing = tmp_path / "missing-token"
+    monkeypatch.setattr(ray_cluster, "ray_token_path", lambda environ=None: missing)
+    with pytest.raises(CrossMatchError, match="needs a Ray token"):
+        ray_cluster.check_target("ray-anchor")
+    monkeypatch.setitem(__import__("sys").modules, "ray", None)
+    with pytest.raises(CrossMatchError, match=r"needs Ray: install xmatcher with the 'ray' extra"):
+        ray_cluster.check_target("ray-union")
 
 
 def test_missing_token_is_reported_before_connecting(monkeypatch, tmp_path) -> None:
@@ -588,6 +637,68 @@ def test_stall_names_the_autoscalers_launch_error(caplog) -> None:
     assert "should add one" not in warnings[0]
 
 
+@pytest.mark.parametrize(
+    "cluster_json, status_json",
+    [
+        ({"pools": ["cpu", "mem"]}, {"pools": {"cpu": {"running": 0}}}),
+        ({"pools": {"cpu": {"cores": 1, "ram_gb": "lots", "max_workers": 8}}}, {}),
+        ({"pools": {"cpu": {"cores": 1, "ram_gb": 4, "max_workers": "x"}}}, {}),
+        (
+            {"pools": {"cpu": {"cores": 1, "ram_gb": 4, "max_workers": 8}}},
+            {"pools": {"cpu": {"running": "?", "last_error": "boom"}}},
+        ),
+        (
+            {"pools": {"cpu": {"cores": 1, "ram_gb": 4, "max_workers": 8}}},
+            {"pools": ["cpu"]},
+        ),
+    ],
+)
+def test_malformed_canfar_cluster_files_never_end_a_run(caplog, cluster_json, status_json) -> None:
+    """canfar-lab's files may be mid-write or of another shape: the stall
+    diagnosis treats them as unknown instead of raising out of run_bounded."""
+    cluster_dir = _cluster("c1")
+    (cluster_dir / "cluster.json").write_text(json.dumps(cluster_json))
+    (cluster_dir / "autoscaler-status.json").write_text(json.dumps(status_json))
+    fake = FakeRay(nodes=[])
+    warnings = _stalled_run(fake, {"CPU": 1.0, "memory": 40 * GIB}, caplog, cluster="c1")
+    assert warnings
+    assert all(ref.done for ref in fake.submitted)
+
+
+def test_a_failing_stall_diagnosis_is_logged_not_raised(caplog, monkeypatch) -> None:
+    def broken(*_args: Any, **_kwargs: Any) -> str:
+        raise RuntimeError("cluster state API changed")
+
+    monkeypatch.setattr(ray_cluster, "diagnose_stall", broken)
+    fake = FakeRay()
+    warnings = _stalled_run(fake, {"CPU": 1.0}, caplog)
+    assert "could not be diagnosed (cluster state API changed)" in warnings[0]
+    assert all(ref.done for ref in fake.submitted)
+
+
+def test_driver_failure_cancels_the_pending_tasks() -> None:
+    """A task error ends the run; the tasks still queued or running are
+    cancelled instead of holding the cluster for a run that is over."""
+    fake = FakeRay()
+    task = fake.remote(lambda value: value)
+
+    def on_result(_item: int, value: int) -> None:
+        if value == 1:
+            raise ValueError("task 1 failed")
+
+    with pytest.raises(ValueError, match="task 1 failed"):
+        ray_cluster.run_bounded(
+            fake,
+            range(10),
+            lambda item: task.remote(item),
+            on_result,
+            settings=RaySettings(max_in_flight=4),
+            label="test",
+            request_of=lambda _item: {"CPU": 1.0},
+        )
+    assert [ref.args[0] for ref in fake.cancelled] == [2, 3, 4]
+
+
 def test_stall_ignores_a_launch_error_the_autoscaler_recovered_from(caplog) -> None:
     cluster_dir = _cluster("c1")
     (cluster_dir / "cluster.json").write_text(
@@ -599,6 +710,47 @@ def test_stall_ignores_a_launch_error_the_autoscaler_recovered_from(caplog) -> N
     fake = FakeRay(nodes=[])
     warnings = _stalled_run(fake, {"CPU": 1.0}, caplog, cluster="c1")
     assert "autoscaler should add one" in warnings[0]
+
+
+# --------------------------------------------------------------------------- #
+# memory reservations, worker threads
+# --------------------------------------------------------------------------- #
+def test_a_reservation_no_worker_can_hold_stops_the_run() -> None:
+    fake = FakeRay(nodes=[_node("a", cpu=4, memory=16 * GIB), _node("b", cpu=4, memory=32 * GIB)])
+    ray_cluster.require_memory_fit(fake, None, {"small": 2 * GIB, "big": 32 * GIB}, engine="x")
+    with pytest.raises(CrossMatchError, match=r"task big reserves 40.0 GiB.*\(32.0 GiB\)"):
+        ray_cluster.require_memory_fit(fake, None, {"small": 2 * GIB, "big": 40 * GIB}, engine="x")
+
+
+def test_reservations_fit_a_pool_the_autoscaler_can_start() -> None:
+    cluster_dir = _cluster("c1")
+    (cluster_dir / "cluster.json").write_text(
+        json.dumps({"pools": {"mem-xl": {"cores": 8, "ram_gb": 100, "max_workers": 2}}})
+    )
+    target = ClusterTarget("ray://h:10001", "head.json", cluster="c1")
+    fake = FakeRay(nodes=[_node("a", cpu=2, memory=4 * GIB)])
+    assert ray_cluster.largest_worker_memory(fake, target) == pytest.approx(65 * GIB)
+    ray_cluster.require_memory_fit(fake, target, {"t": 60 * GIB}, engine="x")
+    with pytest.raises(CrossMatchError, match="more than any worker"):
+        ray_cluster.require_memory_fit(fake, target, {"t": 70 * GIB}, engine="x")
+
+
+def test_unknown_worker_sizes_are_not_refused() -> None:
+    fake = FakeRay(nodes=[])
+    assert ray_cluster.largest_worker_memory(fake, None) == 0.0
+    ray_cluster.require_memory_fit(fake, None, {"t": 1e15}, engine="x")
+
+
+def test_start_task_limits_torch_to_one_thread() -> None:
+    import torch
+
+    before = torch.get_num_threads()
+    torch.set_num_threads(3)
+    try:
+        ray_cluster.start_task(None)
+        assert torch.get_num_threads() == 1
+    finally:
+        torch.set_num_threads(before)
 
 
 # --------------------------------------------------------------------------- #
