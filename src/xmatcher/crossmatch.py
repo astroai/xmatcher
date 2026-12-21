@@ -2576,13 +2576,14 @@ class CrossMatch:
     ) -> pl.DataFrame | None:
         """Resolve, localise and epoch-align the inputs, then associate them N-way."""
         from . import matchers as _matchers
+        from . import nway as _nway
 
         if not np.isfinite(radius_arcsec) or radius_arcsec <= 0:
             raise CrossMatchError("nway_match radius_arcsec must be positive and finite")
-        if find not in _matchers._NWAY_FIND_MODES:
+        if find not in _nway._NWAY_FIND_MODES:
             # Checked before the association, which build_nway_frame also checks.
             raise CrossMatchError(
-                f"find must be one of {sorted(_matchers._NWAY_FIND_MODES)} for N-way "
+                f"find must be one of {sorted(_nway._NWAY_FIND_MODES)} for N-way "
                 f"association, got {find!r}"
             )
         n_cats = len(catalogues)
@@ -2677,7 +2678,7 @@ class CrossMatch:
 
         if progress_cb is not None:
             progress_cb("associating catalogues")
-        assoc = _matchers.nway_associate(
+        assoc = _nway.nway_associate(
             frames,
             sources,
             radius_arcsec=float(radius_arcsec),
@@ -2687,7 +2688,7 @@ class CrossMatch:
             completeness=completeness,
             budget=budget,
         )
-        result = _matchers.build_nway_frame(
+        result = _nway.build_nway_frame(
             frames,
             assoc,
             find=find,

@@ -8,7 +8,7 @@ evidence enters as a log likelihood ratio per pair (see
 and is not calibrated for population prevalence or local source density.
 Positional covariance is reduced to an isotropic per-axis sigma, so use
 ``skyellipse`` when covariance orientation matters. N-way association is
-:func:`xmatcher.matchers.nway_associate` (torchsky).
+:func:`xmatcher.nway.nway_associate` (torchsky).
 """
 
 from __future__ import annotations
