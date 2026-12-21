@@ -19,6 +19,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   of the measurements are read, each once, without a margin cache; a fast
   star is found in whichever partition it sits at the reference epoch. The
   closed form is `xmatcher.epoch_window.closest_approach`.
+- `diagnostics=True` (CLI `--diagnostics`) adds `n_within`,
+  `second_sep_arcsec`, `shared_right_count` and `chance_match_prob` to each
+  pair, counted over every admitted candidate before `find` keeps the best or
+  one-to-one pairs. Two-catalogue in-memory matches only.
+- `xmatcher qa-match FILE` (`xmatcher.match_qa.summarize_match`) summarises a
+  match result (pairs, matched fraction, separation median/p95/max, and the
+  crowded, shared-counterpart and likely-chance fractions with diagnostics)
+  and checks it: separations finite and within `--radius-arcsec`, diagnostics
+  in range (FAIL), crowding above 10% of pairs (WARN). `--json`; exit 1 on
+  FAIL.
+- `xmatcher match --nway` runs the full Bayesian $N$-way association
+  (`nway_match`) with `--priors`, the `lr` options and
+  `--max-combinations-per-source`; other match options are an error.
+- `columns_1`/`columns_2` (`--columns-1`/`--columns-2`) project local inputs
+  too, keeping the columns the match reads; an unknown name is an error.
+  HATS inputs reject them.
+- A local catalogue matched against a remote TAP/CDS one downloads up to 32
+  cones around groups of its sources when they cover less than half of one
+  enclosing cone, each remote row kept once: a sparse all-sky target list no
+  longer downloads the whole sky.
+- Remote `skyerr`, `skyellipse`, `target_epoch` and `pairwise_epochs` matches
+  derive their download region: `radius_arcsec` caps every matcher, and epoch
+  matches widen it by 10.4″/yr (the largest known proper motion) over the
+  epochs compared, plus 0.8″ of parallax with `pairwise_epochs`. A remote that
+  dates each row is taken at its declared epoch and the downloaded rows are
+  checked.
+- The bounded-memory path reports its progress per zone and, with
+  `scratch_dir`, checkpoints the partitioned inputs and each matched zone, so
+  rerunning an interrupted match resumes it.
+- `CrossMatch.close()` and context-manager use release archive sessions;
+  `AuthConfig.close()` likewise.
+- `export_hats(overwrite=...)` and `export-hats --overwrite`; `discover` and
+  `search --json`; `xmatcher help [COMMAND]`; `list --hats --refresh`;
+  `describe` accepts `vizier:`, `tap:` and `hats:` identifiers.
+- `epoch_candidates` reads epochs in `jd`/`mjd` (`epoch_unit`) and rejects
+  invalid positions.
+- The Pixi environment includes scikit-learn and CPU XGBoost, so CI runs the
+  `ml` and `xgb` matchers on their real classifiers.
 
 ### Fixed
 
@@ -31,6 +69,88 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   "no measurement" (SDSS, DESI, Legacy Surveys): only a negative ivar is
   invalid. Each error/ivar column reports `zero_count`; errors must still be
   positive.
+- Scoring matchers:
+  - `matcher="auf"` estimates the background from the secondary's density in
+    an annulus around every primary and fits the counterpart fraction per
+    separation bin as non-increasing: a dense field scored its true pairs
+    ~1e-5, and a field without counterparts now scores near 0 instead of
+    `1/(1+sep)`.
+  - `matcher="macauff"` and `prior_columns` add magnitude-difference log
+    likelihood ratios in log space: a 15-mag mismatch kept a probability ≈ 1
+    (both likelihoods were floored to 1e-300), and the `prior_columns` KDE
+    ignored the difference and raised on a null magnitude. A missing value
+    gives no evidence.
+  - `matcher="ml"`/`"xgb"`: a missing photometric value is a missing feature
+    with an indicator, not a perfect match; scores are out-of-fold (5 folds of
+    primaries), never from a model that saw the pair's own label; features are
+    no longer rescaled per run.
+  - `matcher="lr"` runs no engine search, whose pairs it discarded.
+- STILTS `skyerr` with `find="best"` reduces STILTS's admitted pairs locally
+  and no longer loses an in-radius match to an out-of-radius one.
+- Every column a match reads (errors, covariances, epochs, proper motions,
+  `prior_columns`, `extra_distance_cols`, the scoring matchers' columns) must
+  exist: a missing one is an `InputError` naming it, under either fallback
+  policy, instead of no matches or a silently degraded score.
+- Pairwise epochs: a moving-catalogue row with a null epoch takes the
+  catalogue epoch (logged) or fails, instead of staying at its reference
+  position. `closest_approach` returned a wrong largest separation for a
+  source more than 90° away.
+- Non-finite or negative positional errors are an error naming the
+  catalogue, instead of a NaN search radius.
+- `pm_prior` requires `target_epoch`, and `pm_prior_magnitude_column`
+  requires `pm_prior`; both used to be ignored.
+- An explicit `endpoint` wins over the one guessed from a source name; `~`
+  expands in local paths; `tap:<endpoint>/<table>` resolves configured
+  archives and their credentials; `fof_match` rejects `find` other than
+  `"all"`; `--fof` with `--union` is a usage error.
+- TAP and VizieR requests time out (30 s connect, 300 s read), retry on 429,
+  502, 503, 504 and dropped connections with `Retry-After` or exponential
+  backoff plus jitter, and give up on one query after 6 hours; a result
+  truncated at `MAXREC` is an error instead of a short table. Archive
+  sessions time out.
+- A remote HATS input without a local copy names `xmatcher sync` and
+  `--engine ray-union`.
+- HATS integrity:
+  - One HEALPix rule (cdshealpix) for every HATS writer, repair and QA check;
+    `convert` and `qa-hats` disagreed at cell vertices such as (0°, 0°).
+  - Every HATS writer records `hats_version=v1.0`, the real catalogue name
+    and `hats_coordinate_epoch` (still reading `hats_epoch`) through one
+    properties builder, and removes stale `properties`/`partition_info` files.
+  - `repair-hats` refuses a staging directory that is, contains or lies
+    inside the source (it could delete the source), refuses read-only roots,
+    cleans sentinels only in magnitude columns and never casts name, id or
+    unit columns, reads the whole tree, deduplicates in bounded memory (and
+    across all the files of one partition in surgical mode), repairs a null
+    `_healpix_29`, and keeps the partition index's format.
+  - `qa-hats` fails layer 1 on a hats/lsdb reader error, checks every
+    partition-index field (`Dir`, `Nfiles`, `count`, `file_size`,
+    `file_loc`), audits every photometric column (no 24-column cap), warns
+    when its duplicate checks sample, reports exact schema-mismatch counts,
+    runs a real 60″ cone search (report key `cone_search`) and checks ACLs on
+    every sampled partition.
+  - `adopt hats` reads `vos:`, `s3://` and `hf://` trees and refuses
+    half-synced local ones; `project-hats` validates columns before writing
+    its resume state and checks resumed partitions' schemas, and refuses a
+    plain file; `export-hats` refuses non-HATS input and existing outputs.
+- `convert` keeps the old output until the new one is complete, writes FITS
+  `TNULL` only for integer columns with nulls and with a value the column
+  does not use, and validates its numeric options in the library too.
+- Storage: VOSpace failures are errors (only a missing node is absence) and
+  uploads are atomic; S3 child readers keep the endpoint and truncated
+  listings raise; Hugging Face `HEAD` requests stay `HEAD` through redirects
+  and pagination stays on the endpoint; mirror page hashes are streamed.
+- CLI: out-of-range numeric options are usage errors (exit 2); `doctor`
+  compares the merged configuration; `adopt` and `discover` resolve endpoints
+  like `search` and use the archive's credentials; `search` queries each
+  service once, concurrently, and names failed endpoints; `sync --output-dir`
+  checks only the output directory; zsh completion includes every command.
+- Observation releases derive `release_id` from the manifest content,
+  candidate releases verify their invariants and `sha256:` checksums, hex
+  digests are strict, an inverse variance of 0 is a missing measurement, and
+  release writers publish under a lock a crashed writer cannot leave behind.
+- The HATS registry snapshot survives read-only community roots and
+  discards malformed snapshots.
+- `from xmatcher import qa_hats` always returns the function.
 
 ### Changed
 
@@ -39,9 +159,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   The HATS writer (`ray-union`, `ray-anchor`, `write_hats`, mirrored
   conversions) names the root properties file `hats.properties`, the HATS
   v1.0 name and the only one hats 0.12 reads. xmatcher's own readers still
-  accept a legacy `properties`. Local conversions are cached as layout 3
-  (`local3-`), so trees from earlier releases, which carry only `properties`,
-  are converted again.
+  accept a legacy `properties`. Local conversions are cached as layout 4
+  (`local4-`), so trees from earlier releases are converted again.
+- **Breaking:** `engine="auto"` is the in-memory `fast` engine on every
+  machine; STILTS runs only when asked for (`engine="stilts"`).
+- **Breaking:** `matcher="lr"` and $N$-way association write `log_lr`
+  (natural log of the likelihood ratio) instead of `lr`, which overflowed to
+  `inf`; `lr` needs positional errors or `default_pos_error_arcsec` on both
+  catalogues (it assumed 0.5″).
+- **Breaking:** `matcher="ml"` needs scikit-learn ≥ 1.4 and `"xgb"` XGBoost
+  ≥ 2, with no substitute model, and both require `ml_color_columns`; with
+  fewer than 10 primaries the score is null (an error under
+  `fallback_policy="error"`). Model files are versioned (matcher, features,
+  radius, xmatcher version), written atomically, and refused for another
+  matcher or feature list.
+- **Breaking:** `extra_distance_cols` is rejected with the scoring matchers
+  (`lr`, `ml`, `xgb`, `auf`, `macauff`), which rank by their score.
+- **Breaking:** `MatchRequest.from_params` rejects unknown keywords
+  (`UnknownOptionError`, also a `TypeError`); invalid option values raise
+  `OptionError` (also a `ValueError`). Both are `CrossMatchError`s.
+- **Breaking:** the HATS QA module is `xmatcher.hats_qa` (the function is
+  still `xmatcher.qa_hats`); its cone report key is `cone_search`.
+- cdshealpix is a core dependency (it was in the `hats`, `hats-ray`, `ray`
+  and `all` extras); `engine="ray"` no longer falls back without it.
+- A bounded-memory match interrupted with `scratch_dir` keeps its work there
+  for a resume instead of deleting it.
+
+### Removed
+
+- The `zone` engine and the `batch_size` option.
+- `nway_match(chunk_size=...)`, which was ignored.
+- `xmatcher.bayes.compute_nway_bayes_factor`, `compute_nway_p_match` and the
+  KDE helpers (the $N$-way association is `nway_match`).
+- `astro_utils.sky_extent_from_frame`.
+- LightGBM from the `ml` extra.
 
 ## [0.7.3] — 2026-12-11
 
