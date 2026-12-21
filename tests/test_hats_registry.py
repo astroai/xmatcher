@@ -222,3 +222,44 @@ def test_resolve_survives_a_read_only_cache(monkeypatch):
 
     monkeypatch.setattr(hats_registry, "_write_cache", boom)
     assert hats_registry.resolve_hats_short_name("two_mass").endswith("two_mass/")
+
+
+def test_resolve_survives_a_cache_inside_a_community_root(monkeypatch, cache_dir):
+    """``assert_writable`` raises ReadOnlyRootError, a ConfigError, not OSError."""
+    from xmatcher import storage
+
+    monkeypatch.setattr(hats_registry, "_registry_records", lambda: RECORDS)
+    monkeypatch.setattr(storage, "read_only_root_for", lambda path, cfg=None: str(cache_dir))
+    assert hats_registry.resolve_hats_short_name("two_mass").endswith("two_mass/")
+    assert not hats_registry.cache_file().exists()
+
+
+@pytest.mark.parametrize(
+    "fetched_at, records",
+    [
+        ('"yesterday"', RECORDS),
+        ("null", RECORDS),
+        ("true", RECORDS),
+        ("NaN", RECORDS),
+        ("1e999", RECORDS),
+        ("0", ["two_mass"]),
+        ("0", [{"short_name": "two_mass"}]),
+    ],
+)
+def test_an_invalid_snapshot_is_discarded(monkeypatch, fetched_at, records):
+    path = hats_registry.cache_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        f'{{"version": {hats_registry._CACHE_VERSION}, "fetched_at": {fetched_at}, '
+        f'"records": {json.dumps(records)}}}'
+    )
+
+    def offline():
+        raise InputError("The IVOA HATS registry is unreachable (offline).")
+
+    monkeypatch.setattr(hats_registry, "_registry_records", offline)
+    with pytest.raises(InputError, match="unreachable"):
+        hats_registry.resolve_hats_short_name("two_mass")
+    monkeypatch.setattr(hats_registry, "_registry_records", lambda: RECORDS)
+    assert hats_registry.resolve_hats_short_name("two_mass").endswith("two_mass/")
+    assert isinstance(json.loads(path.read_text())["fetched_at"], float)  # rewritten
