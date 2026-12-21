@@ -51,6 +51,7 @@ import pyarrow.parquet as pq
 from .community import read_properties
 from .exceptions import CrossMatchError
 from .hats_native import list_hats_pixels
+from .healpix import healpix
 from .qa_hats import qa_hats
 
 logger = logging.getLogger(__name__)
@@ -913,9 +914,6 @@ def repair_partitions_surgical(
     only 1–5 partitions have a 1-LSB ``_healpix_29`` rounding mismatch or a
     handful of duplicate IDs. Never copies or rewrites unaffected partitions.
     """
-    import cdshealpix  # noqa: PLC0415
-    from astropy.coordinates import Latitude, Longitude  # noqa: PLC0415
-
     root = Path(root_path).expanduser().resolve()
     if not root.is_dir():
         raise CrossMatchError(f"HATS directory does not exist: {root}")
@@ -1026,12 +1024,8 @@ def repair_partitions_surgical(
                             & (dec <= 90.0)
                         )
                         if np.any(valid):
-                            expected = cdshealpix.nested.lonlat_to_healpix(
-                                Longitude(ra[valid], unit="deg"),
-                                Latitude(dec[valid], unit="deg"),
-                                np.full(int(np.sum(valid)), hp_order, dtype=np.uint64),
-                            )
-                            actual = bdf[hp_col].to_numpy()[valid].astype(np.uint64)
+                            expected = healpix(ra[valid], dec[valid], hp_order)
+                            actual = bdf[hp_col].to_numpy()[valid].astype(np.int64)
                             hp_bad_count += int(np.sum(actual != expected))
                     if check_dup and not dup_found:
                         h_arr = bdf.select(id_list).hash_rows(seed=0).to_numpy()
@@ -1084,12 +1078,7 @@ def repair_partitions_surgical(
                 )
                 new_hp = df[hp_col].to_numpy().copy()
                 if np.any(valid):
-                    expected = cdshealpix.nested.lonlat_to_healpix(
-                        Longitude(ra[valid], unit="deg"),
-                        Latitude(dec[valid], unit="deg"),
-                        np.full(int(np.sum(valid)), hp_order, dtype=np.uint64),
-                    )
-                    new_hp[valid] = expected.astype(new_hp.dtype)
+                    new_hp[valid] = healpix(ra[valid], dec[valid], hp_order).astype(new_hp.dtype)
                 df = df.with_columns(pl.Series(hp_col, new_hp).cast(df.schema[hp_col]))
                 total_hp29_fixed += hp_bad_count
 

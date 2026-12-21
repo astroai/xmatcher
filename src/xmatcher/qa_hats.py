@@ -59,6 +59,7 @@ from .community import PROPERTIES_NAMES, read_properties
 from .exceptions import CrossMatchError
 from .hats_export import scan_hats
 from .hats_native import list_hats_pixels
+from .healpix import HEALPIX29, ORDER29, healpix29
 from .io_utils import is_hats_dir
 
 logger = logging.getLogger(__name__)
@@ -813,9 +814,6 @@ def _run_layer2(
     ra_col: str,
     dec_col: str,
 ) -> dict[str, Any]:
-    import cdshealpix  # noqa: PLC0415
-    from astropy.coordinates import Latitude, Longitude  # noqa: PLC0415
-
     issues: list[str] = []
     warnings: list[str] = []
 
@@ -826,12 +824,13 @@ def _run_layer2(
             "warnings": [],
         }
 
-    hp_col = props.get("hats_col_healpix") or "_healpix_29"
-    has_hp_col = hp_col in schema.names
-    try:
-        hp_order = int(props.get("hats_col_healpix_order") or 29)
-    except ValueError:
-        hp_order = 29
+    hp_col = props.get("hats_col_healpix") or HEALPIX29
+    raw_order = props.get("hats_col_healpix_order") or str(ORDER29)
+    hp_order = int(raw_order) if raw_order.strip().isdigit() else -1
+    if not 0 <= hp_order <= ORDER29:
+        issues.append(f"Invalid hats_col_healpix_order={raw_order!r}")
+        hp_order = ORDER29
+    has_hp_col = hp_col in schema.names and not issues
 
     cols = [ra_col, dec_col] + ([hp_col] if has_hp_col else [])
 
@@ -909,14 +908,11 @@ def _run_layer2(
                 ra_wrap_near_zero += int(np.sum(ra_v < 1e-4))
                 ra_wrap_near_360 += int(np.sum(ra_v > 360.0 - 1e-4))
 
-                lon = Longitude(ra_v, unit="deg")
-                lat = Latitude(dec_v, unit="deg")
-
-                # Partition containment check via cdshealpix at partition Norder.
-                computed_part = cdshealpix.nested.lonlat_to_healpix(
-                    lon, lat, np.full(ra_v.size, order, dtype=np.uint64)
-                )
-                out_of_partition += int(np.sum(computed_part != np.uint64(pix)))
+                # The one HEALPix rule of every writer (cdshealpix, as HATS uses):
+                # the partition cell and the spatial index both derive from it.
+                index29 = healpix29(ra_v, dec_v)
+                computed_part = index29 >> (2 * (ORDER29 - order))
+                out_of_partition += int(np.sum(computed_part != pix))
 
                 # Bit-exact _healpix_29 check.
                 if has_hp_col:
@@ -929,16 +925,14 @@ def _run_layer2(
                         if hp_s.null_count() > 0
                         else np.zeros(ra_v.size, dtype=bool)
                     )
-                    expected_hp = cdshealpix.nested.lonlat_to_healpix(
-                        lon, lat, np.full(ra_v.size, hp_order, dtype=np.uint64)
-                    )
+                    expected_hp = index29 >> (2 * (ORDER29 - hp_order))
                     hp29_checked += int(ra_v.size)
                     if np.any(hp_null_mask):
                         hp29_mismatches += int(np.sum(hp_null_mask))
                     non_null = ~hp_null_mask
                     if np.any(non_null):
                         hp29_mismatches += int(
-                            np.sum(hp_valid[non_null].astype(np.uint64) != expected_hp[non_null])
+                            np.sum(hp_valid[non_null].astype(np.int64) != expected_hp[non_null])
                         )
 
     if nan_ra or inf_ra or nan_dec or inf_dec:
@@ -959,7 +953,7 @@ def _run_layer2(
         issues.append(
             f"{hp29_mismatches} row(s) have {hp_col} not bit-exact vs cdshealpix order {hp_order}"
         )
-    if not has_hp_col:
+    if hp_col not in schema.names:
         warnings.append(f"Column {hp_col!r} not present; skipped bit-exact HEALPix index check")
 
     all_cells = [(o, p) for o, p, _ in all_parts]

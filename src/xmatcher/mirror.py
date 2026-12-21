@@ -2043,43 +2043,39 @@ def _write_hats_native(
     :func:`xmatcher.ray_union._write_hats_tree` (root ``hats.properties`` and
     ``partition_info.csv``, ``dataset/_metadata`` with every footer).
 
-    cdshealpix computes every row's pixel per level (O(N·orders));
-    fine for mirror-sized frames, replace with an index scan when a frame
-    exceeds ~50M rows.
+    Every row's order-29 index is computed once (:func:`xmatcher.healpix.healpix29`,
+    the cdshealpix rule HATS uses); its cell at each order is a shift of it.
     """
-    import cdshealpix  # noqa: PLC0415
-    import numpy as np  # noqa: PLC0415
-    from astropy.coordinates import Latitude, Longitude  # noqa: PLC0415
-
-    from .astro_utils import require_finite_coordinates  # noqa: PLC0415
-
-    # Validate once, before any pixellation: one non-finite latitude makes
-    # cdshealpix panic (PanicException, a BaseException) and would otherwise
-    # kill a cold sync of an entire survey with an unhelpful Rust assertion.
-    if not frame.is_empty():
-        require_finite_coordinates(
-            frame[ra_column].cast(pl.Float64).to_numpy(),
-            frame[dec_column].cast(pl.Float64).to_numpy(),
-            label=f"catalogue to mirror ({ra_column}/{dec_column})",
-        )
+    from .healpix import ORDER29, healpix29  # noqa: PLC0415
 
     out_dir = Path(out_dir)
     dataset = out_dir / "dataset"
     dataset.mkdir(parents=True, exist_ok=True)
-    pixel_column = "_mask"
-    while pixel_column in frame.columns:
-        pixel_column += "_"
+    index_column = "_mask"
+    while index_column in frame.columns:
+        index_column += "_"
+    cell_column = f"{index_column}_cell"
+    while cell_column in frame.columns:
+        cell_column += "_"
+    if not frame.is_empty():
+        # Invalid coordinates raise here, before any partition is written.
+        frame = frame.with_columns(
+            pl.Series(
+                index_column,
+                healpix29(
+                    frame[ra_column].cast(pl.Float64).to_numpy(),
+                    frame[dec_column].cast(pl.Float64).to_numpy(),
+                    label=f"catalogue to mirror ({ra_column}/{dec_column})",
+                ),
+            )
+        )
 
     def split(sub: pl.DataFrame, order: int) -> list[tuple[int, int, pl.DataFrame]]:
-        lon = Longitude(sub[ra_column].cast(pl.Float64).to_numpy(), unit="deg")
-        lat = Latitude(sub[dec_column].cast(pl.Float64).to_numpy(), unit="deg")
-        cells = cdshealpix.nested.lonlat_to_healpix(
-            lon, lat, np.full(sub.height, order, dtype=np.uint64)
+        cells = sub[index_column].to_numpy() >> (2 * (ORDER29 - order))
+        parts = sub.with_columns(pl.Series(cell_column, cells)).partition_by(
+            cell_column, as_dict=True
         )
-        parts = sub.with_columns(pl.Series(pixel_column, cells)).partition_by(
-            pixel_column, as_dict=True
-        )
-        return [(order, int(k[0]), psub.drop(pixel_column)) for k, psub in parts.items()]
+        return [(order, int(k[0]), psub.drop(cell_column)) for k, psub in parts.items()]
 
     segments: list[tuple[int, int, pl.DataFrame]] = []
     if not frame.is_empty():
@@ -2100,7 +2096,7 @@ def _write_hats_native(
         rel = f"Norder={order}/Dir={dirtree}/Npix={pix}.parquet"
         dest = dataset / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        sub.write_parquet(dest)
+        sub.drop(index_column).write_parquet(dest)
         info.append(
             {
                 "Norder": int(order),

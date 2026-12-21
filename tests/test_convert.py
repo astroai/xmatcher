@@ -120,8 +120,7 @@ def test_hats_round_trip_is_valid_and_lossless(tmp_path: Path, src_fmt: str) -> 
 
 
 def test_hats_partitions_are_sorted_and_indexed(tmp_path: Path) -> None:
-    import torch
-    from torchsky.catalogs import healpix29
+    from xmatcher.healpix import healpix29
 
     t = _catalogue(3000)
     pq.write_table(t, tmp_path / "a.parquet")
@@ -130,10 +129,7 @@ def test_hats_partitions_are_sorted_and_indexed(tmp_path: Path) -> None:
         part = pq.read_table(f)
         h = part.column(HEALPIX29).to_numpy()
         assert np.all(np.diff(h) >= 0)
-        ref = healpix29(
-            torch.from_numpy(part.column("ra").to_numpy()),
-            torch.from_numpy(part.column("dec").to_numpy()),
-        ).numpy()
+        ref = healpix29(part.column("ra").to_numpy(), part.column("dec").to_numpy())
         assert np.array_equal(h, ref)
         order = int(f.parent.parent.name.split("=")[1])
         pix = int(f.stem.split("=")[1])

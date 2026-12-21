@@ -72,6 +72,7 @@ import polars as pl
 from . import matchers, ray_cluster
 from .exceptions import CrossMatchError
 from .hats_native import _pixel_parquet_files
+from .healpix import HEALPIX29, healpix29
 from .sources import CatalogueSource
 from .storage import LocalStorage, Storage, durable_replace, open_storage
 
@@ -84,8 +85,7 @@ DEFAULT_MAX_TUPLES = 10_000
 _BYTES_PER_ROW = 64.0
 _HUB_BLOCK = 50_000  # centre rows per distance batch
 _STATE_NAME = "resume.state"
-_HEALPIX_INDEX = "_healpix_29"
-_FIXED_COLS = {"sep_arcsec", "_src_cats", "_union_ra", "_union_dec", _HEALPIX_INDEX}
+_FIXED_COLS = {"sep_arcsec", "_src_cats", "_union_ra", "_union_dec", HEALPIX29}
 
 _LAST_PLAN: UnionPlan | None = None
 """Most recently built :class:`UnionPlan` (inspected by tests / ``doctor``)."""
@@ -1380,7 +1380,7 @@ def _empty_union(plan: UnionPlan) -> pl.DataFrame:
     schema.update(
         sep_arcsec=pl.Float64, _src_cats=pl.String, _union_ra=pl.Float64, _union_dec=pl.Float64
     )
-    schema[_HEALPIX_INDEX] = pl.Int64
+    schema[HEALPIX29] = pl.Int64
     return pl.DataFrame(schema=schema)
 
 
@@ -1756,7 +1756,7 @@ def _read_hub_props(plan: UnionPlan) -> dict[str, str]:
         pass
     out["hats_col_ra"] = "_union_ra"
     out["hats_col_dec"] = "_union_dec"
-    out["hats_col_healpix"] = _HEALPIX_INDEX
+    out["hats_col_healpix"] = HEALPIX29
     out["hats_col_healpix_order"] = "29"
     out["hats_ordering"] = "NESTED"
     out.setdefault("hats_nested", "True")
@@ -1938,7 +1938,6 @@ def _assemble(plan: UnionPlan) -> dict[str, Any]:
     )
     max_hub_order = max(p.order for p in hub_parts)
     route = _hub_router(hub_parts, max_hub_order)
-    healpix = _cdshealpix()
     for src in files:
         for frame in pl.scan_parquet(src).collect_batches(
             chunk_size=_HUB_BLOCK, engine="streaming"
@@ -1947,14 +1946,12 @@ def _assemble(plan: UnionPlan) -> dict[str, Any]:
             # Route all chunks (including moved sources and secondary-only rows)
             # through the hub tiling; copying each input's tile creates overlapping
             # parent/child output pixels and null advertised coordinate columns.
-            spatial_index = matchers._pixellate(
-                healpix,
+            spatial_index = healpix29(
                 frame["_union_ra"].cast(pl.Float64).to_numpy(),
                 frame["_union_dec"].cast(pl.Float64).to_numpy(),
-                29,
                 label="union output",
             )
-            frame = frame.with_columns(pl.Series(_HEALPIX_INDEX, spatial_index))
+            frame = frame.with_columns(pl.Series(HEALPIX29, spatial_index))
             hub_idx, outside_pix = route(spatial_index)
             for key, sub in (
                 frame.with_columns(pl.Series("_hub", hub_idx))
