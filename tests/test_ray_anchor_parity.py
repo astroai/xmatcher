@@ -22,7 +22,7 @@ import numpy as np
 import polars as pl
 import pytest
 
-from xmatcher import matchers
+from xmatcher import positions
 from xmatcher.astro_utils import propagate_proper_motion
 from xmatcher.cli import main
 from xmatcher.exceptions import CrossMatchError
@@ -132,7 +132,7 @@ def _reference(
     anchor: pl.DataFrame, surveys: dict[str, tuple[pl.DataFrame, str]]
 ) -> dict[str, _SurveyReference]:
     """Every separation per anchor row, no partitioning or KD-tree."""
-    anchor_xyz = matchers._radec_to_xyz(anchor["ra"].to_numpy(), anchor["dec"].to_numpy())
+    anchor_xyz = positions._radec_to_xyz(anchor["ra"].to_numpy(), anchor["dec"].to_numpy())
     result: dict[str, _SurveyReference] = {}
     for tag, (frame, id_column) in surveys.items():
         ids = frame[id_column].to_list()
@@ -140,9 +140,9 @@ def _reference(
         second = np.full(anchor.height, np.nan)
         counts = np.zeros(anchor.height, dtype=np.int64)
         best_id: list[object] = []
-        survey_xyz = matchers._radec_to_xyz(frame["ra"].to_numpy(), frame["dec"].to_numpy())
+        survey_xyz = positions._radec_to_xyz(frame["ra"].to_numpy(), frame["dec"].to_numpy())
         for row in range(anchor.height):
-            distance = matchers._chord_to_arcsec(
+            distance = positions._chord_to_arcsec(
                 np.linalg.norm(survey_xyz - anchor_xyz[row], axis=1)
             )
             inside = np.flatnonzero(distance <= RADIUS + 1e-9)

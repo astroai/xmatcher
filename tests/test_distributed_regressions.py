@@ -7,7 +7,7 @@ import polars as pl
 import pytest
 
 from tests.test_ray_union import _pixeled_catalogue
-from xmatcher import alignment, hats_native, matchers, ray_union
+from xmatcher import alignment, hats_native, matchers, positions, ray_union
 from xmatcher.hats_properties import hats_dir
 from xmatcher.healpix import healpix
 
@@ -852,7 +852,7 @@ def test_partition_fingerprint_tracks_individual_files_inside_pixel_directory(tm
     assert ray_union._input_fingerprint([cat]) != first
 
 
-class _CountedSearch(matchers._SkySearch):
+class _CountedSearch(positions._SkySearch):
     """A sky index that records its size when built and each query's size."""
 
     built: list[int] = []
@@ -871,7 +871,7 @@ class _CountedSearch(matchers._SkySearch):
 def counted_search(monkeypatch):
     _CountedSearch.built = []
     _CountedSearch.queries = []
-    monkeypatch.setattr(matchers, "_SkySearch", _CountedSearch)
+    monkeypatch.setattr(positions, "_SkySearch", _CountedSearch)
     return _CountedSearch
 
 

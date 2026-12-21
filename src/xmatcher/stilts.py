@@ -144,7 +144,7 @@ def _add_true_separation(result: pl.DataFrame, l_ra, l_dec, r_ra, r_dec) -> pl.D
 def _error_value_expr(src, max_error: float, radius_arcsec: float | None = None) -> str:
     """STILTS expression for the n-sigma positional error radius (arcsec).
 
-    Mirrors :func:`xmatcher.matchers._pos_sigma_arcsec`: the per-row error is
+    Mirrors :func:`xmatcher.positions._pos_sigma_arcsec`: the per-row error is
     ``hypot(ra_err, dec_err)`` (unit-converted, floored), scaled by ``max_error``
     so that STILTS' ``sep <= err1 + err2`` rule becomes
     ``sep <= max_error * (e1 + e2)``.
@@ -205,7 +205,7 @@ def stilts_sky_match(
     else:
         # skyerr: 'params' is only a binning scale; size it from the data so no
         # genuine match is ever binned out.
-        from .matchers import _pos_sigma_arcsec
+        from .positions import _pos_sigma_arcsec
 
         lsig = _pos_sigma_arcsec(left, left_src)
         rsig = _pos_sigma_arcsec(right, right_src)

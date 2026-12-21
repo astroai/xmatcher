@@ -21,13 +21,13 @@ from .alignment import _EPOCH_SIGMA, _validate_sigma, align_to_epoch
 from .exceptions import CrossMatchError
 from .matchers import (
     MatchSpec,
-    _pos_sigma_values,
     _right_column_renames,
     _validate_coordinate_frames,
     match_columns,
     resolve_error_matcher,
     sky_match,
 )
+from .positions import _pos_sigma_values
 from .request import MatchRequest, SideOverrides
 from .sources import CatalogueSource
 
@@ -480,7 +480,7 @@ def _with_sigma(
 ) -> pl.LazyFrame:
     """Each row's radial positional uncertainty (arcsec) in ``alias``.
 
-    The in-memory rule (:func:`~xmatcher.matchers._pos_sigma_values`):
+    The in-memory rule (:func:`~xmatcher.positions._pos_sigma_values`):
     the epoch-propagated uncertainty of aligned rows, otherwise the declared
     errors, astrometric covariance or default error, batch by batch.
     """

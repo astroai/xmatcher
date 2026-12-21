@@ -1,0 +1,828 @@
+"""Scoring matchers: each admitted candidate pair gets a match score.
+
+* ``lr``: the likelihood ratio of a counterpart against chance, from the
+  positional kernel and, with ``prior_columns``, magnitude histograms
+  (torchsky's ``HistogramRatio``), with its reliability.
+* ``ml`` / ``xgb``: a classifier trained out of fold on the candidates'
+  pseudo-labels (a model can be saved and loaded).
+* ``auf``: the astrometric uncertainty function against a local background
+  density.
+* ``macauff``: the AUF with photometric likelihood ratios.
+* ``prior_columns`` on a geometric matcher: the Bayesian qualification that
+  adds ``p_match`` (numerics in :mod:`xmatcher.bayes`).
+
+:func:`xmatcher.matchers.sky_match` calls them after the cone search; the
+positions and uncertainties they use come from :mod:`xmatcher.positions`.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
+
+import numpy as np
+import polars as pl
+
+from . import _torchsky
+from .exceptions import CrossMatchError
+from .positions import (
+    _MAX_RADIUS_ARCSEC,
+    _chord_to_arcsec,
+    _first_occurrence_indices,
+    _pos_sigma_arcsec,
+    _radec_to_xyz,
+    _SkySearch,
+    _ts_tensor,
+)
+from .sources import CatalogueSource
+
+if TYPE_CHECKING:
+    from .matchers import MatchSpec
+
+logger = logging.getLogger(__name__)
+
+
+# --------------------------------------------------------------------------- #
+# Likelihood Ratio matcher (Sutherland & Saunders 1992)
+# --------------------------------------------------------------------------- #
+def _likelihood_ratio_scoring(
+    left: pl.DataFrame,
+    right: pl.DataFrame,
+    left_src: CatalogueSource,
+    right_src: CatalogueSource,
+    spec: MatchSpec,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Likelihood ratios and reliabilities from :func:`torchsky.catalogs.associate`.
+
+    Returns ``(left_idx, right_idx, seps, log_lr, reliability)``, with
+    ``log_lr`` the natural log of the likelihood ratio. The model is
+    Sutherland & Saunders (1992): ``LR = q(m) f(r) / n(m)``, with ``f`` the 2-D
+    Gaussian surface density of the offset (isotropic, per-axis variance from
+    the two rows' errors), ``n(m)`` the right catalogue's density per
+    magnitude bin over its footprint and ``q(m)`` the counterparts' magnitude
+    distribution. torchsky learns ``q`` by EM from the posteriors, and the
+    reliability is the posterior ``Q LR / ((1 - Q) + Q sum LR)`` with
+    ``Q = lr_q`` as the prior completeness. Candidates pass a chi-square gate
+    (p = 1e-4) and the ``radius_arcsec`` ceiling. A right row is the
+    counterpart of at most one left row (exclusive posteriors), which matters
+    in crowded fields only. With ``lr_color_column`` the photometric feature
+    is the colour ``right magnitude - left[lr_color_column]``
+    (:func:`_lr_photometric_term`). torchsky searches with each pair's own
+    gate, so no engine search precedes it. Both catalogues need positional
+    errors (or ``default_pos_error_arcsec``).
+    """
+    empty = (
+        np.array([], int),
+        np.array([], int),
+        np.array([], float),
+        np.array([], float),
+        np.array([], float),
+    )
+    if left.height == 0 or right.height == 0:
+        return empty
+    catalogs = _torchsky.require("catalogs", "matcher='lr'")
+    term = _lr_photometric_term(
+        catalogs,
+        right,
+        spec.lr_magnitude_column,
+        left=left,
+        color_column=spec.lr_color_column,
+        label=right_src.name,
+    )
+    terms: tuple = () if term is None else (term,)
+
+    def catalogue(df: pl.DataFrame, src: CatalogueSource):
+        sig = _pos_sigma_arcsec(df, src)
+        if sig is None:
+            raise CrossMatchError(
+                f"matcher='lr' needs positional errors or default_pos_error_arcsec for "
+                f"catalogue '{src.name}'"
+            )
+        # `_pos_sigma_arcsec` is a radial RMS; per axis it is RMS / sqrt(2), in mas.
+        axis = _ts_tensor(np.maximum(sig, 1e-6) / math.sqrt(2.0) * 1000.0)
+        return catalogs.Catalog(
+            lon=_ts_tensor(df[src.ra_column].cast(pl.Float64).to_numpy()),
+            lat=_ts_tensor(df[src.dec_column].cast(pl.Float64).to_numpy()),
+            epoch=2016.0,
+            astrometry=catalogs.Astrometry.from_errors(axis, axis),
+        )
+
+    q = min(max(float(spec.lr_q), 1e-9), 1.0 - 1e-9)
+    res = catalogs.associate(
+        catalogue(left, left_src),
+        catalogue(right, right_src),
+        gate_pvalue=1e-4,
+        max_radius_arcsec=float(spec.radius_arcsec),
+        epoch=None,
+        completeness=q,
+        terms=terms,
+        assign="none",
+    )
+    li = res.left_index.numpy().astype(np.int64)
+    rj = res.right_index.numpy().astype(np.int64)
+    sep = res.separation_arcsec.numpy().astype(float)
+    log_lr = res.log_lr.detach().numpy().astype(float)
+    reliability = np.clip(res.posterior.detach().numpy(), 0.0, 1.0)
+    if li.size == 0:
+        return empty
+    logger.info(
+        "LR match: %d candidates for %d primary sources, median reliability=%.3f.",
+        li.size,
+        np.unique(li).size,
+        float(np.median(reliability)),
+    )
+    if spec.find == "best":
+        # Highest reliability per primary; ties to the smaller LR, then the
+        # smaller separation, then the lowest right index.
+        order = np.lexsort((rj, sep, log_lr, -reliability, li))
+        best = order[_first_occurrence_indices(li[order])]
+        best.sort()
+        return li[best], rj[best], sep[best], log_lr[best], reliability[best]
+    order = np.lexsort((rj, li))
+    return li[order], rj[order], sep[order], log_lr[order], reliability[order]
+
+
+# Fewest finite values a photometric term is learnt from; below it the
+# likelihood ratio stays positional (logged), as torchsky's EM needs a population.
+_LR_MIN_VALUES = 10
+
+
+def _lr_histogram_edges(lo: float, hi: float, n_values: int):
+    """Fixed bins of a photometric term: ``min(50, sqrt(n))`` bins over ``[lo, hi]``."""
+    import torch  # noqa: PLC0415 - loads with torchsky
+
+    n_bins = min(50, int(np.sqrt(n_values)))
+    hi = hi if hi - lo >= 1e-6 else lo + 1.0
+    return torch.linspace(lo, hi + 1e-9 * max(1.0, abs(hi)), n_bins + 1, dtype=torch.float64)
+
+
+def _lr_photometric_term(
+    catalogs,
+    right: pl.DataFrame,
+    magnitude_column: str | None,
+    *,
+    left: pl.DataFrame | None = None,
+    color_column: str | None = None,
+    label: str = "secondary",
+):
+    """The :class:`torchsky.catalogs.HistogramRatio` term of one secondary catalogue.
+
+    The feature is the secondary's ``magnitude_column`` (Sutherland & Saunders
+    right magnitudes: ``n`` is the footprint histogram, ``q`` is learnt by EM).
+    With ``color_column`` it is the pair colour ``right[magnitude_column] -
+    left[color_column]`` (for example W1 - G), whose counterpart and
+    background distributions are both learnt from the candidate pairs.
+
+    Returns ``None`` (and logs) when the magnitude column is missing or has
+    fewer than :data:`_LR_MIN_VALUES` finite values: the likelihood ratio is
+    then positional. A ``color_column`` absent from the primary is an error.
+    """
+    if magnitude_column is None:
+        return None
+    right_values = (
+        right[magnitude_column].cast(pl.Float64).to_numpy()
+        if magnitude_column in right.columns
+        else None
+    )
+    finite_right = right_values[np.isfinite(right_values)] if right_values is not None else None
+    if finite_right is None or finite_right.size < _LR_MIN_VALUES:
+        logger.warning(
+            "Photometric column '%s' is missing from '%s' or has fewer than %d finite "
+            "values; its likelihood ratio uses positions only.",
+            magnitude_column,
+            label,
+            _LR_MIN_VALUES,
+        )
+        return None
+    if color_column is None:
+        edges = _lr_histogram_edges(
+            float(finite_right.min()), float(finite_right.max()), finite_right.size
+        )
+        return catalogs.HistogramRatio(_ts_tensor(right_values), [edges])
+    if left is None or color_column not in left.columns:
+        raise CrossMatchError(
+            f"lr_color_column='{color_column}' is not a column of the primary catalogue"
+        )
+    left_values = left[color_column].cast(pl.Float64).to_numpy()
+    finite_left = left_values[np.isfinite(left_values)]
+    if finite_left.size < _LR_MIN_VALUES:
+        logger.warning(
+            "lr_color_column='%s' has fewer than %d finite values; the likelihood ratio "
+            "of '%s' uses positions only.",
+            color_column,
+            _LR_MIN_VALUES,
+            label,
+        )
+        return None
+    # Every pair colour lies in [min(right) - max(left), max(right) - min(left)].
+    edges = _lr_histogram_edges(
+        float(finite_right.min() - finite_left.max()),
+        float(finite_right.max() - finite_left.min()),
+        min(finite_right.size, finite_left.size),
+    )
+    return catalogs.HistogramRatio(
+        _ts_tensor(right_values), [edges], left_values=_ts_tensor(left_values)
+    )
+
+
+# --------------------------------------------------------------------------- #
+# matcher="ml" / "xgb": classifiers trained on the candidates' pseudo-labels
+# --------------------------------------------------------------------------- #
+# Scores are out-of-fold: the primaries are split into _ML_FOLDS folds and a
+# pair is scored by the model trained on the other folds.
+_ML_FOLDS = 5
+
+# Fewest primaries with candidates the classifier is trained from.
+_ML_MIN_PRIMARIES = 2 * _ML_FOLDS
+
+# Synthetic negatives: random pairs farther apart than this many radii.
+_ML_NEGATIVE_RADII = 10.0
+
+_ML_MAX_NEGATIVES = 1000
+
+_ML_MODEL_FORMAT = "xmatcher-classifier-1"
+
+
+def _ml_feature_names(colour_columns: Sequence[str]) -> list[str]:
+    """Feature columns, in order: see :func:`_ml_features`."""
+    names = ["sep_over_sigma", "log1p_density"]
+    for column in colour_columns:
+        names += [f"abs_diff:{column}", f"missing:{column}"]
+    return names
+
+
+def _ml_features(
+    left: pl.DataFrame,
+    right: pl.DataFrame,
+    left_src: CatalogueSource,
+    right_src: CatalogueSource,
+    left_idx: np.ndarray,
+    right_idx: np.ndarray,
+    seps: np.ndarray,
+    spec: MatchSpec,
+    density: np.ndarray,
+) -> np.ndarray:
+    """Feature matrix of the pairs, in :func:`_ml_feature_names` order.
+
+    * separation over the combined radial error (0.5" for a catalogue
+      without errors);
+    * ``log1p`` of the secondary's surface density (arcsec^-2) within
+      ``2 R`` of the primary (``density``, one value per primary row);
+    * per ``ml_color_columns`` column, ``|left - right|`` in the column's own
+      units, NaN where either side is missing, and a 0/1 missing indicator.
+
+    No feature is rescaled per run, so a saved model applies to other data.
+    """
+    lsig = _pos_sigma_arcsec(left, left_src)
+    rsig = _pos_sigma_arcsec(right, right_src)
+    lsig = np.full(left.height, 0.5) if lsig is None else lsig
+    rsig = np.full(right.height, 0.5) if rsig is None else rsig
+    columns = spec.ml_color_columns
+    X = np.empty((left_idx.size, 2 + 2 * len(columns)), dtype=float)
+    X[:, 0] = seps / np.maximum(np.hypot(lsig[left_idx], rsig[right_idx]), 1e-6)
+    X[:, 1] = np.log1p(density[left_idx])
+    for k, column in enumerate(columns):
+        diff = np.abs(
+            left[column].cast(pl.Float64).to_numpy()[left_idx]
+            - right[column].cast(pl.Float64).to_numpy()[right_idx]
+        )
+        missing = ~np.isfinite(diff)
+        diff[missing] = np.nan
+        X[:, 2 + 2 * k] = diff
+        X[:, 3 + 2 * k] = missing
+    return X
+
+
+def _ml_classifier(matcher: str):
+    """A fresh classifier for ``matcher``; both handle NaN features natively."""
+    if matcher == "ml":
+        try:
+            from sklearn.ensemble import RandomForestClassifier
+        except ImportError as exc:
+            raise CrossMatchError(
+                "matcher='ml' needs scikit-learn>=1.4: pip install 'xmatcher[ml]'"
+            ) from exc
+        return RandomForestClassifier(
+            n_estimators=100, max_depth=6, class_weight="balanced", random_state=42, n_jobs=1
+        )
+    try:
+        from xgboost import XGBClassifier
+    except ImportError as exc:
+        raise CrossMatchError("matcher='xgb' needs xgboost>=2: pip install 'xmatcher[ml]'") from exc
+    return XGBClassifier(n_estimators=100, max_depth=4, random_state=42, verbosity=0, n_jobs=1)
+
+
+def _load_ml_model(path, matcher: str, features: list[str]):
+    """The classifier saved at ``path`` for ``matcher`` with these features.
+
+    A file that cannot be read, or was saved for another matcher or feature
+    list, is an error.  The file is a pickle: load only files you trust.
+    """
+    try:
+        import joblib
+
+        artifact = joblib.load(str(path))
+    except Exception as exc:
+        raise CrossMatchError(f"Cannot use the {matcher} model at '{path}': {exc}") from exc
+    if not isinstance(artifact, dict) or artifact.get("format") != _ML_MODEL_FORMAT:
+        raise CrossMatchError(
+            f"Cannot use the {matcher} model at '{path}': not an xmatcher model "
+            f"({_ML_MODEL_FORMAT}); delete it to train a new one."
+        )
+    if artifact.get("matcher") != matcher or artifact.get("features") != features:
+        raise CrossMatchError(
+            f"The model at '{path}' was trained for matcher={artifact.get('matcher')!r} on "
+            f"features {artifact.get('features')}; this match uses matcher={matcher!r} on "
+            f"{features}."
+        )
+    return artifact["model"]
+
+
+def _save_ml_model(path, model, matcher: str, features: list[str], spec: MatchSpec) -> None:
+    """Write the classifier and what it was trained on, atomically."""
+    import os
+    from pathlib import Path
+
+    import joblib
+
+    from . import __version__
+
+    target = Path(path)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    artifact = {
+        "format": _ML_MODEL_FORMAT,
+        "matcher": matcher,
+        "features": features,
+        "radius_arcsec": spec.radius_arcsec,
+        "xmatcher_version": __version__,
+        "model": model,
+    }
+    try:
+        joblib.dump(artifact, str(tmp))
+        os.replace(tmp, target)
+    except Exception as exc:
+        tmp.unlink(missing_ok=True)
+        raise CrossMatchError(f"Cannot save the {matcher} model to '{target}': {exc}") from exc
+    logger.info("%s model saved to '%s'.", matcher, target)
+
+
+def _ml_score(
+    left: pl.DataFrame,
+    right: pl.DataFrame,
+    left_src: CatalogueSource,
+    right_src: CatalogueSource,
+    left_idx: np.ndarray,
+    right_idx: np.ndarray,
+    seps: np.ndarray,
+    spec: MatchSpec,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Rank candidates with a classifier: ``ml_score`` or ``xgb_score``.
+
+    ``matcher="ml"`` is a scikit-learn Random Forest, ``"xgb"`` XGBoost, on
+    :func:`_ml_features`.  Without a saved model the classifier learns from
+    pseudo-labels: each primary's nearest candidate (in separation over
+    error) is a positive, its other candidates and up to 1000 random pairs
+    more than 10 radii apart are negatives.  Every pair is scored by the
+    model trained on the other folds of primaries (out-of-fold), never by a
+    model that saw its own label.  The score ranks candidates; it is not a
+    calibrated probability.
+
+    With ``ml_model_path`` / ``xgb_model_path``: an existing file is loaded
+    and scores every pair; otherwise a model trained on all pairs is saved
+    there.  Too few primaries (fewer than 10) or no negatives to learn from
+    leave the score null and keep the nearest candidate under ``find="best"``
+    (warned), or raise under ``fallback_policy="error"``.
+    """
+    from pathlib import Path
+
+    if left_idx.size == 0:
+        return left_idx, right_idx, seps, np.zeros(0, dtype=float)
+    matcher = spec.matcher
+    model_path = spec.ml_model_path if matcher == "ml" else spec.xgb_model_path
+    features = _ml_feature_names(spec.ml_color_columns)
+    classifier = _ml_classifier(matcher)
+
+    radius = float(spec.radius_arcsec)
+    l_ra = left[left_src.ra_column].cast(pl.Float64).to_numpy()
+    l_dec = left[left_src.dec_column].cast(pl.Float64).to_numpy()
+    r_ra = right[right_src.ra_column].cast(pl.Float64).to_numpy()
+    r_dec = right[right_src.dec_column].cast(pl.Float64).to_numpy()
+    density_radius = min(2.0 * radius, _MAX_RADIUS_ARCSEC)
+    density = _SkySearch(r_ra, r_dec).count(l_ra, l_dec, density_radius) / (
+        math.pi * density_radius**2
+    )
+    X = _ml_features(left, right, left_src, right_src, left_idx, right_idx, seps, spec, density)
+
+    if model_path is not None and Path(model_path).is_file():
+        model = _load_ml_model(model_path, matcher, features)
+        scores = np.asarray(model.predict_proba(X)[:, 1], dtype=float)
+        logger.info("%s: scored %d candidates with '%s'.", matcher, left_idx.size, model_path)
+    else:
+        # Pseudo-labels: each primary's nearest candidate in separation/error.
+        order = np.lexsort((right_idx, X[:, 0], left_idx))
+        y = np.zeros(left_idx.size, dtype=int)
+        y[order[_first_occurrence_indices(left_idx[order])]] = 1
+
+        rng = np.random.default_rng(42)
+        n_neg = min(_ML_MAX_NEGATIVES, left.height * right.height)
+        neg_l = rng.integers(0, left.height, n_neg)
+        neg_r = rng.integers(0, right.height, n_neg)
+        neg_sep = _chord_to_arcsec(
+            np.linalg.norm(
+                _radec_to_xyz(l_ra[neg_l], l_dec[neg_l]) - _radec_to_xyz(r_ra[neg_r], r_dec[neg_r]),
+                axis=-1,
+            )
+        )
+        far = neg_sep > _ML_NEGATIVE_RADII * radius
+        X_neg = _ml_features(
+            left, right, left_src, right_src, neg_l[far], neg_r[far], neg_sep[far], spec, density
+        )
+
+        primaries = np.unique(left_idx)
+        trainable = primaries.size >= _ML_MIN_PRIMARIES and (X_neg.shape[0] > 0 or (y == 0).any())
+        if not trainable:
+            message = (
+                f"matcher={matcher!r} cannot train: {primaries.size} primaries with candidates "
+                f"(at least {_ML_MIN_PRIMARIES} needed) and {int((y == 0).sum()) + X_neg.shape[0]} "
+                "negatives"
+            )
+            if spec.fallback_policy == "error":
+                raise CrossMatchError(message)
+            logger.warning("%s; the score is null and find='best' keeps the nearest.", message)
+            return _unscored(left_idx, right_idx, seps, spec)
+
+        fold_of = np.empty(left.height, dtype=np.int64)
+        fold_of[rng.permutation(primaries)] = np.arange(primaries.size) % _ML_FOLDS
+        pair_fold = fold_of[left_idx]
+        scores = np.empty(left_idx.size, dtype=float)
+        for fold in range(_ML_FOLDS):
+            held = pair_fold == fold
+            if not held.any():
+                continue
+            model = _ml_classifier(matcher)
+            model.fit(
+                np.vstack([X[~held], X_neg]),
+                np.concatenate([y[~held], np.zeros(X_neg.shape[0], int)]),
+            )
+            scores[held] = model.predict_proba(X[held])[:, 1]
+        if model_path is not None:
+            classifier.fit(
+                np.vstack([X, X_neg]), np.concatenate([y, np.zeros(X_neg.shape[0], int)])
+            )
+            _save_ml_model(model_path, classifier, matcher, features, spec)
+        logger.info(
+            "%s: %d candidates of %d primaries, %d features, out-of-fold median score %.3f.",
+            matcher,
+            left_idx.size,
+            primaries.size,
+            len(features),
+            float(np.median(scores)),
+        )
+    if spec.find == "best":
+        return _pick_best_per_primary(left_idx, right_idx, seps, scores)
+    return left_idx, right_idx, seps, scores
+
+
+def _unscored(
+    left_idx: np.ndarray,
+    right_idx: np.ndarray,
+    seps: np.ndarray,
+    spec: MatchSpec,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Candidates with a null (NaN) score; ``find="best"`` keeps the nearest."""
+    if spec.find != "best":
+        return left_idx, right_idx, seps, np.full(left_idx.size, np.nan)
+    order = np.lexsort((right_idx, seps, left_idx))
+    best = np.sort(order[_first_occurrence_indices(left_idx[order])])
+    return left_idx[best], right_idx[best], seps[best], np.full(best.size, np.nan)
+
+
+# --------------------------------------------------------------------------- #
+# Empirical counterpart probability (matcher="auf", and the positional term
+# of matcher="macauff")
+# --------------------------------------------------------------------------- #
+# Background annulus around every primary: [R, max(5 R, R + 10")].
+_AUF_BACKGROUND_FACTOR = 5.0
+
+_AUF_BACKGROUND_PAD_ARCSEC = 10.0
+
+# Combined 1-sigma magnitude difference of a true pair when the catalogues
+# carry no ``<column>_err`` columns.
+_DEFAULT_PHOT_SIGMA = 0.1
+
+# Random pairs and bin width of the background magnitude-difference density.
+_PHOT_BACKGROUND_PAIRS = 20_000
+
+_PHOT_BACKGROUND_BIN = 0.1
+
+
+def _isotonic_decreasing(values: np.ndarray, weights: np.ndarray) -> np.ndarray:
+    """Weighted least-squares non-increasing fit (pool adjacent violators)."""
+    means: list[float] = []
+    sums: list[float] = []
+    sizes: list[int] = []
+    for value, weight in zip(values.tolist(), weights.tolist(), strict=True):
+        means.append(value)
+        sums.append(weight)
+        sizes.append(1)
+        while len(means) > 1 and means[-2] < means[-1]:
+            w = sums[-2] + sums[-1]
+            m = (means[-2] * sums[-2] + means[-1] * sums[-1]) / w if w > 0 else means[-1]
+            n = sizes[-2] + sizes[-1]
+            means[-2:], sums[-2:], sizes[-2:] = [m], [w], [n]
+    return np.repeat(np.asarray(means, dtype=float), sizes)
+
+
+def _compute_auf_probabilities(
+    left: pl.DataFrame,
+    right: pl.DataFrame,
+    left_src: CatalogueSource,
+    right_src: CatalogueSource,
+    seps: np.ndarray,
+    spec: MatchSpec,
+) -> tuple[np.ndarray, float]:
+    """Per-pair probability that a candidate is the counterpart, from its separation.
+
+    The candidate separations ``H(r)`` (all primaries, linear bins out to the
+    radius ``R``) are the true counterparts plus a background of uniform
+    surface density ``n_bg`` around every primary: ``B(r) = N_1 n_bg
+    pi (r_hi^2 - r_lo^2)`` per bin.  The fraction of true pairs in a bin is
+    ``(H - B) / H``, fitted non-increasing in ``r`` (the counterpart surface
+    density falls with separation for any unimodal positional error), and
+    each pair gets its bin's value.  ``n_bg`` is counted in the annulus
+    ``[R, max(5 R, R + 10")]`` around every primary, so it follows the
+    secondary's density inside the primary's footprint.
+
+    Returns ``(probability, n_bg)``; a field with no excess of close pairs
+    over the background gives probabilities of 0, not a substitute score.
+    """
+    radius = float(spec.radius_arcsec)
+    l_ra = left[left_src.ra_column].cast(pl.Float64).to_numpy()
+    l_dec = left[left_src.dec_column].cast(pl.Float64).to_numpy()
+    search = _SkySearch(
+        right[right_src.ra_column].cast(pl.Float64).to_numpy(),
+        right[right_src.dec_column].cast(pl.Float64).to_numpy(),
+    )
+    outer = min(
+        max(_AUF_BACKGROUND_FACTOR * radius, radius + _AUF_BACKGROUND_PAD_ARCSEC),
+        _MAX_RADIUS_ARCSEC,
+    )
+    annulus = int(search.count(l_ra, l_dec, outer).sum() - search.count(l_ra, l_dec, radius).sum())
+    area = left.height * math.pi * (outer**2 - radius**2)
+    n_bg = annulus / area if area > 0 else 0.0
+
+    n_bins = int(np.clip(np.sqrt(seps.size), 4, 40))
+    edges = np.linspace(0.0, radius, n_bins + 1)
+    observed, _ = np.histogram(np.minimum(seps, radius), bins=edges)
+    background = left.height * n_bg * math.pi * (edges[1:] ** 2 - edges[:-1] ** 2)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        excess = np.where(observed > 0, (observed - background) / observed, 0.0)
+    fitted = np.clip(_isotonic_decreasing(np.clip(excess, 0.0, 1.0), observed.astype(float)), 0, 1)
+    bin_of = np.clip(np.searchsorted(edges, seps, side="right") - 1, 0, n_bins - 1)
+    return fitted[bin_of], n_bg
+
+
+def _auf_score(
+    left: pl.DataFrame,
+    right: pl.DataFrame,
+    left_src: CatalogueSource,
+    right_src: CatalogueSource,
+    left_idx: np.ndarray,
+    right_idx: np.ndarray,
+    seps: np.ndarray,
+    spec: MatchSpec,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Score candidates with the empirical counterpart probability ``auf_prob``.
+
+    See :func:`_compute_auf_probabilities`.  The separation distribution of
+    the true counterparts is learnt from the data, so non-Gaussian wings are
+    kept; this is the empirical radial model, not the perturbation AUF of
+    Wilson & Naylor (2017).  Each candidate is scored on its own: the
+    probabilities of one primary's candidates are not normalised together.
+    """
+    if left_idx.size == 0:
+        return left_idx, right_idx, seps, np.zeros(0, dtype=float)
+    auf_prob, n_bg = _compute_auf_probabilities(left, right, left_src, right_src, seps, spec)
+    logger.info(
+        "AUF match: %d candidates, n_bg=%.3e arcsec^-2, median probability=%.3f.",
+        left_idx.size,
+        n_bg,
+        float(np.median(auf_prob)),
+    )
+    if spec.find == "best":
+        return _pick_best_per_primary(left_idx, right_idx, seps, auf_prob)
+    return left_idx, right_idx, seps, auf_prob
+
+
+def _phot_sigma(
+    left: pl.DataFrame,
+    right: pl.DataFrame,
+    column: str,
+    left_idx: np.ndarray,
+    right_idx: np.ndarray,
+) -> np.ndarray:
+    """Combined 1-sigma difference of ``column`` for each pair.
+
+    From ``<column>_err`` on both sides when both catalogues have it (rows
+    without a finite positive error take :data:`_DEFAULT_PHOT_SIGMA`), else
+    :data:`_DEFAULT_PHOT_SIGMA`.
+    """
+    error = f"{column}_err"
+    sigma = np.full(left_idx.size, _DEFAULT_PHOT_SIGMA, dtype=float)
+    if error in left.columns and error in right.columns:
+        measured = np.hypot(
+            left[error].cast(pl.Float64).to_numpy()[left_idx],
+            right[error].cast(pl.Float64).to_numpy()[right_idx],
+        )
+        good = np.isfinite(measured) & (measured > 0)
+        sigma[good] = measured[good]
+    return sigma
+
+
+def _phot_log_ratio(
+    left: pl.DataFrame,
+    right: pl.DataFrame,
+    column: str,
+    left_idx: np.ndarray,
+    right_idx: np.ndarray,
+) -> tuple[np.ndarray, int]:
+    """``log P(dm | same) - log P(dm | random)`` of ``column`` for each pair.
+
+    ``dm = m_left - m_right``.  ``P(dm | same)`` is a Gaussian of width
+    :func:`_phot_sigma`.  ``P(dm | random)`` is the density of ``dm`` over
+    random pairs of the two catalogues' finite values, in
+    :data:`_PHOT_BACKGROUND_BIN` bins with half a count added to every bin;
+    beyond the sampled range the density is that half count, an explicit
+    floor, so an extreme ``dm`` keeps its full Gaussian penalty.  A pair
+    missing either magnitude gets 0 (no photometric evidence).
+
+    Returns ``(log_ratio, n_missing)``.
+    """
+    all_left = left[column].cast(pl.Float64).to_numpy()
+    all_right = right[column].cast(pl.Float64).to_numpy()
+    dm = all_left[left_idx] - all_right[right_idx]
+    present = np.isfinite(dm)
+    out = np.zeros(dm.size, dtype=float)
+    finite_left = all_left[np.isfinite(all_left)]
+    finite_right = all_right[np.isfinite(all_right)]
+    if not present.any() or not finite_left.size or not finite_right.size:
+        return out, int((~present).sum())
+    rng = np.random.default_rng(42)
+    random_dm = rng.choice(finite_left, _PHOT_BACKGROUND_PAIRS) - rng.choice(
+        finite_right, _PHOT_BACKGROUND_PAIRS
+    )
+    lo = math.floor(float(random_dm.min()) / _PHOT_BACKGROUND_BIN) * _PHOT_BACKGROUND_BIN
+    hi = math.ceil(float(random_dm.max()) / _PHOT_BACKGROUND_BIN) * _PHOT_BACKGROUND_BIN
+    edges = np.arange(lo, hi + 1.5 * _PHOT_BACKGROUND_BIN, _PHOT_BACKGROUND_BIN)
+    counts, _ = np.histogram(random_dm, bins=edges)
+    norm = (random_dm.size + 0.5 * counts.size) * _PHOT_BACKGROUND_BIN
+    log_density = np.log(counts + 0.5) - math.log(norm)
+    floor = math.log(0.5) - math.log(norm)
+    d = dm[present]
+    k = np.searchsorted(edges, d, side="right") - 1
+    inside = (k >= 0) & (k < counts.size)
+    log_random = np.where(inside, log_density[np.clip(k, 0, counts.size - 1)], floor)
+    sigma = _phot_sigma(left, right, column, left_idx, right_idx)[present]
+    log_same = -0.5 * (d / sigma) ** 2 - np.log(sigma * math.sqrt(2.0 * math.pi))
+    out[present] = log_same - log_random
+    return out, int((~present).sum())
+
+
+def _macauff_score(
+    left: pl.DataFrame,
+    right: pl.DataFrame,
+    left_src: CatalogueSource,
+    right_src: CatalogueSource,
+    left_idx: np.ndarray,
+    right_idx: np.ndarray,
+    seps: np.ndarray,
+    spec: MatchSpec,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Positional probability combined with magnitude agreement: ``macauff_prob``.
+
+    ``logit(macauff_prob) = logit(auf_prob) + sum_i log LR_i``, where
+    ``auf_prob`` is :func:`_compute_auf_probabilities` and ``LR_i`` the
+    magnitude-difference likelihood ratio of each ``macauff_flux_columns``
+    column (:func:`_phot_log_ratio`), computed in log space so a large
+    magnitude mismatch is never neutralised by underflow.  Without flux
+    columns it is ``auf_prob``.  A pair missing a magnitude has no evidence
+    from that column.  Inspired by macauff (Wilson & Naylor 2018), with the
+    empirical radial model of ``matcher="auf"``.
+    """
+    if left_idx.size == 0:
+        return left_idx, right_idx, seps, np.zeros(0, dtype=float)
+    auf_prob, n_bg = _compute_auf_probabilities(left, right, left_src, right_src, seps, spec)
+    with np.errstate(divide="ignore"):
+        log_odds = np.log(auf_prob) - np.log1p(-auf_prob)
+    medians = []
+    for column in spec.macauff_flux_columns:
+        log_lr, missing = _phot_log_ratio(left, right, column, left_idx, right_idx)
+        if missing:
+            logger.info(
+                "macauff: %d of %d candidate pairs lack '%s' on a side; no evidence from it.",
+                missing,
+                left_idx.size,
+                column,
+            )
+        log_odds = log_odds + log_lr
+        medians.append(float(np.median(log_lr)))
+    with np.errstate(over="ignore"):
+        macauff_prob = np.where(
+            np.isnan(log_odds), 0.0, 1.0 / (1.0 + np.exp(-np.clip(log_odds, -745.0, 745.0)))
+        )
+    logger.info(
+        "macauff: %d candidates, n_bg=%.3e arcsec^-2, median AUF %.3f, median log LR %s, "
+        "median probability %.3f.",
+        left_idx.size,
+        n_bg,
+        float(np.median(auf_prob)),
+        [f"{v:.2f}" for v in medians],
+        float(np.median(macauff_prob)),
+    )
+    if spec.find == "best":
+        return _pick_best_per_primary(left_idx, right_idx, seps, macauff_prob)
+    return left_idx, right_idx, seps, macauff_prob
+
+
+def _pick_best_per_primary(
+    left_idx: np.ndarray,
+    right_idx: np.ndarray,
+    seps: np.ndarray,
+    scores: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Pick the highest-scoring candidate per primary source.
+
+    Returns ``(left_idx, right_idx, seps, scores)`` filtered to one entry
+    per unique primary source, keeping the candidate with the largest
+    *scores* value; ties go to the smaller separation, then the lowest right
+    index.
+    """
+    order = np.lexsort((right_idx, seps, -scores, left_idx))
+    best_positions = order[_first_occurrence_indices(left_idx[order])]
+    best_positions.sort()
+    return (
+        left_idx[best_positions],
+        right_idx[best_positions],
+        seps[best_positions],
+        scores[best_positions],
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Tier 3 — Bayesian probabilistic qualification
+# --------------------------------------------------------------------------- #
+def _bayesian_qualify(
+    left: pl.DataFrame,
+    right: pl.DataFrame,
+    left_idx: np.ndarray,
+    right_idx: np.ndarray,
+    seps: np.ndarray,
+    left_src: CatalogueSource,
+    right_src: CatalogueSource,
+    spec: MatchSpec,
+) -> np.ndarray | None:
+    """The ``p_match`` column of the matched pairs, or ``None`` when not requested.
+
+    Positional evidence from :func:`xmatcher.bayes.compute_p_match`; each
+    ``prior_columns`` column adds the magnitude-difference log likelihood
+    ratio of :func:`_phot_log_ratio` (the same term as ``matcher="macauff"``).
+    A pair missing that column on a side gets no evidence from it.
+    """
+    if not spec.probabilistic and not spec.prior_columns:
+        return None
+    if left_idx.size == 0:
+        return np.zeros(0, dtype=float)
+
+    from . import bayes
+
+    sigma_left = _pos_sigma_arcsec(left, left_src)
+    sigma_right = _pos_sigma_arcsec(right, right_src)
+    if sigma_left is None or sigma_right is None:
+        missing = []
+        if sigma_left is None:
+            missing.append(left_src.name)
+        if sigma_right is None:
+            missing.append(right_src.name)
+        raise CrossMatchError(
+            "Bayesian p_match requires positional errors or default_pos_error_arcsec "
+            f"for catalogue(s): {', '.join(missing)}."
+        )
+    # `_pos_sigma_arcsec` returns radial RMS; the isotropic 2-D Gaussian uses
+    # the equivalent per-axis sigma.
+    sig_l = sigma_left[left_idx] / math.sqrt(2.0)
+    sig_r = sigma_right[right_idx] / math.sqrt(2.0)
+
+    log_lr = None
+    for column in spec.prior_columns:
+        term, missing_pairs = _phot_log_ratio(left, right, column, left_idx, right_idx)
+        if missing_pairs:
+            logger.info(
+                "p_match: %d of %d pairs lack '%s' on a side; no evidence from it.",
+                missing_pairs,
+                left_idx.size,
+                column,
+            )
+        log_lr = term if log_lr is None else log_lr + term
+    return bayes.compute_p_match(seps, sig_l, sig_r, spec.radius_arcsec, log_lr)

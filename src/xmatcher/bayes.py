@@ -4,7 +4,7 @@ The match hypothesis puts the offset in a 2-D isotropic Gaussian whose
 per-axis variance is ``sigma_left^2 + sigma_right^2``; the background
 hypothesis is a uniform density inside the search disc. Photometric
 evidence enters as a log likelihood ratio per pair (see
-``xmatcher.matchers._bayesian_qualify``). ``p_match`` uses equal prior odds
+``xmatcher.scoring._bayesian_qualify``). ``p_match`` uses equal prior odds
 and is not calibrated for population prevalence or local source density.
 Positional covariance is reduced to an isotropic per-axis sigma, so use
 ``skyellipse`` when covariance orientation matters. N-way association is

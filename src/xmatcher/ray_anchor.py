@@ -55,7 +55,7 @@ from typing import Any
 import numpy as np
 import polars as pl
 
-from . import _torchsky, alignment, matchers, ray_cluster
+from . import _torchsky, alignment, positions, ray_cluster
 from .exceptions import CrossMatchError
 from .hats_properties import TREE_METADATA, hats_properties, partition_rel, write_hats_metadata
 from .ray_union import (
@@ -713,7 +713,7 @@ def _read_frame(
     # A catalogue without motion metadata cannot move: skip the propagation and
     # its full-size coordinate copies.
     if _moves(cat, plan.target_epoch) and frame.height:
-        before = matchers._radec_to_xyz(
+        before = positions._radec_to_xyz(
             frame[cat.ra].cast(pl.Float64).to_numpy(), frame[cat.dec].cast(pl.Float64).to_numpy()
         )
         frame = alignment.align_to_epoch(
@@ -741,11 +741,11 @@ def _read_frame(
             before = before[ok]
             if stats is not None:
                 stats["rows"] = int(frame.height)
-        after = matchers._radec_to_xyz(
+        after = positions._radec_to_xyz(
             frame[cat.ra].cast(pl.Float64).to_numpy(), frame[cat.dec].cast(pl.Float64).to_numpy()
         )
         moved = np.linalg.norm(after - before, axis=1)
-        moved_deg = matchers._chord_to_arcsec(float(moved.max(initial=0.0))) / 3600.0
+        moved_deg = positions._chord_to_arcsec(float(moved.max(initial=0.0))) / 3600.0
         # Survey candidates are chosen from the catalogue-epoch tiling with a
         # cone of (cell radius + radius + halo) around each anchor cell centre;
         # the halo is split between anchor and survey motion.  A larger move
@@ -850,7 +850,7 @@ def _match_survey(
 
     pm_warn = _pm_warn(anchor_frame, plan, survey)
     radius = float(plan.sep_arcsec)
-    matchers._arcsec_to_chord(radius)  # rejects a non-finite or negative radius
+    positions._arcsec_to_chord(radius)  # rejects a non-finite or negative radius
 
     if survey_frame.height == 0:
         best_rows = _null_frame(survey, height)
@@ -861,10 +861,10 @@ def _match_survey(
         # torchsky gives the two nearest and the count under one inclusive
         # radius rule (sep <= radius), with ties to the lowest survey row.
         catalogs = _torchsky.require("catalogs", "ray-anchor")
-        a_ra = matchers._ts_tensor(anchor_frame[plan.anchor.ra].cast(pl.Float64).to_numpy())
-        a_dec = matchers._ts_tensor(anchor_frame[plan.anchor.dec].cast(pl.Float64).to_numpy())
-        s_ra = matchers._ts_tensor(survey_frame[survey.ra].cast(pl.Float64).to_numpy())
-        s_dec = matchers._ts_tensor(survey_frame[survey.dec].cast(pl.Float64).to_numpy())
+        a_ra = positions._ts_tensor(anchor_frame[plan.anchor.ra].cast(pl.Float64).to_numpy())
+        a_dec = positions._ts_tensor(anchor_frame[plan.anchor.dec].cast(pl.Float64).to_numpy())
+        s_ra = positions._ts_tensor(survey_frame[survey.ra].cast(pl.Float64).to_numpy())
+        s_dec = positions._ts_tensor(survey_frame[survey.dec].cast(pl.Float64).to_numpy())
         index = catalogs.SkyIndex.build(s_ra, s_dec)
         near = catalogs.match_nearest(
             a_ra, a_dec, s_ra, s_dec, k=2, max_radius_arcsec=radius, index=index

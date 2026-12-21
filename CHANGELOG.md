@@ -267,10 +267,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- `xmatcher.matchers` keeps the pairwise engines, filters and scorers; the
-  epoch alignment (`align_to_epoch` and the columns it adds) is
-  `xmatcher.alignment` and the N-way association (`nway_associate`,
-  `build_nway_frame`) is `xmatcher.nway`. Nothing is re-exported from
+- `xmatcher.matchers` (2,290 lines, was 4,460) keeps `MatchSpec`, the
+  pairwise engines and their filters. The epoch alignment (`align_to_epoch`
+  and the columns it adds) is `xmatcher.alignment`; the `lr`, `ml`/`xgb`,
+  `auf` and `macauff` scorers and the `prior_columns` Bayesian qualification
+  are `xmatcher.scoring`; unit vectors, the exact cone search and per-row
+  positional uncertainties are `xmatcher.positions`; the N-way association
+  (`nway_associate`, `build_nway_frame`, `NWAY_BEST_COLUMN`,
+  `NWAY_P_ANY_COLUMN`) is `xmatcher.nway`. Nothing is re-exported from
   `matchers`.
 - HATS works with hats 0.12 and later: the `hats`, `hats-ray` and `all`
   extras and the Pixi environment require `hats>=0.12`, with no upper bound.

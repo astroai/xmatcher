@@ -346,8 +346,8 @@ def _pm_drift_arcsec(
     with ``magnitude_column`` (when ``df`` holds it), scaled by the distance
     proxy ``10^{-0.2 (mag - 15)}`` clipped to [0.3, 3.0]: brighter stars are
     statistically closer.  The drift is a scalar radial RMS budget, added once
-    in quadrature to ``hypot(ra_err, dec_err)`` (:func:`_pos_sigma_arcsec`) or
-    spread over both axes (:func:`_pos_covariance`), not a per-axis model.
+    in quadrature to ``hypot(ra_err, dec_err)`` (:func:`~xmatcher.positions._pos_sigma_arcsec`) or
+    spread over both axes (:func:`~xmatcher.positions._pos_covariance`), not a per-axis model.
     """
     ra = df[src.ra_column].cast(pl.Float64).to_numpy()
     dec = df[src.dec_column].cast(pl.Float64).to_numpy()
@@ -372,7 +372,7 @@ def _pm_drift_arcsec(
 def _sigma_expr(src: CatalogueSource, alias: str) -> pl.Expr:
     """Each row's declared radial positional error (arcsec), floored, as an expression.
 
-    The polars form of :func:`_pos_sigma_arcsec` without a motion term: null
+    The polars form of :func:`~xmatcher.positions._pos_sigma_arcsec` without a motion term: null
     when the catalogue declares no error column and no default error.
     """
     factor = position_error_to_arcsec_factor(src.pos_err_units)

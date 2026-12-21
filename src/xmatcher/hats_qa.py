@@ -697,7 +697,7 @@ class _NearestTarget:
     """
 
     def __init__(self, t_vec: np.ndarray) -> None:
-        from .matchers import _SkySearch  # noqa: PLC0415
+        from .positions import _SkySearch  # noqa: PLC0415
 
         self._search = _SkySearch(*_unit_vec_to_radec(t_vec))
 

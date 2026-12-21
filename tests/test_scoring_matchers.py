@@ -12,13 +12,8 @@ import pytest
 
 from xmatcher import bayes
 from xmatcher.exceptions import CrossMatchError
-from xmatcher.matchers import (
-    MatchSpec,
-    _ml_feature_names,
-    _ml_features,
-    _phot_log_ratio,
-    sky_match,
-)
+from xmatcher.matchers import MatchSpec, sky_match
+from xmatcher.scoring import _ml_feature_names, _ml_features, _phot_log_ratio
 from xmatcher.sources import CatalogueSource
 
 

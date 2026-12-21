@@ -26,7 +26,7 @@ import numpy as np
 
 from . import ray_cluster
 from .exceptions import CrossMatchError
-from .matchers import _first_occurrence_indices
+from .positions import _first_occurrence_indices
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +78,7 @@ def _get_ray_pixel_batch():
         margin-cached torchsky index and queries it once, returning
         ``(left_idx, right_idx, seps)`` for this batch only.
         """
-        from .matchers import _chord_to_arcsec, _SkySearch
+        from .positions import _chord_to_arcsec, _SkySearch
 
         # One torch thread per Ray task; tasks parallelise across pixels.
         ray_cluster.start_task(expected)
@@ -189,16 +189,13 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
     import math
 
     from .matchers import (
-        _arcsec_to_chord,
         _cone_search_pixels,
-        _pos_covariance,
-        _pos_sigma_arcsec,
-        _radec_to_xyz,
         _rank_nd_candidates,
         _skyellipse_pair_filter,
         _skyellipse_search_chord_max,
         _skyerr_pair_filter,
     )
+    from .positions import _arcsec_to_chord, _pos_covariance, _pos_sigma_arcsec, _radec_to_xyz
 
     empty = (np.array([], int), np.array([], int), np.array([], float))
     if left.height == 0 or right.height == 0:

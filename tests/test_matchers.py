@@ -179,14 +179,14 @@ def test_skyerr_radius_bounds_the_sigma_criterion():
 
 @pytest.mark.parametrize("radius", [648_000.0, 1_000_000.0])
 def test_arcsec_to_chord_saturates_at_half_circumference(radius):
-    from xmatcher.matchers import _arcsec_to_chord
+    from xmatcher.positions import _arcsec_to_chord
 
     assert _arcsec_to_chord(radius) == pytest.approx(2.0)
 
 
 @pytest.mark.parametrize("radius", [np.nan, np.inf, -np.inf, -1.0])
 def test_arcsec_to_chord_rejects_invalid_radius(radius):
-    from xmatcher.matchers import _arcsec_to_chord
+    from xmatcher.positions import _arcsec_to_chord
 
     with pytest.raises(ValueError, match="finite and nonnegative"):
         _arcsec_to_chord(radius)
@@ -208,7 +208,7 @@ def test_pairwise_bayes_uses_documented_floor_for_exact_zero_errors():
 
 
 def test_unknown_positional_error_units_fail_instead_of_assuming_arcsec():
-    from xmatcher.matchers import _pos_sigma_arcsec
+    from xmatcher.positions import _pos_sigma_arcsec
 
     frame = pl.DataFrame({"rae": [1.0], "dee": [1.0]})
     source = _src("bad-units", ra_err_column="rae", dec_err_column="dee", pos_err_units="ivar")
@@ -218,7 +218,7 @@ def test_unknown_positional_error_units_fail_instead_of_assuming_arcsec():
 
 @pytest.mark.parametrize("invalid", [-0.1, np.nan, np.inf, -np.inf])
 def test_invalid_declared_position_errors_are_rejected_even_with_floor(invalid):
-    from xmatcher.matchers import _pos_covariance, _pos_sigma_arcsec
+    from xmatcher.positions import _pos_covariance, _pos_sigma_arcsec
 
     frame = pl.DataFrame({"rae": [invalid], "dee": [0.1], "rho": [0.0]})
     source = _src(
@@ -236,7 +236,7 @@ def test_invalid_declared_position_errors_are_rejected_even_with_floor(invalid):
 
 @pytest.mark.parametrize("invalid", [np.nan, np.inf, -np.inf, -1.01, 1.01])
 def test_invalid_declared_position_correlations_are_rejected(invalid):
-    from xmatcher.matchers import _pos_covariance
+    from xmatcher.positions import _pos_covariance
 
     frame = pl.DataFrame({"rae": [0.1], "dee": [0.2], "rho": [invalid]})
     source = _src("bad-correlation", ra_err_column="rae", dec_err_column="dee", corr_column="rho")
@@ -597,7 +597,7 @@ def test_proper_motion_uses_6d_only_for_complete_physical_rows(monkeypatch):
 
 def test_proper_motion_transports_gaia_covariance(monkeypatch):
     from xmatcher import astro_utils
-    from xmatcher.matchers import _pos_covariance
+    from xmatcher.positions import _pos_covariance
     from xmatcher.sources import ASTROMETRIC_COVARIANCE_KEYS
 
     covariance_columns = {key: key for key in ASTROMETRIC_COVARIANCE_KEYS}
@@ -657,7 +657,7 @@ def test_proper_motion_transports_gaia_covariance(monkeypatch):
 
 def test_angular_motion_transports_gaia_covariance_without_rv(monkeypatch):
     from xmatcher import astro_utils
-    from xmatcher.matchers import _pos_covariance
+    from xmatcher.positions import _pos_covariance
     from xmatcher.sources import ASTROMETRIC_COVARIANCE_KEYS
 
     covariance_columns = {key: key for key in ASTROMETRIC_COVARIANCE_KEYS}
@@ -737,14 +737,14 @@ def test_invalid_gaia_covariance_row_is_not_zero_imputed():
     _covariance, valid_6d, valid_angular = result
     assert not valid_6d[0]
     assert not valid_angular[0]
-    from xmatcher.matchers import _pos_sigma_arcsec
+    from xmatcher.positions import _pos_sigma_arcsec
 
     with pytest.raises(CrossMatchError, match="invalid declared astrometric covariance"):
         _pos_sigma_arcsec(frame, source)
 
 
 def test_five_parameter_covariance_supplies_positional_sigma_and_ellipse():
-    from xmatcher.matchers import _pos_covariance, _pos_sigma_arcsec
+    from xmatcher.positions import _pos_covariance, _pos_sigma_arcsec
     from xmatcher.sources import ASTROMETRIC_COVARIANCE_KEYS
 
     row = {
@@ -770,7 +770,7 @@ def test_five_parameter_covariance_supplies_positional_sigma_and_ellipse():
 
 
 def test_pm_drift_has_same_radial_budget_for_sigma_and_covariance():
-    from xmatcher.matchers import _pos_covariance, _pos_sigma_arcsec
+    from xmatcher.positions import _pos_covariance, _pos_sigma_arcsec
 
     frame = pl.DataFrame({"rae": [0.3], "dee": [0.4], "_pm_drift_arcsec": [0.5]})
     source = _src("drift", ra_err_column="rae", dec_err_column="dee")
@@ -1711,7 +1711,7 @@ def test_skyellipse_wraps_ra_difference_across_zero(engine, find):
 # ------------------------------------------------------------------- nway
 def test_pairwise_bayes_uses_equivalent_per_axis_error(monkeypatch):
     from xmatcher import bayes
-    from xmatcher.matchers import _bayesian_qualify
+    from xmatcher.scoring import _bayesian_qualify
 
     observed = {}
 
@@ -2982,7 +2982,7 @@ def test_skyellipse_rejects_singular_covariance(engine, find):
 @pytest.mark.parametrize("metadata", ["errors", "five_parameter"])
 @pytest.mark.parametrize("inflation", ["drift", "floor"])
 def test_covariance_inflation_preserves_measured_cross_covariance(metadata, inflation):
-    from xmatcher.matchers import _pos_covariance
+    from xmatcher.positions import _pos_covariance
     from xmatcher.sources import ASTROMETRIC_COVARIANCE_KEYS
 
     if metadata == "errors":

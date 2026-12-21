@@ -36,7 +36,7 @@ of catalogue *k* that no earlier catalogue's cone ever covers are emitted
 as single-``k`` rows by a "rest" task instead of a centre chunk.
 
 Neighbourhoods are resolved with torchsky's exact sky index
-(:class:`matchers._SkySearch`, one per pool and task, queried a block of
+(:class:`positions._SkySearch`, one per pool and task, queried a block of
 centre rows at a time); combos per centre row are capped by ``max_tuples``.
 
 Output: ``<out>/dataset/Norder=…/Dir=…/Npix=….parquet`` — one disjoint NESTED tiling
@@ -72,7 +72,7 @@ from typing import Any
 import numpy as np
 import polars as pl
 
-from . import alignment, matchers, ray_cluster
+from . import alignment, matchers, positions, ray_cluster
 from .exceptions import CrossMatchError
 from .hats_native import _pixel_parquet_files
 from .hats_properties import (
@@ -1040,14 +1040,14 @@ def _partition_motion_deg(plan: UnionPlan, ci: int, pi: int) -> float:
     if not frame.height:
         return 0.0
     moved = _align(frame, cat, plan)
-    before = matchers._radec_to_xyz(
+    before = positions._radec_to_xyz(
         frame[cat.ra].cast(pl.Float64).to_numpy(), frame[cat.dec].cast(pl.Float64).to_numpy()
     )
-    after = matchers._radec_to_xyz(
+    after = positions._radec_to_xyz(
         moved[cat.ra].cast(pl.Float64).to_numpy(), moved[cat.dec].cast(pl.Float64).to_numpy()
     )
     chord = float(np.max(np.linalg.norm(after - before, axis=1)))
-    return float(matchers._chord_to_arcsec(chord)) / 3600.0
+    return float(positions._chord_to_arcsec(chord)) / 3600.0
 
 
 #: Measures ``(catalogue, partition)`` items of a plan: one motion per item.
@@ -1071,14 +1071,14 @@ def _extract_matcher_err(frame: pl.DataFrame, cat: CataloguePlan, matcher: str) 
         return None
     src_meta = _plan_source(cat)
     if matcher == "skyerr":
-        sig = matchers._pos_sigma_arcsec(frame, src_meta)
+        sig = positions._pos_sigma_arcsec(frame, src_meta)
         if sig is None:
             raise CrossMatchError(
                 f"matcher='skyerr' requires positional errors on catalogue '{cat.name}'"
             )
         return sig
     if matcher == "skyellipse":
-        cov = matchers._pos_covariance(frame, src_meta)
+        cov = positions._pos_covariance(frame, src_meta)
         if cov is None:
             raise CrossMatchError(
                 f"matcher='skyellipse' requires positional errors on catalogue '{cat.name}'"
@@ -1117,17 +1117,17 @@ def _pair_radius_arcsec(
             if pe is not None and len(pe[0])
         ]
         if chords:
-            return min(base, float(matchers._chord_to_arcsec(max(chords))))
+            return min(base, float(positions._chord_to_arcsec(max(chords))))
     return base
 
 
-def _sky_search(ra: np.ndarray, dec: np.ndarray) -> matchers._SkySearch | None:
+def _sky_search(ra: np.ndarray, dec: np.ndarray) -> positions._SkySearch | None:
     """A torchsky sky index over ``(ra, dec)`` (``None`` for no rows)."""
-    return matchers._SkySearch(ra, dec) if len(ra) else None
+    return positions._SkySearch(ra, dec) if len(ra) else None
 
 
 def _pairs_within(
-    search: matchers._SkySearch | None,
+    search: positions._SkySearch | None,
     ra: np.ndarray,
     dec: np.ndarray,
     radius_arcsec: float,
@@ -1234,7 +1234,7 @@ def _lower_position_rows(
     """
     masks: list[np.ndarray | None] = [None] * len(partner_globals)
     lower = [kk for kk, k in enumerate(partner_globals) if k < centre_cat]
-    leader_search: dict[int, tuple[np.ndarray, matchers._SkySearch | None]] = {}
+    leader_search: dict[int, tuple[np.ndarray, positions._SkySearch | None]] = {}
     for kk in lower:
         ra, dec = pools[kk]
         lead = np.ones(len(ra), dtype=bool)
@@ -1367,7 +1367,7 @@ def _block_combos(
     block_label: str = "",
     pool_leads: Sequence[np.ndarray | None] | None = None,
     require_source_coverage: bool = False,
-    searches: Sequence[matchers._SkySearch | None] | None = None,
+    searches: Sequence[positions._SkySearch | None] | None = None,
 ) -> tuple[dict[int, np.ndarray], np.ndarray, list[str], np.ndarray]:
     """Enumerate star-shaped row sets for one block of centre rows.
 

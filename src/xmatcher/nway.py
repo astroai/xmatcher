@@ -18,20 +18,15 @@ import polars as pl
 from . import _torchsky
 from .alignment import _EPOCH_SIGMA, _PM_DRIFT_COLUMN, _PROPAGATED_COV_PREFIX
 from .exceptions import CrossMatchError
-from .matchers import (
-    LOG_LR_COLUMN,
-    NWAY_BEST_COLUMN,
-    NWAY_P_ANY_COLUMN,
-    PMATCH_COLUMN,
-    SEP_COLUMN,
-    _lr_photometric_term,
-    _pos_covariance,
-    _pos_sigma_arcsec,
-    _ts_tensor,
-)
+from .matchers import LOG_LR_COLUMN, PMATCH_COLUMN, SEP_COLUMN
+from .positions import _pos_covariance, _pos_sigma_arcsec, _ts_tensor
+from .scoring import _lr_photometric_term
 from .sources import CatalogueSource
 
 logger = logging.getLogger(__name__)
+
+NWAY_BEST_COLUMN = "nway_best"
+NWAY_P_ANY_COLUMN = "p_any"
 
 # The N-way association enumerates hypotheses per primary; a global
 # one-to-one assignment over them is not defined.
