@@ -53,6 +53,7 @@ _MATCH_PARAM_KEYS = frozenset(
         "probabilistic",
         "target_epoch",
         "pairwise_epochs",
+        "diagnostics",
         "filter_expr",
         "extra_distance_cols",
         "lr_magnitude_column",
@@ -106,14 +107,15 @@ def check_match_params(params: dict[str, Any], *, method: str, n_catalogues: int
     ``radius_arcsec=5``) and run with the default. Per-catalogue keys must name
     an existing catalogue (``ra_column_3`` needs three inputs).
     """
-    if params.get("pairwise_epochs") and (
-        method not in ("crossmatch", "MatchRequest.from_params")
-        or str(params.get("engine") or "").lower().startswith("ray-")
-    ):
-        raise CrossMatchError(
-            "pairwise_epochs applies to two-catalogue crossmatch() with an in-memory engine; "
-            f"{method}() with engine={params.get('engine')!r} matches at one target_epoch."
-        )
+    for option in ("pairwise_epochs", "diagnostics"):
+        if params.get(option) and (
+            method not in ("crossmatch", "MatchRequest.from_params")
+            or str(params.get("engine") or "").lower().startswith("ray-")
+        ):
+            raise CrossMatchError(
+                f"{option} applies to two-catalogue crossmatch() with an in-memory engine, "
+                f"not {method}() with engine={params.get('engine')!r}."
+            )
     unknown = []
     for key in params:
         if key in _MATCH_PARAM_KEYS:
@@ -347,6 +349,7 @@ class MatchRequest:
             probabilistic=params.get("probabilistic", False),
             target_epoch=params.get("target_epoch"),
             pairwise_epochs=params.get("pairwise_epochs", False),
+            diagnostics=params.get("diagnostics", False),
             filter_expr=params.get("filter_expr"),
             extra_distance_cols=extra_distance,
             lr_magnitude_column=params.get("lr_magnitude_column_2")

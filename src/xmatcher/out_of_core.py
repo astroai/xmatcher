@@ -300,6 +300,11 @@ def _validate_semantics(req: MatchRequest, src1: CatalogueSource, src2: Catalogu
             "Bounded-memory matching does not support pairwise_epochs; raise the memory "
             "budget or match with one target_epoch."
         )
+    if req.spec.diagnostics:
+        raise CrossMatchError(
+            "Bounded-memory matching does not support diagnostics (they count candidates "
+            "across chunks); raise the memory budget."
+        )
     if req.spec.target_epoch is not None and (
         not math.isfinite(req.spec.target_epoch) or req.spec.target_epoch <= 0
     ):

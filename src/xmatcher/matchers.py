@@ -196,6 +196,9 @@ class MatchSpec:
     # that epoch.  Plain ``sky`` matching only; output keeps catalogue
     # positions and ``separation`` is the per-pair epoch separation.
     pairwise_epochs: bool = False
+    # Per-pair ambiguity columns over every admitted candidate:
+    # n_within, second_sep_arcsec, shared_right_count, chance_match_prob.
+    diagnostics: bool = False
 
     def __post_init__(self) -> None:
         try:
@@ -252,6 +255,8 @@ class MatchSpec:
             raise OptionError("probabilistic must be a boolean")
         if not isinstance(self.pairwise_epochs, bool):
             raise OptionError("pairwise_epochs must be a boolean")
+        if not isinstance(self.diagnostics, bool):
+            raise OptionError("diagnostics must be a boolean")
         if self.pairwise_epochs:
             if self.target_epoch is not None:
                 raise OptionError(
@@ -401,7 +406,8 @@ def _build_result(
             pl.DataFrame({"macauff_prob": np.asarray(macauff_prob, dtype=float)})
         )
     for name, values in (extra_columns or {}).items():
-        matched = matched.hstack(pl.DataFrame({name: np.asarray(values, dtype=float)}))
+        column = pl.Series(name, np.asarray(values))
+        matched = matched.hstack([column.fill_nan(None) if column.dtype.is_float() else column])
 
     jt = spec.join_type
     parts = []
@@ -3933,7 +3939,9 @@ def sky_match(
     # every engine and scorer runs with ``find="all"`` and the pairs are
     # reduced one-to-one after scoring, before ``filter_expr`` (as for ``best``).
     one_to_one = spec.find in _ONE_TO_ONE_FIND_MODES
-    engine_spec = dataclasses.replace(spec, find="all") if one_to_one else spec
+    # Diagnostics need every admitted candidate: find="best" reduces here.
+    best_here = spec.diagnostics and spec.find == "best"
+    engine_spec = dataclasses.replace(spec, find="all") if one_to_one or best_here else spec
 
     unsupported = _stilts_unsupported(engine_spec)
     # ``auto`` is the in-memory torchsky engine on every machine: the result
@@ -4021,7 +4029,7 @@ def sky_match(
         # STILTS ranks skyerr candidates by its own error-scaled criterion
         # before the radius cut, so its best can be out of radius while an
         # in-radius candidate exists: reduce its admitted pairs here instead.
-        reduce_here = one_to_one or (spec.matcher == "skyerr" and spec.find == "best")
+        reduce_here = one_to_one or best_here or (spec.matcher == "skyerr" and spec.find == "best")
         try:
             if not reduce_here:
                 return stilts.stilts_sky_match(
@@ -4070,7 +4078,7 @@ def sky_match(
     elif stilts_pairs is not None:
         l_idx, r_idx, seps = stilts_pairs
         logger.info("STILTS sky match: %d admitted pairs.", len(l_idx))
-        if spec.find == "best":
+        if spec.find == "best" and not best_here:
             rank = _unique_rank(left, right, left_src, right_src, l_idx, r_idx, seps, spec, None)
             l_idx, r_idx, seps, _ = _pick_best_per_primary(l_idx, r_idx, seps, -rank)
     elif chosen not in _ENGINE_LABELS:
@@ -4143,15 +4151,25 @@ def sky_match(
             engine_spec,
         )
 
-    # --- one-to-one reduction (find="unique" or "mutual") -------------------
-    if one_to_one and l_idx.size > 0:
+    diagnostics: dict[str, np.ndarray] = {}
+    if spec.diagnostics:
+        diagnostics = _match_diagnostics(left, right, left_src, right_src, l_idx, r_idx, seps, spec)
+
+    # --- reduction over the admitted pairs (find="unique", "mutual", or
+    # "best" with diagnostics) ---------------------------------------------
+    if (one_to_one or best_here) and l_idx.size > 0:
         score = _pair_score(
             reliability_arr, ml_score_arr, xgb_score_arr, auf_prob_arr, macauff_prob_arr
         )
         rank = _unique_rank(left, right, left_src, right_src, l_idx, r_idx, seps, spec, score)
-        keep = _one_to_one(l_idx, r_idx, seps, rank, mutual=spec.find == "mutual")
+        if best_here:
+            order = np.lexsort((r_idx, seps, rank, l_idx))
+            keep = np.sort(order[_first_occurrence_indices(l_idx[order])])
+        else:
+            keep = _one_to_one(l_idx, r_idx, seps, rank, mutual=spec.find == "mutual")
         logger.info("find=%r kept %d/%d admitted pairs.", spec.find, keep.size, l_idx.size)
         l_idx, r_idx, seps = l_idx[keep], r_idx[keep], seps[keep]
+        diagnostics = {name: values[keep] for name, values in diagnostics.items()}
         lr_arr, reliability_arr, ml_score_arr, xgb_score_arr, auf_prob_arr, macauff_prob_arr = (
             values[keep] if values is not None else None
             for values in (
@@ -4175,6 +4193,7 @@ def sky_match(
             right_suffix,
         )
         l_idx, r_idx, seps = l_idx[keep], r_idx[keep], seps[keep]
+        diagnostics = {name: values[keep] for name, values in diagnostics.items()}
         lr_arr, reliability_arr, ml_score_arr, xgb_score_arr, auf_prob_arr, macauff_prob_arr = (
             values[keep] if values is not None else None
             for values in (
@@ -4188,15 +4207,16 @@ def sky_match(
         )
 
     p_match = _bayesian_qualify(left, right, l_idx, r_idx, seps, left_src, right_src, spec)
-    extra_columns = None
+    extra_columns: dict[str, np.ndarray] | None = dict(diagnostics) if diagnostics else None
     if _rank_column is not None:
         score = _pair_score(
             reliability_arr, ml_score_arr, xgb_score_arr, auf_prob_arr, macauff_prob_arr
         )
         extra_columns = {
+            **(extra_columns or {}),
             _rank_column: _unique_rank(
                 left, right, left_src, right_src, l_idx, r_idx, seps, spec, score
-            )
+            ),
         }
     return _build_result(
         left,
@@ -4215,6 +4235,69 @@ def sky_match(
         macauff_prob=macauff_prob_arr,
         extra_columns=extra_columns,
     ).lazy()
+
+
+def _match_diagnostics(
+    left: pl.DataFrame,
+    right: pl.DataFrame,
+    left_src: CatalogueSource,
+    right_src: CatalogueSource,
+    left_idx: np.ndarray,
+    right_idx: np.ndarray,
+    seps: np.ndarray,
+    spec: MatchSpec,
+) -> dict[str, np.ndarray]:
+    """Ambiguity columns of each admitted pair (``MatchSpec.diagnostics``).
+
+    * ``n_within``: admitted candidates of the pair's primary;
+    * ``second_sep_arcsec``: separation of the primary's nearest *other*
+      admitted candidate (NaN, written null, when it has none);
+    * ``shared_right_count``: primaries that admit the pair's secondary;
+    * ``chance_match_prob``: ``1 - exp(-pi sep^2 n_bg)``, the probability of
+      an unrelated secondary at least this close, with ``n_bg`` the
+      secondary's density in the annulus ``[R, max(5R, R + 10")]`` around the
+      primary (as for ``matcher="auf"``).
+    """
+    n = left_idx.size
+    n_within = np.bincount(left_idx, minlength=left.height)[left_idx]
+    shared = np.bincount(right_idx, minlength=right.height)[right_idx]
+    # Nearest and second-nearest separation of each primary.
+    order = np.lexsort((seps, left_idx))
+    first = order[_first_occurrence_indices(left_idx[order])]
+    nearest = np.full(left.height, np.nan)
+    nearest[left_idx[first]] = seps[first]
+    rest = np.ones(n, dtype=bool)
+    rest[first] = False
+    runner = np.full(left.height, np.nan)
+    if rest.any():
+        o2 = order[rest[order]]
+        second = o2[_first_occurrence_indices(left_idx[o2])]
+        runner[left_idx[second]] = seps[second]
+    is_first = np.zeros(n, dtype=bool)
+    is_first[first] = True
+    second_sep = np.where(is_first, runner[left_idx], nearest[left_idx])
+    radius = float(spec.radius_arcsec)
+    outer = min(
+        max(_AUF_BACKGROUND_FACTOR * radius, radius + _AUF_BACKGROUND_PAD_ARCSEC),
+        _MAX_RADIUS_ARCSEC,
+    )
+    primaries = np.unique(left_idx)
+    l_ra = left[left_src.ra_column].cast(pl.Float64).to_numpy()[primaries]
+    l_dec = left[left_src.dec_column].cast(pl.Float64).to_numpy()[primaries]
+    search = _SkySearch(
+        right[right_src.ra_column].cast(pl.Float64).to_numpy(),
+        right[right_src.dec_column].cast(pl.Float64).to_numpy(),
+    )
+    annulus = search.count(l_ra, l_dec, outer) - search.count(l_ra, l_dec, radius)
+    density = np.zeros(left.height)
+    density[primaries] = annulus / (math.pi * (outer**2 - radius**2))
+    chance = -np.expm1(-math.pi * seps**2 * density[left_idx])
+    return {
+        "n_within": n_within.astype(np.int64),
+        "second_sep_arcsec": second_sep,
+        "shared_right_count": shared.astype(np.int64),
+        "chance_match_prob": chance,
+    }
 
 
 _JOIN_HOW = {

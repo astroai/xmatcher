@@ -2952,6 +2952,7 @@ class CrossMatch:
             and not req.id_join
             and req.spec.target_epoch is None
             and not req.spec.pairwise_epochs
+            and not req.spec.diagnostics
             and not req.probabilistic
             and not req.spec.prior_columns
             and req.spec.matcher == "sky"
@@ -3001,6 +3002,7 @@ class CrossMatch:
             and not req.id_join
             and req.spec.target_epoch is None
             and not req.spec.pairwise_epochs
+            and not req.spec.diagnostics
             and not req.probabilistic
             and not req.spec.prior_columns
             and req.spec.matcher == "sky"

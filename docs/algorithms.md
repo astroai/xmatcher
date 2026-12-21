@@ -584,6 +584,22 @@ When $\pi R^2\rho \approx 1$, position alone does not identify counterparts.
 
 `skyerr` and `skyellipse` rank internally by normalised separation and $d_{\text{M}}^2$ but write only `sep_arcsec`.
 
+With `diagnostics=True` (CLI `--diagnostics`), each pair also gets four
+ambiguity columns, counted over every admitted candidate before `find`
+keeps the best or one-to-one pairs:
+
+| Column | Range | Meaning |
+|---|---|---|
+| `n_within` | $\ge 1$ | Admitted candidates of the pair's primary. |
+| `second_sep_arcsec` | $[0, R]$ or null | Separation of the primary's nearest *other* candidate; null when it has none. |
+| `shared_right_count` | $\ge 1$ | Primaries that admit the pair's secondary. |
+| `chance_match_prob` | $[0, 1]$ | $1 - e^{-\pi s^2 n_{\text{bg}}}$: the probability that an unrelated secondary lies within the pair's separation $s$, with $n_{\text{bg}}$ the secondary density in the annulus $[R, \max(5R, R + 10'')]$ around the primary. |
+
+A pair with `n_within = 1`, `shared_right_count = 1` and a small
+`chance_match_prob` is unambiguous. Two-catalogue in-memory matches only:
+the bounded-memory and Ray engines and multi-catalogue matches reject it, and
+a HATS input is matched globally.
+
 ---
 
 ## 11. Empirical separation model (`matcher="auf"`, `matcher="macauff"`)

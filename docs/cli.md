@@ -113,6 +113,7 @@ xmatcher match [catalogues ...] [options]
 | `--union` | off | Include unmatched sources from all inputs. Use `--keep-rows all-sources` if you set row selection explicitly. |
 | `--fof` | off | Group sources linked by chains of matches (Friends-of-Friends). Retain groups containing a source from catalogue 1. |
 | `--nway` | off | Bayesian N-way association (`nway_match`): one row per counterpart hypothesis of each catalogue-1 source with `p_match`, `log_lr`, `p_any` and `nway_best` (`--find best` keeps each source's best). Reads `--priors`, `--lr-magnitude-column`, `--lr-color-column`, `--lr-q` and `--max-combinations-per-source`; other match options are an error. |
+| `--diagnostics` | off | Add each pair's ambiguity columns, counted over every admitted candidate: `n_within`, `second_sep_arcsec`, `shared_right_count` and `chance_match_prob` (see [algorithms §4](algorithms.md#4-score-columns)). Two catalogues, in-memory engines. |
 | `-o FILE`, `--output FILE` | CSV on stdout | Output path (`.parquet`, `.csv`, `.fits`, `.hats`). An existing file is overwritten. |
 
 | `--keep-rows` | Compatibility value for `--join` | Rows retained |

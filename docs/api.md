@@ -485,12 +485,15 @@ non-finite or out-of-range numbers) raise `ValueError` at construction.
 | `pm_prior_magnitude_column` | `str \| None` | `None` | Magnitude column for the Wilson (2023) distance-proxy scaling. |
 | `filter_expr` | `str \| None` | `None` | Polars SQL `WHERE` clause applied after scoring and `find` selection; a rejected best match is not replaced. Uses input column names with the result suffixes. Malformed expressions and unknown columns raise `CrossMatchError`. |
 | `extra_distance_cols` | `dict[str, float]` | `{}` | Columns and nonnegative weights for $N$-dimensional `find="best"` ranking. Columns must exist on both sides with finite numeric values, or `CrossMatchError` is raised. |
+| `diagnostics` | `bool` | `False` | Add `n_within`, `second_sep_arcsec`, `shared_right_count` and `chance_match_prob` to each pair, counted over every admitted candidate ([algorithms §4](algorithms.md#4-score-columns)). Two-catalogue in-memory matches only (`crossmatch`, `crossmatch_request`). |
 | `fallback_policy` | `str` | `"warn"` | `"warn"` logs and substitutes a supported engine or matcher; `"error"` raises `CrossMatchError` when the request cannot be honoured as given (CLI `--fallback-policy error`). |
 
 Result columns: every positional match adds `sep_arcsec` (great-circle
 separation). Scoring adds `p_match` (`probabilistic` or `prior_columns`),
 `log_lr` and `reliability` (`lr`), `ml_score` (`ml`), `xgb_score` (`xgb`),
-`auf_prob` (`auf`) or `macauff_prob` (`macauff`). Right-side columns that
+`auf_prob` (`auf`) or `macauff_prob` (`macauff`); `diagnostics=True` adds
+`n_within`, `second_sep_arcsec`, `shared_right_count` and
+`chance_match_prob`. Right-side columns that
 collide with left-side names get the suffix `_2`.
 
 ### `SideOverrides`

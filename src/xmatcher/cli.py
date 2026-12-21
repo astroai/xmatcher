@@ -824,6 +824,7 @@ def _build_params(args) -> dict:
         prior_columns=prior_columns,
         target_epoch=args.target_epoch,
         pairwise_epochs=bool(getattr(args, "pairwise_epochs", False)),
+        diagnostics=bool(getattr(args, "diagnostics", False)),
         filter_expr=args.filter_expr,
         extra_distance_cols=extra_distance,
         memory_budget_bytes=args.memory_budget_bytes,
@@ -1149,6 +1150,14 @@ def _build_match_subparser() -> argparse.ArgumentParser:
         "catalogue-1 source (every hypothesis, or its best with --find best), with "
         "p_match, log_lr, p_any and nway_best. Uses --priors, --lr-magnitude-column, "
         "--lr-color-column, --lr-q and --max-tuples.",
+    )
+    g_out.add_argument(
+        "--diagnostics",
+        dest="diagnostics",
+        action="store_true",
+        help="Add each pair's ambiguity columns over every admitted candidate: n_within, "
+        "second_sep_arcsec, shared_right_count and chance_match_prob. Two-catalogue, "
+        "in-memory engines only.",
     )
 
     g_ray.add_argument(
