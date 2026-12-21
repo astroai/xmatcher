@@ -125,6 +125,42 @@ def test_auth_sessions_accept_actual_archive_names_and_legacy_env_names(monkeypa
     assert auth.get_auth_session("vizier") is sessions["legacy-cds"]
 
 
+def test_auth_sessions_time_out_and_close(monkeypatch):
+    """``requests`` waits forever by default; an archive session must not."""
+    import requests
+
+    from xmatcher.auth import SESSION_TIMEOUT_S, AuthConfig, _make_basic_auth_session
+
+    timeouts = []
+
+    def send(self, request, **kwargs):
+        timeouts.append(kwargs.get("timeout"))
+        response = requests.Response()
+        response.status_code = 200
+        response.request = request
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    session = _make_basic_auth_session("user", "secret")
+    session.get("https://archive.example.test/tap")
+    session.get("https://archive.example.test/tap", timeout=None)
+    session.get("https://archive.example.test/tap", timeout=5)
+    assert timeouts == [SESSION_TIMEOUT_S, SESSION_TIMEOUT_S, 5]
+
+    closed = []
+
+    class Session:
+        def __init__(self, name):
+            self.name = name
+
+        def close(self):
+            closed.append(self.name)
+
+    with AuthConfig({"cds": Session("cds"), "cadc": Session("cadc")}) as auth:
+        assert auth.get_auth_session("cds").name == "cds"
+    assert sorted(closed) == ["cadc", "cds"]
+
+
 def test_deep_merge_and_user_overlay(tmp_path, monkeypatch):
     bundled = {
         "archives": {

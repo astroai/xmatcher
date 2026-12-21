@@ -1,20 +1,39 @@
+"""Authenticated ``requests`` sessions for the archives, from the environment."""
+
+from __future__ import annotations
+
 import logging
 import os
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
+#: ``(connect, read)`` seconds for a request on an authenticated archive
+#: session; ``requests`` itself never times out. A call giving its own
+#: timeout keeps it.
+SESSION_TIMEOUT_S = (30.0, 600.0)
+
 
 def _make_basic_auth_session(username: str, password: str) -> Any:
     import requests
 
-    session = requests.Session()
+    class _TimeoutSession(requests.Session):
+        def request(self, method, url, **kwargs):
+            if kwargs.get("timeout") is None:
+                kwargs["timeout"] = SESSION_TIMEOUT_S
+            return super().request(method, url, **kwargs)
+
+    session = _TimeoutSession()
     session.auth = requests.auth.HTTPBasicAuth(username, password)
     return session
 
 
 class AuthConfig:
-    """Manages authentication configurations for different services."""
+    """Manages authentication configurations for different services.
+
+    Sessions hold pooled connections: :meth:`close` (or ``with AuthConfig()``)
+    releases them. A closed session reconnects if used again.
+    """
 
     def __init__(self, auth_details: dict[str, Any] | None = None):
         if auth_details is None:
@@ -63,6 +82,17 @@ class AuthConfig:
         else:
             logger.debug("No auth session for '%s'.", service_name)
         return session
+
+    def close(self) -> None:
+        """Close every session's pooled connections."""
+        for session in self._auth_sessions.values():
+            session.close()
+
+    def __enter__(self) -> AuthConfig:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
 
 def load_auth_config() -> AuthConfig:
