@@ -142,6 +142,57 @@ def _side_overrides(params: dict[str, Any], side: int) -> dict[str, Any]:
     return out
 
 
+# Keywords N-way association reads besides the per-catalogue ones; values
+# that leave an option at its default are not a request.
+_NWAY_PARAMS = frozenset(
+    {
+        "radius_arcsec",
+        "prior_columns",
+        "find",
+        "lr_magnitude_column",
+        "lr_color_column",
+        "lr_q",
+        "engine",
+        "fallback_policy",
+        "target_epoch",
+        "pm_prior",
+        "pm_prior_magnitude_column",
+        "ra",
+        "dec",
+        "radius_deg",
+        "endpoint",
+        "hats_threshold",
+    }
+)
+_PARAM_DEFAULTS: dict[str, Any] = {
+    "matcher": "sky",
+    "max_error": 3.0,
+    "anchor_id_name": "source_id",
+    "partition_order": "auto",
+    "retries": 0,
+}
+
+
+def _unhonoured_params(params: dict[str, Any], honoured: frozenset[str]) -> list[str]:
+    """Keywords set to a value although the method does not read them."""
+    out = []
+    for key, value in params.items():
+        side = key.rpartition("_")
+        per_catalogue = side[0] in _SIDE_OVERRIDE_KEYS or side[0] in honoured
+        if key in honoured or (side[2].isdigit() and per_catalogue):
+            continue
+        if (
+            value is None
+            or value is False
+            or (isinstance(value, (str, list, tuple, dict)) and not value)
+        ):
+            continue
+        if key in _PARAM_DEFAULTS and value == _PARAM_DEFAULTS[key]:
+            continue
+        out.append(key)
+    return out
+
+
 # Joins that keep rows without a catalogue-1 match, whose catalogue-1
 # position is therefore null.
 _FULL_OUTER_JOINS = frozenset({"1or2", "all"})
@@ -2416,10 +2467,17 @@ class CrossMatch:
             One row per hypothesis with at least one counterpart: columns from
             all catalogues (collisions get ``_2``, ``_3``, … suffixes; absent
             members are null), ``sep_arcsec_<k>``, ``p_match`` (the hypothesis
-            posterior), ``lr``, ``p_any`` and ``nway_best``. Returns ``None``
+            posterior), ``log_lr``, ``p_any`` and ``nway_best``. Returns ``None``
             when ``output_file`` is set.
         """
         check_match_params(params, method="nway_match", n_catalogues=len(catalogues))
+        unhonoured = _unhonoured_params(params, _NWAY_PARAMS)
+        if unhonoured:
+            raise CrossMatchError(
+                f"nway_match does not use {', '.join(sorted(unhonoured))}: N-way association "
+                "keeps every counterpart hypothesis and scores it with positions, "
+                "prior_columns and the lr_* magnitude terms"
+            )
         if len(catalogues) < 2:
             raise CrossMatchError(
                 "nway_match requires at least 2 catalogues, got %d" % len(catalogues)

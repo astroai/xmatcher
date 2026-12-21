@@ -246,3 +246,46 @@ def test_nway_match_cli_end_to_end(tmp_path):
     bad = [*argv]
     bad[bad.index("m2,m3")] = "m2,m3,m4"
     assert main(bad) == 1
+
+
+def test_nway_cli_runs_the_full_association_with_priors_and_budget(tmp_path):
+    from xmatcher.cli import main
+
+    frames, _ = _scene(seed=7, n=200, n_bg=1600)
+    paths = []
+    for i, frame in enumerate(frames, start=1):
+        path = tmp_path / f"cat{i}.parquet"
+        frame.write_parquet(path)
+        paths.append(str(path))
+    out = tmp_path / "nway.parquet"
+    argv = ["match", *paths, "-r", "30", "--nway", "--priors", "mag", "--max-tuples", "50"]
+    for i in (1, 2, 3):
+        argv += ["--catalogue-option", str(i), "ra_err_column=err,dec_err_column=err"]
+    assert main([*argv, "-o", str(out)]) == 0
+    result = pl.read_parquet(out)
+    assert {"p_match", "log_lr", "p_any", "nway_best"} <= set(result.columns)
+    # find="all" (the default) keeps several hypotheses per primary.
+    assert result.height > result["nway_best"].sum()
+
+
+def test_nway_rejects_options_it_does_not_use(tmp_path, capsys):
+    from xmatcher.cli import main
+
+    frames, _ = _scene(seed=7, n=20, n_bg=40)
+    paths = []
+    for i, frame in enumerate(frames, start=1):
+        path = tmp_path / f"cat{i}.parquet"
+        frame.write_parquet(path)
+        paths.append(str(path))
+    assert main(["match", *paths, "--nway", "--filter", "sep_arcsec < 1"]) == 1
+    assert "nway_match does not use filter_expr" in capsys.readouterr().err
+    assert main(["match", *paths, "--nway", "--fof"]) == 2
+    assert "--fof and --nway" in capsys.readouterr().err
+
+
+def test_nway_cli_defaults_are_not_requests():
+    from xmatcher import cli
+    from xmatcher.crossmatch import _NWAY_PARAMS, _unhonoured_params
+
+    args = cli._build_match_subparser().parse_args(["a", "b", "c", "--nway"])
+    assert _unhonoured_params(cli._build_params(args), _NWAY_PARAMS) == []

@@ -358,6 +358,12 @@ with at least one counterpart; `find="best"` returns each primary's maximum
 a posteriori (MAP) hypothesis. See
 [algorithms §6C](algorithms.md#6-probabilistic--bayesian-matchers).
 
+Any other keyword set to a non-default value (`matcher`, `join_type`,
+`filter_expr`, `extra_distance_cols`, `probabilistic`, `columns_<n>`, Ray
+options, ...) raises `CrossMatchError`: N-way association does not use it.
+On the CLI: `xmatcher match CAT1 CAT2 CAT3 --nway [--priors COLS]
+[--max-combinations-per-source N]`.
+
 **Output columns**, after every catalogue's columns (suffixed `_2`, `_3`, ...
 on collision; null for absent members):
 
@@ -365,7 +371,7 @@ on collision; null for absent members):
 |---|---|
 | `sep_arcsec_<k>` | Separation of catalogue `k`'s member from the primary, arcsec. |
 | `p_match` | Posterior probability of the hypothesis. |
-| `lr` | Likelihood ratio of the hypothesis against "no counterpart", completeness priors divided out (the pairwise `matcher="lr"` value for two catalogues). |
+| `log_lr` | Natural log of the likelihood ratio of the hypothesis against "no counterpart", completeness priors divided out (the pairwise `matcher="lr"` value for two catalogues). |
 | `p_any` | Probability that the primary has any counterpart. |
 | `nway_best` | The hypothesis is the primary's MAP hypothesis. |
 

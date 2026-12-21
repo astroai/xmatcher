@@ -1141,6 +1141,15 @@ def _build_match_subparser() -> argparse.ArgumentParser:
         help="Group sources linked by chains of matches (Friends-of-Friends). "
         "Keep groups that contain a source from catalogue 1.",
     )
+    g_out.add_argument(
+        "--nway",
+        dest="nway_match",
+        action="store_true",
+        help="Bayesian N-way association: one row per counterpart hypothesis of each "
+        "catalogue-1 source (every hypothesis, or its best with --find best), with "
+        "p_match, log_lr, p_any and nway_best. Uses --priors, --lr-magnitude-column, "
+        "--lr-color-column, --lr-q and --max-tuples.",
+    )
 
     g_ray.add_argument(
         "--no-sync",
@@ -1172,8 +1181,8 @@ def _build_match_subparser() -> argparse.ArgumentParser:
         dest="max_tuples",
         metavar="COUNT",
         type=int,
-        help="Maximum counterpart combinations retained per source with ray-union "
-        "(default 10,000).",
+        help="Maximum counterpart combinations per source with ray-union or --nway "
+        "(default 10,000; 0 = no limit with --nway).",
     )
     g_ray.add_argument(
         "--chunk-memory-gb",
@@ -2933,8 +2942,17 @@ def _execute_match(args, cm: CrossMatch, console: Console) -> int:
     if getattr(args, "anchor_partitions", None) and args.engine != "ray-anchor":
         console.error("Error: --anchor-partitions applies only to --engine ray-anchor.")
         return 2
-    if args.fof_match and args.union_match:
-        console.error("Error: --fof and --union are different outputs; choose one.")
+    outputs = [
+        flag
+        for flag, on in (
+            ("--fof", args.fof_match),
+            ("--union", args.union_match),
+            ("--nway", getattr(args, "nway_match", False)),
+        )
+        if on
+    ]
+    if len(outputs) > 1:
+        console.error(f"Error: {' and '.join(outputs)} are different outputs; choose one.")
         return 2
     params = _build_params(args)
     n = len(args.catalogues)
@@ -2948,6 +2966,18 @@ def _execute_match(args, cm: CrossMatch, console: Console) -> int:
                 args.catalogues,
                 output_file=args.output_file,
                 radius_arcsec=params.pop("radius_arcsec", 1.0),
+                hats_threshold=params.pop("hats_threshold", 100_000),
+                progress_cb=progress.update,
+                **params,
+            )
+        elif getattr(args, "nway_match", False):
+            max_tuples = params.pop("max_tuples", None)
+            result = cm.nway_match(
+                args.catalogues,
+                output_file=args.output_file,
+                radius_arcsec=params.pop("radius_arcsec", 1.0),
+                prior_columns=params.pop("prior_columns", None),
+                max_tuples_per_source=10_000 if max_tuples is None else max_tuples,
                 hats_threshold=params.pop("hats_threshold", 100_000),
                 progress_cb=progress.update,
                 **params,
