@@ -533,11 +533,12 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
         "--lr-counterpart-fraction",
         dest="lr_q",
         type=bounded_float(0.0, 1.0),
-        default=0.8,
+        default=None,
         metavar="FRACTION",
         help=more(
             "Prior fraction of primary sources expected to have a counterpart in a "
-            "comparison catalogue (0-1)."
+            "comparison catalogue (0-1). Default: 0.8 for a pairwise likelihood-ratio "
+            "match; fitted by EM per catalogue for --nway."
         ),
     )
     g_msm.add_argument(
@@ -817,7 +818,6 @@ def build_params(
         partition_order=args.partition_order,
         lr_magnitude_column=args.lr_magnitude_column,
         lr_color_column=args.lr_color_column,
-        lr_q=args.lr_q,
         ml_color_columns=split_csv(args.ml_color_cols),
         ml_model_path=args.ml_model_path,
         xgb_model_path=args.xgb_model_path,
@@ -851,6 +851,9 @@ def build_params(
     # (inner for pairwise/multi matches, full outer for --union).
     if args.join_type is not None:
         params["join_type"] = args.join_type
+    # nway_match fits each catalogue's completeness unless it is given.
+    if args.lr_q is not None:
+        params["lr_q"] = args.lr_q
     params.update({f"{key}_{n}": value for (key, n), value in catalogue_options.items()})
     return params
 

@@ -352,6 +352,33 @@ def test_catalogue_option_usage_errors(argv, message, capsys):
     assert message in capsys.readouterr().err
 
 
+def test_cli_nway_fits_completeness_unless_a_counterpart_fraction_is_given():
+    # --lr-counterpart-fraction defaulted to 0.8, so --nway always fixed every
+    # catalogue's completeness and never ran the EM fit of nway_match.
+    argv = ["a.parquet", "b.parquet", "c.parquet", "--nway"]
+    assert "lr_q" not in build_params(*parse_args(argv))
+    given = build_params(*parse_args([*argv, "--lr-counterpart-fraction", "0.6"]))
+    assert given["lr_q"] == 0.6
+
+
+def test_cli_pairwise_likelihood_ratio_keeps_the_default_counterpart_fraction():
+    from xmatcher.request import MatchRequest
+
+    args, options = parse_args(
+        [
+            "a.parquet",
+            "b.parquet",
+            "--match-method",
+            "likelihood-ratio",
+            "--lr-magnitude-column",
+            "mag",
+        ]
+    )
+    params = build_params(args, options)
+    request = MatchRequest.from_params("a.parquet", "b.parquet", **params)
+    assert request.spec.lr_q == 0.8
+
+
 def test_cli_match_union_keeps_its_own_join_default():
     args, options = parse_args(["targets.fits", "comparison.parquet", "--union"])
     params = build_params(args, options)

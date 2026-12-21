@@ -249,6 +249,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A `.hats` match output at a `target_epoch` records it as
   `hats_coordinate_epoch`: its positions were moved there. Only the
   bounded-memory path recorded it before.
+- `match --nway` fits each catalogue's completeness by EM, as `nway_match`
+  does, unless `--lr-counterpart-fraction` is given. The option defaulted to
+  0.8, so the CLI always fixed it. A pairwise likelihood-ratio match still
+  defaults to 0.8.
 - A local HATS tree given as a path takes its position columns
   (`hats_col_ra`/`hats_col_dec`) and coordinate epoch (`hats_coordinate_epoch`)
   from its `hats.properties` when they are not given. Its epoch was ignored,

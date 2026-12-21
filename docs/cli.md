@@ -218,7 +218,7 @@ xmatcher match xray.fits optical.parquet --match-method scaled-positional-errors
 |---|---|---|
 | `--lr-magnitude-column COL` | none | Magnitude column of every comparison catalogue for likelihood-ratio matching; `--lr-magnitude-column-N COL` names catalogue `N`'s. With three or more inputs this runs one [N-way association](api.md#nway_match). |
 | `--lr-primary-magnitude-column COL` | none | Use comparison magnitude minus primary magnitude as the likelihood-ratio photometric term (e.g. supply `G` for W1 − G). |
-| `--lr-counterpart-fraction FRACTION` | `0.8` | Prior fraction of primary sources expected to have a counterpart in a comparison catalogue (0–1). |
+| `--lr-counterpart-fraction FRACTION` | `0.8`; fitted with `--nway` | Prior fraction of primary sources expected to have a counterpart in a comparison catalogue (0–1). With `--nway` each catalogue's fraction is fitted by EM unless this is given. |
 | `--ml-color-cols COLS` | none | Photometry columns for `ml` or `xgb` (required by both). |
 | `--ml-model-path PATH` | none | Random Forest model file: loaded when it exists, else written after training. A pickle: use only files you trust. |
 | `--xgb-model-path PATH` | none | As `--ml-model-path`, for the XGBoost model. |
