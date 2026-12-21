@@ -86,6 +86,9 @@ flowchart LR
   Face, Gaia-anchored masters.
 - [0.5.1](archive/release-0.5.1.md): rename from `xmatch` to `xmatcher`.
 - [0.5.0](archive/release-0.5.0.md): first release.
+- [In-depth audit and proposal, 2026-12-21](archive/audit-2026-12-21.md): merged PR
+  review, findings across science, UI, performance, match QA and Ray, and the
+  torchsky migration plan.
 - [Documentation and CLI audit, 2026-10-21](archive/audit-2026-10-21.md)
 - [0.5.0 release audit, 2026-10-06](archive/release-audit-2026-10-06.md)
 
