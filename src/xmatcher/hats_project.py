@@ -19,7 +19,7 @@ import logging
 import shutil
 import tempfile
 import urllib.parse
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -77,6 +77,20 @@ def _validate_columns(schema: Collection[str], columns: Sequence[str], *, source
 
 
 _STATE_NAME = "project.state"
+
+
+def _check_resumed(dest: Path, expected: Mapping[str, Any]) -> None:
+    """Refuse a finished partition whose columns or types are not the projection's.
+
+    The row count alone would accept a file another projection, or a
+    changed source, left behind.
+    """
+    found = dict(pl.read_parquet_schema(dest))
+    if found != dict(expected):
+        raise CrossMatchError(
+            f"project-hats resume: {dest} holds {found} but the projection is "
+            f"{dict(expected)}; use a new output directory"
+        )
 
 
 def _prepare_output(out: Path, fingerprint: dict[str, Any], *, resume: bool) -> None:
@@ -174,6 +188,10 @@ def _project_remote_http(
         first_body, _ = _http_request(f"{root}/{pixel_files[0]['rel']}", bucket)
         schema = pq.read_schema(io.BytesIO(first_body))
     selected = _validate_columns(schema.names, columns, source=source.name)
+    expected = cast(pl.DataFrame, pl.from_arrow(schema.empty_table())).select(selected).schema
+    # The resume state names the validated selection, written only once the
+    # columns are known to exist.
+    _prepare_output(output, {"source": root, "columns": selected}, resume=resume)
     # CDS accepts up to eight comma-separated column names on a partition URL;
     # other servers ignore the parameter, in which case the first response is
     # the full row group and we select locally.
@@ -191,6 +209,7 @@ def _project_remote_http(
         directory = int(parts[1].split("=", 1)[1])
         pix = int(parts[2].split("=", 1)[1])
         if resume and dest.exists():
+            _check_resumed(dest, expected)
             count = _parquet_row_count(dest)
         else:
             frames: list[pl.DataFrame] = []
@@ -282,11 +301,6 @@ def project_hats(
         and isinstance(source.access_identifier, str)
         and source.access_identifier.startswith(("http://", "https://"))
     ):
-        _prepare_output(
-            out,
-            {"source": source.access_identifier, "columns": list(columns)},
-            resume=resume,
-        )
         return _project_remote_http(
             source,
             out,
@@ -318,6 +332,7 @@ def project_hats(
     if not schema:
         raise CrossMatchError(f"catalogue '{source.name}': cannot read its HATS schema")
     selected = _validate_columns(schema, columns, source=source.name)
+    expected = {c: schema[c] for c in selected}
 
     input_path = Path(storage.root) / rel if isinstance(storage, LocalStorage) else None
     if input_path is not None:
@@ -337,6 +352,7 @@ def project_hats(
         rel_out = f"Norder={part.order}/Dir={_hats_dir(part.pix)}/Npix={part.pix}.parquet"
         dest = dataset / rel_out
         if resume and dest.exists():
+            _check_resumed(dest, expected)
             count = _parquet_row_count(dest)
             if part.est_rows is not None and count != part.est_rows:
                 raise CrossMatchError(f"project-hats resume row count differs from input: {dest}")
