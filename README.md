@@ -68,6 +68,9 @@ xmatcher match targets.csv gaia --match-radius-arcsec 1.0 \
   --keep-rows all-from-1 -o targets_gaia.parquet
 ```
 
+Add `--plan` to see what the match would read and write (the resolved
+sources, the route, the columns and the output schema) without running it.
+
 List the named catalogues, and convert a result to FITS:
 
 ```bash

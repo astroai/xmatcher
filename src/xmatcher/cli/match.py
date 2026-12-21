@@ -10,15 +10,21 @@ every catalogue number); :data:`CATALOGUE_OPTIONS` lists the keys.
 from __future__ import annotations
 
 import argparse
+import json
+import logging
 import math
 import os
 import re
 import sys
+import time
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..exceptions import InputError
 from ..side_options import SIDE_SOURCE_OPTIONS
 from .common import (
+    EXIT_FAILURE,
     EXIT_OK,
     EXIT_USAGE,
     Console,
@@ -86,6 +92,7 @@ Examples:
   xmatcher match a.parquet b.csv -r 1.5 -o matches.parquet
   xmatcher match targets.fits gaia --matches best --keep-rows all-from-1 -o out.parquet
   xmatcher match a.csv b.csv c.csv --ra-column-3 RAdeg --dec-column-3 DEdeg -o abc.parquet
+  xmatcher match targets.csv gaia --plan
 """
 
 _EXAMPLES_ALL = """\
@@ -117,6 +124,10 @@ Examples:
   xmatcher match targets.csv vizier:II/349/ps1 -r 1.0
   xmatcher match targets.csv tap:noirlab/nsc_dr2.object \\
       --cone-ra-deg 150.1 --cone-dec-deg 2.2 --cone-radius-deg 0.1
+
+  # Check what a match would read and write, then run it with a JSON summary
+  xmatcher match targets.csv gaia -o out.parquet --plan
+  xmatcher match targets.csv gaia -o out.parquet --summary-json run.json --no-clobber
 
   # Require the requested match method and engine
   xmatcher match a.parquet b.csv --match-method scaled-positional-errors --fallback-policy error
@@ -361,8 +372,8 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
         metavar="FILE",
         help=brief(
             "Output .parquet/.csv/.fits/.hats (default: CSV on stdout).",
-            "Output file (.parquet/.csv/.fits/.hats); an existing file is overwritten. "
-            "Default: CSV to stdout.",
+            "Output file (.parquet/.csv/.fits/.hats); an existing file is overwritten "
+            "unless --no-clobber. Default: CSV to stdout.",
         ),
     )
     g_out.add_argument(
@@ -720,6 +731,37 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
 
     g_run.add_argument(
+        "--plan",
+        action="store_true",
+        help=brief(
+            "Print what the match would read and write; match nothing.",
+            "Resolve the inputs and print what the match would read and write (sources, "
+            "route, columns, rows, size, output schema); match nothing.",
+        ),
+    )
+    g_run.add_argument(
+        "--summary-json",
+        dest="summary_json",
+        metavar="FILE",
+        help=brief(
+            "Write a JSON summary of the run (or of the --plan) to FILE ('-': stdout).",
+            "Write a JSON summary of the run (or of the --plan) to FILE; '-' writes it to "
+            "standard output, with -o or --plan.",
+        ),
+    )
+    g_run.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Print no progress and no summary line.",
+    )
+    g_run.add_argument(
+        "--no-clobber",
+        dest="no_clobber",
+        action="store_true",
+        help="Refuse to replace an existing output (exit 1).",
+    )
+    g_run.add_argument(
         "--help-all",
         action=_HelpAllAction,
         help="Show every option and exit.",
@@ -854,6 +896,77 @@ def run_match(
     return cm.crossmatch_multi(list(catalogues), **common, **params)
 
 
+class _WarningLog(logging.Handler):
+    """Collects the warnings the library logs during a run."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+def _output_frame(output_file: str) -> pl.LazyFrame | None:
+    """The written output, read lazily (``None`` when it is not a local file or tree)."""
+    from .. import io_utils  # noqa: PLC0415 - keeps --help light
+
+    path = Path(output_file).expanduser()
+    if path.is_dir() and io_utils.is_hats_dir(path):
+        from ..hats_export import scan_hats  # noqa: PLC0415
+
+        return scan_hats(path)
+    if path.is_file():
+        return io_utils.scan_frame(path)
+    return None
+
+
+def run_summary(
+    result: pl.DataFrame | pl.LazyFrame | None,
+    args: argparse.Namespace,
+    op: str,
+    *,
+    wall_seconds: float,
+    warnings: list[str],
+) -> dict[str, Any]:
+    """The ``--summary-json`` record of a finished run."""
+    from ..match_qa import summarize_match  # noqa: PLC0415 - keeps --help light
+
+    frame: pl.DataFrame | pl.LazyFrame | None = result
+    if args.output_file:
+        frame = _output_frame(args.output_file)
+    stats: dict[str, Any] = {"rows": None, "pairs": None, "matched_fraction": None}
+    if frame is not None:
+        try:
+            qa = summarize_match(frame, radius_arcsec=args.radius_arcsec)
+        except InputError:  # no sep_arcsec: an id join, FoF bundles or N-way hypotheses
+            import polars as pl  # noqa: PLC0415
+
+            stats["rows"] = frame.lazy().select(pl.len()).collect().item()
+        else:
+            stats.update(qa)
+            stats["qa_status"] = stats.pop("status")
+    return {
+        "status": "ok",
+        "operation": op,
+        "inputs": list(args.catalogues),
+        "engine": args.engine,
+        "output": args.output_file,
+        **stats,
+        "wall_seconds": round(wall_seconds, 3),
+        "warnings": warnings,
+    }
+
+
+def write_json(record: dict[str, Any], target: str) -> None:
+    """Write ``record`` as JSON to ``target`` (``-``: standard output)."""
+    text = json.dumps(record, indent=2, default=str) + "\n"
+    if target == "-":
+        sys.stdout.write(text)
+        return
+    Path(target).expanduser().write_text(text)
+
+
 def _execute(
     args: argparse.Namespace,
     catalogue_options: dict[tuple[str, int], object],
@@ -862,23 +975,54 @@ def _execute(
 ) -> int:
     op = operation(args)
     params = build_params(args, catalogue_options)
+    if args.plan:
+        from .plan import build_plan, print_plan  # noqa: PLC0415
+
+        plan = build_plan(cm, args.catalogues, op, params, output_file=args.output_file)
+        if args.no_clobber and plan["output"] and plan["output"]["exists"]:
+            plan["warnings"].append(f"{args.output_file} exists: --no-clobber refuses it")
+        if args.summary_json:
+            write_json(plan, args.summary_json)
+        if args.summary_json != "-":
+            print_plan(plan, console)
+        return EXIT_OK
+
+    if args.no_clobber and args.output_file and Path(args.output_file).expanduser().exists():
+        console.error(f"Error: {args.output_file} exists; --no-clobber refuses to replace it.")
+        return EXIT_FAILURE
+
     n = len(args.catalogues)
-    progress = Progress(f"Cross-matching {n} catalogues", enabled=console.enabled)
-    with progress:
-        progress.update("preparing inputs")
-        result = run_match(
-            cm,
-            args.catalogues,
-            op,
-            params,
-            output_file=args.output_file,
-            progress_cb=progress.update,
-        )
+    progress = Progress(
+        f"Cross-matching {n} catalogues", enabled=console.enabled and not args.quiet
+    )
+    collected = _WarningLog()
+    package_logger = logging.getLogger("xmatcher")
+    package_logger.addHandler(collected)
+    start = time.perf_counter()
+    try:
+        with progress:
+            progress.update("preparing inputs")
+            result = run_match(
+                cm,
+                args.catalogues,
+                op,
+                params,
+                output_file=args.output_file,
+                progress_cb=progress.update,
+            )
+    finally:
+        package_logger.removeHandler(collected)
+    elapsed = time.perf_counter() - start
+
     if args.output_file is None and result is not None:
-        print(f"Matched {result.height} rows.", file=sys.stderr)
+        if not args.quiet:
+            print(f"Matched {result.height} rows in {elapsed:.1f} s.", file=sys.stderr)
         result.write_csv(sys.stdout)
-    elif args.output_file:
-        print(f"Results written to {args.output_file}.", file=sys.stderr)
+    elif args.output_file and not args.quiet:
+        print(f"Results written to {args.output_file} in {elapsed:.1f} s.", file=sys.stderr)
+    if args.summary_json:
+        summary = run_summary(result, args, op, wall_seconds=elapsed, warnings=collected.messages)
+        write_json(summary, args.summary_json)
     return EXIT_OK
 
 
@@ -910,6 +1054,8 @@ def parse_args(
     ]
     if len(outputs) > 1:
         parser.error(f"{' and '.join(outputs)} are different outputs; choose one")
+    if args.summary_json == "-" and not (args.output_file or args.plan):
+        parser.error("--summary-json - needs -o or --plan: the matched rows go to standard output")
     return args, catalogue_options
 
 

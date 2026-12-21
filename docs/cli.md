@@ -135,7 +135,7 @@ The coordinate columns of each catalogue are inferred, or named with
 | `--fof` | off | Group sources linked by chains of matches (Friends-of-Friends). Retain groups containing a source from catalogue 1. |
 | `--nway` | off | Bayesian N-way association (`nway_match`): one row per counterpart hypothesis of each catalogue-1 source with `p_match`, `log_lr`, `p_any` and `nway_best` (`--matches best` keeps each source's best). Reads `--priors`, `--lr-magnitude-column` (or `--lr-magnitude-column-N`), `--lr-primary-magnitude-column`, `--lr-counterpart-fraction` and `--max-combinations-per-source`; other match options are an error. |
 | `--diagnostics` | off | Add each pair's ambiguity columns, counted over every admitted candidate: `n_within`, `second_sep_arcsec`, `shared_right_count` and `chance_match_prob` (see [algorithms §4](algorithms.md#4-score-columns)). Two catalogues, in-memory engines. |
-| `-o FILE`, `--output FILE` | CSV on stdout | Output path (`.parquet`, `.csv`, `.fits`, `.hats`). An existing file is overwritten. |
+| `-o FILE`, `--output FILE` | CSV on stdout | Output path (`.parquet`, `.csv`, `.fits`, `.hats`). An existing file is overwritten unless `--no-clobber` is given. |
 
 | `--keep-rows` | Python `join_type` | Rows retained |
 |---|---|---|
@@ -261,11 +261,43 @@ where the table says otherwise.
 | `--fresh-after DAYS` | always probe | Skip the mirror change-probe for copies fully synced within this many days. |
 | `--min-free-gib FLOAT` | `10.0` | Fail fast when the cache root or output filesystem has less free space than this many GiB. `XMATCHER_MIN_FREE_GB` overrides the default. |
 
-### Help
+### Run control
 
-| Option | Description |
-|---|---|
-| `--help-all` | Print the help with every option and exit (`--help` lists the common ones). |
+| Option | Default | Description |
+|---|---|---|
+| `--plan` | off | Resolve the inputs as the match would and print what it would read and write, then exit 0 without matching or downloading. |
+| `--summary-json FILE` | none | Write a JSON record of the run (or of the `--plan`) to `FILE`; `-` writes it to stdout, which needs `-o` or `--plan` (the matched rows go to stdout otherwise). |
+| `-q`, `--quiet` | off | Print no progress and no summary line. Errors and warnings still print. |
+| `--no-clobber` | off | Refuse to replace an existing output: exit 1 before matching. |
+| `--help-all` | | Print the help with every option and exit. |
+
+The summary line on stderr gives the elapsed time: `Results written to
+out.parquet in 2.4 s.` or, for CSV on stdout, `Matched 812 rows in 2.4 s.`
+
+`--plan` reports the match method (`operation`), the engine and the route
+(`local`, `spill`, `hats-native`, `cds-xmatch`, `tap-self-join`, `download`
+for a pairwise match; `sequential`, `fof`, `nway`, `ray-union` or
+`ray-anchor` otherwise). For each input it reports the resolved source (kind,
+location, coordinate and id columns, frame, epoch), the columns the match
+reads and their role, the kept columns, the row count (from Parquet, FITS or
+HATS metadata; a CSV is counted) and the file size with the projected bytes
+read. It also reports the output path, format, whether it exists and the
+output schema. The schema comes from running the same match on empty copies
+of the local inputs, so it is the schema the run writes. It is `null`, with
+`columns_note` giving the reason, for remote or HATS inputs and for the
+distributed engines.
+
+```bash
+xmatcher match targets.csv gaia -r 1 -o out.parquet --plan
+xmatcher match a.parquet b.csv -o out.parquet --plan --summary-json - | jq .output.columns
+```
+
+The run record of `--summary-json` has `status`, `operation`, `inputs`,
+`engine`, `output`, `rows`, `pairs`, `matched_fraction`, the median, 95th
+percentile and largest separation with the checks of
+[`qa-match`](#xmatcher-qa-match) (`qa_status`), `wall_seconds`, and
+`warnings` (the warnings logged during the run). A result without separations
+(an id join, Friends-of-Friends bundles, N-way hypotheses) reports `rows` only.
 
 ---
 

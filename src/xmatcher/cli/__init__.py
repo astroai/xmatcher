@@ -26,7 +26,7 @@ TAGLINE = (
 TOP_EXAMPLES = """\
 Examples:
   xmatcher a.parquet b.csv -r 1.5 -o matches.parquet
-  xmatcher match a.csv b.csv c.csv --ra-column-3 RAdeg --dec-column-3 DEdeg
+  xmatcher match targets.csv gaia --plan
   xmatcher match gaia allwise.csv twomass.csv --union -o master.hats
   xmatcher list
   xmatcher discover noirlab --schema nsc_dr2.object
