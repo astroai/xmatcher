@@ -2464,6 +2464,39 @@ def _refuse_community_self_mirror(src: CatalogueSource) -> None:
 # --------------------------------------------------------------------------- #
 # public API
 # --------------------------------------------------------------------------- #
+def _check_sync_options(
+    *,
+    rate_limit_rps: float,
+    workers: int,
+    page_size: int,
+    hats_threshold: int,
+    fresh_after: float | None,
+    min_free_gb: float | None,
+) -> None:
+    """Reject out-of-range :func:`sync_catalogue` options before any I/O."""
+    for name, value in (
+        ("workers", workers),
+        ("page_size", page_size),
+        ("hats_threshold", hats_threshold),
+    ):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    for name, number in (
+        ("rate_limit_rps", rate_limit_rps),
+        ("fresh_after", fresh_after),
+        ("min_free_gb", min_free_gb),
+    ):
+        if number is None and name != "rate_limit_rps":
+            continue
+        if (
+            isinstance(number, bool)
+            or not isinstance(number, (int, float))
+            or not math.isfinite(number)
+            or number < 0
+        ):
+            raise ValueError(f"{name} must be a finite number >= 0, got {number!r}")
+
+
 def sync_catalogue(
     src: CatalogueSource,
     *,
@@ -2496,6 +2529,10 @@ def sync_catalogue(
     and every replica root must be writable; one inside a read-only root raises
     :class:`~xmatcher.exceptions.ReadOnlyRootError` before anything is written.
 
+    ``workers``, ``page_size`` and ``hats_threshold`` must be positive
+    integers; ``rate_limit_rps``, ``fresh_after`` and ``min_free_gb`` finite
+    and non-negative (:class:`ValueError` otherwise).
+
     ``replica_roots``: after a complete sync, best-effort copies of the
     mirrored HATS tree are written onto each replica root (the union's
     ``--no-sync`` reader probes every root in order and uses the first
@@ -2503,8 +2540,10 @@ def sync_catalogue(
     completed a full sync less than this many days ago (and the HATS
     catalogue exists), skip the change-probe network round-trips entirely
     and trust the copy — the day-scale re-union pattern ("synced Monday,
-    union Tuesday…") never re-pays the probe hours.  ``min_free_gb`` floors
-    the free space on ``root`` before any fetch begins (default 10 GiB; env
+    union Tuesday…") never re-pays the probe hours.  Replica roots apply to
+    the cache only; combining them with ``output_dir`` is a :class:`ValueError`.
+    ``min_free_gb`` floors the free space on the cache root or output
+    directory before any fetch begins (default 10 GiB; env
     ``XMATCHER_MIN_FREE_GB`` or config ``cache.min_free_gb`` override), and
     a remote HATS sync also refuses to start when the listed bytes still to
     download would cross it.  A local cache is locked per tree for the whole
@@ -2513,6 +2552,14 @@ def sync_catalogue(
     from .community import resolve_in_place
     from .storage import assert_headroom, assert_writable, default_cache_root
 
+    _check_sync_options(
+        rate_limit_rps=rate_limit_rps,
+        workers=workers,
+        page_size=page_size,
+        hats_threshold=hats_threshold,
+        fresh_after=fresh_after,
+        min_free_gb=min_free_gb,
+    )
     target_prefix: str | None = None
     if output_dir is not None:
         if src.access_method != "hats" or not _is_remote_hats(src):
@@ -2520,12 +2567,15 @@ def sync_catalogue(
                 f"output_dir is supported for remote HATS catalogues; '{src.name}' uses "
                 f"access_method={src.access_method!r}."
             )
+        if replica_roots:
+            raise ValueError("replica_roots replicate cache trees; they cannot follow output_dir")
         root = str(Path(output_dir).expanduser())
-        assert_writable(root, "output directory")
+        label = "output directory"
         target_prefix = ""
     else:
         root = cache_root or default_cache_root()
-        assert_writable(root, "cache root")
+        label = "cache root"
+    assert_writable(root, label)
     for replica in replica_roots or []:
         assert_writable(replica, "replica cache root")
     stats = SyncStats()
@@ -2542,7 +2592,7 @@ def sync_catalogue(
         )
 
     min_free = _min_free_gb(min_free_gb)
-    assert_headroom(root, min_free, f"cache root '{root}'")
+    assert_headroom(root, min_free, f"{label} '{root}'")
     with _sync_lock(cache, src, target_prefix=target_prefix):
         if fresh_after is not None and not force:
             name = _safe_name(src.name)

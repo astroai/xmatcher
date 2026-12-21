@@ -1,0 +1,480 @@
+"""Subcommand table, usage validation and the discovery/config commands.
+
+No network: TAP calls go through monkeypatched ``discover_tables`` /
+``get_table_schema`` fakes.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import threading
+import time
+from pathlib import Path
+
+import polars as pl
+import pytest
+import yaml
+
+import xmatcher.cli as cli
+import xmatcher.discovery as discovery
+from xmatcher import CrossMatch
+from xmatcher.cli import COMMANDS, main
+from xmatcher.sources import CatalogueSource
+
+# ── C8 / C14: one subcommand table ──────────────────────────────────────────
+
+
+def test_command_table_drives_dispatch_parsers_help_and_completions(capsys):
+    catalogues, endpoints = ["gaia"], ["vizier"]
+    scripts = {
+        "bash": cli._emit_bash(catalogues, endpoints),
+        "zsh": cli._emit_zsh(catalogues, endpoints),
+        "fish": cli._emit_fish(catalogues, endpoints),
+    }
+    with pytest.raises(SystemExit):
+        main(["--help"])
+    top_help = capsys.readouterr().out
+    for name, command in COMMANDS.items():
+        assert cli._split_subcommand([name, "x"]) == (name, ["x"])
+        assert command.parser().prog == f"xmatcher {name}"
+        assert f"  {name} " in top_help
+        for shell, script in scripts.items():
+            assert name in script, f"{shell} completion is missing {name}"
+    assert tuple(COMMANDS) == cli.SUBCOMMANDS
+    # zsh described every command, including the late additions.
+    for name in ("export-hats", "qa-hats", "help"):
+        assert f"'{name}:" in scripts["zsh"]
+
+
+def test_help_command_prints_top_level_help(capsys):
+    assert main(["help"]) == 0
+    out = capsys.readouterr().out
+    assert "usage: xmatcher" in out
+    assert "export-hats" in out
+
+
+def test_help_command_prints_one_command_help(capsys):
+    assert main(["help", "sync"]) == 0
+    assert "usage: xmatcher sync" in capsys.readouterr().out
+
+
+def test_help_command_rejects_unknown_command(capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["help", "bogus"])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "command", [["convert", "in.fits", "out.hats"], ["qa-hats", "out.hats", "-o", "qa"]]
+)
+def test_config_is_not_accepted_where_it_is_not_used(command, capsys):
+    with pytest.raises(SystemExit) as exc:
+        main([*command, "--config", "x.yaml"])
+    assert exc.value.code == 2
+    assert "--config" in capsys.readouterr().err
+
+
+def test_list_hats_refresh_forces_a_registry_query(monkeypatch, capsys):
+    import xmatcher.hats_registry as registry
+
+    seen = []
+
+    def fake_catalogues(*, refresh=False):
+        seen.append(refresh)
+        return {"two_mass": [{"short_name": "two_mass", "url": "https://example.org/2mass"}]}
+
+    monkeypatch.setattr(registry, "hats_catalogues", fake_catalogues)
+    assert main(["list", "--hats"]) == 0
+    assert main(["list", "--hats", "--refresh"]) == 0
+    assert seen == [False, True]
+    assert "two_mass" in capsys.readouterr().out
+
+
+def test_list_refresh_without_hats_is_a_usage_error(capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["list", "--refresh"])
+    assert exc.value.code == 2
+
+
+def test_project_hats_rejects_a_plain_file(tmp_path, capsys):
+    plain = tmp_path / "plain.parquet"
+    pl.DataFrame({"ra": [1.0], "dec": [2.0]}).write_parquet(plain)
+    rc = main(["project-hats", str(plain), str(tmp_path / "out"), "--columns", "ra,dec"])
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "plain file" in err
+    assert "xmatcher convert" in err
+    assert not (tmp_path / "out").exists()
+
+
+# ── C4: numeric options are usage errors ────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["sync", "gaia", "--rate-limit", "-1"],
+        ["sync", "gaia", "--rate-limit", "nan"],
+        ["sync", "gaia", "--workers", "0"],
+        ["sync", "gaia", "--hats-split-rows", "0"],
+        ["sync", "gaia", "--fresh-after", "-1"],
+        ["sync", "gaia", "--min-free-gib", "-1"],
+        ["project-hats", "src", "out", "--columns", "ra", "--hats-split-rows", "0"],
+        ["project-hats", "src", "out", "--columns", "ra", "--rate-limit", "-0.5"],
+        ["convert", "in.fits", "out.hats", "--batch-rows", "0"],
+        ["convert", "in.fits", "out.hats", "--hats-split-rows", "-3"],
+        ["convert", "in.fits", "out.hats", "--hats-max-order", "30"],
+        ["qa-hats", "out.hats", "--sample-parts", "0"],
+        ["qa-hats", "out.hats", "--epoch", "inf"],
+        ["search", "gaia", "--timeout", "0"],
+    ],
+)
+def test_out_of_range_numeric_options_exit_two(argv, capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(argv)
+    assert exc.value.code == 2
+    assert "Traceback" not in capsys.readouterr().err
+
+
+def _remote_hats_source() -> CatalogueSource:
+    return CatalogueSource(
+        name="remote",
+        is_local=False,
+        access_method="hats",
+        access_identifier="https://example.org/hats/remote",
+        ra_column="ra",
+        dec_column="dec",
+    )
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"workers": 0}, "workers"),
+        ({"workers": 1.5}, "workers"),
+        ({"page_size": 0}, "page_size"),
+        ({"hats_threshold": -1}, "hats_threshold"),
+        ({"rate_limit_rps": -1.0}, "rate_limit_rps"),
+        ({"rate_limit_rps": math.nan}, "rate_limit_rps"),
+        ({"fresh_after": -0.1}, "fresh_after"),
+        ({"min_free_gb": math.inf}, "min_free_gb"),
+    ],
+)
+def test_sync_catalogue_validates_options_before_io(tmp_path, kwargs, message):
+    from xmatcher.mirror import sync_catalogue
+
+    cache = tmp_path / "cache"
+    with pytest.raises(ValueError, match=message):
+        sync_catalogue(_remote_hats_source(), cache_root=str(cache), **kwargs)
+    assert not cache.exists()
+
+
+# ── C6: sync --output-dir ignores the cache, replica and community roots ────
+
+
+def test_sync_output_dir_skips_replicas_and_labels_the_target(tmp_path, monkeypatch, capsys):
+    import xmatcher.mirror as mirror
+    import xmatcher.storage as storage
+    from xmatcher.mirror import SyncStats
+
+    def no_cache_roots(*args, **kwargs):
+        raise AssertionError("cache roots must not be resolved with --output-dir")
+
+    monkeypatch.setattr(storage, "all_cache_roots", no_cache_roots)
+    seen = {}
+
+    def fake_sync(src, **kwargs):
+        seen.update(kwargs)
+        return SyncStats()
+
+    monkeypatch.setattr(mirror, "sync_catalogue", fake_sync)
+    monkeypatch.setattr(mirror, "resolve_hats_tree_root", lambda url: url)
+    out = tmp_path / "direct"
+    rc = main(["sync", "hats:https://example.org/hats/remote", "--output-dir", str(out)])
+    assert rc == 0
+    assert seen["output_dir"] == str(out)
+    assert seen["replica_roots"] == []
+    assert seen["cache_root"] is None
+
+
+def test_sync_output_dir_takes_one_catalogue(capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["sync", "a", "b", "--output-dir", "out"])
+    assert exc.value.code == 2
+
+
+def test_sync_catalogue_output_dir_headroom_names_the_output_directory(tmp_path, monkeypatch):
+    import xmatcher.storage as storage
+    from xmatcher.mirror import sync_catalogue
+
+    labels = []
+
+    def fake_headroom(path, min_free_gb, label):
+        labels.append(label)
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(storage, "assert_headroom", fake_headroom)
+    out = tmp_path / "direct"
+    with pytest.raises(RuntimeError, match="stop"):
+        sync_catalogue(_remote_hats_source(), output_dir=str(out))
+    assert labels == [f"output directory '{out}'"]
+    with pytest.raises(ValueError, match="replica_roots"):
+        sync_catalogue(
+            _remote_hats_source(), output_dir=str(out), replica_roots=[str(tmp_path / "r")]
+        )
+
+
+# ── C3: doctor compares the merged configuration ────────────────────────────
+
+
+@pytest.fixture
+def no_overlays(tmp_path, monkeypatch):
+    """No user overlay (conftest points it at tmp_path) and an empty cwd."""
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    return tmp_path / "xmatcher.yaml"
+
+
+def test_doctor_without_user_config_says_so(no_overlays, capsys):
+    assert main(["doctor"]) == 0
+    out = capsys.readouterr().out
+    assert "no user config" in out
+    assert "MISSING IN USER" not in out
+
+
+def test_doctor_json_without_user_config(no_overlays, capsys):
+    assert main(["doctor", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["user_config"] is False
+    assert payload["config_overlays"] == []
+    assert payload["missing_in_user"] == []
+    assert payload["user_only"] == []
+
+
+def test_doctor_compares_a_partial_overlay_merged_over_the_baseline(no_overlays, capsys):
+    overlay = {
+        "catalogues": {
+            "my_table": {
+                "archive": "cds",
+                "service_id": "tap_service",
+                "access_identifier": "J/X/my",
+                "ra_column": "RAJ2000",
+                "dec_column": "DEJ2000",
+            }
+        }
+    }
+    no_overlays.write_text(yaml.safe_dump(overlay))
+    assert main(["doctor", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["config_overlays"] == [str(no_overlays)]
+    assert payload["missing_in_user"] == []
+    assert [entry["name"] for entry in payload["user_only"]] == ["my_table"]
+
+    assert main(["doctor"]) == 0
+    out = capsys.readouterr().out
+    assert "OVERLAY ADDITIONS" in out
+    assert "my_table" in out
+
+
+def test_doctor_reports_an_overlay_override_as_drift(no_overlays, capsys):
+    project = Path.cwd() / "xmatcher.yaml"
+    project.write_text(yaml.safe_dump({"catalogues": {"gaia_dr3_cds": {"ra_column": "RAJ2000"}}}))
+    assert main(["doctor", "--quiet"]) == 1
+    assert "1 outdated" in capsys.readouterr().out
+    assert main(["doctor", "--json"]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["config_overlays"] == [str(project)]
+    assert [(e["name"], e["field"]) for e in payload["outdated_fields"]] == [
+        ("gaia_dr3_cds", "ra_column")
+    ]
+
+
+# ── C5 / C13 / C9: TAP endpoint commands ────────────────────────────────────
+
+
+def _schema(table_name: str) -> dict:
+    return {
+        "columns": pl.DataFrame(
+            {
+                "column_name": ["objid", "ra", "dec"],
+                "datatype": ["long", "double", "double"],
+                "ucd": ["meta.id", "pos.eq.ra", "pos.eq.dec"],
+                "unit": ["", "deg", "deg"],
+            }
+        ),
+        "columns_count": 3,
+        "columns_list": ["objid", "ra", "dec"],
+        "ra_column": "ra",
+        "dec_column": "dec",
+        "access_identifier": table_name,
+    }
+
+
+@pytest.fixture
+def cm(no_overlays):
+    return CrossMatch()
+
+
+def test_adopt_accepts_a_tap_url_and_uses_its_archive_credentials(cm, monkeypatch, no_overlays):
+    url = discovery._PUBLIC_TAP_ENDPOINTS["cadc"]["url"]
+    session = object()
+    monkeypatch.setattr(
+        cm.auth_config, "get_auth_session", lambda name: session if name == "cadc" else None
+    )
+    probes = []
+
+    def fake_schema(tap_url, table, auth_session=None):
+        probes.append((tap_url, auth_session))
+        return _schema(table)
+
+    monkeypatch.setattr(cli, "get_table_schema", fake_schema)
+    console = cli.Console(enabled=False)
+    assert cli.handle_adopt(cm, url, "cfht.megapipe", console, catalogue_name="megapipe") == 0
+    assert probes == [(url, session)]
+    written = yaml.safe_load(no_overlays.read_text())
+    assert written["archives"]["cadc"]["tap_service"]["access_url"] == url
+    assert written["catalogues"]["megapipe"]["archive"] == "cadc"
+    # The adopted entry validates as part of the active configuration.
+    assert "megapipe" in CrossMatch().catalogues_config
+
+
+def test_adopt_accepts_a_configured_archive_name(cm, monkeypatch, no_overlays):
+    session = object()
+    monkeypatch.setattr(
+        cm.auth_config,
+        "get_auth_session",
+        lambda name: session if name == "noao_datalab" else None,
+    )
+    probes = []
+
+    def fake_schema(tap_url, table, auth_session=None):
+        probes.append((tap_url, auth_session))
+        return _schema(table)
+
+    monkeypatch.setattr(cli, "get_table_schema", fake_schema)
+    console = cli.Console(enabled=False)
+    assert cli.handle_adopt(cm, "noao_datalab", "ls_dr10.tractor", console) == 0
+    assert probes == [("https://datalab.noirlab.edu/tap", session)]
+    written = yaml.safe_load(no_overlays.read_text())
+    (entry,) = written["catalogues"].values()
+    assert entry["archive"] == "noao_datalab"
+    assert set(written["archives"]) == {"noao_datalab"}
+
+
+def test_adopt_rejects_an_unknown_endpoint(cm, capsys):
+    assert cli.handle_adopt(cm, "nowhere", "t", cli.Console(enabled=False)) == 1
+    assert "Unknown TAP endpoint 'nowhere'" in capsys.readouterr().err
+
+
+def test_discover_json_lists_tables(cm, monkeypatch, capsys):
+    def fake_discover(url, **kwargs):
+        return pl.DataFrame(
+            {"schema_name": ["nsc_dr2"], "table_name": ["object"], "description": ["NSC"]}
+        )
+
+    monkeypatch.setattr(cli, "discover_tables", fake_discover)
+    assert main(["discover", "noirlab", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["url"] == "https://datalab.noirlab.edu/tap"
+    assert payload["archive"] == "noao_datalab"
+    assert payload["tables"] == [
+        {"schema_name": "nsc_dr2", "table_name": "object", "description": "NSC"}
+    ]
+
+
+def test_discover_json_schema_includes_a_suggested_entry(cm, monkeypatch, capsys):
+    monkeypatch.setattr(
+        cli, "get_table_schema", lambda url, table, auth_session=None: _schema(table)
+    )
+    assert main(["discover", "noirlab", "--schema", "nsc_dr2.object", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [c["column_name"] for c in payload["columns"]] == ["objid", "ra", "dec"]
+    ((name, entry),) = payload["suggested_entry"].items()
+    assert entry["archive"] == "noao_datalab"
+    assert entry["ra_column"] == "ra"
+    assert payload["suggested_archive"] is None
+
+
+def test_describe_accepts_explicit_identifiers(cm, monkeypatch, capsys):
+    import xmatcher.crossmatch as crossmatch
+
+    monkeypatch.setattr(
+        crossmatch, "get_table_schema", lambda url, table, auth_session=None: _schema(table)
+    )
+    assert main(["describe", "vizier:J/A+A/600/A1/table1"]) == 0
+    captured = capsys.readouterr()
+    assert "Identifier:" in captured.out
+    assert "vizier:J/A+A/600/A1/table1" in captured.out
+    assert "tapvizier" in captured.out
+    assert "Not in your configuration" in captured.err
+
+    # A curated table is described as its configured entry.
+    assert main(["describe", "vizier:I/355/gaiadr3"]) == 0
+    out = capsys.readouterr().out
+    assert "Catalogue: gaia_dr3_cds" in out
+
+
+def _only_endpoints(monkeypatch, cm, public: dict, archives: dict) -> None:
+    monkeypatch.setattr(discovery, "_PUBLIC_TAP_ENDPOINTS", public)
+    monkeypatch.setattr(cm, "archives_config", archives)
+
+
+def test_search_reports_failed_endpoints_and_bounds_the_wait(cm, monkeypatch, capsys):
+    _only_endpoints(
+        monkeypatch,
+        cm,
+        {
+            "good": {"url": "https://good/tap", "description": "", "archive": None},
+            "slow": {"url": "https://slow/tap", "description": "", "archive": None},
+        },
+        {"broken": {"tap_service": {"access_url": "https://broken/tap"}}},
+    )
+    release = threading.Event()
+    timeouts = []
+
+    def fake_discover(url, name_filter=None, auth_session=None, timeout_seconds=None):
+        timeouts.append(timeout_seconds)
+        if url == "https://slow/tap":
+            release.wait(5)
+        if url == "https://broken/tap":
+            raise RuntimeError("HTTP 500 from broken")
+        return pl.DataFrame({"schema_name": ["s"], "table_name": ["gaia"], "description": [""]})
+
+    monkeypatch.setattr(cli, "discover_tables", fake_discover)
+    started = time.monotonic()
+    try:
+        rc = cli.handle_search(cm, "gaia", cli.Console(enabled=False), as_json=True, timeout_s=0.3)
+    finally:
+        release.set()
+    assert time.monotonic() - started < 3.0
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    by_name = {entry["name"]: entry for entry in payload["endpoints"]}
+    assert by_name["good"]["tables"][0]["table_name"] == "gaia"
+    assert by_name["good"]["error"] is None
+    assert "HTTP 500" in by_name["broken"]["error"]
+    assert "0.3" in by_name["slow"]["error"]
+    assert sorted(payload["failed"]) == ["broken", "slow"]
+    assert set(timeouts) == {0.3}
+
+
+def test_search_human_output_names_failed_endpoints(cm, monkeypatch, capsys):
+    _only_endpoints(
+        monkeypatch,
+        cm,
+        {"good": {"url": "https://good/tap", "description": "", "archive": None}},
+        {"broken": {"tap_service": {"access_url": "https://broken/tap"}}},
+    )
+
+    def fake_discover(url, **kwargs):
+        if url == "https://broken/tap":
+            raise RuntimeError("refused")
+        return pl.DataFrame(schema={"schema_name": pl.Utf8, "table_name": pl.Utf8})
+
+    monkeypatch.setattr(cli, "discover_tables", fake_discover)
+    assert cli.handle_search(cm, "gaia", cli.Console(enabled=False)) == 1
+    err = capsys.readouterr().err
+    assert "1 of 2 endpoint(s) failed: broken" in err
+    assert "No matching tables found" in err

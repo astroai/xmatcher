@@ -455,7 +455,7 @@ def test_discover_case_fallback_lowercases_a_miss(monkeypatch):
     empty = pl.DataFrame(schema={"table_name": pl.Utf8})
     hit = pl.DataFrame({"table_name": ["unwise_dr1.object"]})
 
-    def fake_discover(url, name_filter=None, auth_session=None):
+    def fake_discover(url, name_filter=None, auth_session=None, **kwargs):
         seen.append(name_filter)
         if name_filter and any(ch.isupper() for ch in name_filter):
             return empty
@@ -592,6 +592,7 @@ def test_discover_forwards_configured_archive_auth_session(monkeypatch):
 
 def test_search_forwards_configured_archive_auth_session(monkeypatch):
     import xmatcher.cli as cli
+    import xmatcher.discovery as discovery
     from xmatcher import CrossMatch
 
     cm = CrossMatch()
@@ -602,16 +603,9 @@ def test_search_forwards_configured_archive_auth_session(monkeypatch):
         lambda name: session if name == "noao_datalab" else None,
     )
     monkeypatch.setattr(
-        cli,
-        "get_public_endpoints",
-        lambda: {
-            "noirlab": {
-                "url": "https://datalab.noirlab.edu/tap",
-                "description": "",
-                "archive": "noao_datalab",
-                "service_id": "tap_service",
-            }
-        },
+        discovery,
+        "_PUBLIC_TAP_ENDPOINTS",
+        {"noirlab": discovery._PUBLIC_TAP_ENDPOINTS["noirlab"]},
     )
     monkeypatch.setattr(
         cm,
@@ -631,7 +625,8 @@ def test_search_forwards_configured_archive_auth_session(monkeypatch):
     monkeypatch.setattr(cli, "discover_tables", fake_discover_tables)
 
     assert cli.handle_search(cm, "nsc", cli.Console(enabled=False)) == 0
-    assert len(calls) == 2
+    # The public endpoint and the configured archive share one URL: one query.
+    assert calls == [("https://datalab.noirlab.edu/tap", session)]
 
 
 def test_cli_global_flag_after_subcommand(capsys):
@@ -776,7 +771,7 @@ def test_cli_completion_bash_emits_script(capsys):
     assert "_xmatcher_catalogues=" in out
     assert "gaia" in out, "bundled gaia_esa catalogue should be embedded"
     # All subcommands advertised:
-    assert "match list describe discover search adopt completion" in out
+    assert f"_xmatcher_subcommands=( {' '.join(xmatcher.cli.COMMANDS)} )" in out
     # compgen against the catalogue var:
     assert 'compgen -W "${_xmatcher_catalogues[*]}"' in out
 
@@ -806,7 +801,7 @@ def test_cli_completion_fish_emits_script(capsys):
     assert "complete -c xmatcher" in out
     assert "gaia" in out, "fish script should embed real catalogue names"
     # All subcommands advertised:
-    assert "match list describe discover search adopt completion" in out
+    assert f"set -l _xmatcher_subcommands {' '.join(xmatcher.cli.COMMANDS)}" in out
     # Fish predicates for each subcommand family:
     assert "_xmatcher_needs_catalogue" in out
     assert "_xmatcher_needs_endpoint" in out

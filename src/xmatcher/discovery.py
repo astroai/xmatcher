@@ -162,10 +162,10 @@ def resolve_tap_endpoint(name: str, archives_config: Mapping[str, Any]) -> TapEn
         for archive_key, service_id, url, description in configured:
             if _same_url(url, text):
                 return TapEndpoint(text, text, archive_key, service_id, description)
-        for info in _PUBLIC_TAP_ENDPOINTS.values():
+        for short, info in _PUBLIC_TAP_ENDPOINTS.items():
             if _same_url(info["url"], text):
                 return TapEndpoint(
-                    text,
+                    short,
                     text,
                     info.get("archive"),
                     info.get("service_id", "tap_service"),
