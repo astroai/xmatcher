@@ -1988,9 +1988,8 @@ class CrossMatch:
             try:
                 _append_run("attempt_start", attempt=attempt)
                 # Per-catalogue column overrides like MatchRequest.from_params
-                # (--ra1/--dec1/--id1 apply to the first catalogue, --ra2/--dec2/--id2
-                # to the second); extras beyond catalogue 2 resolve like the sequential
-                # path — with no overrides.
+                # (``<key>_<n>`` applies to catalogue n); extras beyond catalogue 2
+                # resolve like the sequential path — with no overrides.
                 sources: list[CatalogueSource] = []
                 for i, cat in enumerate(catalogues, start=1):
                     overrides = _side_overrides(params, i)
@@ -2448,7 +2447,7 @@ class CrossMatch:
             if union_match:
                 raise CrossMatchError(
                     f"Could not locate catalogue '{sources[1].name}' coordinate columns "
-                    "in the match result; pass --ra2/--dec2 to name them explicitly."
+                    "in the match result; name them with ra_column_2/dec_column_2."
                 )
             logger.debug(
                 "catalogue '%s' coordinate columns not found in the pair result; "
@@ -2529,7 +2528,8 @@ class CrossMatch:
                 if union_match:
                     raise CrossMatchError(
                         f"Could not locate catalogue '{right_src.name}' coordinate columns "
-                        "in the match result; add them with --ra/--dec for that catalogue."
+                        "in the match result; name them with ra_column_<n>/dec_column_<n> "
+                        "for that catalogue."
                     )
                 logger.debug(
                     "catalogue '%s' coordinate columns not found in the result; "
@@ -2987,7 +2987,7 @@ class CrossMatch:
         id2 = req.id_column_2 or src2.id_column
         if not id1 or not id2:
             raise CrossMatchError(
-                "ID join requested but id columns are unknown. Provide --id1 and --id2."
+                "ID join requested but id columns are unknown. Provide id_column_1 and id_column_2."
             )
         return id1, id2
 

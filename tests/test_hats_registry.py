@@ -195,10 +195,11 @@ def test_crossmatch_resolves_a_registry_name_to_a_remote_hats_source(monkeypatch
 
 
 def test_list_hats_prints_registry_names_and_marks_unreadable_ones(monkeypatch, capsys):
-    import xmatcher.cli as cli
+    from xmatcher.cli.catalogues import list_hats_catalogues
+    from xmatcher.cli.common import Console
 
     monkeypatch.setattr(hats_registry, "hats_catalogues", lambda **_: _by_name(RECORDS))
-    assert cli.list_hats_catalogues(cli.Console(enabled=False)) == 0
+    assert list_hats_catalogues(Console(enabled=False)) == 0
     out = capsys.readouterr().out
     assert "two_mass" in out
     assert "https://data.lsdb.io/hats/two_mass/" in out

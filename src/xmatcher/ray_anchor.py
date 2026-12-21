@@ -319,8 +319,8 @@ def _build_catalogue_plan(
             inferred_ra, inferred_dec = find_coord_columns(list(schema))
         except Exception as exc:  # noqa: BLE001 - name the catalogue below
             raise CrossMatchError(
-                f"catalogue '{src.name}': cannot infer RA/Dec columns; pass --ra1/--dec1 "
-                "or a configured catalogue entry"
+                f"catalogue '{src.name}': cannot infer RA/Dec columns; pass ra_column_<n>/dec_column_<n> "
+                "(CLI: --ra-column-<n>/--dec-column-<n>) or a configured catalogue entry"
             ) from exc
     inferred_id = src.id_column
     if inferred_id is None:
@@ -340,7 +340,7 @@ def _build_catalogue_plan(
         raise CrossMatchError(
             f"catalogue '{src.name}': engine='ray-anchor' needs an identifier for the "
             "anchor, so every master row can be keyed. Set `id_column` for this "
-            "catalogue (CLI: `--id1 <column>`) or project one in."
+            "catalogue (CLI: `--id-column-<n> <column>`) or project one in."
         )
     src = replace(
         src,
@@ -613,14 +613,14 @@ def build_anchor_plan(
             raise CrossMatchError(
                 f"anchor partition {part.rel} holds ~{held} rows at once ({anchor_rows} anchor "
                 f"rows and the largest survey's candidates), above --task-rows={task_rows}; "
-                "raise --task-rows or lower --hats-threshold"
+                "raise --task-rows or lower --hats-split-rows"
             )
         data = memory - _TASK_BASE_BYTES
         if data > chunk_memory_gb * _GIB:
             raise CrossMatchError(
                 f"anchor partition {part.rel} needs ~{data / _GIB:,.2f} GiB for its rows "
                 f"(anchor output plus the largest survey, from the column types), above "
-                f"--chunk-memory-gb={chunk_memory_gb:g}; raise it or lower --hats-threshold"
+                f"--chunk-memory-gb={chunk_memory_gb:g}; raise it or lower --hats-split-rows"
             )
         candidates.append(cand)
 

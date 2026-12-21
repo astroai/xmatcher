@@ -16,10 +16,11 @@ import polars as pl
 import pytest
 import yaml
 
-import xmatcher.cli as cli
+import xmatcher.cli.catalogues as cli
 import xmatcher.discovery as discovery
 from xmatcher import CrossMatch
-from xmatcher.cli import COMMANDS, main
+from xmatcher.cli import COMMANDS, completion, main, split_subcommand
+from xmatcher.cli.common import Console
 from xmatcher.sources import CatalogueSource
 
 # ── C8 / C14: one subcommand table ──────────────────────────────────────────
@@ -28,20 +29,19 @@ from xmatcher.sources import CatalogueSource
 def test_command_table_drives_dispatch_parsers_help_and_completions(capsys):
     catalogues, endpoints = ["gaia"], ["vizier"]
     scripts = {
-        "bash": cli._emit_bash(catalogues, endpoints),
-        "zsh": cli._emit_zsh(catalogues, endpoints),
-        "fish": cli._emit_fish(catalogues, endpoints),
+        "bash": completion.emit_bash(COMMANDS, catalogues, endpoints),
+        "zsh": completion.emit_zsh(COMMANDS, catalogues, endpoints),
+        "fish": completion.emit_fish(COMMANDS, catalogues, endpoints),
     }
     with pytest.raises(SystemExit):
         main(["--help"])
     top_help = capsys.readouterr().out
     for name, command in COMMANDS.items():
-        assert cli._split_subcommand([name, "x"]) == (name, ["x"])
+        assert split_subcommand([name, "x"]) == (name, ["x"])
         assert command.parser().prog == f"xmatcher {name}"
         assert f"  {name} " in top_help
         for shell, script in scripts.items():
             assert name in script, f"{shell} completion is missing {name}"
-    assert tuple(COMMANDS) == cli.SUBCOMMANDS
     # zsh described every command, including the late additions.
     for name in ("export-hats", "qa-hats", "help"):
         assert f"'{name}:" in scripts["zsh"]
@@ -330,7 +330,7 @@ def test_adopt_accepts_a_tap_url_and_uses_its_archive_credentials(cm, monkeypatc
         return _schema(table)
 
     monkeypatch.setattr(cli, "get_table_schema", fake_schema)
-    console = cli.Console(enabled=False)
+    console = Console(enabled=False)
     assert cli.handle_adopt(cm, url, "cfht.megapipe", console, catalogue_name="megapipe") == 0
     assert probes == [(url, session)]
     written = yaml.safe_load(no_overlays.read_text())
@@ -354,7 +354,7 @@ def test_adopt_accepts_a_configured_archive_name(cm, monkeypatch, no_overlays):
         return _schema(table)
 
     monkeypatch.setattr(cli, "get_table_schema", fake_schema)
-    console = cli.Console(enabled=False)
+    console = Console(enabled=False)
     assert cli.handle_adopt(cm, "noao_datalab", "ls_dr10.tractor", console) == 0
     assert probes == [("https://datalab.noirlab.edu/tap", session)]
     written = yaml.safe_load(no_overlays.read_text())
@@ -363,8 +363,38 @@ def test_adopt_accepts_a_configured_archive_name(cm, monkeypatch, no_overlays):
     assert set(written["archives"]) == {"noao_datalab"}
 
 
+def test_discover_and_adopt_query_an_endpoint_with_the_same_credentials(cm, monkeypatch):
+    """`discover` probes with the credentials `adopt` would use for the same endpoint.
+
+    A public endpoint no configured archive serves (CADC) gets the archive
+    name `adopt` writes, so a session configured under that name serves both.
+    """
+    url = discovery._PUBLIC_TAP_ENDPOINTS["cadc"]["url"]
+    session = object()
+    monkeypatch.setattr(
+        cm.auth_config, "get_auth_session", lambda name: session if name == "cadc" else None
+    )
+    probes = []
+
+    def fake_schema(tap_url, table, auth_session=None):
+        probes.append((tap_url, auth_session))
+        return _schema(table)
+
+    def fake_discover(tap_url, auth_session=None, **kwargs):
+        probes.append((tap_url, auth_session))
+        return pl.DataFrame({"schema_name": ["cfht"], "table_name": ["megapipe"]})
+
+    monkeypatch.setattr(cli, "get_table_schema", fake_schema)
+    monkeypatch.setattr(cli, "discover_tables", fake_discover)
+    console = Console(enabled=False)
+    assert cli.handle_discover(cm, "cadc", None, console, as_json=True) == 0
+    assert cli.handle_discover(cm, "cadc", "cfht.megapipe", console, as_json=True) == 0
+    assert cli.handle_adopt(cm, "cadc", "cfht.megapipe", console, dry_run=True) == 0
+    assert probes == [(url, session)] * 3
+
+
 def test_adopt_rejects_an_unknown_endpoint(cm, capsys):
-    assert cli.handle_adopt(cm, "nowhere", "t", cli.Console(enabled=False)) == 1
+    assert cli.handle_adopt(cm, "nowhere", "t", Console(enabled=False)) == 1
     assert "Unknown TAP endpoint 'nowhere'" in capsys.readouterr().err
 
 
@@ -445,7 +475,7 @@ def test_search_reports_failed_endpoints_and_bounds_the_wait(cm, monkeypatch, ca
     monkeypatch.setattr(cli, "discover_tables", fake_discover)
     started = time.monotonic()
     try:
-        rc = cli.handle_search(cm, "gaia", cli.Console(enabled=False), as_json=True, timeout_s=0.3)
+        rc = cli.handle_search(cm, "gaia", Console(enabled=False), as_json=True, timeout_s=0.3)
     finally:
         release.set()
     assert time.monotonic() - started < 3.0
@@ -474,7 +504,7 @@ def test_search_human_output_names_failed_endpoints(cm, monkeypatch, capsys):
         return pl.DataFrame(schema={"schema_name": pl.Utf8, "table_name": pl.Utf8})
 
     monkeypatch.setattr(cli, "discover_tables", fake_discover)
-    assert cli.handle_search(cm, "gaia", cli.Console(enabled=False)) == 1
+    assert cli.handle_search(cm, "gaia", Console(enabled=False)) == 1
     err = capsys.readouterr().err
     assert "1 of 2 endpoint(s) failed: broken" in err
     assert "No matching tables found" in err

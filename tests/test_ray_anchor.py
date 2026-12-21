@@ -668,12 +668,11 @@ def test_cli_anchor_partitions_reach_the_engine(monkeypatch, tmp_path: Path) -> 
         == 0
     )
     assert (seen["read_threads"], seen["task_memory_scale"]) == (4, 1.5)
-    assert (
+    with pytest.raises(SystemExit) as exc:
         cli.main(
             ["match", "a.parquet", "b.parquet", "--engine", "fast", "--anchor-partitions", "2/69"]
         )
-        == 2
-    )
+    assert exc.value.code == 2
 
 
 def test_footer_row_count_sums_npix_directories(tmp_path: Path) -> None:

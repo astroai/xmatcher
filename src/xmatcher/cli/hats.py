@@ -1,0 +1,504 @@
+"""HATS and catalogue-file commands: ``convert``, ``project-hats``, ``export-hats``,
+``qa-hats`` and ``qa-match``."""
+
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Sequence
+
+from ..exceptions import CrossMatchError
+from .common import (
+    EXIT_FAILURE,
+    EXIT_INTERRUPTED,
+    EXIT_OK,
+    EXIT_USAGE,
+    Progress,
+    add_global_options,
+    bounded_float,
+    bounded_int,
+    finite_float,
+    guarded,
+    load_crossmatch,
+    make_console,
+    new_parser,
+    non_negative_float,
+    positive_int,
+    setup_logging,
+    split_csv,
+)
+
+
+def build_project_hats_parser():
+    """Standalone parser for the ``project-hats`` subcommand."""
+    parser = new_parser(
+        "xmatcher project-hats",
+        description=(
+            "Write a narrow HATS tree with only the requested columns. "
+            "The partition layout and row counts are preserved."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  xmatcher project-hats gaia_hats gaia_core.hats "
+            "--columns Source,RA_ICRS,DE_ICRS,Plx,pmRA,pmDE,Gmag\n"
+            "  xmatcher project-hats sdss_hats sdss_phot.hats "
+            "--columns objID,RA_ICRS,DE_ICRS,upmag,gpmag,rpmag,ipmag,zpmag\n"
+        ),
+    )
+    parser.add_argument(
+        "source", help="Source catalogue: configured name/alias, HATS URL, or local HATS dir."
+    )
+    parser.add_argument("output", help="Destination HATS directory.")
+    parser.add_argument(
+        "--columns",
+        required=True,
+        help="Comma-separated columns to retain.",
+    )
+    parser.add_argument(
+        "--no-sync",
+        dest="no_sync",
+        action="store_true",
+        help="Do not mirror a remote source; require an existing cached copy.",
+    )
+    parser.add_argument(
+        "--resume",
+        dest="resume",
+        action="store_true",
+        help="Resume a partial projection; requires a matching project.state.",
+    )
+    parser.add_argument(
+        "--cache-root",
+        dest="cache_root",
+        help="Durable cache root for mirrored HATS catalogues.",
+    )
+    parser.add_argument(
+        "--hats-split-rows",
+        dest="hats_threshold",
+        metavar="ROWS",
+        type=positive_int,
+        default=100_000,
+        help="Subdivide a HEALPix cell above this row count when converting to HATS.",
+    )
+    parser.add_argument(
+        "--rate-limit",
+        dest="rate_limit_rps",
+        type=non_negative_float,
+        default=1.0,
+        help="Requests/sec when projecting an HTTPS HATS tree directly (default 1.0).",
+    )
+    add_global_options(parser)
+    return parser
+
+
+def build_export_hats_parser():
+    """Standalone parser for the ``export-hats`` subcommand."""
+    parser = new_parser(
+        "xmatcher export-hats",
+        description=(
+            "Flatten a local or synced HATS catalogue into a single Parquet or FITS file.\n\n"
+            "Parquet uses a Polars scan over Npix partitions and a streaming sink; FITS is\n"
+            "written in one bounded-memory pass, as by `xmatcher convert`. The _healpix_29\n"
+            "index column is dropped unless --keep-healpix29 is given. An existing output\n"
+            "is refused unless --overwrite is given. Keep survey-scale catalogues\n"
+            "partitioned (HATS) when a single file is not required."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  xmatcher export-hats ./gaia_core.hats gaia_core.parquet\n"
+            "  xmatcher export-hats ./gaia_core.hats gaia_core.fits "
+            "--columns Source,RA_ICRS,DE_ICRS --overwrite\n"
+        ),
+    )
+    parser.add_argument(
+        "source",
+        help="Source catalogue: configured HATS name/alias, or local HATS directory.",
+    )
+    parser.add_argument(
+        "output",
+        help="Destination file ending in .parquet or .fits.",
+    )
+    parser.add_argument(
+        "--columns",
+        help="Optional comma-separated columns to retain (default: all).",
+    )
+    parser.add_argument(
+        "--keep-healpix29",
+        dest="keep_healpix29",
+        action="store_true",
+        help="Keep the HATS _healpix_29 index column.",
+    )
+    parser.add_argument("--overwrite", action="store_true", help="Replace an existing output.")
+    add_global_options(parser)
+    return parser
+
+
+def build_qa_hats_parser():
+    """Standalone parser for the ``qa-hats`` subcommand."""
+    parser = new_parser(
+        "xmatcher qa-hats",
+        description=(
+            "Run the bounded-memory 6-layer Per-HATS QA suite on a local HATS v0/v1.0\n"
+            "catalogue and emit qa_report.json + QA_REPORT.md with PASS/WARN/FAIL verdicts.\n\n"
+            "Exit code is 0 for PASS/WARN and 1 if any layer reports FAIL."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  xmatcher qa-hats /arc/projects/hats/gaia/dr4 --output-dir ./qa/gaia_dr4 --expect-acl public\n"
+            "  xmatcher qa-hats /arc/projects/hats/ps1/otmo --output-dir ./qa/ps1 \\\n"
+            "      --id-cols objID --epoch-col epochMean --epoch-format mjd \\\n"
+            "      --gaia-ref /arc/projects/hats/gaia/dr4 --sample-parts 64 --ps1-ndet-audit\n"
+        ),
+    )
+    parser.add_argument(
+        "hats_path",
+        help="Path to a local HATS catalogue directory.",
+    )
+    parser.add_argument(
+        "-o",
+        "--output-dir",
+        dest="output_dir",
+        required=True,
+        metavar="DIR",
+        help="Directory where qa_report.json and QA_REPORT.md will be written.",
+    )
+    parser.add_argument(
+        "--id-cols",
+        dest="id_cols",
+        metavar="COL,...",
+        help="Comma-separated native ID column(s) for Layer 3 uniqueness checks.",
+    )
+    parser.add_argument(
+        "--phot-cols",
+        dest="phot_cols",
+        metavar="COL,...",
+        help="Comma-separated photometric columns for Layer 1 dtype and Layer 5 checks.",
+    )
+    parser.add_argument(
+        "--err-cols",
+        dest="err_cols",
+        metavar="COL,...",
+        help="Comma-separated positional/photometric error or ivar columns.",
+    )
+    parser.add_argument(
+        "--epoch",
+        dest="epoch",
+        metavar="JYEAR",
+        type=finite_float,
+        help="Static catalogue coordinate epoch in Julian years (e.g. 2016.0); overrides hats_coordinate_epoch.",
+    )
+    parser.add_argument(
+        "--epoch-col",
+        dest="epoch_col",
+        metavar="COL",
+        help="Per-row observation epoch column for Layer 4 epoch & PM-sign checks.",
+    )
+    parser.add_argument(
+        "--epoch-format",
+        dest="epoch_format",
+        choices=("jyear", "mjd", "jd"),
+        help="Format of --epoch-col (default: auto-detect).",
+    )
+    parser.add_argument(
+        "--gaia-ref",
+        dest="gaia_ref",
+        metavar="GAIA_HATS",
+        help="Path to a local Gaia HATS reference catalogue for Layer 4 PM-sign & Layer 5 colour-locus checks.",
+    )
+    parser.add_argument(
+        "--sample-parts",
+        dest="sample_parts",
+        metavar="N",
+        type=positive_int,
+        help="Deterministically sample N partitions for row-level Layers 2-6 (Layer 1 always audits ALL partitions).",
+    )
+    parser.add_argument(
+        "--expect-acl",
+        dest="expect_acl",
+        choices=("public", "private"),
+        help="Enforce POSIX world-access policy in Layer 6 (public: o+rX; private: o-rwx).",
+    )
+    parser.add_argument(
+        "--ps1-ndet-audit",
+        dest="ps1_ndet_audit",
+        action="store_true",
+        help="Compute the PS1 nDetections / nStackDetections finite-photometry matrix in Layer 5.",
+    )
+    parser.add_argument(
+        "--ra-col",
+        dest="ra_col",
+        metavar="COL",
+        help="Override RA column name (default: hats_col_ra from properties).",
+    )
+    parser.add_argument(
+        "--dec-col",
+        dest="dec_col",
+        metavar="COL",
+        help="Override Dec column name (default: hats_col_dec from properties).",
+    )
+    add_global_options(parser, config=False)
+    return parser
+
+
+def build_qa_match_parser():
+    """Standalone parser for the ``qa-match`` subcommand."""
+    parser = new_parser(
+        "xmatcher qa-match",
+        description=(
+            "Summarise and check a pairwise match result (any file with a sep_arcsec\n"
+            "column): separations, matched fraction and, for a match run with\n"
+            "--diagnostics, how ambiguous its pairs are.\n\n"
+            "Exit code is 0 for PASS/WARN and 1 if a check fails."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  xmatcher match a.parquet b.parquet -r 1.5 --diagnostics -o matches.parquet\n"
+            "  xmatcher qa-match matches.parquet --radius-arcsec 1.5\n"
+            "  xmatcher qa-match matches.parquet --json > summary.json\n"
+        ),
+    )
+    parser.add_argument("result", help="Match result file (.parquet, .csv, .fits).")
+    parser.add_argument(
+        "--radius-arcsec",
+        dest="radius_arcsec",
+        type=bounded_float(0.0, math.inf, low_open=True),
+        help="Check that no separation exceeds the match radius.",
+    )
+    parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Print the summary as JSON on stdout.",
+    )
+    add_global_options(parser, config=False)
+    return parser
+
+
+def build_convert_parser():
+    """Standalone parser for the ``convert`` subcommand."""
+    parser = new_parser(
+        "xmatcher convert",
+        description=(
+            "Convert a catalogue between FITS, Parquet, HATS and CSV, in any direction.\n"
+            "Formats come from the names: .fits/.fit, .parquet (or a Parquet directory),\n"
+            ".hats (or any HATS directory as input), .csv/.tsv. Rows stream in batches, so\n"
+            "memory stays bounded; a HATS output takes three passes over the input."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  xmatcher convert gaia_field.fits gaia_field.hats\n"
+            "  xmatcher convert gaia_field.hats gaia_field.parquet --columns source_id,ra,dec\n"
+            "  xmatcher convert survey.parquet survey.hats --ra-col RA_ICRS --dec-col DE_ICRS\n"
+            "  xmatcher convert survey.hats survey.fits --overwrite\n"
+        ),
+    )
+    parser.add_argument("source", help="Input FITS / Parquet / HATS / CSV path.")
+    parser.add_argument("output", help="Output path; its suffix names the format.")
+    parser.add_argument("--columns", help="Comma-separated columns to keep (in this order).")
+    parser.add_argument("--hdu", help="FITS table HDU (number or EXTNAME; default 1).")
+    parser.add_argument("--ra-col", dest="ra_col", help="RA column for a HATS output.")
+    parser.add_argument("--dec-col", dest="dec_col", help="Dec column for a HATS output.")
+    parser.add_argument(
+        "--hats-split-rows",
+        dest="hats_max_rows",
+        metavar="ROWS",
+        type=positive_int,
+        default=1_000_000,
+        help="Subdivide a HEALPix cell above this row count, up to --hats-max-order "
+        "(default 1,000,000 rows).",
+    )
+    parser.add_argument(
+        "--hats-max-order",
+        dest="hats_max_order",
+        metavar="ORDER",
+        type=bounded_int(0, 29),
+        default=10,
+        help="Deepest HEALPix order of a HATS output (default 10).",
+    )
+    parser.add_argument(
+        "--keep-healpix29",
+        dest="keep_healpix29",
+        action="store_true",
+        help="Keep a HATS input's _healpix_29 column.",
+    )
+    parser.add_argument(
+        "--batch-rows",
+        dest="batch_rows",
+        metavar="ROWS",
+        type=positive_int,
+        default=262_144,
+        help="Rows per streamed batch (default 262,144).",
+    )
+    parser.add_argument("--overwrite", action="store_true", help="Replace an existing output.")
+    add_global_options(parser, config=False)
+    return parser
+
+
+def run_project_hats(argv: Sequence[str]) -> int:
+    args = build_project_hats_parser().parse_args(list(argv))
+    setup_logging(args.verbose)
+    console = make_console(no_color=bool(args.no_color))
+    cm = load_crossmatch(args.config_file, console)
+    if cm is None:
+        return EXIT_USAGE
+
+    def body() -> int:
+        from ..hats_project import project_hats  # noqa: PLC0415 - keeps --help light
+
+        source = cm.resolve_source(args.source, {})
+        progress = Progress(f"Projecting {args.source}", enabled=console.enabled)
+        with progress:
+            stats = project_hats(
+                source,
+                args.output,
+                split_csv(args.columns),
+                cache_root=args.cache_root,
+                hats_threshold=int(args.hats_threshold),
+                sync=not args.no_sync,
+                rate_limit_rps=float(args.rate_limit_rps),
+                resume=bool(args.resume),
+                progress_cb=progress.update,
+            )
+        console.info(
+            f"Wrote {stats['rows']} rows x {len(stats['columns'])} columns to {args.output} "
+            f"({stats['partitions']} partition(s))."
+        )
+        return EXIT_OK
+
+    return guarded(cm, console, body)
+
+
+def run_export_hats(argv: Sequence[str]) -> int:
+    args = build_export_hats_parser().parse_args(list(argv))
+    setup_logging(args.verbose)
+    console = make_console(no_color=bool(args.no_color))
+    cm = load_crossmatch(args.config_file, console)
+    if cm is None:
+        return EXIT_USAGE
+
+    def body() -> int:
+        from ..hats_export import export_hats  # noqa: PLC0415 - keeps --help light
+
+        source = cm.resolve_source(args.source, {})
+        progress = Progress(f"Exporting {args.source}", enabled=console.enabled)
+        with progress:
+            stats = export_hats(
+                source,
+                args.output,
+                columns=split_csv(args.columns) or None,
+                keep_healpix29=bool(args.keep_healpix29),
+                overwrite=bool(args.overwrite),
+            )
+        console.info(
+            f"Wrote {stats['rows']} rows x {len(stats['columns'])} columns to {args.output} "
+            f"({stats['partitions']} partition(s))."
+        )
+        return EXIT_OK
+
+    return guarded(cm, console, body)
+
+
+def run_qa_hats(argv: Sequence[str]) -> int:
+    """``xmatcher qa-hats``: 0 for PASS or WARN, 1 for FAIL, 2 when the check cannot run."""
+    args = build_qa_hats_parser().parse_args(list(argv))
+    setup_logging(args.verbose)
+    console = make_console(no_color=bool(args.no_color))
+    try:
+        from ..hats_qa import qa_hats  # noqa: PLC0415 - keeps --help light
+
+        report = qa_hats(
+            args.hats_path,
+            args.output_dir,
+            id_cols=split_csv(args.id_cols) or None,
+            phot_cols=split_csv(args.phot_cols) or None,
+            err_cols=split_csv(args.err_cols) or None,
+            epoch=args.epoch,
+            epoch_col=args.epoch_col,
+            epoch_format=args.epoch_format,
+            gaia_ref=args.gaia_ref,
+            sample_parts=args.sample_parts,
+            expect_acl=args.expect_acl,
+            ps1_ndet_audit=bool(args.ps1_ndet_audit),
+            ra_col=args.ra_col,
+            dec_col=args.dec_col,
+        )
+    except (CrossMatchError, OSError, ValueError) as exc:
+        console.error(f"Error: {exc}")
+        return EXIT_USAGE
+    except KeyboardInterrupt:
+        console.error("Interrupted.")
+        return EXIT_INTERRUPTED
+
+    verdict = report["overall_verdict"]
+    verdicts_str = " ".join(
+        f"L{i}={v}" for i, v in enumerate(report["layer_verdicts"].values(), start=1)
+    )
+    msg = (
+        f"qa-hats {verdict}: {verdicts_str} "
+        f"({report['runtime']['elapsed_s']:.2f}s, peak {report['runtime']['peak_rss_mb']:.1f} MiB) "
+        f"-> {args.output_dir}"
+    )
+    if verdict == "FAIL":
+        console.error(msg)
+        return EXIT_FAILURE
+    console.info(msg)
+    return EXIT_OK
+
+
+def run_qa_match(argv: Sequence[str]) -> int:
+    """``xmatcher qa-match``: 0 for PASS or WARN, 1 for FAIL, 2 when the check cannot run."""
+    args = build_qa_match_parser().parse_args(list(argv))
+    setup_logging(args.verbose)
+    console = make_console(no_color=bool(args.no_color))
+    from ..match_qa import summarize_match  # noqa: PLC0415 - keeps --help light
+
+    try:
+        summary = summarize_match(args.result, radius_arcsec=args.radius_arcsec)
+    except (CrossMatchError, OSError) as exc:
+        console.error(f"Error: {exc}")
+        return EXIT_USAGE
+    if args.as_json:
+        print(json.dumps(summary, indent=2))
+    else:
+        console.header(f"{args.result}: {summary['status']}")
+        for key, value in summary.items():
+            if key in ("checks", "status"):
+                continue
+            shown = f"{value:.4g}" if isinstance(value, float) else value
+            console.info(f"  {key}: {shown}")
+        for item in summary["checks"]:
+            console.info(f"  [{item['status']}] {item['check']}: {item['detail']}")
+    return EXIT_FAILURE if summary["status"] == "FAIL" else EXIT_OK
+
+
+def run_convert(argv: Sequence[str]) -> int:
+    args = build_convert_parser().parse_args(list(argv))
+    setup_logging(args.verbose)
+    console = make_console(no_color=bool(args.no_color))
+
+    def body() -> int:
+        from ..convert import convert  # noqa: PLC0415 - keeps --help light
+
+        hdu: int | str | None = args.hdu
+        if isinstance(hdu, str) and hdu.isdigit():
+            hdu = int(hdu)
+        report = convert(
+            args.source,
+            args.output,
+            columns=split_csv(args.columns) or None,
+            hdu=hdu,
+            ra_column=args.ra_col,
+            dec_column=args.dec_col,
+            hats_max_rows=int(args.hats_max_rows),
+            hats_max_order=int(args.hats_max_order),
+            keep_healpix29=bool(args.keep_healpix29),
+            batch_rows=int(args.batch_rows),
+            overwrite=bool(args.overwrite),
+        )
+        parts = f", {report.partitions} partition(s)" if report.dst_format == "hats" else ""
+        console.info(
+            f"Wrote {report.rows} rows x {len(report.columns)} columns "
+            f"({report.src_format} -> {report.dst_format}) to {args.output}{parts}."
+        )
+        return EXIT_OK
+
+    return guarded(None, console, body)

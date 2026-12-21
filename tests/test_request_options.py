@@ -139,7 +139,9 @@ def test_cli_rejects_fof_with_union(wide_pair, capsys):
     from xmatcher.cli import main
 
     a, b = wide_pair
-    assert main([str(a), str(b), "--fof", "--union"]) == 2
+    with pytest.raises(SystemExit) as exc:
+        main([str(a), str(b), "--fof", "--union"])
+    assert exc.value.code == 2
     assert "choose one" in capsys.readouterr().err
 
 

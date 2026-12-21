@@ -863,7 +863,7 @@ def build_union_plan(
             raise CrossMatchError(
                 f"{what} needs ~{data / _GIB:,.2f} GiB for its rows (input pools and one "
                 f"output block, from the column types), above --chunk-memory-gb="
-                f"{chunk_memory_gb:g}; raise it or shrink --hats-threshold."
+                f"{chunk_memory_gb:g}; raise it or shrink --hats-split-rows."
             )
 
     for ci, cat in enumerate(catalogues):
@@ -880,7 +880,7 @@ def build_union_plan(
             if extra > task_rows:
                 raise CrossMatchError(
                     f"Catalogue '{cat.name}' partition {part.rel} drives a pool of ~{extra} rows "
-                    f"— exceeds --task-rows={task_rows}; raise --task-rows or shrink --hats-threshold."
+                    f"— exceeds --task-rows={task_rows}; raise --task-rows or shrink --hats-split-rows."
                 )
             memory = _chunk_memory_bytes(
                 catalogues, ci, rows, out_row_bytes, max_tuples, target_epoch
@@ -2706,9 +2706,9 @@ def _run_union(
     _LAST_PLAN = plan
     fingerprint: dict[str, Any] = {
         # Only what changes the output: --task-rows, --chunk-memory-gb and
-        # --hats-threshold are sizing guards, and the planner asks the user to
+        # --hats-split-rows are sizing guards, and the planner asks the user to
         # raise them, which must not discard finished chunks.  est_rows
-        # depends on --hats-threshold for remote roots.
+        # depends on --hats-split-rows for remote roots.
         "sep_arcsec": sep_arcsec,
         "max_tuples": max_tuples,
         "plan_version": 7,

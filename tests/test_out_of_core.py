@@ -9,7 +9,7 @@ import polars as pl
 import pytest
 
 from xmatcher import CrossMatch, MatchRequest, MatchSpec, SideOverrides
-from xmatcher.cli import _build_match_subparser
+from xmatcher.cli.match import parse_args
 from xmatcher.exceptions import CrossMatchError
 
 
@@ -382,7 +382,7 @@ def test_spill_requires_a_streaming_output(tmp_path):
 
 
 def test_cli_exposes_bounded_memory_controls():
-    args = _build_match_subparser().parse_args(
+    args, _ = parse_args(
         [
             "left.csv",
             "right.parquet",
