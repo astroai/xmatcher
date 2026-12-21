@@ -12,7 +12,7 @@ import pytest
 from xmatcher import mirror, ray_union
 from xmatcher.community import read_properties
 from xmatcher.convert import convert
-from xmatcher.exceptions import CrossMatchError, InputError
+from xmatcher.exceptions import CrossMatchError, InputError, OptionError
 from xmatcher.hats_project import _projected_props
 from xmatcher.hats_properties import (
     TREE_METADATA,
@@ -180,11 +180,11 @@ def test_convert_refuses_an_epoch_it_cannot_record_truthfully(tmp_path: Path) ->
     convert(tmp_path / "in.parquet", tmp_path / "cat.hats", epoch=2016.0)
     with pytest.raises(InputError, match="differs from the epoch the HATS source declares"):
         convert(tmp_path / "cat.hats", tmp_path / "other.hats", epoch=2000.0)
-    with pytest.raises(InputError, match="only in a HATS output"):
+    with pytest.raises(OptionError, match="only in a HATS output"):
         convert(tmp_path / "in.parquet", tmp_path / "out.parquet", epoch=2016.0)
-    with pytest.raises(CrossMatchError, match="epoch_unit"):
+    with pytest.raises(OptionError, match="Julian year in 1000-3000"):
         convert(tmp_path / "in.parquet", tmp_path / "jd.hats", epoch=2457389.0)
-    with pytest.raises(InputError, match="finite"):
+    with pytest.raises(OptionError, match="finite"):
         convert(tmp_path / "in.parquet", tmp_path / "nan.hats", epoch=float("nan"))
     assert not (tmp_path / "other.hats").exists() and not (tmp_path / "out.parquet").exists()
     # A source epoch that is not a Julian year is copied as written, never replaced.

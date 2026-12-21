@@ -52,8 +52,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from .astro_utils import check_jyear_epochs
-from .exceptions import InputError
+from .astro_utils import JYEAR_PLAUSIBLE_RANGE
+from .exceptions import InputError, OptionError
 from .hats_properties import declared_epoch, hats_properties, partition_rel, write_hats_metadata
 from .healpix import HEALPIX29, healpix29
 from .io_utils import FITS_SUFFIXES
@@ -735,28 +735,34 @@ def convert(
         ("spill_rows", spill_rows, 1),
     ):
         if isinstance(value, bool) or not isinstance(value, int) or value < low:
-            raise InputError(f"{name} must be an integer >= {low}; got {value!r}.")
+            raise OptionError(f"{name} must be an integer >= {low}; got {value!r}.")
     if hats_max_order > 29:
-        raise InputError(f"hats_max_order must be at most 29; got {hats_max_order}.")
+        raise OptionError(f"hats_max_order must be at most 29; got {hats_max_order}.")
     if epoch is not None:
         if isinstance(epoch, bool) or not isinstance(epoch, int | float):
-            raise InputError(f"epoch must be a Julian year; got {epoch!r}.")
+            raise OptionError(f"epoch must be a Julian year; got {epoch!r}.")
         if not math.isfinite(epoch):
-            raise InputError(f"epoch must be finite; got {epoch!r}.")
-        check_jyear_epochs([float(epoch)], name="convert epoch", unit="jyear")
+            raise OptionError(f"epoch must be finite; got {epoch!r}.")
+        first, last = JYEAR_PLAUSIBLE_RANGE
+        if not first <= epoch <= last:
+            raise OptionError(
+                f"epoch must be a Julian year in {first:g}-{last:g}, such as 2016.0; got {epoch!r}."
+            )
     src_p, dst_p = Path(src), Path(dst)
     if not src_p.exists():
         raise InputError(f"Input '{src}' does not exist.")
     src_fmt = detect_format(src_p)
     dst_fmt = detect_format(dst_p, output=True)
     if epoch is not None and dst_fmt != "hats":
-        raise InputError(
+        raise OptionError(
             f"epoch is recorded only in a HATS output; '{dst}' is {dst_fmt}. Keep the epoch "
             "in a column, or write a .hats output."
         )
     if dst_p.exists() or dst_p.is_symlink():
         if not overwrite:
-            raise InputError(f"Output '{dst}' exists; pass overwrite=True to replace it.")
+            raise InputError(
+                f"Output '{dst}' exists; pass overwrite=True (--overwrite) to replace it."
+            )
         if dst_p.resolve() == src_p.resolve():
             raise InputError("Input and output are the same path.")
     # The old output stays until the new one is complete (_publish).
