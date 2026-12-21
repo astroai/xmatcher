@@ -208,8 +208,8 @@ def test_export_hats_refuses_a_tree_without_its_partitions(
     tmp_path: Path, nrows: str | None
 ) -> None:
     tree = _empty_tree(tmp_path)
-    props = (tree / "properties").read_text().replace("hats_nrows=0\n", "")
-    (tree / "properties").write_text(props + (f"hats_nrows={nrows}\n" if nrows else ""))
+    props = (tree / "hats.properties").read_text().replace("hats_nrows=0\n", "")
+    (tree / "hats.properties").write_text(props + (f"hats_nrows={nrows}\n" if nrows else ""))
     with pytest.raises(CrossMatchError, match="missing its HATS data partitions"):
         export_hats(tree, tmp_path / "x.parquet")
     with pytest.raises(CrossMatchError, match="missing its HATS data partitions"):
