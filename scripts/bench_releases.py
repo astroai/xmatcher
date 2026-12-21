@@ -39,7 +39,7 @@ from typing import Any
 import numpy as np
 import polars as pl
 
-from xmatcher import CrossMatch
+from xmatcher import CatalogueResolver
 from xmatcher.association import (
     AssociationDecision,
     AssociationProvenance,
@@ -95,7 +95,7 @@ def _catalogue(path: Path, rows: int, seed: int) -> None:
 def _observations(work: Path, rows: int, results: dict[str, float]) -> None:
     path = work / "catalogue.parquet"
     _catalogue(path, rows, 1)
-    source = CrossMatch().resolve_source(
+    source = CatalogueResolver().resolve_source(
         str(path),
         {
             "id_column": "id",

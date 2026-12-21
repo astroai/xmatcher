@@ -77,7 +77,7 @@ def test_target_epoch_forces_remote_space_motion_columns(cm, monkeypatch):
         return pl.DataFrame()
 
     monkeypatch.setattr(rt, "download_from_tap", fake_download)
-    src = cm.resolve_source("gaia_esa", {})
+    src = cm.catalogues.resolve_source("gaia_esa", {})
     req = MatchRequest(
         "gaia_esa",
         "gaia_esa",
@@ -112,7 +112,7 @@ def test_target_epoch_skyellipse_forces_remote_astrometric_covariance(cm, monkey
         return pl.DataFrame()
 
     monkeypatch.setattr(rt, "download_from_tap", fake_download)
-    src = cm.resolve_source("gaia_esa", {})
+    src = cm.catalogues.resolve_source("gaia_esa", {})
     req = MatchRequest(
         "gaia_esa",
         "gaia_esa",
@@ -135,8 +135,8 @@ def test_target_epoch_skyellipse_forces_remote_astrometric_covariance(cm, monkey
 def test_target_epoch_bypasses_unpropagated_tap_self_join(cm, monkeypatch):
     import xmatcher.remote_tap as rt
 
-    src1 = cm.resolve_source("gaia_esa", {})
-    src2 = cm.resolve_source("gaia_esa", {})
+    src1 = cm.catalogues.resolve_source("gaia_esa", {})
+    src2 = cm.catalogues.resolve_source("gaia_esa", {})
     req = MatchRequest(
         "gaia_esa",
         "gaia_esa",
@@ -170,8 +170,8 @@ def test_target_epoch_bypasses_unpropagated_tap_self_join(cm, monkeypatch):
 def test_target_epoch_bypasses_unpropagated_cds_xmatch(cm, monkeypatch):
     import xmatcher.remote_cds as rc
 
-    local = cm.resolve_source(pl.DataFrame({"ra": [10.0], "dec": [5.0]}), {})
-    remote = cm.resolve_source("gaia_cds", {})
+    local = cm.catalogues.resolve_source(pl.DataFrame({"ra": [10.0], "dec": [5.0]}), {})
+    remote = cm.catalogues.resolve_source("gaia_cds", {})
     request = MatchRequest(
         pl.DataFrame({"ra": [10.0], "dec": [5.0]}),
         "gaia_cds",
@@ -205,7 +205,7 @@ def test_target_epoch_bypasses_unpropagated_cds_xmatch(cm, monkeypatch):
 def test_download_remote_requires_region_when_no_local(cm):
     from xmatcher.exceptions import CrossMatchError
 
-    src = cm.resolve_source("gaia_esa", {})
+    src = cm.catalogues.resolve_source("gaia_esa", {})
     req = MatchRequest("gaia", "gaia")  # no ra/dec/radius set
     with pytest.raises(CrossMatchError):
         cm._download_remote(src, req, prefix="1")  # no ra/dec/radius and no local extent
@@ -497,7 +497,7 @@ def _write_fake_mirror(cm, tmp_path, rows):
     """Build a minimal mirrored HATS copy for ``gaia_dr3_cds`` under tmp_path cache."""
     from xmatcher.mirror import _safe_name, _version_dir
 
-    src = cm.resolve_source("gaia_cds", {})
+    src = cm.catalogues.resolve_source("gaia_cds", {})
     hats = Path(tmp_path / "cache") / f"{_safe_name(src.name)}/{_version_dir(src)}"
     part = hats / "dataset" / "Norder=0" / "Dir=2" / "Npix=0"
     part.mkdir(parents=True)
@@ -731,8 +731,8 @@ def _cone_radii(cm, monkeypatch, spec, rows, **remote_overrides):
 
     monkeypatch.setattr(crossmatch, "_try_mirrored_cone", fake_cone)
     frame = pl.DataFrame({"ra": [42.0], "dec": [5.0]})
-    remote = cm.resolve_source("gaia_esa", remote_overrides)
-    local = cm.resolve_source(frame, {})
+    remote = cm.catalogues.resolve_source("gaia_esa", remote_overrides)
+    local = cm.catalogues.resolve_source(frame, {})
     req = MatchRequest("a", "b", spec=spec)
     cm._download_remote(remote, req, prefix="2", region_from=frame.lazy(), local=local)
     return radii
@@ -844,17 +844,17 @@ def test_match_route_names_the_path_the_match_takes(cm, monkeypatch, tmp_path):
         ra_column="RA_ICRS",
         dec_column="DE_ICRS",
     )
-    resolve = cm.resolve_source
+    resolve = cm.catalogues.resolve_source
 
     def resolve_xmatch(value, overrides):
         return xmatch if isinstance(value, str) and value == "xmatch" else resolve(value, overrides)
 
-    monkeypatch.setattr(cm, "resolve_source", resolve_xmatch)
+    monkeypatch.setattr(cm.catalogues, "resolve_source", resolve_xmatch)
 
     for expected, cat1, cat2, params in _route_cases(tmp_path):
         req = MatchRequest.from_params(cat1, cat2, **params)
-        src1 = cm.resolve_source(req.cat1, req.side1.as_dict())
-        src2 = cm.resolve_source(req.cat2, req.side2.as_dict())
+        src1 = cm.catalogues.resolve_source(req.cat1, req.side1.as_dict())
+        src2 = cm.catalogues.resolve_source(req.cat2, req.side2.as_dict())
         assert cm.match_route(req, src1, src2) == expected, (cat1, cat2, params)
         taken.clear()
         cm.crossmatch_request(req)

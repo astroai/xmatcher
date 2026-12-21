@@ -280,6 +280,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (`nway_associate`, `build_nway_frame`, `NWAY_BEST_COLUMN`,
   `NWAY_P_ANY_COLUMN`) is `xmatcher.nway`. Nothing is re-exported from
   `matchers`.
+- **Breaking:** catalogue configuration and input resolution moved out of
+  `CrossMatch` into `xmatcher.resolver.CatalogueResolver` (exported as
+  `xmatcher.CatalogueResolver`); a `CrossMatch` holds one as `cm.catalogues`.
+  `resolve_source`, `source_from_table_id`, `resolve_name`,
+  `get_catalogue_config`, `find_catalogue_by_access_id`, `suggest`, `config`,
+  `config_file`, `catalogues_config`, `archives_config`, `aliases_config`,
+  `default_endpoint` and `auth_config` are the resolver's, with no aliases on
+  `CrossMatch`: write `CatalogueResolver().resolve_source(...)` or
+  `cm.catalogues.resolve_source(...)`. The registry's `cache:` block is
+  `CatalogueResolver.cache_config()`. `CrossMatch(config_file=..., endpoint=...)`
+  is unchanged, and `CrossMatch.close()` closes its resolver's sessions. The
+  `sync`, `list`, `describe`, `discover`, `search`, `adopt`, `project-hats`,
+  `export-hats`, `completion` and `doctor` commands load only a resolver.
 - HATS works with hats 0.12 and later: the `hats`, `hats-ray` and `all`
   extras and the Pixi environment require `hats>=0.12`, with no upper bound.
   The HATS writer (`ray-union`, `ray-anchor`, `write_hats`, mirrored

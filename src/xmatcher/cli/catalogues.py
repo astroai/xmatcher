@@ -29,7 +29,7 @@ from .common import (
     add_global_options,
     bounded_float,
     guarded,
-    load_crossmatch,
+    load_catalogues,
     make_console,
     new_parser,
     non_negative_float,
@@ -43,7 +43,7 @@ from .common import (
 if TYPE_CHECKING:
     import polars as pl
 
-    from ..crossmatch import CrossMatch
+    from ..resolver import CatalogueResolver
     from ..sources import CatalogueSource
 
 _LIST_EXAMPLES = """\
@@ -95,8 +95,10 @@ Examples:
 """
 
 
-def _suggest_endpoint(name: str, cm: CrossMatch, n: int = 3, cutoff: float = 0.4) -> str:
-    pool = [endpoint.name for endpoint in tap_endpoints(cm.archives_config)]
+def _suggest_endpoint(
+    name: str, resolver: CatalogueResolver, n: int = 3, cutoff: float = 0.4
+) -> str:
+    pool = [endpoint.name for endpoint in tap_endpoints(resolver.archives_config)]
     lower_to_orig = {cand.lower(): cand for cand in pool}
     matches = difflib.get_close_matches(
         name.lower(),
@@ -117,13 +119,13 @@ def _archive_name(tap: TapEndpoint) -> str:
     return tap.name if tap.name in get_public_endpoints() else archive_name_for_url(tap.url)
 
 
-def _session(cm: CrossMatch, tap: TapEndpoint) -> Any:
+def _session(resolver: CatalogueResolver, tap: TapEndpoint) -> Any:
     """The credentials of the archive serving ``tap`` (``None`` without any)."""
-    return cm.auth_config.get_auth_session(_archive_name(tap))
+    return resolver.auth_config.get_auth_session(_archive_name(tap))
 
 
 def _open_endpoint(
-    cm: CrossMatch, endpoint: str, console: Console
+    resolver: CatalogueResolver, endpoint: str, console: Console
 ) -> tuple[TapEndpoint, Any] | None:
     """Resolve ``endpoint`` and the credentials to query it with, as discover and adopt do.
 
@@ -132,18 +134,18 @@ def _open_endpoint(
     suggestions and the known endpoints, and gives ``None``.
     """
     try:
-        tap = resolve_tap_endpoint(endpoint, cm.archives_config)
+        tap = resolve_tap_endpoint(endpoint, resolver.archives_config)
     except InputError as exc:
         console.error(str(exc))
-        suggestion = _suggest_endpoint(endpoint, cm)
+        suggestion = _suggest_endpoint(endpoint, resolver)
         if suggestion:
             console.hint(f"  {suggestion}")
         console.hint("Known endpoints (or pass a full TAP URL):")
-        for known in tap_endpoints(cm.archives_config):
+        for known in tap_endpoints(resolver.archives_config):
             label = known.description or console.dim("(configured archive)")
             sys.stderr.write(f"  {pad(console.cyan(known.name), 14)}{label}\n")
         return None
-    return tap, _session(cm, tap)
+    return tap, _session(resolver, tap)
 
 
 def build_list_parser():
@@ -385,7 +387,9 @@ def build_sync_parser():
     return parser
 
 
-def list_catalogues(cm: CrossMatch, console: Console, *, show_aliases: bool = False) -> None:
+def list_catalogues(
+    resolver: CatalogueResolver, console: Console, *, show_aliases: bool = False
+) -> None:
     """Print all configured catalogues — colour-aware, table-formatted.
 
     Shows memorable survey names first. Archive/table details live in
@@ -400,14 +404,14 @@ def list_catalogues(cm: CrossMatch, console: Console, *, show_aliases: bool = Fa
     # ESA / NOIRLab mirrors are demoted.
     primary: list[str] = []
     mirrors: list[str] = []
-    for name in sorted(cm.catalogues_config):
+    for name in sorted(resolver.catalogues_config):
         if name in {"gaia_esa", "gaia_noirlab"}:
             mirrors.append(name)
         else:
             primary.append(name)
 
     def _emit(name: str, *, mirror: bool = False) -> None:
-        cat = cm.catalogues_config[name]
+        cat = resolver.catalogues_config[name]
         size = str(cat.get("estimated_size", "?"))
         desc = cat.get("description", "")
         if mirror:
@@ -427,11 +431,13 @@ def list_catalogues(cm: CrossMatch, console: Console, *, show_aliases: bool = Fa
         sys.stdout.write("\n")
         console.header("ALIAS                     CATALOGUE")
         console.dim_print("\u2500" * 46)
-        for alias in sorted(cm.aliases_config, key=str.casefold):
-            sys.stdout.write(f"  {pad(alias, 24)}  {cm.aliases_config[alias]}\n")
+        for alias in sorted(resolver.aliases_config, key=str.casefold):
+            sys.stdout.write(f"  {pad(alias, 24)}  {resolver.aliases_config[alias]}\n")
 
     sys.stdout.write("\n")
-    console.info(f"{len(cm.catalogues_config)} catalogues, {len(cm.aliases_config)} aliases.")
+    console.info(
+        f"{len(resolver.catalogues_config)} catalogues, {len(resolver.aliases_config)} aliases."
+    )
     console.hint("Use 'xmatcher describe <name>' for archive/table/column details.")
     console.hint(
         "Match with a NAME/alias (e.g. gaia, ps1), vizier:<id>, "
@@ -476,7 +482,7 @@ def list_hats_catalogues(console: Console, *, refresh: bool = False) -> int:
 _EXPLICIT_PREFIXES = frozenset({"vizier", "tap", "hats"})
 
 
-def describe(cm: CrossMatch, name: str, console: Console) -> bool:
+def describe(resolver: CatalogueResolver, name: str, console: Console) -> bool:
     """Describe a configured catalogue, or an explicit ``vizier:``/``tap:``/``hats:`` id.
 
     Explicit identifiers resolve exactly as ``xmatcher match`` resolves them
@@ -484,20 +490,20 @@ def describe(cm: CrossMatch, name: str, console: Console) -> bool:
     """
     prefix, sep, _ = name.partition(":")
     if sep and prefix.casefold() in _EXPLICIT_PREFIXES:
-        source = cm.resolve_source(name, {})
-        if source.name in cm.catalogues_config:
-            _describe_entry(cm, source.name, name, console)
+        source = resolver.resolve_source(name, {})
+        if source.name in resolver.catalogues_config:
+            _describe_entry(resolver, source.name, name, console)
         else:
             _describe_source(source, name, console)
         return True
-    resolved = cm.resolve_name(name)
-    if resolved not in cm.catalogues_config:
+    resolved = resolver.resolve_name(name)
+    if resolved not in resolver.catalogues_config:
         console.error(f"  Catalogue '{name}' not found.")
-        suggestion = suggest(cm, name)
+        suggestion = suggest(resolver, name)
         if suggestion:
             console.hint(f"  {suggestion}")
         return False
-    _describe_entry(cm, resolved, name, console)
+    _describe_entry(resolver, resolved, name, console)
     return True
 
 
@@ -505,8 +511,10 @@ def _kv(console: Console, label: str, value: object) -> None:
     sys.stdout.write(f"  {pad(console.dim(label + ':'), 20)}{console.cyan(str(value))}\n")
 
 
-def _describe_entry(cm: CrossMatch, resolved: str, shown_as: str, console: Console) -> None:
-    cat = cm.catalogues_config[resolved]
+def _describe_entry(
+    resolver: CatalogueResolver, resolved: str, shown_as: str, console: Console
+) -> None:
+    cat = resolver.catalogues_config[resolved]
     # Single styled line so the contiguous substring ``"Catalogue: NAME"``
     # is visible on real terminals too (ANSI escapes wrap the whole line,
     # not interleaved between the label and the name).
@@ -617,7 +625,7 @@ def _write_tables(records: list[dict[str, str]], *, name_width: int, desc_width:
 
 
 def handle_search(
-    cm: CrossMatch,
+    resolver: CatalogueResolver,
     pattern: str,
     console: Console,
     *,
@@ -632,14 +640,14 @@ def handle_search(
     """
     from concurrent.futures import ThreadPoolExecutor, wait  # noqa: PLC0415
 
-    endpoints = tap_endpoints(cm.archives_config)
+    endpoints = tap_endpoints(resolver.archives_config)
     name_filter = None if pattern in ("*", "%") else pattern
     if name_filter is not None and not name_filter.startswith("%"):
         name_filter = f"%{name_filter}%"
 
     def query(endpoint: TapEndpoint) -> pl.DataFrame:
         return _discover_with_case_fallback(
-            endpoint.url, name_filter, _session(cm, endpoint), timeout_s=timeout_s
+            endpoint.url, name_filter, _session(resolver, endpoint), timeout_s=timeout_s
         )
 
     pool = ThreadPoolExecutor(max_workers=max(1, min(8, len(endpoints))))
@@ -703,26 +711,32 @@ def handle_search(
 
 
 def _suggested_entry(
-    tap: TapEndpoint, cm: CrossMatch, table: str, schema: dict[str, Any], name: str | None = None
+    tap: TapEndpoint,
+    resolver: CatalogueResolver,
+    table: str,
+    schema: dict[str, Any],
+    name: str | None = None,
 ) -> tuple[str, dict[str, Any], dict[str, Any] | None]:
     """``(name, entry, new_archive)``: a catalogue entry for ``table`` on ``tap``.
 
     ``new_archive`` is the archive block the entry needs when no configured
     archive serves ``tap`` (``None`` otherwise).
     """
-    archive_name, new_archive = _archive_for(tap, cm)
+    archive_name, new_archive = _archive_for(tap, resolver)
     short, entry = catalogue_entry_from_schema(
         table, schema, archive=archive_name, service_id=tap.service_id, name=name
     )
     return short, entry, new_archive
 
 
-def _archive_for(tap: TapEndpoint, cm: CrossMatch) -> tuple[str, dict[str, Any] | None]:
+def _archive_for(
+    tap: TapEndpoint, resolver: CatalogueResolver
+) -> tuple[str, dict[str, Any] | None]:
     """``(archive name, new archive block or None)`` for an entry served by ``tap``."""
     name = _archive_name(tap)
     if tap.archive is not None:
         return name, None
-    if name in cm.archives_config:
+    if name in resolver.archives_config:
         raise ConfigError(
             f"Archive '{name}' is already configured for another service; add an archive "
             f"for {tap.url} to your xmatcher.yaml and adopt with its name."
@@ -739,14 +753,14 @@ def _archive_for(tap: TapEndpoint, cm: CrossMatch) -> tuple[str, dict[str, Any] 
 
 
 def handle_discover(
-    cm: CrossMatch,
+    resolver: CatalogueResolver,
     endpoint: str,
     schema_table: str | None,
     console: Console,
     *,
     as_json: bool = False,
 ) -> int:
-    opened = _open_endpoint(cm, endpoint, console)
+    opened = _open_endpoint(resolver, endpoint, console)
     if opened is None:
         return EXIT_FAILURE
     tap, auth_session = opened
@@ -770,7 +784,7 @@ def handle_discover(
         short_name, new_archive = "", None
         entry: dict[str, Any] = {}
         try:
-            short_name, entry, new_archive = _suggested_entry(tap, cm, schema_table, schema)
+            short_name, entry, new_archive = _suggested_entry(tap, resolver, schema_table, schema)
         except CrossMatchError as exc:
             snippet_error = str(exc)
         if as_json:
@@ -837,7 +851,7 @@ def handle_discover(
 
 
 def handle_adopt_hats(
-    cm: CrossMatch,
+    resolver: CatalogueResolver,
     location: str,
     console: Console,
     *,
@@ -862,7 +876,7 @@ def handle_adopt_hats(
         if alias:
             sys.stdout.write(f"  # alias: {alias.lower()} -> {name}\n")
         return 0
-    if name in cm.catalogues_config:
+    if name in resolver.catalogues_config:
         console.error(
             f"Catalogue '{name}' already exists in the active config. "
             "Pass --name to choose a different key."
@@ -870,7 +884,7 @@ def handle_adopt_hats(
         return 1
     try:
         path = append_catalogue_to_user_config(
-            name, entry, alias=alias, archives={"hats": cm.archives_config["hats"]}
+            name, entry, alias=alias, archives={"hats": resolver.archives_config["hats"]}
         )
     except (ConfigError, KeyError) as exc:
         console.error(str(exc))
@@ -883,7 +897,7 @@ def handle_adopt_hats(
 
 
 def handle_adopt(
-    cm: CrossMatch,
+    resolver: CatalogueResolver,
     endpoint: str,
     table: str,
     console: Console,
@@ -903,9 +917,9 @@ def handle_adopt(
     """
     if endpoint.casefold() == "hats":
         return handle_adopt_hats(
-            cm, table, console, catalogue_name=catalogue_name, alias=alias, dry_run=dry_run
+            resolver, table, console, catalogue_name=catalogue_name, alias=alias, dry_run=dry_run
         )
-    opened = _open_endpoint(cm, endpoint, console)
+    opened = _open_endpoint(resolver, endpoint, console)
     if opened is None:
         return EXIT_FAILURE
     tap, auth_session = opened
@@ -922,7 +936,7 @@ def handle_adopt(
         return 1
 
     try:
-        name, entry, new_archive = _suggested_entry(tap, cm, table, schema, catalogue_name)
+        name, entry, new_archive = _suggested_entry(tap, resolver, table, schema, catalogue_name)
     except CrossMatchError as exc:
         console.error(str(exc))
         return 1
@@ -938,7 +952,7 @@ def handle_adopt(
             sys.stdout.write(f"  # alias: {alias.lower()} -> {name}\n")
         return 0
 
-    if name in cm.catalogues_config:
+    if name in resolver.catalogues_config:
         console.error(
             f"Catalogue '{name}' already exists in the active config. "
             "Pass --name to choose a different key."
@@ -947,13 +961,13 @@ def handle_adopt(
 
     if alias:
         alias_key = alias.lower()
-        if alias_key in cm.catalogues_config:
+        if alias_key in resolver.catalogues_config:
             console.error(
                 f"Alias '{alias_key}' collides with an existing catalogue name. "
                 "Choose a different --alias."
             )
             return 1
-        existing = cm.aliases_config.get(alias_key)
+        existing = resolver.aliases_config.get(alias_key)
         if existing is not None and existing != name:
             console.error(
                 f"Alias '{alias_key}' already points at '{existing}'. Choose a different --alias."
@@ -965,7 +979,7 @@ def handle_adopt(
             name,
             entry,
             alias=alias,
-            archives={archive_name: new_archive or cm.archives_config[archive_name]},
+            archives={archive_name: new_archive or resolver.archives_config[archive_name]},
         )
     except ConfigError as exc:
         console.error(str(exc))
@@ -991,8 +1005,8 @@ def run_sync(argv: Sequence[str]) -> int:
         parser.error("--output-dir accepts a single catalogue at a time")
     setup_logging(args.verbose)
     console = make_console(no_color=bool(args.no_color))
-    cm = load_crossmatch(args.config_file, console)
-    if cm is None:
+    resolver = load_catalogues(args.config_file, console)
+    if resolver is None:
         return EXIT_USAGE
 
     def body() -> int:
@@ -1000,7 +1014,7 @@ def run_sync(argv: Sequence[str]) -> int:
         from ..mirror import SyncStats, sync_catalogue
         from ..storage import all_cache_roots, community_roots
 
-        cache_cfg = cm.config.get("cache", {}) if isinstance(cm.config, dict) else {}
+        cache_cfg = resolver.cache_config()
         cache_root: str | None = None
         replicas: list[str] = []
         read_roots: list[str] = []
@@ -1016,9 +1030,9 @@ def run_sync(argv: Sequence[str]) -> int:
             rate_limit = float(cache_cfg.get("rate_limit_rps", 1.0))
         total = SyncStats()
         for name in args.catalogues:
-            resolved = cm.resolve_name(name)
-            cat_cfg = cm.catalogues_config.get(resolved, {})
-            src = cm.resolve_source(name, {})
+            resolved = resolver.resolve_name(name)
+            cat_cfg = resolver.catalogues_config.get(resolved, {})
+            src = resolver.resolve_source(name, {})
             if cache_root is not None:
                 in_place = resolve_in_place(src, read_roots=read_roots, cache_root=cache_root)
                 if in_place is not None:
@@ -1063,7 +1077,7 @@ def run_sync(argv: Sequence[str]) -> int:
         )
         return 0 if total.failed == 0 else 1
 
-    return guarded(cm, console, body)
+    return guarded(resolver, console, body)
 
 
 def run_describe(argv: Sequence[str]) -> int:
@@ -1071,10 +1085,10 @@ def run_describe(argv: Sequence[str]) -> int:
     args = parser.parse_args(list(argv))
     setup_logging(args.verbose)
     console = make_console(no_color=bool(args.no_color))
-    cm = load_crossmatch(args.config_file, console)
-    if cm is None:
+    resolver = load_catalogues(args.config_file, console)
+    if resolver is None:
         return EXIT_USAGE
-    return guarded(cm, console, lambda: 0 if describe(cm, args.name, console) else 1)
+    return guarded(resolver, console, lambda: 0 if describe(resolver, args.name, console) else 1)
 
 
 def run_adopt(argv: Sequence[str]) -> int:
@@ -1082,14 +1096,14 @@ def run_adopt(argv: Sequence[str]) -> int:
     args = parser.parse_args(list(argv))
     setup_logging(args.verbose)
     console = make_console(no_color=bool(args.no_color))
-    cm = load_crossmatch(args.config_file, console)
-    if cm is None:
+    resolver = load_catalogues(args.config_file, console)
+    if resolver is None:
         return EXIT_USAGE
     return guarded(
-        cm,
+        resolver,
         console,
         lambda: handle_adopt(
-            cm,
+            resolver,
             args.endpoint,
             args.table,
             console,
@@ -1107,31 +1121,31 @@ def run_list(argv: Sequence[str]) -> int:
         parser.error("--refresh applies to --hats only")
     setup_logging(args.verbose)
     console = make_console(no_color=bool(args.no_color))
-    cm = load_crossmatch(args.config_file, console)
-    if cm is None:
+    resolver = load_catalogues(args.config_file, console)
+    if resolver is None:
         return EXIT_USAGE
 
     def body() -> int:
         if args.show_hats:
             return list_hats_catalogues(console, refresh=bool(args.refresh))
-        list_catalogues(cm, console, show_aliases=bool(args.show_aliases))
+        list_catalogues(resolver, console, show_aliases=bool(args.show_aliases))
         return 0
 
-    return guarded(cm, console, body)
+    return guarded(resolver, console, body)
 
 
 def run_discover(argv: Sequence[str]) -> int:
     args = build_discover_parser().parse_args(list(argv))
     setup_logging(args.verbose)
     console = make_console(no_color=bool(args.no_color))
-    cm = load_crossmatch(args.config_file, console)
-    if cm is None:
+    resolver = load_catalogues(args.config_file, console)
+    if resolver is None:
         return EXIT_USAGE
     return guarded(
-        cm,
+        resolver,
         console,
         lambda: handle_discover(
-            cm, args.endpoint, args.schema_table, console, as_json=args.as_json
+            resolver, args.endpoint, args.schema_table, console, as_json=args.as_json
         ),
     )
 
@@ -1140,13 +1154,13 @@ def run_search(argv: Sequence[str]) -> int:
     args = build_search_parser().parse_args(list(argv))
     setup_logging(args.verbose)
     console = make_console(no_color=bool(args.no_color))
-    cm = load_crossmatch(args.config_file, console)
-    if cm is None:
+    resolver = load_catalogues(args.config_file, console)
+    if resolver is None:
         return EXIT_USAGE
     return guarded(
-        cm,
+        resolver,
         console,
         lambda: handle_search(
-            cm, args.pattern, console, as_json=args.as_json, timeout_s=args.timeout_s
+            resolver, args.pattern, console, as_json=args.as_json, timeout_s=args.timeout_s
         ),
     )

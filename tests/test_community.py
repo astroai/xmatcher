@@ -10,7 +10,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from xmatcher import community, hats_registry, mirror, storage
+from xmatcher import CatalogueResolver, community, hats_registry, mirror, storage
 from xmatcher.community import community_index, draft_hats_entry, find_read_only_copy
 from xmatcher.exceptions import CrossMatchError, ReadOnlyRootError
 from xmatcher.mirror import _version_dir, _write_hats_native, ensure_mirrored, locate_mirrored
@@ -265,7 +265,6 @@ def _config_with_entry(tmp_path: Path, entry: dict) -> Path:
 
 
 def test_local_paths_verified_and_metadata_kept(tmp_path: Path, monkeypatch) -> None:
-    from xmatcher.crossmatch import CrossMatch
 
     monkeypatch.setenv("XMATCHER_COMMUNITY_ROOTS", "")
     good = _fake_tree(tmp_path / "trees" / "good", nrows=3, real=True)
@@ -285,8 +284,8 @@ def test_local_paths_verified_and_metadata_kept(tmp_path: Path, monkeypatch) -> 
         "pm_dec_column": "pmdec",
         "default_columns": ["designation", "ra", "decl", "j_m"],
     }
-    cm = CrossMatch(config_file=_config_with_entry(tmp_path, entry))
-    src = cm.resolve_source("local_cat", {})
+    resolver = CatalogueResolver(config_file=_config_with_entry(tmp_path, entry))
+    src = resolver.resolve_source("local_cat", {})
     assert src.local_paths[-1] == str(good)
     assert src.expected_hats_nrows == 3
     before = _snapshot(tmp_path / "trees")
@@ -306,7 +305,6 @@ def test_local_paths_verified_and_metadata_kept(tmp_path: Path, monkeypatch) -> 
 
 
 def test_local_paths_cover_an_unset_environment_variable(tmp_path: Path, monkeypatch) -> None:
-    from xmatcher.crossmatch import CrossMatch
 
     monkeypatch.delenv("XMATCHER_TEST_UNSET_TREE", raising=False)
     tree = _fake_tree(tmp_path / "tree")
@@ -318,8 +316,8 @@ def test_local_paths_cover_an_unset_environment_variable(tmp_path: Path, monkeyp
         "ra_column": "ra",
         "dec_column": "decl",
     }
-    cm = CrossMatch(config_file=_config_with_entry(tmp_path, entry))
-    assert cm.resolve_source("local_cat", {}).access_identifier == str(tree)
+    resolver = CatalogueResolver(config_file=_config_with_entry(tmp_path, entry))
+    assert resolver.resolve_source("local_cat", {}).access_identifier == str(tree)
 
 
 def test_invalid_local_paths_rejected(tmp_path: Path) -> None:

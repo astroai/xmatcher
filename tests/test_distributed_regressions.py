@@ -1004,7 +1004,7 @@ def test_cached_remote_download_validates_region_before_cache(monkeypatch, ra, d
     from xmatcher.exceptions import CrossMatchError
 
     cm = CrossMatch()
-    source = cm.resolve_source("gaia_esa", {})
+    source = cm.catalogues.resolve_source("gaia_esa", {})
     monkeypatch.setattr(
         crossmatch, "_try_mirrored_cone", lambda *a: pl.DataFrame({"ra": [42.0], "dec": [5.0]})
     )

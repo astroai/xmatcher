@@ -8,7 +8,7 @@ import numpy as np
 import polars as pl
 import pytest
 
-from xmatcher import CrossMatch, MatchSpec, fill_missing_motion
+from xmatcher import CatalogueResolver, CrossMatch, MatchSpec, fill_missing_motion
 from xmatcher.alignment import _PM_DRIFT_COLUMN, align_to_epoch
 from xmatcher.astro_utils import (
     apply_annual_parallax,
@@ -649,16 +649,16 @@ def test_filled_motion_moves_rows_at_target_epoch():
 # Registry, configuration and CLI
 # --------------------------------------------------------------------------- #
 def test_registry_dates_each_twomass_row():
-    source = CrossMatch().resolve_source("twomass_psc_hats", {})
+    source = CatalogueResolver().resolve_source("twomass_psc_hats", {})
     assert (source.epoch_column, source.epoch_unit, source.observer) == ("jdate", "jd", "earth")
     assert "jdate" in (source.default_columns or [])
     # A user's own epoch column is in Julian years unless they say otherwise;
     # naming the registry's own column keeps the registry's unit.
-    own = CrossMatch().resolve_source("twomass_psc_hats", {"epoch_column": "my_epoch"})
+    own = CatalogueResolver().resolve_source("twomass_psc_hats", {"epoch_column": "my_epoch"})
     assert (own.epoch_column, own.epoch_unit) == ("my_epoch", "jyear")
-    same = CrossMatch().resolve_source("twomass_psc_hats", {"epoch_column": "jdate"})
+    same = CatalogueResolver().resolve_source("twomass_psc_hats", {"epoch_column": "jdate"})
     assert (same.epoch_column, same.epoch_unit) == ("jdate", "jd")
-    mjd = CrossMatch().resolve_source(
+    mjd = CatalogueResolver().resolve_source(
         "twomass_psc_hats", {"epoch_column": "mjd", "epoch_unit": "mjd"}
     )
     assert (mjd.epoch_column, mjd.epoch_unit) == ("mjd", "mjd")

@@ -14,11 +14,11 @@ flux, uncertainties, limit conventions, times, methods, and raw property evidenc
 products; matching defaults are not a complete observation selection.
 
 ```python
-from xmatcher import CrossMatch, write_observation_release, write_candidate_release
+from xmatcher import CatalogueResolver, write_observation_release, write_candidate_release
 
-cm = CrossMatch()
+resolver = CatalogueResolver()
 sources = [
-    cm.resolve_source(
+    resolver.resolve_source(
         "optical.parquet",
         {
             "id_column": "id",
@@ -36,7 +36,7 @@ sources = [
             ],
         },
     ),
-    cm.resolve_source(
+    resolver.resolve_source(
         "infrared.parquet",
         {
             "id_column": "id",

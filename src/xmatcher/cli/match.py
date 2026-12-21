@@ -1071,4 +1071,4 @@ def run(argv: Sequence[str]) -> int:
     cm = load_crossmatch(args.config_file, console)
     if cm is None:
         return EXIT_USAGE
-    return guarded(cm, console, lambda: _execute(args, catalogue_options, cm, console))
+    return guarded(cm.catalogues, console, lambda: _execute(args, catalogue_options, cm, console))

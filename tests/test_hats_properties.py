@@ -9,7 +9,7 @@ import numpy as np
 import polars as pl
 import pytest
 
-from xmatcher import mirror, ray_union
+from xmatcher import CatalogueResolver, mirror, ray_union
 from xmatcher.community import read_properties
 from xmatcher.convert import convert
 from xmatcher.exceptions import CrossMatchError, InputError, OptionError
@@ -335,7 +335,6 @@ def test_a_hats_match_output_records_the_target_epoch(
 
 
 def test_a_local_hats_tree_resolves_with_its_declared_columns_and_epoch(tmp_path: Path) -> None:
-    from xmatcher import CrossMatch
 
     frame = _frame().rename({"ra": "RAdeg", "dec": "DEdeg"})
     frame.write_parquet(tmp_path / "in.parquet")
@@ -346,13 +345,13 @@ def test_a_local_hats_tree_resolves_with_its_declared_columns_and_epoch(tmp_path
         dec_column="DEdeg",
         epoch=2016.0,
     )
-    cm = CrossMatch()
-    src = cm.resolve_source(str(tmp_path / "cat.hats"), {})
+    resolver = CatalogueResolver()
+    src = resolver.resolve_source(str(tmp_path / "cat.hats"), {})
     assert (src.ra_column, src.dec_column, src.epoch) == ("RAdeg", "DEdeg", 2016.0)
-    assert cm.resolve_source(str(tmp_path / "cat.hats"), {"epoch": 2000.0}).epoch == 2000.0
+    assert resolver.resolve_source(str(tmp_path / "cat.hats"), {"epoch": 2000.0}).epoch == 2000.0
     # A declared epoch that is not a Julian year needs an explicit one.
     props = tmp_path / "cat.hats" / "hats.properties"
     props.write_text(props.read_text().replace("hats_coordinate_epoch=J2016.0", "hats_epoch=B1950"))
     with pytest.raises(InputError, match="B1950"):
-        cm.resolve_source(str(tmp_path / "cat.hats"), {})
-    assert cm.resolve_source(str(tmp_path / "cat.hats"), {"epoch": 1950.0}).epoch == 1950.0
+        resolver.resolve_source(str(tmp_path / "cat.hats"), {})
+    assert resolver.resolve_source(str(tmp_path / "cat.hats"), {"epoch": 1950.0}).epoch == 1950.0

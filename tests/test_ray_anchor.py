@@ -11,6 +11,7 @@ import numpy as np
 import polars as pl
 import pytest
 
+from xmatcher import CatalogueResolver
 from xmatcher.crossmatch import CrossMatch
 from xmatcher.exceptions import CrossMatchError
 from xmatcher.mirror import _write_hats_native
@@ -291,7 +292,7 @@ def test_anchor_ids_must_be_unique_and_present(tmp_path: Path, ids, message) -> 
 
 
 def test_hats_aliases_resolve_without_network() -> None:
-    cm = CrossMatch()
+    resolver = CatalogueResolver()
     expected = {
         "gaia_hats": "gaia_dr3_hats",
         "gaia_lsdb": "gaia_lsdb_hats",
@@ -307,11 +308,11 @@ def test_hats_aliases_resolve_without_network() -> None:
         "ls_dr11": "legacy_dr11",
     }
     for alias, target in expected.items():
-        assert cm.resolve_name(alias) == target
-    source = cm.resolve_source("gaia_hats", {})
+        assert resolver.resolve_name(alias) == target
+    source = resolver.resolve_source("gaia_hats", {})
     assert source.access_method == "hats"
     assert source.access_identifier.startswith("https://vizcat.cds.unistra.fr/hats/gaia_dr3")
-    local = cm.resolve_source("gaia_lsdb", {})
+    local = resolver.resolve_source("gaia_lsdb", {})
     assert local.access_identifier == "https://data.lsdb.io/hats/gaia_dr3/gaia"
     assert local.id_column == "source_id"
 
@@ -319,7 +320,7 @@ def test_hats_aliases_resolve_without_network() -> None:
 def test_allwise_motion_fit_is_not_used_to_move_positions() -> None:
     # The AllWISE motion fit is not astrometry: propagating by it moved a
     # source by 1630" over 2010->2016 (Gaia-master pilot). It stays as data.
-    source = CrossMatch().resolve_source("allwise_hats", {})
+    source = CatalogueResolver().resolve_source("allwise_hats", {})
     assert source.pm_ra_column is None and source.pm_dec_column is None
     assert {"pmra", "pmdec"} <= set(source.default_columns or [])
 

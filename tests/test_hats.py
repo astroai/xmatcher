@@ -5,7 +5,7 @@ from unittest import mock
 import polars as pl
 import pytest
 
-from xmatcher import CrossMatch, hats_native, io_utils
+from xmatcher import CatalogueResolver, CrossMatch, hats_native, io_utils
 from xmatcher.exceptions import CrossMatchError
 
 
@@ -14,25 +14,30 @@ def cm():
     return CrossMatch()
 
 
-def test_resolve_source_hats_dir(cm, tmp_path):
+@pytest.fixture
+def resolver():
+    return CatalogueResolver()
+
+
+def test_resolve_source_hats_dir(resolver, tmp_path):
     """resolve_source detects a HATS directory via is_hats_dir."""
     hats_dir = tmp_path / "my_hats_cat"
     hats_dir.mkdir()
     (hats_dir / "properties").write_text("hats")
 
-    src = cm.resolve_source(str(hats_dir), {})
+    src = resolver.resolve_source(str(hats_dir), {})
     assert src.access_method == "hats"
     assert src.access_identifier == str(hats_dir)
     assert not src.is_local
 
 
-def test_resolve_source_hats_dir_with_overrides(cm, tmp_path):
+def test_resolve_source_hats_dir_with_overrides(resolver, tmp_path):
     """HATS dir resolution accepts ra/dec/id overrides."""
     hats_dir = tmp_path / "my_hats_cat"
     hats_dir.mkdir()
     (hats_dir / "properties").write_text("hats")
 
-    src = cm.resolve_source(
+    src = resolver.resolve_source(
         str(hats_dir),
         {
             "ra_column": "raj2000",

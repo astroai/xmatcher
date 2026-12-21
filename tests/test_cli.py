@@ -6,6 +6,7 @@ import polars as pl
 import pytest
 
 import xmatcher
+from xmatcher import CatalogueResolver
 from xmatcher.cli import main
 from xmatcher.cli.catalogues import build_sync_parser
 from xmatcher.cli.common import Console, Progress
@@ -618,9 +619,8 @@ def test_cli_global_flag_before_subcommand(capsys):
 
 def test_discover_forwards_configured_archive_auth_session(monkeypatch):
     import xmatcher.cli.catalogues as cli
-    from xmatcher import CrossMatch
 
-    cm = CrossMatch()
+    resolver = CatalogueResolver()
     session = object()
     calls = []
 
@@ -628,7 +628,7 @@ def test_discover_forwards_configured_archive_auth_session(monkeypatch):
         assert name == "noao_datalab"
         return session
 
-    monkeypatch.setattr(cm.auth_config, "get_auth_session", get_session)
+    monkeypatch.setattr(resolver.auth_config, "get_auth_session", get_session)
 
     def fake_discover_tables(url, **kwargs):
         calls.append((url, kwargs.get("auth_session")))
@@ -654,20 +654,19 @@ def test_discover_forwards_configured_archive_auth_session(monkeypatch):
     monkeypatch.setattr(cli, "get_table_schema", fake_get_table_schema)
     console = Console(enabled=False)
 
-    assert cli.handle_discover(cm, "noirlab", None, console) == 0
-    assert cli.handle_discover(cm, "noirlab", "nsc_dr2.object", console) == 0
+    assert cli.handle_discover(resolver, "noirlab", None, console) == 0
+    assert cli.handle_discover(resolver, "noirlab", "nsc_dr2.object", console) == 0
     assert len(calls) == 2
 
 
 def test_search_forwards_configured_archive_auth_session(monkeypatch):
     import xmatcher.cli.catalogues as cli
     import xmatcher.discovery as discovery
-    from xmatcher import CrossMatch
 
-    cm = CrossMatch()
+    resolver = CatalogueResolver()
     session = object()
     monkeypatch.setattr(
-        cm.auth_config,
+        resolver.auth_config,
         "get_auth_session",
         lambda name: session if name == "noao_datalab" else None,
     )
@@ -677,9 +676,9 @@ def test_search_forwards_configured_archive_auth_session(monkeypatch):
         {"noirlab": discovery._PUBLIC_TAP_ENDPOINTS["noirlab"]},
     )
     monkeypatch.setattr(
-        cm,
+        resolver,
         "archives_config",
-        {"noao_datalab": cm.archives_config["noao_datalab"]},
+        {"noao_datalab": resolver.archives_config["noao_datalab"]},
     )
 
     calls = []
@@ -693,7 +692,7 @@ def test_search_forwards_configured_archive_auth_session(monkeypatch):
 
     monkeypatch.setattr(cli, "discover_tables", fake_discover_tables)
 
-    assert cli.handle_search(cm, "nsc", Console(enabled=False)) == 0
+    assert cli.handle_search(resolver, "nsc", Console(enabled=False)) == 0
     # The public endpoint and the configured archive share one URL: one query.
     assert calls == [("https://datalab.noirlab.edu/tap", session)]
 
@@ -1092,12 +1091,12 @@ def test_guarded_reports_io_errors_without_a_traceback(capsys):
     """An unreadable input is a user-path error, not an unexpected crash."""
     from xmatcher.cli.common import Console, guarded
 
-    cm = xmatcher.CrossMatch()
+    resolver = xmatcher.CatalogueResolver()
 
     def body() -> int:
         raise OSError("cannot read part.parquet: Permission denied")
 
-    assert guarded(cm, Console(enabled=False), body) == 1
+    assert guarded(resolver, Console(enabled=False), body) == 1
     captured = capsys.readouterr()
     assert "Error: cannot read part.parquet: Permission denied" in captured.err
     assert "Unexpected error" not in captured.err

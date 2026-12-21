@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from xmatcher import CrossMatch
+from xmatcher import CatalogueResolver
 from xmatcher.discovery import (
     catalogue_entry_from_schema,
     guess_endpoint,
@@ -53,10 +53,10 @@ def test_looks_like_table_id_and_guess():
 
 
 def test_get_catalogue_config_resolves_aliases():
-    cm = CrossMatch()
-    cfg = cm.get_catalogue_config("gaia")
+    resolver = CatalogueResolver()
+    cfg = resolver.get_catalogue_config("gaia")
     assert cfg["_catalogue_name"] == "gaia_dr3_cds"
-    cfg2 = cm.get_catalogue_config("gaia_esa")
+    cfg2 = resolver.get_catalogue_config("gaia_esa")
     assert cfg2["_catalogue_name"] == "gaia_esa"
 
 
@@ -303,39 +303,39 @@ def test_failed_user_config_serialization_preserves_previous_file(tmp_path, monk
 
 
 def test_bundled_new_survey_aliases():
-    cm = CrossMatch()
-    assert cm.resolve_name("ps1") == "ps1_dr1"
-    assert cm.resolve_name("twomass") == "twomass_psc"
-    assert cm.resolve_name("catwise") == "catwise_2020"
-    assert cm.resolve_name("sdss") == "sdss"
-    assert cm.resolve_name("nvss") == "nvss"
-    assert cm.resolve_name("delve3") == "delve3"
-    assert cm.resolve_name("desi") == "desi"
-    assert cm.resolve_name("cosmos-web") == "cosmos_web"
-    assert cm.resolve_name("z-cosmos") == "zcosmos"
-    src = cm.resolve_source("ps1", {})
+    resolver = CatalogueResolver()
+    assert resolver.resolve_name("ps1") == "ps1_dr1"
+    assert resolver.resolve_name("twomass") == "twomass_psc"
+    assert resolver.resolve_name("catwise") == "catwise_2020"
+    assert resolver.resolve_name("sdss") == "sdss"
+    assert resolver.resolve_name("nvss") == "nvss"
+    assert resolver.resolve_name("delve3") == "delve3"
+    assert resolver.resolve_name("desi") == "desi"
+    assert resolver.resolve_name("cosmos-web") == "cosmos_web"
+    assert resolver.resolve_name("z-cosmos") == "zcosmos"
+    src = resolver.resolve_source("ps1", {})
     assert src.access_identifier == "II/349/ps1"
     assert src.ra_column == "RAJ2000"
-    src_cw = cm.resolve_source("cosmos-web", {})
+    src_cw = resolver.resolve_source("cosmos-web", {})
     assert src_cw.access_identifier == "J/A+A/704/A339/phot"
     assert src_cw.ra_column == "RAJ2000"
 
 
 def test_resolve_access_identifier_uses_bundled_catalogue():
     """Pasting ACCESS from `xmatcher list` must resolve to the short-name entry."""
-    cm = CrossMatch()
-    src = cm.resolve_source("II/349/ps1", {})
+    resolver = CatalogueResolver()
+    src = resolver.resolve_source("II/349/ps1", {})
     assert src.name == "ps1_dr1"
     assert src.default_columns is not None
     assert "gmag" in src.default_columns
     # Data Lab tractor id → legacy_dr10, not a raw TAP_SCHEMA probe.
-    src2 = cm.resolve_source("ls_dr10.tractor", {})
+    src2 = resolver.resolve_source("ls_dr10.tractor", {})
     assert src2.name == "legacy_dr10"
     assert src2.access_identifier == "ls_dr10.tractor"
 
 
 def test_source_from_table_id_uses_mock_schema(monkeypatch):
-    cm = CrossMatch()
+    resolver = CatalogueResolver()
 
     def fake_schema(tap_url, table_id, auth_session=None):
         return {
@@ -347,13 +347,13 @@ def test_source_from_table_id_uses_mock_schema(monkeypatch):
             "access_identifier": table_id.strip('"'),
         }
 
-    monkeypatch.setattr("xmatcher.crossmatch.get_table_schema", fake_schema)
+    monkeypatch.setattr("xmatcher.resolver.get_table_schema", fake_schema)
     # Unknown VizieR id (not in bundled config) → ad-hoc TAP path.
-    src = cm.resolve_source("II/999/not_a_real_cat", {})
+    src = resolver.resolve_source("II/999/not_a_real_cat", {})
     assert not src.is_local
     assert src.access_method == "tap"
     assert src.access_identifier == "II/999/not_a_real_cat"
     assert src.ra_column == "RAJ2000"
 
     with pytest.raises(InputError):
-        cm.resolve_source("not_a_catalogue_or_table", {})
+        resolver.resolve_source("not_a_catalogue_or_table", {})

@@ -189,7 +189,8 @@ def build_plan(
     )
     preflight_request(req)
     sources = [
-        cm.resolve_source(cat, _side_overrides(params, i)) for i, cat in enumerate(catalogues, 1)
+        cm.catalogues.resolve_source(cat, _side_overrides(params, i))
+        for i, cat in enumerate(catalogues, 1)
     ]
     route = _route(cm, op, params, req, catalogues, sources, output_file)
 

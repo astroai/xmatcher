@@ -18,7 +18,7 @@ import yaml
 
 import xmatcher.cli.catalogues as cli
 import xmatcher.discovery as discovery
-from xmatcher import CrossMatch
+from xmatcher import CatalogueResolver
 from xmatcher.cli import COMMANDS, completion, main, split_subcommand
 from xmatcher.cli.common import Console
 from xmatcher.sources import CatalogueSource
@@ -313,15 +313,17 @@ def _schema(table_name: str) -> dict:
 
 
 @pytest.fixture
-def cm(no_overlays):
-    return CrossMatch()
+def resolver(no_overlays):
+    return CatalogueResolver()
 
 
-def test_adopt_accepts_a_tap_url_and_uses_its_archive_credentials(cm, monkeypatch, no_overlays):
+def test_adopt_accepts_a_tap_url_and_uses_its_archive_credentials(
+    resolver, monkeypatch, no_overlays
+):
     url = discovery._PUBLIC_TAP_ENDPOINTS["cadc"]["url"]
     session = object()
     monkeypatch.setattr(
-        cm.auth_config, "get_auth_session", lambda name: session if name == "cadc" else None
+        resolver.auth_config, "get_auth_session", lambda name: session if name == "cadc" else None
     )
     probes = []
 
@@ -331,19 +333,19 @@ def test_adopt_accepts_a_tap_url_and_uses_its_archive_credentials(cm, monkeypatc
 
     monkeypatch.setattr(cli, "get_table_schema", fake_schema)
     console = Console(enabled=False)
-    assert cli.handle_adopt(cm, url, "cfht.megapipe", console, catalogue_name="megapipe") == 0
+    assert cli.handle_adopt(resolver, url, "cfht.megapipe", console, catalogue_name="megapipe") == 0
     assert probes == [(url, session)]
     written = yaml.safe_load(no_overlays.read_text())
     assert written["archives"]["cadc"]["tap_service"]["access_url"] == url
     assert written["catalogues"]["megapipe"]["archive"] == "cadc"
     # The adopted entry validates as part of the active configuration.
-    assert "megapipe" in CrossMatch().catalogues_config
+    assert "megapipe" in CatalogueResolver().catalogues_config
 
 
-def test_adopt_accepts_a_configured_archive_name(cm, monkeypatch, no_overlays):
+def test_adopt_accepts_a_configured_archive_name(resolver, monkeypatch, no_overlays):
     session = object()
     monkeypatch.setattr(
-        cm.auth_config,
+        resolver.auth_config,
         "get_auth_session",
         lambda name: session if name == "noao_datalab" else None,
     )
@@ -355,7 +357,7 @@ def test_adopt_accepts_a_configured_archive_name(cm, monkeypatch, no_overlays):
 
     monkeypatch.setattr(cli, "get_table_schema", fake_schema)
     console = Console(enabled=False)
-    assert cli.handle_adopt(cm, "noao_datalab", "ls_dr10.tractor", console) == 0
+    assert cli.handle_adopt(resolver, "noao_datalab", "ls_dr10.tractor", console) == 0
     assert probes == [("https://datalab.noirlab.edu/tap", session)]
     written = yaml.safe_load(no_overlays.read_text())
     (entry,) = written["catalogues"].values()
@@ -363,7 +365,7 @@ def test_adopt_accepts_a_configured_archive_name(cm, monkeypatch, no_overlays):
     assert set(written["archives"]) == {"noao_datalab"}
 
 
-def test_discover_and_adopt_query_an_endpoint_with_the_same_credentials(cm, monkeypatch):
+def test_discover_and_adopt_query_an_endpoint_with_the_same_credentials(resolver, monkeypatch):
     """`discover` probes with the credentials `adopt` would use for the same endpoint.
 
     A public endpoint no configured archive serves (CADC) gets the archive
@@ -372,7 +374,7 @@ def test_discover_and_adopt_query_an_endpoint_with_the_same_credentials(cm, monk
     url = discovery._PUBLIC_TAP_ENDPOINTS["cadc"]["url"]
     session = object()
     monkeypatch.setattr(
-        cm.auth_config, "get_auth_session", lambda name: session if name == "cadc" else None
+        resolver.auth_config, "get_auth_session", lambda name: session if name == "cadc" else None
     )
     probes = []
 
@@ -387,18 +389,18 @@ def test_discover_and_adopt_query_an_endpoint_with_the_same_credentials(cm, monk
     monkeypatch.setattr(cli, "get_table_schema", fake_schema)
     monkeypatch.setattr(cli, "discover_tables", fake_discover)
     console = Console(enabled=False)
-    assert cli.handle_discover(cm, "cadc", None, console, as_json=True) == 0
-    assert cli.handle_discover(cm, "cadc", "cfht.megapipe", console, as_json=True) == 0
-    assert cli.handle_adopt(cm, "cadc", "cfht.megapipe", console, dry_run=True) == 0
+    assert cli.handle_discover(resolver, "cadc", None, console, as_json=True) == 0
+    assert cli.handle_discover(resolver, "cadc", "cfht.megapipe", console, as_json=True) == 0
+    assert cli.handle_adopt(resolver, "cadc", "cfht.megapipe", console, dry_run=True) == 0
     assert probes == [(url, session)] * 3
 
 
-def test_adopt_rejects_an_unknown_endpoint(cm, capsys):
-    assert cli.handle_adopt(cm, "nowhere", "t", Console(enabled=False)) == 1
+def test_adopt_rejects_an_unknown_endpoint(resolver, capsys):
+    assert cli.handle_adopt(resolver, "nowhere", "t", Console(enabled=False)) == 1
     assert "Unknown TAP endpoint 'nowhere'" in capsys.readouterr().err
 
 
-def test_discover_json_lists_tables(cm, monkeypatch, capsys):
+def test_discover_json_lists_tables(resolver, monkeypatch, capsys):
     def fake_discover(url, **kwargs):
         return pl.DataFrame(
             {"schema_name": ["nsc_dr2"], "table_name": ["object"], "description": ["NSC"]}
@@ -414,7 +416,7 @@ def test_discover_json_lists_tables(cm, monkeypatch, capsys):
     ]
 
 
-def test_discover_json_schema_includes_a_suggested_entry(cm, monkeypatch, capsys):
+def test_discover_json_schema_includes_a_suggested_entry(resolver, monkeypatch, capsys):
     monkeypatch.setattr(
         cli, "get_table_schema", lambda url, table, auth_session=None: _schema(table)
     )
@@ -427,11 +429,11 @@ def test_discover_json_schema_includes_a_suggested_entry(cm, monkeypatch, capsys
     assert payload["suggested_archive"] is None
 
 
-def test_describe_accepts_explicit_identifiers(cm, monkeypatch, capsys):
-    import xmatcher.crossmatch as crossmatch
+def test_describe_accepts_explicit_identifiers(resolver, monkeypatch, capsys):
+    import xmatcher.resolver as resolver_module
 
     monkeypatch.setattr(
-        crossmatch, "get_table_schema", lambda url, table, auth_session=None: _schema(table)
+        resolver_module, "get_table_schema", lambda url, table, auth_session=None: _schema(table)
     )
     assert main(["describe", "vizier:J/A+A/600/A1/table1"]) == 0
     captured = capsys.readouterr()
@@ -446,15 +448,15 @@ def test_describe_accepts_explicit_identifiers(cm, monkeypatch, capsys):
     assert "Catalogue: gaia_dr3_cds" in out
 
 
-def _only_endpoints(monkeypatch, cm, public: dict, archives: dict) -> None:
+def _only_endpoints(monkeypatch, resolver, public: dict, archives: dict) -> None:
     monkeypatch.setattr(discovery, "_PUBLIC_TAP_ENDPOINTS", public)
-    monkeypatch.setattr(cm, "archives_config", archives)
+    monkeypatch.setattr(resolver, "archives_config", archives)
 
 
-def test_search_reports_failed_endpoints_and_bounds_the_wait(cm, monkeypatch, capsys):
+def test_search_reports_failed_endpoints_and_bounds_the_wait(resolver, monkeypatch, capsys):
     _only_endpoints(
         monkeypatch,
-        cm,
+        resolver,
         {
             "good": {"url": "https://good/tap", "description": "", "archive": None},
             "slow": {"url": "https://slow/tap", "description": "", "archive": None},
@@ -475,7 +477,9 @@ def test_search_reports_failed_endpoints_and_bounds_the_wait(cm, monkeypatch, ca
     monkeypatch.setattr(cli, "discover_tables", fake_discover)
     started = time.monotonic()
     try:
-        rc = cli.handle_search(cm, "gaia", Console(enabled=False), as_json=True, timeout_s=0.3)
+        rc = cli.handle_search(
+            resolver, "gaia", Console(enabled=False), as_json=True, timeout_s=0.3
+        )
     finally:
         release.set()
     assert time.monotonic() - started < 3.0
@@ -490,10 +494,10 @@ def test_search_reports_failed_endpoints_and_bounds_the_wait(cm, monkeypatch, ca
     assert set(timeouts) == {0.3}
 
 
-def test_search_human_output_names_failed_endpoints(cm, monkeypatch, capsys):
+def test_search_human_output_names_failed_endpoints(resolver, monkeypatch, capsys):
     _only_endpoints(
         monkeypatch,
-        cm,
+        resolver,
         {"good": {"url": "https://good/tap", "description": "", "archive": None}},
         {"broken": {"tap_service": {"access_url": "https://broken/tap"}}},
     )
@@ -504,7 +508,7 @@ def test_search_human_output_names_failed_endpoints(cm, monkeypatch, capsys):
         return pl.DataFrame(schema={"schema_name": pl.Utf8, "table_name": pl.Utf8})
 
     monkeypatch.setattr(cli, "discover_tables", fake_discover)
-    assert cli.handle_search(cm, "gaia", Console(enabled=False)) == 1
+    assert cli.handle_search(resolver, "gaia", Console(enabled=False)) == 1
     err = capsys.readouterr().err
     assert "1 of 2 endpoint(s) failed: broken" in err
     assert "No matching tables found" in err
@@ -516,7 +520,7 @@ def test_project_hats_library_rejects_a_plain_file(tmp_path):
 
     plain = tmp_path / "plain.parquet"
     pl.DataFrame({"ra": [1.0], "dec": [2.0]}).write_parquet(plain)
-    source = CrossMatch().resolve_source(str(plain), {})
+    source = CatalogueResolver().resolve_source(str(plain), {})
     with pytest.raises(InputError, match="plain file.*xmatcher convert"):
         project_hats(source, tmp_path / "out", ["ra", "dec"])
     assert not (tmp_path / "out").exists()

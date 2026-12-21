@@ -11,6 +11,7 @@ from xmatcher.crossmatch import CrossMatch
 from xmatcher.exceptions import CrossMatchError
 from xmatcher.matchers import MatchSpec, _one_to_one, sky_match
 from xmatcher.nway import build_nway_frame
+from xmatcher.resolver import CatalogueResolver
 from xmatcher.sources import CatalogueSource
 
 _ENGINES = ["fast", "astropy", "torchsky"]
@@ -411,7 +412,7 @@ def test_nway_rejects_unique_before_resolving_catalogues(monkeypatch, find):
     def resolved(*_args, **_kwargs):
         raise AssertionError("catalogues resolved before find was checked")
 
-    monkeypatch.setattr(CrossMatch, "resolve_source", resolved)
+    monkeypatch.setattr(CatalogueResolver, "resolve_source", resolved)
     with pytest.raises(CrossMatchError, match="N-way"):
         CrossMatch().nway_match([left, right, right], radius_arcsec=2.0, find=find)
 

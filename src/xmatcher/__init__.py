@@ -24,6 +24,7 @@ __version__ = "0.7.3"
 # public name -> defining submodule
 _EXPORTS = {
     "CrossMatch": "crossmatch",
+    "CatalogueResolver": "resolver",
     "CatalogueSource": "sources",
     "MatchSpec": "matchers",
     "MatchRequest": "request",
@@ -70,6 +71,7 @@ _EXPORTS = {
 
 __all__ = [
     "CrossMatch",
+    "CatalogueResolver",
     "CatalogueSource",
     "MatchSpec",
     "MatchRequest",
@@ -179,4 +181,5 @@ if TYPE_CHECKING:
         verify_and_swap_staged_tree,
     )
     from .request import MatchRequest, SideOverrides
+    from .resolver import CatalogueResolver
     from .sources import CatalogueSource
