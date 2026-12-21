@@ -175,7 +175,7 @@ plane (including the cosine of declination).
 | Option | Default | Description |
 |---|---|---|
 | `--probabilistic` | off | Add a Bayesian match probability (`p_match`) to selected pairs. Both catalogues need positional uncertainties. |
-| `--priors COLS` | empty | Shared photometry columns used to estimate `p_match`, for example `g,r`. |
+| `--priors COLS` | empty | Shared magnitude columns whose differences enter `p_match`, for example `g,r`. |
 
 ### Photometry and likelihood ratios
 
@@ -184,9 +184,9 @@ plane (including the cosine of declination).
 | `--lr-magnitude-column COL` | none | Comparison catalogue magnitude for likelihood-ratio matching. Supply one name for all comparison catalogues or a comma-separated list, one per catalogue (e.g. `W1mag,Jmag`). With three or more inputs this runs one [N-way association](api.md#nway_match). |
 | `--lr-primary-magnitude-column COL` | none | Use comparison magnitude minus primary magnitude as the likelihood-ratio photometric term (e.g. supply `G` for W1 − G). |
 | `--lr-counterpart-fraction FRACTION` | `0.8` | Prior fraction of primary sources expected to have a counterpart in a comparison catalogue (0–1). |
-| `--ml-color-cols COLS` | none | Photometry columns for `ml` or `xgb`. With no photometry columns, ranking uses separation. |
-| `--ml-model-path PATH` | none | Path to save or load a Random Forest model (`joblib`). |
-| `--xgb-model-path PATH` | none | Path to save or load an XGBoost model (`joblib`). |
+| `--ml-color-cols COLS` | none | Photometry columns for `ml` or `xgb` (required by both). |
+| `--ml-model-path PATH` | none | Random Forest model file: loaded when it exists, else written after training. A pickle: use only files you trust. |
+| `--xgb-model-path PATH` | none | As `--ml-model-path`, for the XGBoost model. |
 | `--macauff-magnitude-columns COLS` | none | Shared magnitude columns for `macauff` photometric likelihoods. The default scatter is 0.1 mag when magnitude errors are unavailable. |
 
 ### Execution engine

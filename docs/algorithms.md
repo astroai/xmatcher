@@ -46,13 +46,13 @@ Publishing evaluated pairs as content-addressed records is a separate step ([sec
 | `matcher="sky"` | RA, Dec | Great-circle separation $\theta \le R$ | `sep_arcsec` | Uniform search radius. |
 | `matcher="skyerr"` | RA/Dec errors or `default_pos_error_arcsec` | $\theta \le \min(R, N_\sigma(\sigma_1+\sigma_2))$ | `sep_arcsec` | Positional errors that vary row to row. |
 | `matcher="skyellipse"` | Errors plus correlation, or 5-parameter covariance | Mahalanobis $d_{\text{M}}^2 \le N_\sigma^2$ | `sep_arcsec` | Anisotropic or correlated errors. |
-| `matcher="lr"`, two catalogues | `lr_magnitude_column`; errors optional | Likelihood ratio and reliability | `lr`, `reliability` | Low-resolution (radio, X-ray) against dense optical/IR catalogues. |
-| `matcher="lr"` with $\ge 3$ catalogues, `nway_match()` | Errors in every catalogue; magnitudes (required for `matcher="lr"`) | $N$-way hypothesis posterior | `reliability` or `p_match`, `lr`, `p_any`, `nway_best`, `sep_arcsec_<k>` | Simultaneous multi-survey association. |
+| `matcher="lr"`, two catalogues | `lr_magnitude_column`; errors (or `default_pos_error_arcsec`) on both sides | Likelihood ratio and reliability | `log_lr`, `reliability` | Low-resolution (radio, X-ray) against dense optical/IR catalogues. |
+| `matcher="lr"` with $\ge 3$ catalogues, `nway_match()` | Errors in every catalogue; magnitudes (required for `matcher="lr"`) | $N$-way hypothesis posterior | `reliability` or `p_match`, `log_lr`, `p_any`, `nway_best`, `sep_arcsec_<k>` | Simultaneous multi-survey association. |
 | `probabilistic=True` or `prior_columns` | Errors on both sides | Pairwise Bayesian posterior | `p_match` | Extra score on the final pairs of any pairwise matcher. |
 | `matcher="ml"` | `ml_color_columns` | Random-forest score | `ml_score` | Ranking with colour features. |
 | `matcher="xgb"` | `ml_color_columns` | Gradient-boosted-tree score | `xgb_score` | As `ml`, with boosted trees. |
 | `matcher="auf"` | RA, Dec | Background-subtracted separation histogram | `auf_prob` | Empirical radial offset model. |
-| `matcher="macauff"` | RA, Dec; optional `macauff_flux_columns` | `auf` odds times magnitude-difference ratios | `macauff_prob` | `auf` with photometric re-weighting. |
+| `matcher="macauff"` | RA, Dec; optional `macauff_flux_columns` | `auf` log-odds plus magnitude-difference log likelihood ratios | `macauff_prob` | `auf` with photometric re-weighting. |
 | `epoch_candidates()` | RA, Dec and an epoch or epoch window per row; a HATS reference with proper motions | Closest approach over the window $\le R$ | `sep_arcsec`, `sep_max_arcsec`, `epoch_closest`, `rank` | Survey or literature rows against Gaia, each at its own epoch. |
 | `fof_match()` | RA, Dec, $\ge 2$ catalogues | Connected components of the match graph | `bundle_id`, `n_cats`, `_src_cats` | Grouping blends or multi-catalogue bundles. |
 
@@ -78,11 +78,11 @@ The radius passed to the search depends on the matcher:
 - `skyerr`: $\min\left(R,\; N_\sigma(\max_i \sigma_{1,i} + \max_j \sigma_{2,j})\right)$, followed by the per-pair test in [section 4B](#b-sigma-adaptive-matching-matcherskyerr).
 - `skyellipse`: the covariance bound of [section 4C](#c-sky-ellipse--mahalanobis-distance-matcherskyellipse), capped at $R$.
 
-For `matcher="lr"` torchsky's `associate` runs its own gated search; the engine's candidate list is not used.
+For `matcher="lr"` torchsky's `associate` runs its own gated search and no engine search runs; `engine="astropy"` or `"ray"` warns (or raises under `fallback_policy="error"`).
 
 ### Unit-vector chord search (scipy cKDTree paths)
 
-`fof_match` with `matcher="sky"`, the `ray-union` neighbourhood search and the local-density feature of `ml`/`xgb` use a scipy `cKDTree` on 3-D unit vectors (the same chord relation gives the zone index's prefilter):
+`fof_match` with `matcher="sky"` and the `ray-union` neighbourhood search use a scipy `cKDTree` on 3-D unit vectors (the same chord relation gives the zone index's prefilter):
 
 $$
 \mathbf{r} = (\cos\delta\cos\alpha,\; \cos\delta\sin\alpha,\; \sin\delta)
@@ -104,7 +104,7 @@ $$
 D^2 = \|\mathbf{r}_1 - \mathbf{r}_2\|^2 + \sum_k \left(w_k\,\frac{c_{1,k} - c_{2,k}}{s_k}\right)^2
 $$
 
-where $w_k$ is the column weight and $s_k$ the population standard deviation of column $k$ over both catalogues combined (1 when it is zero). The spatial term is the squared chord in radians, which is negligible next to any non-zero photometric term at arcsecond scales: within the radius, the choice is effectively photometric.
+where $w_k$ is the column weight and $s_k$ the population standard deviation of column $k$ over both catalogues combined (1 when it is zero). The spatial term is the squared chord in radians, which is negligible next to any non-zero photometric term at arcsecond scales: within the radius, the choice is effectively photometric. `extra_distance_cols` applies to the geometric matchers (`sky`, `skyerr`, `skyellipse`); the scoring matchers rank by their own score and reject it.
 
 ### One-to-one matching (`find="unique"`, `find="mutual"`)
 
@@ -399,26 +399,22 @@ $$
 p(\theta \mid H_{\text{match}}) = \frac{1}{2\pi\sigma_{\text{eff}}^2}\exp\left(-\frac{\theta^2}{2\sigma_{\text{eff}}^2}\right), \qquad p(\theta \mid H_{\text{bg}}) = \frac{1}{\pi R^2}
 $$
 
-#### 2. Photometric KDE terms
+#### 2. Photometric terms
 
-For each `prior_columns` entry present in both catalogues, a Gaussian KDE (scipy, Scott bandwidth) is fit to the finite values of both full catalogues combined, subsampled to 50,000 values. Under $H_{\text{match}}$ the KDE is evaluated at the pair midpoint; under $H_{\text{bg}}$ the two values are independent draws:
-
-$$
-\mathcal{L}_{\text{match}} = \ln p(\theta \mid H_{\text{match}}) + \sum_k \ln\text{KDE}_k\left(\frac{m_{1,k} + m_{2,k}}{2}\right)
-$$
+Each `prior_columns` entry adds the magnitude-difference log likelihood ratio that `macauff` uses ([section 11](#11-empirical-separation-model-matcherauf-matchermacauff)): with $\Delta m = m_1 - m_2$,
 
 $$
-\mathcal{L}_{\text{bg}} = \ln p(\theta \mid H_{\text{bg}}) + \sum_k\left[\ln\text{KDE}_k(m_{1,k}) + \ln\text{KDE}_k(m_{2,k})\right]
+\ln\Lambda_k = \ln \mathcal{N}(\Delta m_k;\, 0,\, \sigma_{m,k}) - \ln b_k(\Delta m_k)
 $$
 
-The midpoint term is an empirical heuristic, not a calibrated likelihood. A column missing on one side is skipped; a KDE that cannot be fit counts as a uniform prior.
+where $b_k$ is the density of $\Delta m_k$ over random pairs of the two catalogues. A pair missing the column on either side gets $\ln\Lambda_k = 0$ (no photometric evidence). The column must hold the same quantity in both catalogues.
 
 #### 3. Posterior
 
 With equal prior odds,
 
 $$
-p_{\text{match}} = \frac{1}{1 + \exp\left(-(\mathcal{L}_{\text{match}} - \mathcal{L}_{\text{bg}})\right)}
+p_{\text{match}} = \frac{1}{1 + \exp\left(-\left[\ln p(\theta \mid H_{\text{match}}) - \ln p(\theta \mid H_{\text{bg}}) + \sum_k \ln\Lambda_k\right]\right)}
 $$
 
 ---
@@ -449,7 +445,7 @@ Candidates pass the same $\chi^2_2$ gate ($p = 10^{-4}$) and the `radius_arcsec`
 One row per hypothesis with at least one counterpart (`find="best"`: the primary's MAP hypothesis only), ordered by primary and decreasing posterior:
 
 - `p_match` (`nway_match`) or `reliability` (`matcher="lr"`): the hypothesis posterior, normalised over all of the primary's hypotheses including "no counterpart".
-- `lr`: $w_h / w_\emptyset$ with the completeness priors divided out, $\prod_{c\in S}\rho_c\, M_S / \prod_{c\in S}\nu_c$. With two catalogues this is the pairwise `matcher="lr"` likelihood ratio, and the posterior equals its reliability.
+- `log_lr`: $\ln(w_h / w_\emptyset)$ with the completeness priors divided out, $\prod_{c\in S}\rho_c\, M_S / \prod_{c\in S}\nu_c$. With two catalogues this is the pairwise `matcher="lr"` likelihood ratio, and the posterior equals its reliability.
 - `p_any`: probability that the primary has at least one counterpart; `nway_best`: the hypothesis is the primary's MAP one.
 - `sep_arcsec_<k>`: separation of catalogue $k$'s member from the primary ($k \ge 2$; null when absent).
 
@@ -457,18 +453,18 @@ One row per hypothesis with at least one counterpart (`find="best"`: the primary
 
 ## 7. Machine learning matchers (`matcher="ml"`, `matcher="xgb"`)
 
-The classifiers are trained on the fly from pseudo-labels derived from the candidates themselves, or loaded from a saved model. Their scores rank candidates; they are not calibrated probabilities.
+The classifiers are trained on the fly from pseudo-labels derived from the candidates themselves, or loaded from a saved model. Their scores rank candidates; they are not calibrated probabilities. `ml` needs scikit-learn ≥ 1.4 and `xgb` needs XGBoost ≥ 2 (`pip install 'xmatcher[ml]'`); both require `ml_color_columns`.
 
 ```mermaid
 flowchart TD
     A["Candidate pair (i, j)"] --> B["Features"]
     B --> F1["θ / sqrt(σ₁² + σ₂²)"]
-    B --> F2["|m₁ₖ - m₂ₖ| / s_k"]
-    B --> F3["ln(1 + primary density)"]
-    F1 --> C["Classifier (RF / boosted trees)"]
+    B --> F2["|m₁ₖ - m₂ₖ| and missing flag"]
+    B --> F3["ln(1 + secondary density)"]
+    F1 --> C["Classifier (RF / XGBoost)"]
     F2 --> C
     F3 --> C
-    C --> D["Score in [0, 1]"]
+    C --> D["Out-of-fold score in [0, 1]"]
 ```
 
 ### Features
@@ -476,17 +472,21 @@ flowchart TD
 For each candidate pair:
 
 1. **Normalised separation**: $\theta / \sqrt{\sigma_1^2 + \sigma_2^2}$, with the radial errors of [section 4B](#b-sigma-adaptive-matching-matcherskyerr) (0.5″ when a catalogue has none).
-2. **Colour differences**: for each `ml_color_columns` entry present in both catalogues, $|m_{1,k} - m_{2,k}| / s_k$, where $s_k$ is the standard deviation of that absolute difference over the candidate pairs.
-3. **Local density**: the number of primary-catalogue sources within $2R$ of the primary (itself included), divided by $\pi(2R)^2$, entered as $\ln(1 + \rho)$.
+2. **Local density**: the number of secondary sources within $2R$ of the primary, divided by $\pi(2R)^2$ (arcsec⁻²), entered as $\ln(1 + \rho)$.
+3. **Photometric differences**: for each `ml_color_columns` entry, $|m_{1,k} - m_{2,k}|$ in the column's units, and a 0/1 flag set when either value is missing. A missing difference stays missing (both classifiers handle it natively); it is never a perfect match.
 
-### Training
+No feature is rescaled per run, so a saved model applies to other data.
+
+### Training and scoring
 
 - **Pseudo-labels**: per primary, the candidate with the smallest normalised separation is positive; every other candidate is negative. Up to 1000 random primary/secondary pairings separated by more than $10R$ (fixed seed) are added as further negatives.
-- **Models**: `matcher="ml"` uses scikit-learn's `RandomForestClassifier` (balanced class weights). `matcher="xgb"` uses XGBoost, else LightGBM, else scikit-learn's `GradientBoostingClassifier`. Both use $\min(100, \max(10, n_{\text{pairs}}/5))$ trees of depth $\min(5, \max(2, \lfloor\log_2(n_{\text{features}} + 1)\rfloor))$.
-- **Fallbacks**: without colour columns on both sides, or with fewer than two positive labels, the nearest candidate is kept with score $1/(1 + \theta)$. Without any classifier library, the score is $1/(1 + 2x_0 + \sum_{k>0} x_k)$ over the features $x$.
-- **Model files**: `ml_model_path` / `xgb_model_path` (CLI `--ml-model-path` / `--xgb-model-path`). An existing file is loaded with `joblib` and used without retraining (a file that cannot be used is an error); otherwise the trained model is saved there.
+- **Out-of-fold scores**: the primaries are split into 5 folds (fixed seed), and each pair is scored by a model trained on the other four, never by one that saw its own label.
+- **Models**: `matcher="ml"` is scikit-learn's `RandomForestClassifier` (100 trees, depth 6, balanced class weights); `matcher="xgb"` is XGBoost's `XGBClassifier` (100 trees, depth 4).
+- **Too little to learn from**: with fewer than 10 primaries with candidates, or no negatives, the score is null and `find="best"` keeps the nearest candidate, with a warning; `fallback_policy="error"` raises instead.
+- **Model files**: `ml_model_path` / `xgb_model_path` (CLI `--ml-model-path` / `--xgb-model-path`). An existing file is loaded and scores every pair; it must be an xmatcher model for the same matcher and feature list, or the match fails. Otherwise a model trained on all pairs is written there atomically, with its matcher, feature list, radius and xmatcher version. Model files are pickles: load only files you trust.
 
-Because the positive labels are nearest neighbours, a trained model largely learns to reproduce the nearest-neighbour choice, adjusted by colour and density.
+Because the positive labels are nearest neighbours, a trained model learns the nearest-neighbour choice, corrected by the photometry and density.
+
 
 ---
 
@@ -573,14 +573,14 @@ When $\pi R^2\rho \approx 1$, position alone does not identify counterparts.
 |---|---|---|
 | `sep_arcsec` | $[0, 648000]$ | Great-circle separation in arcsec after any epoch propagation. |
 | `sep_arcsec_<k>` | $[0, 648000]$ | $N$-way: separation of catalogue $k$'s member from the primary. |
-| `lr` | $[0, \infty)$ | Likelihood ratio of the counterpart (or $N$-way hypothesis) against "no counterpart"; higher favours a match. |
+| `log_lr` | $(-\infty, \infty)$ | Natural log of the likelihood ratio of the counterpart (or $N$-way hypothesis) against "no counterpart"; higher favours a match. |
 | `reliability` | $[0, 1]$ | `matcher="lr"` posterior under the stated completeness prior and background model. |
 | `p_match` | $[0, 1]$ | Pairwise: posterior under equal prior odds and a uniform background in the search disc, not normalised over competing candidates. `nway_match`: posterior of the $N$-way hypothesis. |
 | `p_any` | $[0, 1]$ | $N$-way: probability that the primary has at least one counterpart. |
 | `nway_best` | boolean | $N$-way: the row is the primary's MAP hypothesis. |
-| `ml_score` / `xgb_score` | $[0, 1]$ | Classifier score from pseudo-labels; useful for ordering, not a calibrated probability. |
+| `ml_score` / `xgb_score` | $[0, 1]$ or null | Out-of-fold classifier score from pseudo-labels; useful for ordering, not a calibrated probability. Null when the classifier could not be trained ([section 7](#7-machine-learning-matchers-matcherml-matcherxgb)). |
 | `auf_prob` | $[0, 1]$ | `matcher="auf"` empirical score ([section 11](#11-empirical-separation-model-matcherauf-matchermacauff)). |
-| `macauff_prob` | $[0, 1]$ | `matcher="macauff"` score combining `auf_prob` odds with magnitude-difference ratios. |
+| `macauff_prob` | $[0, 1]$ | `matcher="macauff"` score combining `auf_prob` odds with magnitude-difference likelihood ratios. |
 
 `skyerr` and `skyellipse` rank internally by normalised separation and $d_{\text{M}}^2$ but write only `sep_arcsec`.
 
@@ -592,22 +592,18 @@ These matchers are named after the astrometric uncertainty function (AUF) of Wil
 
 ### `auf`
 
-1. The background density is $n_{\text{bg}} = N_2 / (\pi r_{\text{ext}}^2)$ per arcsec², where $r_{\text{ext}}$ is the radius of the circle enclosing the secondary catalogue's positions.
-2. The candidate separations are histogrammed in $\min(100, \max(20, \lfloor\sqrt{K}\rfloor))$ logarithmic bins up to $\max(\theta_{\max}, R)$, for $K$ candidate pairs. The expected background count in a bin of centre $r$ and width $\Delta r$ is $N_1\,n_{\text{bg}}\,2\pi r\,\Delta r$; subtracting it (clipped at zero) and normalising gives the counterpart offset density $f(r)$.
-3. Each pair scores
+1. The background density $n_{\text{bg}}$ (arcsec⁻²) is the number of secondary sources in the annulus $[R, \max(5R, R + 10'')]$ around every primary, divided by the annuli's total area. It follows the secondary's density inside the primary's footprint.
+2. The candidate separations are histogrammed in $\min(40, \max(4, \lfloor\sqrt{K}\rfloor))$ linear bins over $[0, R]$, for $K$ candidate pairs. The expected background count in a bin $[r_{\text{lo}}, r_{\text{hi}}]$ is $B = N_1\,n_{\text{bg}}\,\pi(r_{\text{hi}}^2 - r_{\text{lo}}^2)$.
+3. The fraction of counterparts in a bin with $H$ candidates is $(H - B)/H$, clipped to $[0, 1]$ and fitted non-increasing in $r$ (weighted isotonic regression), and each pair takes its bin's value as `auf_prob`.
 
-$$
-P(r) = \frac{f(r)/(2\pi r)}{f(r)/(2\pi r) + n_{\text{bg}}}
-$$
-
-with $f$ interpolated in log–log space. If no counts remain above background, the nearest candidate is kept with score $1/(1+\theta)$.
+A field with no excess of close pairs over the background scores near 0; no other score replaces it. Each candidate is scored on its own: one primary's probabilities are not normalised together.
 
 ### `macauff`
 
-For each `macauff_flux_columns` entry present in both catalogues, with $\Delta m = |m_1 - m_2|$:
+For each `macauff_flux_columns` entry, with $\Delta m = m_1 - m_2$:
 
-- $P(\Delta m \mid \text{match})$ is a Gaussian density with $\sigma = \sqrt{\sigma_{m,1}^2 + \sigma_{m,2}^2}$ from `<column>_err` columns when both exist, otherwise 0.1 mag;
-- $P(\Delta m \mid \text{no match})$ is a histogram of $|m_1 - m_2|$ over 5000 random pairings (fixed seed);
-- their ratio, clipped to $[10^{-10}, 10^{10}]$, multiplies the odds $P/(1-P)$ from `auf`.
+- $P(\Delta m \mid \text{match})$ is a Gaussian density with $\sigma = \sqrt{\sigma_{m,1}^2 + \sigma_{m,2}^2}$ from `<column>_err` columns when both catalogues have them (rows without a finite positive error, and catalogues without the columns, use 0.1 mag);
+- $P(\Delta m \mid \text{no match})$ is a histogram, in 0.1 mag bins with half a count added to every bin, of $\Delta m$ over 20,000 random pairings of the two catalogues' finite values (fixed seed); beyond the sampled range it is that half count;
+- the log of their ratio is added to $\operatorname{logit}(\texttt{auf\_prob})$, all in log space, so an extreme $\Delta m$ keeps its full Gaussian penalty.
 
-The score is $\text{odds}/(1 + \text{odds})$. Without usable flux columns it equals `auf_prob`.
+`macauff_prob` is the logistic of the sum. A pair missing a magnitude on either side gets no evidence from that column. Without flux columns it equals `auf_prob`.

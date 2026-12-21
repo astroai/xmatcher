@@ -47,17 +47,16 @@ hats = ["hats>=0.12", "cdshealpix>=0.8"]
 hats-ray = ["hats>=0.12", "ray[default]==2.61.0", "cdshealpix>=0.8"]
 # Ray distributed engine (parallel HEALPix pixel-batch matching).
 ray = ["ray[default]==2.61.0", "cdshealpix>=0.8"]
-# Machine-learning and gradient-boosted probabilistic matchers.
-ml = ["scikit-learn", "xgboost", "lightgbm", "joblib"]
+# matcher="ml" (Random Forest) and matcher="xgb" (XGBoost).
+ml = ["scikit-learn>=1.4", "xgboost>=2", "joblib"]
 # Convenience bundle containing all optional runtime features.
 all = [
     "astroquery>=0.4.11",
     "cdshealpix>=0.8",
     "hats>=0.12",
     "ray[default]==2.61.0",
-    "scikit-learn",
-    "xgboost",
-    "lightgbm",
+    "scikit-learn>=1.4",
+    "xgboost>=2",
     "joblib",
 ]
 dev = [

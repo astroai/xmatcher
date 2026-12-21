@@ -169,7 +169,7 @@ def test_nway_with_two_catalogues_equals_pairwise_lr():
     many = many.sort("id", "id_2")
     assert pair.select("id", "id_2").equals(many.select("id", "id_2"))
     np.testing.assert_allclose(many["p_match"], pair["reliability"], rtol=1e-6, atol=1e-9)
-    np.testing.assert_allclose(many["lr"], pair["lr"], rtol=1e-6)
+    np.testing.assert_allclose(many["log_lr"], pair["log_lr"], rtol=1e-6, atol=1e-6)
     np.testing.assert_allclose(many["sep_arcsec_2"], pair["sep_arcsec"], rtol=1e-9, atol=1e-9)
 
 
@@ -195,7 +195,7 @@ def test_nway_output_schema_is_stable():
         "id", "ra", "dec", "mag", "err",
         "id_2", "ra_2", "dec_2", "mag_2", "err_2", "extra",
         "id_3", "ra_3", "dec_3", "mag_3", "err_3",
-        "sep_arcsec_2", "sep_arcsec_3", "p_match", "lr", "p_any", "nway_best",
+        "sep_arcsec_2", "sep_arcsec_3", "p_match", "log_lr", "p_any", "nway_best",
     ]  # fmt: skip
     assert full.columns == expected
     assert _schema(empty) == _schema(full) == _schema(partial)
@@ -232,7 +232,7 @@ def test_nway_match_cli_end_to_end(tmp_path):
     argv += ["-o", str(out)]
     assert main(argv) == 0
     result = pl.read_parquet(out)
-    assert {"reliability", "lr", "p_any", "nway_best", "sep_arcsec_2", "sep_arcsec_3"} <= set(
+    assert {"reliability", "log_lr", "p_any", "nway_best", "sep_arcsec_2", "sep_arcsec_3"} <= set(
         result.columns
     )
     assert result["id"].is_unique().all()

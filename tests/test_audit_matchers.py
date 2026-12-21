@@ -254,12 +254,12 @@ def test_likelihood_ratio_prefers_coincident_counterpart():
         MatchSpec(radius_arcsec=3.0, matcher="lr", lr_magnitude_column="mag", find="all"),
         engine="fast",
     ).collect()
-    by_sep = dict(zip(out["sep_arcsec"].round(6).to_list(), out["lr"].to_list(), strict=True))
+    by_sep = dict(zip(out["sep_arcsec"].round(6).to_list(), out["log_lr"].to_list(), strict=True))
     # Same magnitude bin, so the LR ratio is the ratio of 2-D Gaussian
     # surface densities with per-axis variance 0.3² + 0.3².
     var = 0.3**2 + 0.3**2
-    expected_ratio = math.exp(-(0.02**2 - 1.2**2) / (2.0 * var))
-    assert by_sep[0.02] / by_sep[1.2] == pytest.approx(expected_ratio, rel=1e-9)
+    expected_log_ratio = -(0.02**2 - 1.2**2) / (2.0 * var)
+    assert by_sep[0.02] - by_sep[1.2] == pytest.approx(expected_log_ratio, rel=1e-9)
     best = sky_match(
         _src("a", default_pos_error_arcsec=0.3),
         _src("b", default_pos_error_arcsec=0.3),
@@ -272,40 +272,6 @@ def test_likelihood_ratio_prefers_coincident_counterpart():
 
 
 # --------------------------------------------------------------- Bayes factors
-def test_nway_bayes_factor_closed_forms():
-    rng = np.random.default_rng(3)
-    n = 50
-    ra = [rng.uniform(0, 360, n)]
-    dec = [rng.uniform(-80, 80, n)]
-    sig = [rng.uniform(0.1, 1.0, n) for _ in range(3)]
-    base = SkyCoord(ra[0] * u.deg, dec[0] * u.deg)
-    for _ in range(2):
-        moved = base.directional_offset_by(
-            rng.uniform(0, 2 * math.pi, n) * u.rad, rng.uniform(0, 2.0, n) * u.arcsec
-        )
-        ra.append(moved.ra.deg)
-        dec.append(moved.dec.deg)
-    coords = [SkyCoord(r * u.deg, d * u.deg) for r, d in zip(ra, dec, strict=True)]
-    arcsec = math.radians(1.0 / 3600.0)
-
-    # N = 2: B = 2 / s² exp(-psi² / 2s²) with s² = sigma1² + sigma2² (radians).
-    s2 = (sig[0] ** 2 + sig[1] ** 2) * arcsec**2
-    psi = coords[0].separation(coords[1]).rad
-    expected2 = np.log10(2.0 / s2) - psi**2 / (2.0 * s2) / math.log(10.0)
-    got2 = bayes.compute_nway_bayes_factor(ra[:2], dec[:2], sig[:2], 1.0)
-    np.testing.assert_allclose(got2, expected2, rtol=1e-10)
-
-    # N = 3: Budavari & Szalay (2008) eq. 18 written out term by term.
-    w = [1.0 / (s * arcsec) ** 2 for s in sig]
-    total = w[0] + w[1] + w[2]
-    chi = sum(
-        w[i] * w[j] * coords[i].separation(coords[j]).rad ** 2 for i, j in ((0, 1), (0, 2), (1, 2))
-    )
-    expected3 = np.log10(4.0 * w[0] * w[1] * w[2] / total) - chi / (2.0 * total) / math.log(10.0)
-    got3 = bayes.compute_nway_bayes_factor(ra, dec, sig, 1.0)
-    np.testing.assert_allclose(got3, expected3, rtol=1e-10)
-
-
 def test_pairwise_p_match_closed_form():
     sep = np.array([0.0, 0.5, 2.0, 4.0])
     sl, sr, radius = np.array([0.3] * 4), np.array([0.4] * 4), 5.0

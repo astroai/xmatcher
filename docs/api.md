@@ -374,7 +374,7 @@ the same association with these differences:
 - a magnitude column (`lr_magnitude_column` or `lr_magnitude_column_<n>`) is
   required for every secondary;
 - the posterior column is `reliability` instead of `p_match`; `sep_arcsec_<k>`,
-  `lr`, `p_any` and `nway_best` are as above;
+  `log_lr`, `p_any` and `nway_best` are as above;
 - `find` defaults to `"best"`;
 - `join_type="1and2"` (default) keeps primaries with a counterpart,
   `"all1"` adds primaries without one; other join types, `filter_expr`,
@@ -463,13 +463,13 @@ non-finite or out-of-range numbers) raise `ValueError` at construction.
 | `lr_magnitude_column` | `str \| None` | `None` | Secondary magnitude column for `matcher="lr"` (required there); `lr_magnitude_column_<n>` names catalogue `n`'s column in $N$-way matches. |
 | `lr_color_column` | `str \| None` | `None` | Primary magnitude column; the LR photometric term becomes the colour secondary magnitude − this column (e.g. W1 − G). |
 | `lr_q` | `float` | `0.8` | Prior completeness $Q$ of the secondary catalogue, in $[0, 1]$. |
-| `ml_color_columns` | `list[str]` | `[]` | Colour/magnitude features for `ml` and `xgb`; without them those matchers fall back to separation-based scoring. |
-| `ml_model_path` | `str \| None` | `None` | Save/load path of the Random Forest model (`.joblib`). |
-| `xgb_model_path` | `str \| None` | `None` | Save/load path of the XGBoost model (`.joblib`). |
-| `macauff_flux_columns` | `list[str]` | `[]` | Multi-band flux columns for `macauff`. |
+| `ml_color_columns` | `list[str]` | `[]` | Magnitude/colour features of `ml` and `xgb`, which require them; a missing value is a missing feature, not a perfect match. |
+| `ml_model_path` | `str \| None` | `None` | Random Forest model file: loaded when it exists (it must be an xmatcher model for the same features), else written atomically after training. A pickle: load only files you trust. |
+| `xgb_model_path` | `str \| None` | `None` | As `ml_model_path`, for the XGBoost model. |
+| `macauff_flux_columns` | `list[str]` | `[]` | Magnitude columns of `macauff`, each holding the same band in both catalogues (`<column>_err` gives its errors). |
 | `join_type` | `str` | `"1and2"` | `"1and2"`, `"1or2"`, `"all"`, `"all1"`, `"all2"`, `"1not2"`, `"2not1"`. |
 | `find` | `str` | `"best"` | `"best"`, `"all"`, `"unique"` (one-to-one) or `"mutual"` (mutual best pairs); see [algorithms §3](algorithms.md#one-to-one-matching-findunique-findmutual). Not available for the $N$-way association, `ray-union`, `ray-anchor` or the bounded-memory path. |
-| `prior_columns` | `list[str]` | `[]` | Nonempty: Bayesian `p_match` scoring with heuristic photometric KDE terms. Columns must exist in both catalogues and hold comparable quantities. |
+| `prior_columns` | `list[str]` | `[]` | Nonempty: Bayesian `p_match` scoring with a magnitude-difference likelihood ratio per column. Columns must exist in both catalogues and hold the same quantity; a pair missing a value gets no evidence from it. |
 | `probabilistic` | `bool` | `False` | Positional `p_match` scoring (also settable on `MatchRequest`). |
 | `target_epoch` | `float \| None` | `None` | Julian-year epoch for proper-motion propagation. |
 | `pairwise_epochs` | `bool` | `False` | Compare each pair at the epoch of its row in the catalogue without proper motions, adding the annual parallax when that catalogue's `observer` is `"earth"`; see [algorithms §5C](algorithms.md#c-pairwise-epochs-and-annual-parallax-pairwise_epochstrue). `matcher="sky"` only; excludes `target_epoch`, `pm_prior` and `extra_distance_cols`. Two-catalogue in-memory matches only (`crossmatch`, `crossmatch_request`). |
@@ -481,7 +481,7 @@ non-finite or out-of-range numbers) raise `ValueError` at construction.
 
 Result columns: every positional match adds `sep_arcsec` (great-circle
 separation). Scoring adds `p_match` (`probabilistic` or `prior_columns`),
-`lr` and `reliability` (`lr`), `ml_score` (`ml`), `xgb_score` (`xgb`),
+`log_lr` and `reliability` (`lr`), `ml_score` (`ml`), `xgb_score` (`xgb`),
 `auf_prob` (`auf`) or `macauff_prob` (`macauff`). Right-side columns that
 collide with left-side names get the suffix `_2`.
 

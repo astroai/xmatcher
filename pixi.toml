@@ -30,6 +30,10 @@ mypy = "*"
 # and on Linux pulls the multi-GB CUDA toolkit. cpu_generic, not cpu_mkl: MKL
 # would switch the environment from OpenBLAS.
 pytorch = { version = "2.14.*", build = "cpu_generic*" }
+# matcher="ml" (scikit-learn) and "xgb" (XGBoost) run on their real
+# classifiers in CI. The CPU build: the default resolves to CUDA on Linux.
+scikit-learn = "*"
+py-xgboost = { version = "*", build = "cpu*" }
 
 [pypi-dependencies]
 xmatcher = { path = ".", editable = true }

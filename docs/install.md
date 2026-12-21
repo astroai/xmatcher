@@ -43,7 +43,7 @@ Install only the backends you use:
 | `hats` | `hats`, `cdshealpix` | Writing a `.hats` match output and mirroring a TAP table to HATS (both need `cdshealpix`). Reading HATS trees and `xmatcher convert` need no extra |
 | `ray` | `ray`, `cdshealpix` | The Ray engines: pixel-batch matching, `ray-union`, `ray-anchor` |
 | `hats-ray` | `hats`, `ray`, `cdshealpix` | `hats` and `ray` together |
-| `ml` | `scikit-learn`, `xgboost`, `lightgbm`, `joblib` | The `ml` and `xgb` matchers |
+| `ml` | `scikit-learn>=1.4`, `xgboost>=2`, `joblib` | The `ml` (scikit-learn) and `xgb` (XGBoost) matchers |
 | `all` | All of the above | Everything |
 
 Local matching (`fast`), file conversion and remote TAP queries need no

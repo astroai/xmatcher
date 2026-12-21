@@ -1309,8 +1309,7 @@ def _build_match_subparser() -> argparse.ArgumentParser:
     g_msm.add_argument(
         "--ml-color-cols",
         dest="ml_color_cols",
-        help="Comma-separated photometric features for ml/xgb. Optional: without "
-        "them, ranking falls back to separation.",
+        help="Comma-separated photometric features for ml/xgb (required by both).",
     )
     g_msm.add_argument(
         "--ml-model-path",

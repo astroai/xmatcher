@@ -620,7 +620,7 @@ spec = MatchSpec(
 result = cm.crossmatch_request(
     MatchRequest(cat1="radio_catalog.csv", cat2="optical_catalog.parquet", spec=spec)
 )
-# Adds 'lr' (the likelihood ratio, unbounded) and 'reliability' (R, in [0, 1]);
+# Adds 'log_lr' (natural log of the likelihood ratio) and 'reliability' (R, in [0, 1]);
 # find="best" keeps the highest-reliability counterpart per primary row.
 ```
 
@@ -653,7 +653,7 @@ result = cm.crossmatch_multi(
     default_pos_error_arcsec_3=0.3,
 )
 # find="best" (the default): one row per primary with at least one counterpart,
-# its MAP hypothesis, with sep_arcsec_2, sep_arcsec_3, reliability, lr, p_any
+# its MAP hypothesis, with sep_arcsec_2, sep_arcsec_3, reliability, log_lr, p_any
 # and nway_best; absent members are null. join_type="all1" also keeps
 # primaries without a counterpart; find="all" keeps every hypothesis.
 ```
@@ -663,13 +663,14 @@ comma-separated list with one per secondary (e.g. `W1mag,Jmag`).
 
 ### G. Machine-learning classifiers (`matcher="ml"`, `matcher="xgb"`)
 
-`ml` uses a scikit-learn random forest; `xgb` uses XGBoost, falling back to
-LightGBM, then scikit-learn gradient boosting. Both need the `ml` extra; if no
-suitable library is installed, a fixed weighted heuristic is used instead
-(logged at INFO level). Without a saved model, the classifier is trained on
-the fly with nearest-neighbour pseudo-labels, so the score reproduces a
-nearest-neighbour choice refined by the `ml_color_columns` photometry; it is
-not a calibrated match probability. Features and training:
+`ml` uses a scikit-learn random forest and `xgb` XGBoost; both need the `ml`
+extra and `ml_color_columns`. Without a saved model, the classifier is trained
+on the fly with nearest-neighbour pseudo-labels and every pair is scored
+out-of-fold, by a model that did not see its label. The score is the
+nearest-neighbour choice corrected by the `ml_color_columns` photometry; it
+ranks candidates and is not a calibrated match probability. With fewer than
+10 primaries with candidates the score is null (or the match fails under
+`fallback_policy="error"`). Features and training:
 [algorithms §7](algorithms.md#7-machine-learning-matchers-matcherml-matcherxgb).
 
 ```python
@@ -686,19 +687,20 @@ result = cm.crossmatch_request(
 ```
 
 `ml_model_path` / `xgb_model_path` (CLI `--ml-model-path`, `--xgb-model-path`):
-if the file exists, the model is loaded with joblib and applied without
-retraining (a file that cannot be loaded is an error); otherwise the model is
-trained and saved there. joblib files are pickles, so load only model files
-you trust.
+if the file exists, the model is loaded and applied without retraining; it
+must be an xmatcher model for the same matcher and features, or the match
+fails. Otherwise a model trained on all pairs is written there atomically.
+Model files are pickles, so load only files you trust.
 
 ### H. AUF-inspired empirical scores (`matcher="auf"`, `matcher="macauff"`)
 
-These estimate a positional score by subtracting an estimated background from
-the observed candidate-separation distribution,
-$P(r) = f_{\text{AUF}}(r) / (f_{\text{AUF}}(r) + n_{\text{bg}})$.
-`macauff` additionally multiplies by approximate per-column magnitude
-likelihood ratios. They are not full reproductions of Wilson & Naylor's
-published AUF/macauff methods and their scores are not calibrated probabilities.
+`auf` estimates, per separation bin, the fraction of candidates that are
+counterparts: the observed candidate count minus the background expected from
+the secondary's density around the primaries, fitted non-increasing with
+separation. `macauff` adds a magnitude-difference log likelihood ratio per
+`macauff_flux_columns` column. They are inspired by, not reproductions of,
+Wilson & Naylor's AUF and macauff. Details:
+[algorithms §11](algorithms.md#11-empirical-separation-model-matcherauf-matchermacauff).
 
 ```python
 spec = MatchSpec(
@@ -709,14 +711,14 @@ spec = MatchSpec(
 result = cm.crossmatch_request(
     MatchRequest(cat1="ground_based.parquet", cat2="space_telescope.parquet", spec=spec)
 )
-# Adds a heuristic 'macauff_prob' score in [0, 1] ('auf_prob' for matcher="auf")
+# Adds 'macauff_prob' in [0, 1] ('auf_prob' for matcher="auf")
 ```
 
 ### I. Bayesian pairwise qualification
 
 Set `probabilistic=True` (CLI `--probabilistic`) for a positional-only
-`p_match`, or set nonempty `prior_columns` (CLI `--priors`) to add empirical
-photometric KDE terms. Both inputs must provide declared positional errors or
+`p_match`, or set nonempty `prior_columns` (CLI `--priors`) to add a
+magnitude-difference likelihood ratio per column. Both inputs must provide declared positional errors or
 explicit per-side error floors; every prior column must be present in both
 catalogues and have the same physical meaning:
 

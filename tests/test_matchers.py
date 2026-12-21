@@ -6,7 +6,6 @@ from xmatcher import stilts
 from xmatcher.exceptions import CrossMatchError, InputError
 from xmatcher.matchers import (
     MatchSpec,
-    _engineer_ml_features_and_labels,
     id_join,
     sky_match,
 )
@@ -17,18 +16,11 @@ def _src(name, ra="ra", dec="dec", **kw):
     return CatalogueSource(name=name, is_local=True, ra_column=ra, dec_column=dec, **kw)
 
 
-def test_ml_synthetic_negatives_are_repeatable_without_mutating_global_rng():
+def test_ml_scores_are_repeatable_without_mutating_global_rng():
     n = 32
     ra = np.linspace(0.0, 100.0, n)
     magnitude = np.arange(n, dtype=float)
-    left = pl.DataFrame(
-        {
-            "ra": ra,
-            "dec": np.zeros(n),
-            "mag": magnitude,
-            "color": magnitude * 0.2,
-        }
-    )
+    left = pl.DataFrame({"ra": ra, "dec": np.zeros(n), "mag": magnitude, "color": magnitude * 0.2})
     right = pl.DataFrame(
         {
             "ra": ra + 0.18 / 3600.0,
@@ -37,46 +29,23 @@ def test_ml_synthetic_negatives_are_repeatable_without_mutating_global_rng():
             "color": magnitude * 0.2 + 0.05,
         }
     )
-    source = _src("catalogue")
-    indices = np.arange(n)
     spec = MatchSpec(
-        radius_arcsec=1.0,
-        matcher="xgb",
-        ml_color_columns=["mag", "color"],
+        radius_arcsec=1.0, matcher="xgb", find="all", ml_color_columns=["mag", "color"]
     )
     rng_before = np.random.get_state()
     try:
-        first = _engineer_ml_features_and_labels(
-            left,
-            right,
-            source,
-            source,
-            indices,
-            indices,
-            np.full(n, 0.18),
-            spec,
-            "xgb",
-            add_synthetic_negatives=True,
-        )
-        second = _engineer_ml_features_and_labels(
-            left,
-            right,
-            source,
-            source,
-            indices,
-            indices,
-            np.full(n, 0.18),
-            spec,
-            "xgb",
-            add_synthetic_negatives=True,
+        first, second = (
+            sky_match(
+                _src("left"), _src("right"), left.lazy(), right.lazy(), spec, engine="fast"
+            ).collect()
+            for _ in range(2)
         )
         rng_after = np.random.get_state()
     finally:
         np.random.set_state(rng_before)
 
-    assert first[0].shape[0] > n  # synthetic negatives were included
-    np.testing.assert_array_equal(first[0], second[0])
-    np.testing.assert_array_equal(first[1], second[1])
+    assert first["xgb_score"].is_not_null().all()
+    assert first.equals(second)
     assert rng_before[0] == rng_after[0]
     np.testing.assert_array_equal(rng_before[1], rng_after[1])
     assert rng_before[2:] == rng_after[2:]
@@ -1821,202 +1790,18 @@ def test_skyellipse_wraps_ra_difference_across_zero(engine, find):
 
 
 # ------------------------------------------------------------------- nway
-@pytest.mark.parametrize("n_cats", [2, 3])
-def test_nway_bayesian_pmatch_in_unit_range(n_cats):
-    """nway Bayesian multi-catalogue match must produce p_match in [0, 1]."""
-    from xmatcher.bayes import compute_nway_p_match
-
-    rng = np.random.default_rng(42)
-    n_tuples = 20
-
-    # Build synthetic tuples that are closely clustered.
-    base_ra, base_dec = 10.0, 5.0
-    ras = []
-    decs = []
-    sigmas = []
-    for _ in range(n_cats):
-        ras.append(np.full(n_tuples, base_ra) + rng.normal(0, 0.0001, n_tuples))
-        decs.append(np.full(n_tuples, base_dec) + rng.normal(0, 0.0001, n_tuples))
-        sigmas.append(np.full(n_tuples, 0.1))
-
-    p = compute_nway_p_match(ras, decs, sigmas, radius_arcsec=3.0)
-    assert len(p) == n_tuples
-    assert ((p >= 0.0) & (p <= 1.0)).all()
-
-    # Well-separated tuples should have low p_match.
-    ras_far = []
-    decs_far = []
-    sigmas_far = []
-    for i in range(n_cats):
-        ras_far.append(np.array([10.0 + i * 0.01]))
-        decs_far.append(np.array([5.0 + i * 0.01]))
-        sigmas_far.append(np.array([0.01]))
-    p_far = compute_nway_p_match(ras_far, decs_far, sigmas_far, radius_arcsec=3.0)
-    assert p_far[0] < 0.5, f"Expected low p_match for scattered tuple, got {p_far[0]}"
-
-
-def test_nway_bayes_factor_matches_two_catalogue_formula_across_ra_wrap():
-    import astropy.units as u
-    from astropy.coordinates import SkyCoord
-
-    from xmatcher.bayes import compute_nway_bayes_factor
-
-    ras = [np.array([359.99999]), np.array([0.00001])]
-    decs = [np.array([12.0]), np.array([12.0])]
-    sigmas = [np.array([0.1]), np.array([0.2])]
-    actual = compute_nway_bayes_factor(ras, decs, sigmas, radius_arcsec=1.0)
-
-    positions = [
-        SkyCoord(ra=ra * u.deg, dec=dec * u.deg, frame="icrs")
-        for ra, dec in zip(ras, decs, strict=True)
-    ]
-    separation = positions[0].separation(positions[1]).rad[0]
-    weights = 1.0 / (np.asarray([0.1, 0.2]) * np.deg2rad(1.0 / 3600.0)) ** 2
-    sum_weight = weights.sum()
-    log_b = (
-        np.log(2.0)
-        + np.log(weights).sum()
-        - np.log(sum_weight)
-        - weights[0] * weights[1] * separation**2 / (2.0 * sum_weight)
-    )
-    np.testing.assert_allclose(actual, [log_b / np.log(10.0)], rtol=1e-12, atol=2e-10)
-
-
-def test_nway_bayes_factor_three_catalogue_formula_and_rotation_invariance():
-    import astropy.units as u
-    from astropy.coordinates import SkyCoord
-
-    from xmatcher.bayes import compute_nway_bayes_factor
-
-    ras = [np.array([359.99999]), np.array([0.00001]), np.array([0.00002])]
-    decs = [np.array([10.0]), np.array([10.00001]), np.array([9.99998])]
-    sigmas_arcsec = np.array([0.1, 0.2, 0.3])
-    sigmas_rad = sigmas_arcsec * np.deg2rad(1.0 / 3600.0)
-    weights = 1.0 / sigmas_rad**2
-    sum_weight = weights.sum()
-    positions = [
-        SkyCoord(ra=ra * u.deg, dec=dec * u.deg, frame="icrs")
-        for ra, dec in zip(ras, decs, strict=True)
-    ]
-    exponent = sum(
-        weights[i]
-        * weights[j]
-        * positions[i].separation(positions[j]).rad[0] ** 2
-        / (2.0 * sum_weight)
-        for i in range(3)
-        for j in range(i + 1, 3)
-    )
-    expected = (2.0 * np.log(2.0) + np.log(weights).sum() - np.log(sum_weight) - exponent) / np.log(
-        10.0
-    )
-    sigmas = [np.full(1, sigma) for sigma in sigmas_arcsec]
-    actual = compute_nway_bayes_factor(ras, decs, sigmas, radius_arcsec=1.0)
-    rotated = compute_nway_bayes_factor(
-        [(ra + 137.0) % 360.0 for ra in ras], decs, sigmas, radius_arcsec=999.0
-    )
-    np.testing.assert_allclose(actual, [expected], rtol=1e-12, atol=2e-10)
-    np.testing.assert_allclose(rotated, actual, rtol=1e-12, atol=2e-10)
-
-
-def test_nway_bayes_factor_rejects_invalid_uncertainty():
-    from xmatcher.bayes import compute_nway_bayes_factor
-
-    with pytest.raises(ValueError, match="finite and positive"):
-        compute_nway_bayes_factor(
-            [np.array([10.0]), np.array([10.0])],
-            [np.array([0.0]), np.array([0.0])],
-            [np.array([0.1]), np.array([np.nan])],
-            radius_arcsec=1.0,
-        )
-
-
-def test_nway_p_match_uses_pre_fitted_prior_kde(monkeypatch):
-    import xmatcher.bayes as bayes
-
-    gaussian_kde = pytest.importorskip("scipy.stats").gaussian_kde
-    kde = gaussian_kde(np.linspace(10.0, 20.0, 100))
-    for name in (
-        "dataset",
-        "_weights",
-        "_data_covariance",
-        "_data_cho_cov",
-        "covariance",
-        "cho_cov",
-    ):
-        values = getattr(kde, name, None)
-        if isinstance(values, np.ndarray):
-            values.flags.writeable = False
-
-    def fail_if_refit(*args, **kwargs):
-        raise AssertionError("pre-fitted full-catalogue KDE was ignored")
-
-    monkeypatch.setattr(bayes, "fit_empirical_kde", fail_if_refit)
-    probability = bayes.compute_nway_p_match(
-        [np.array([10.0]), np.array([10.01]), np.array([10.02])],
-        [np.array([5.0]), np.array([5.01]), np.array([4.99])],
-        [np.array([0.1]), np.array([0.1]), np.array([0.1])],
-        radius_arcsec=1.0,
-        prior_columns=[[np.array([10.0]), np.array([10.01]), np.array([10.02])]],
-        prior_kdes=[kde],
-    )
-    assert probability.shape == (1,)
-    assert np.isfinite(probability).all()
-
-
-@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
-def test_nway_p_match_rejects_nonfinite_photometric_values(value):
-    from xmatcher.bayes import compute_nway_p_match
-
-    with pytest.raises(ValueError, match="photometric prior values must be finite"):
-        compute_nway_p_match(
-            [np.array([10.0]), np.array([10.01]), np.array([10.02])],
-            [np.array([5.0]), np.array([5.01]), np.array([4.99])],
-            [np.array([0.1]), np.array([0.1]), np.array([0.1])],
-            radius_arcsec=1.0,
-            prior_columns=[[np.array([value]), np.array([10.01]), np.array([10.02])]],
-        )
-
-
-def test_nway_p_match_rejects_nonfinite_kde_log_density():
-    from scipy.stats import gaussian_kde
-
-    from xmatcher.bayes import compute_nway_p_match
-
-    kde = gaussian_kde(np.linspace(10.0, 20.0, 100))
-    with pytest.raises(ValueError, match="photometric prior log-density must be finite"):
-        compute_nway_p_match(
-            [np.array([10.0]), np.array([10.01]), np.array([10.02])],
-            [np.array([5.0]), np.array([5.01]), np.array([4.99])],
-            [np.array([0.1]), np.array([0.1]), np.array([0.1])],
-            radius_arcsec=1.0,
-            prior_columns=[[np.array([1e200]), np.array([1e200]), np.array([1e200])]],
-            prior_kdes=[kde],
-        )
-
-
-def test_pairwise_kde_rejects_nonfinite_photometric_values():
-    from scipy.stats import gaussian_kde
-
-    from xmatcher.bayes import kde_log_at
-
-    kde = gaussian_kde(np.linspace(10.0, 20.0, 100))
-    with pytest.raises(ValueError, match="KDE evaluation values must be finite"):
-        kde_log_at(kde, np.array([np.nan]))
-
-
 def test_pairwise_bayes_uses_equivalent_per_axis_error(monkeypatch):
     from xmatcher import bayes
     from xmatcher.matchers import _bayesian_qualify
 
     observed = {}
 
-    def capture(seps, sigma_left, sigma_right, radius_arcsec, **kwargs):
+    def capture(seps, sigma_left, sigma_right, radius_arcsec, log_lr=None):
         observed["left"] = sigma_left
         observed["right"] = sigma_right
         return np.zeros(len(seps))
 
     monkeypatch.setattr(bayes, "compute_p_match", capture)
-    monkeypatch.setattr(bayes, "fit_empirical_kde", lambda *args, **kwargs: None)
     left = pl.DataFrame({"ra": [10.0], "dec": [5.0], "rae": [0.1], "dee": [0.1], "mag": [12.0]})
     right = pl.DataFrame({"ra": [10.0], "dec": [5.0], "rae": [0.1], "dee": [0.1], "mag": [12.0]})
     src_left = _src("left", ra_err_column="rae", dec_err_column="dee")
@@ -3339,7 +3124,14 @@ def test_declared_five_parameter_covariance_is_used_by_public_matcher(engine, ma
     assert result.select("id", "id_2").rows() == [(1, 11)]
 
 
-@pytest.mark.parametrize("matcher", ["ml", "xgb", "lr", "auf", "macauff"])
+def test_lr_without_positional_errors_is_an_error():
+    left = pl.DataFrame({"id": [1], "ra": [10.0], "dec": [0.0], "mag": [18.0]})
+    spec = MatchSpec(matcher="lr", lr_magnitude_column="mag")
+    with pytest.raises(CrossMatchError, match="positional errors"):
+        sky_match(_src("left"), _src("right"), left.lazy(), left.lazy(), spec).collect()
+
+
+@pytest.mark.parametrize("matcher", ["ml", "xgb", "auf", "macauff"])
 def test_astropy_scored_matchers_retrieve_radius_candidates_without_errors(matcher):
     left = pl.DataFrame({"id": [1], "ra": [10.0], "dec": [0.0], "mag": [18.0]})
     right = left.with_columns(pl.lit(2).alias("id"))
@@ -3353,15 +3145,17 @@ def test_astropy_scored_matchers_retrieve_radius_candidates_without_errors(match
 
 
 @pytest.mark.parametrize("matcher", ["ml", "xgb", "auf", "macauff"])
-def test_separation_fallback_preserves_all_candidates(matcher):
-    left = pl.DataFrame({"id": [1], "ra": [10.0], "dec": [0.0]})
-    right = pl.DataFrame({"id": [2, 3], "ra": [10.0, 10.0 + 0.2 / 3600], "dec": [0.0, 0.0]})
+def test_scoring_matchers_keep_all_candidates(matcher):
+    left = pl.DataFrame({"id": [1], "ra": [10.0], "dec": [0.0], "mag": [18.0]})
+    right = pl.DataFrame(
+        {"id": [2, 3], "ra": [10.0, 10.0 + 0.2 / 3600], "dec": [0.0, 0.0], "mag": [18.0, 18.0]}
+    )
     result = sky_match(
         _src("left"),
         _src("right"),
         left.lazy(),
         right.lazy(),
-        MatchSpec(matcher=matcher, find="all"),
+        MatchSpec(matcher=matcher, find="all", ml_color_columns=["mag"]),
         engine="fast",
     ).collect()
     assert result.select("id", "id_2").sort("id_2").rows() == [(1, 2), (1, 3)]
@@ -3376,13 +3170,13 @@ def test_post_filter_retains_scores_for_surviving_pairs(matcher):
     spec = MatchSpec(
         matcher=matcher, ml_color_columns=["mag"], lr_magnitude_column="mag", find="all"
     )
-    unfiltered = sky_match(
-        _src("left"), _src("right"), left.lazy(), right.lazy(), spec, engine="fast"
-    ).collect()
+    sources = (
+        _src("left", default_pos_error_arcsec=0.1),
+        _src("right", default_pos_error_arcsec=0.1),
+    )
+    unfiltered = sky_match(*sources, left.lazy(), right.lazy(), spec, engine="fast").collect()
     spec.filter_expr = "id_2 = 2"
-    filtered = sky_match(
-        _src("left"), _src("right"), left.lazy(), right.lazy(), spec, engine="fast"
-    ).collect()
+    filtered = sky_match(*sources, left.lazy(), right.lazy(), spec, engine="fast").collect()
     assert filtered.equals(unfiltered.filter(pl.col("id_2") == 2))
 
 
