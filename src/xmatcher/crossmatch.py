@@ -580,6 +580,44 @@ def _try_mirrored_cone(
         return None
 
 
+def _service_side_match(req: MatchRequest) -> bool:
+    """Whether the remote service can run ``req`` itself (CDS XMatch, a TAP self-join).
+
+    The services match plain positions with every pair kept: any epoch
+    propagation, scoring, diagnostics, projection or region of ``req`` needs
+    the rows downloaded and matched locally.
+    """
+    return (
+        not req.id_join
+        and req.spec.target_epoch is None
+        and not req.spec.pairwise_epochs
+        and not req.spec.diagnostics
+        and not req.probabilistic
+        and not req.spec.prior_columns
+        and req.spec.matcher == "sky"
+        and req.spec.find == "all"
+        and req.spec.join_type == "1and2"
+        and not req.spec.extra_distance_cols
+        and not req.spec.filter_expr
+        and not req.side1.columns
+        and not req.side2.columns
+        and req.engine in (None, "auto")
+        and req.ra is None
+        and req.dec is None
+        and req.radius_deg is None
+    )
+
+
+def _tap_self_join(src1: CatalogueSource, src2: CatalogueSource, req: MatchRequest) -> bool:
+    """Whether ``req`` on two remote sources runs as one join on their shared TAP service."""
+    return (
+        src1.access_method == "tap"
+        and src2.access_method == "tap"
+        and src1.tap_url == src2.tap_url
+        and _service_side_match(req)
+    )
+
+
 class CrossMatch:
     """Configuration holder and crossmatch entry point."""
 
@@ -2860,6 +2898,35 @@ class CrossMatch:
             return None
         return result_lf if req.lazy else result_lf.collect()
 
+    def match_route(self, req: MatchRequest, src1: CatalogueSource, src2: CatalogueSource) -> str:
+        """The path :meth:`crossmatch_request` takes for ``req`` on the resolved sources.
+
+        ``"spill"`` (bounded-memory local match), ``"hats-native"``,
+        ``"local"``, ``"cds-xmatch"`` (local against CDS XMatch),
+        ``"tap-self-join"`` (one join on a shared TAP service) or
+        ``"download"`` (the remote rows are fetched, then matched locally).
+        Nothing is matched or downloaded; deciding ``"spill"`` reads the
+        local inputs' schemas.
+        """
+        if src1.is_local and src2.is_local:
+            from .out_of_core import spill_required
+
+            if spill_required(req, src1, src2):
+                return "spill"
+        hats = (src1.access_method == "hats", src2.access_method == "hats")
+        if any(hats) and not req.id_join:
+            return "hats-native"
+        # An id join scans HATS inputs as local frames.
+        local1, local2 = src1.is_local or hats[0], src2.is_local or hats[1]
+        if local1 and local2:
+            return "local"
+        if local1 != local2:
+            remote = src2 if local1 else src1
+            if remote.access_method == "cds_xmatch" and _service_side_match(req):
+                return "cds-xmatch"
+            return "download"
+        return "tap-self-join" if _tap_self_join(src1, src2, req) else "download"
+
     # ----------------------------------------------------------------- dispatch
     def _dispatch(
         self,
@@ -2970,26 +3037,7 @@ class CrossMatch:
         local_lf = local.lazy()
         remote_prefix = "2" if src1.is_local else "1"
 
-        if (
-            remote.access_method == "cds_xmatch"
-            and not req.id_join
-            and req.spec.target_epoch is None
-            and not req.spec.pairwise_epochs
-            and not req.spec.diagnostics
-            and not req.probabilistic
-            and not req.spec.prior_columns
-            and req.spec.matcher == "sky"
-            and req.spec.find == "all"
-            and req.spec.join_type == "1and2"
-            and not req.spec.extra_distance_cols
-            and not req.spec.filter_expr
-            and not req.side1.columns
-            and not req.side2.columns
-            and req.engine in (None, "auto")
-            and req.ra is None
-            and req.dec is None
-            and req.radius_deg is None
-        ):
+        if remote.access_method == "cds_xmatch" and _service_side_match(req):
             from .remote_cds import cds_xmatch_local_remote
 
             result = cds_xmatch_local_remote(
@@ -3018,28 +3066,7 @@ class CrossMatch:
         *,
         progress_cb: Callable[[str], None] | None = None,
     ) -> pl.LazyFrame:
-        if (
-            src1.access_method == "tap"
-            and src2.access_method == "tap"
-            and src1.tap_url == src2.tap_url
-            and not req.id_join
-            and req.spec.target_epoch is None
-            and not req.spec.pairwise_epochs
-            and not req.spec.diagnostics
-            and not req.probabilistic
-            and not req.spec.prior_columns
-            and req.spec.matcher == "sky"
-            and req.spec.find == "all"
-            and req.spec.join_type == "1and2"
-            and not req.spec.extra_distance_cols
-            and not req.spec.filter_expr
-            and not req.side1.columns
-            and not req.side2.columns
-            and req.engine in (None, "auto")
-            and req.ra is None
-            and req.dec is None
-            and req.radius_deg is None
-        ):
+        if _tap_self_join(src1, src2, req):
             from .remote_tap import tap_self_join
 
             auth_session = self.auth_config.get_auth_session(src1.archive)
