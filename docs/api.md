@@ -171,7 +171,12 @@ pass a `MatchSpec` through `crossmatch_request`.
 When `memory_budget_bytes` is set and both inputs are local CSV/Parquet
 files, a pairwise match whose projected inputs exceed the budget runs on the
 bounded-memory spill path (partitioned by sky zone under `scratch_dir`) and
-writes `output_file` directly.
+writes `output_file` (`.parquet`, `.csv` or `.hats`) directly. It estimates
+its candidate pairs first: more than the free disk is an error, more than
+the budget a warning (an error under `fallback_policy="error"`); see the
+[user guide](usage.md#pairwise-spill-matching-on-one-machine). With HATS or
+remote inputs the budget does not apply: a warning (an `OptionError` under
+`fallback_policy="error"`), and the match runs without it.
 
 ---
 
@@ -482,7 +487,7 @@ non-finite or out-of-range numbers) raise `ValueError` at construction.
 | `filter_expr` | `str \| None` | `None` | Polars SQL `WHERE` clause applied after scoring and `find` selection; a rejected best match is not replaced. Uses input column names with the result suffixes. Malformed expressions and unknown columns raise `CrossMatchError`. |
 | `extra_distance_cols` | `dict[str, float]` | `{}` | Columns and nonnegative weights for $N$-dimensional `find="best"` ranking. Columns must exist on both sides with finite numeric values, or `CrossMatchError` is raised. |
 | `diagnostics` | `bool` | `False` | Add `n_within`, `second_sep_arcsec`, `shared_right_count` and `chance_match_prob` to each pair, counted over every admitted candidate ([algorithms §4](algorithms.md#4-score-columns)). Two-catalogue in-memory matches only (`crossmatch`, `crossmatch_request`). |
-| `fallback_policy` | `str` | `"warn"` | `"warn"` logs and substitutes a supported engine or matcher; `"error"` raises `CrossMatchError` when the request cannot be honoured as given (CLI `--fallback-policy error`). |
+| `fallback_policy` | `str` | `"warn"` | `"warn"` logs and substitutes a supported engine or matcher; `"error"` raises (an `OptionError` for an engine fallback) when the request cannot be honoured as given (CLI `--fallback-policy error`). See [capabilities](#engine-capabilities). |
 
 Result columns: every positional match adds `sep_arcsec` (great-circle
 separation). Scoring adds `p_match` (`probabilistic` or `prior_columns`),
@@ -555,16 +560,17 @@ counterparts.
 
 `engine="auto"` resolves as follows:
 
-- Pairwise matches use `stilts` when a STILTS command is available and the
-  request is one STILTS supports (see the `stilts` row), and `fast` otherwise.
-  An unsupported request never reaches STILTS under `auto`, so it does not
-  warn or, under `fallback_policy="error"`, raise.
+- Pairwise matches use `fast`; `auto` never selects STILTS.
 - A local catalogue against a CDS X-Match source, or two TAP sources on the
   same service, is matched server-side when the request is `matcher="sky"`,
-  `find="all"`, `join_type="1and2"` with no cone, epoch, scoring, filter,
-  extra distance columns or column projection.
+  `find="all"`, `join_type="1and2"` with no ID join, cone, epoch, scoring,
+  filter, extra distance columns, diagnostics or column projection (the
+  `cds-server`/`tap-server` rows of the [capability table](#engine-capabilities));
+  any other request downloads the remote rows, logged at information level.
 - The spill path (`memory_budget_bytes`) uses `fast`.
-- `union_match` with all-remote inputs and no cone routes to `ray-union`.
+- `union_match` with all-remote inputs and no cone routes to `ray-union`
+  (`capabilities.remote_union`); so does `engine="ray"` for a full-outer
+  join of files written to a `.hats` or `vos:` output that `ray-union` can run.
 
 Paths outside the `engine` switch:
 
@@ -572,6 +578,41 @@ Paths outside the `engine` switch:
   torchsky `associate_many` in process.
 - `ml` and `xgb` compute a local-density feature with torchsky's sky index
   on the secondary catalogue, after the engine's candidate search.
+
+### Engine capabilities
+
+`xmatcher.capabilities` is the one table of what each execution path
+honours; every engine gate reads it. `capabilities.PATHS` maps a path name to
+the request features it limits, each with the allowed values and the reason:
+
+| Path | On a gap | Limits |
+|---|---|---|
+| `fast`, `torchsky` | — | none (`torchsky` checks its matchers itself) |
+| `astropy`, `ray` | fallback to torchsky's association | `matcher="lr"` |
+| `stilts` | fallback to `fast` | `sky`/`skyerr` only; no target-epoch `skyerr`, `pairwise_epochs`, `extra_distance_cols`, priors, probabilistic scoring, `filter_expr` |
+| `spill` (bounded memory) | `OptionError` | no ID join; joins `1and2`/`1or2`/`all`; `sky`/`skyerr`; `find` `best`/`all`; no `pairwise_epochs`, priors, probabilistic scoring, `extra_distance_cols`, `filter_expr`, diagnostics |
+| `non-local` (HATS or remote inputs) | fallback to no budget | no `memory_budget_bytes` |
+| `hats-input` | `OptionError` | no `columns_N` |
+| `hats-native` (pixel tasks) | reroute to one global match | `sky`/`skyerr`/`skyellipse`; no priors, probabilistic scoring, `extra_distance_cols`, diagnostics, `pairwise_epochs` |
+| `ray-union` | `OptionError` | no ID join; `sky`/`skyerr`/`skyellipse`; `find="all"`; joins `1or2`/`all`; no `pairwise_epochs`, priors, probabilistic scoring, `extra_distance_cols`, `filter_expr`, diagnostics, `columns_N`, region, `memory_budget_bytes` |
+| `ray-anchor` | `OptionError` | no ID join; `sky`; `find="best"`; join `all1`; no `pm_prior`, `pairwise_epochs`, priors, probabilistic scoring, `extra_distance_cols`, `filter_expr`, diagnostics, `columns_N`, region, `memory_budget_bytes` |
+| `sequential` (`crossmatch_multi`, `union_match`) | `OptionError` | no `pairwise_epochs`, diagnostics, target-epoch uncertainties (`skyerr`/`skyellipse` or `pm_prior` at a `target_epoch`), `memory_budget_bytes` (beyond a two-catalogue union) |
+| `lr-association` ($N \ge 3$, `matcher="lr"`) | `OptionError` | joins `1and2`/`all1`; no priors, probabilistic scoring, `extra_distance_cols`, `filter_expr` |
+| `fof`, `nway` | `OptionError` | `fof`: `find="all"`; both: no `pairwise_epochs`, diagnostics |
+| `cds-server`, `tap-server` | reroute to a download | `sky`, `find="all"`, `1and2`; no ID join, epoch options, priors, scoring, extra columns, filter, diagnostics, `columns_N`, region |
+
+A **fallback** obeys `fallback_policy` (a warning, or an `OptionError` under
+`"error"`); a **reroute** is logged and never an error. The functions:
+
+- `first_gap(path, features)`: the first feature `path` cannot honour (a
+  `Gap` with its `message()`), or `None`;
+- `require(path, features)`: raise `OptionError` on a gap;
+- `fall_back(path, features, fallback_policy)`: whether the path gives way,
+  warning, logging or raising as its gap kind says;
+- `spec_features(spec)` and `request_features(req)`: the features of a
+  `MatchSpec` or `MatchRequest`;
+- `remote_union(sources, params)`: whether `union_match` sends a full-sky
+  union of remote surveys to `ray-union` (also used by `xmatcher match --plan`).
 
 ---
 
@@ -1103,7 +1144,8 @@ CrossMatchError          (base class; matching and request errors)
 ├── ConfigError          (missing, malformed or invalid registry YAML)
 │   └── ReadOnlyRootError (a write inside a read-only community root)
 ├── InputError           (unreadable or unsupported input or output)
-├── OptionError          (invalid MatchSpec/MatchRequest value; also a ValueError)
+├── OptionError          (invalid MatchSpec/MatchRequest value, or an option
+│                         combination no execution path runs; also a ValueError)
 ├── UnknownOptionError   (unknown **params keyword; also a TypeError)
 ├── TapError             (failed TAP query or job)
 └── StiltsError          (STILTS subprocess failure or missing STILTS)
