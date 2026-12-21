@@ -1,69 +1,268 @@
-"""Minimal TAP service access built on pyvo."""
+"""TAP service access built on pyvo, with bounded HTTP retries and timeouts.
 
+Every HTTP request a :class:`pyvo.dal.TAPService` makes goes through a
+retrying transport adapter: it always carries a timeout, retries rate limits
+and transient 5xx answers with the :mod:`xmatcher.http_retry` policy (the one
+the mirror uses), and never runs past the deadline of the enclosing query.
+:func:`execute_tap_query` bounds a whole query (submission, polling, result
+download) by ``timeout_s`` and raises on a result the service truncated.
+
+``requests`` is imported on first use so ``xmatcher --help`` stays fast.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import functools
 import logging
+import threading
 import time
-from collections.abc import Callable
+from collections import OrderedDict
+from collections.abc import Callable, Iterator
+from contextvars import ContextVar
 from typing import Any
 
 from .exceptions import TapError
+from .http_retry import BACKOFF_CAP_S, DEFAULT_DELAY_S, backoff_sleep, retry_after_seconds
 
 logger = logging.getLogger(__name__)
 
-_service_cache: dict = {}
+#: Connect / read timeout of one HTTP request (seconds) when the client sets none.
+CONNECT_TIMEOUT_S = 30.0
+READ_TIMEOUT_S = 300.0
+#: Attempts per HTTP request (rate limits, transient 5xx, dropped connections).
+HTTP_ATTEMPTS = 5
+#: Status codes retried with ``Retry-After`` / exponential backoff.
+RETRY_STATUSES = frozenset({429, 502, 503, 504})
+#: Default budget of one TAP query (submit + run + fetch), in seconds.
+DEFAULT_QUERY_TIMEOUT_S = 6 * 3600.0
+#: TAPService objects kept for reuse (capabilities and table metadata).
+SERVICE_CACHE_SIZE = 32
+
+_POLL_INTERVAL_S = 0.5
+_POLL_INTERVAL_MAX_S = 5.0
+
+# Absolute ``time.monotonic()`` deadline of the query running in this context.
+_deadline: ContextVar[float | None] = ContextVar("xmatcher_tap_deadline", default=None)
+
+
+@contextlib.contextmanager
+def _deadline_at(end: float) -> Iterator[None]:
+    outer = _deadline.get()
+    token = _deadline.set(end if outer is None else min(outer, end))
+    try:
+        yield
+    finally:
+        _deadline.reset(token)
+
+
+def deadline(seconds: float) -> contextlib.AbstractContextManager[None]:
+    """Bound every TAP/VizieR HTTP request in the block to ``seconds`` in total.
+
+    A nested deadline never extends the enclosing one.
+    """
+    if not seconds > 0:
+        raise ValueError("timeout must be a positive number of seconds")
+    return _deadline_at(time.monotonic() + seconds)
+
+
+def _remaining() -> float | None:
+    end = _deadline.get()
+    if end is None:
+        return None
+    left = end - time.monotonic()
+    if left <= 0:
+        import requests
+
+        raise requests.Timeout("the query deadline expired")
+    return left
+
+
+def _request_timeout(timeout: Any) -> Any:
+    """The caller's timeout, or the defaults, never past the query deadline."""
+    if timeout is None:
+        timeout = (CONNECT_TIMEOUT_S, READ_TIMEOUT_S)
+    left = _remaining()
+    if left is None:
+        return timeout
+    if isinstance(timeout, tuple):
+        return tuple(left if t is None else min(t, left) for t in timeout)
+    return min(timeout, left)
+
+
+def _sleep_before_retry(delay: float, attempt: int) -> None:
+    left = _remaining()
+    if left is not None and min(delay * (2**attempt) + 0.1, BACKOFF_CAP_S) >= left:
+        import requests
+
+        raise requests.Timeout("the query deadline expires before the next retry")
+    backoff_sleep(delay, attempt)
+
+
+def call_with_retry[T](fn: Callable[[], T]) -> T:
+    """Call ``fn`` under the :mod:`xmatcher.http_retry` policy.
+
+    For clients that own their HTTP session (astroquery VizieR / XMatch):
+    dropped connections, timeouts and HTTP 429/502/503/504 are retried with
+    ``Retry-After`` or exponential backoff, within the enclosing
+    :func:`deadline`.
+    """
+    import requests
+
+    for attempt in range(HTTP_ATTEMPTS):
+        try:
+            return fn()
+        except (requests.ConnectionError, requests.Timeout, requests.HTTPError) as exc:
+            response = exc.response
+            if isinstance(exc, requests.HTTPError) and (
+                response is None or response.status_code not in RETRY_STATUSES
+            ):
+                raise
+            if attempt == HTTP_ATTEMPTS - 1:
+                raise
+            delay = (
+                retry_after_seconds(response.headers.get("Retry-After"))
+                if response is not None
+                else DEFAULT_DELAY_S
+            )
+            logger.info("retrying after %s (attempt %d)", exc, attempt + 1)
+            _sleep_before_retry(delay, attempt)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+@functools.cache
+def _adapter_class() -> type:
+    import requests
+    from requests.adapters import HTTPAdapter
+
+    class RetryingAdapter(HTTPAdapter):
+        """Transport adapter: default timeouts, retries, and the query deadline."""
+
+        def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):  # type: ignore[no-untyped-def]
+            for attempt in range(HTTP_ATTEMPTS):
+                try:
+                    response = super().send(
+                        request,
+                        stream=stream,
+                        timeout=_request_timeout(timeout),
+                        verify=verify,
+                        cert=cert,
+                        proxies=proxies,
+                    )
+                except (requests.ConnectionError, requests.Timeout) as exc:
+                    if attempt == HTTP_ATTEMPTS - 1:
+                        raise
+                    logger.info("TAP request %s failed (%s); retrying", request.url, exc)
+                    delay = DEFAULT_DELAY_S
+                else:
+                    if response.status_code not in RETRY_STATUSES or attempt == HTTP_ATTEMPTS - 1:
+                        return response
+                    delay = retry_after_seconds(response.headers.get("Retry-After"))
+                    logger.info(
+                        "TAP request %s answered %d; retrying", request.url, response.status_code
+                    )
+                    response.close()
+                _sleep_before_retry(delay, attempt)
+            raise AssertionError("unreachable")  # pragma: no cover
+
+    return RetryingAdapter
+
+
+def retrying_session(session: Any | None = None) -> Any:
+    """Mount the retrying adapter on ``session`` (a new one when ``None``).
+
+    ``session`` must be a :class:`requests.Session` (for example an
+    authenticated session from :mod:`xmatcher.auth`).
+    """
+    import requests
+
+    if session is None:
+        session = requests.Session()
+    elif not isinstance(session, requests.Session):
+        raise TypeError("auth_session must be a requests.Session")
+    adapter_cls = _adapter_class()
+    if not isinstance(session.get_adapter("https://"), adapter_cls):
+        adapter = adapter_cls()
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+    return session
+
+
+_default_session: Any = None
+_service_cache: OrderedDict[tuple[str, Any], Any] = OrderedDict()
+_cache_lock = threading.Lock()
 
 
 def get_tap_service(tap_url: str, auth_session: Any | None = None):
-    """Return a (cached) pyvo TAPService for *tap_url*."""
+    """Return a (cached) pyvo TAPService for *tap_url* over a retrying session.
+
+    The cache holds :data:`SERVICE_CACHE_SIZE` services, least recently used
+    first out, keyed by URL and the session object itself (so a collected
+    session can never be confused with a new one).
+    """
     import pyvo
 
-    key = (tap_url, id(auth_session) if auth_session is not None else None)
-    if key not in _service_cache:
+    global _default_session
+    key = (tap_url, auth_session)
+    with _cache_lock:
+        service = _service_cache.get(key)
+        if service is not None:
+            _service_cache.move_to_end(key)
+            return service
+        if auth_session is None:
+            if _default_session is None:
+                _default_session = retrying_session()
+            session = _default_session
+        else:
+            session = retrying_session(auth_session)
         try:
-            _service_cache[key] = pyvo.dal.TAPService(tap_url, session=auth_session)
-            logger.info("Connected to TAP service %s", tap_url)
+            service = pyvo.dal.TAPService(tap_url, session=session)
         except Exception as exc:
             raise TapError(f"Failed to connect to TAP service {tap_url}: {exc}") from exc
-    return _service_cache[key]
+        logger.info("Connected to TAP service %s", tap_url)
+        _service_cache[key] = service
+        while len(_service_cache) > SERVICE_CACHE_SIZE:
+            _service_cache.popitem(last=False)
+        return service
 
 
-# Maximum time we'll keep polling a TAP job before giving up.  This is a
-# safety cap (6 hours) for pathological archives, not a feature limit;
-# we surface the elapsed time in the progress spinner so users can
-# intervene before this triggers.
-_POLL_TIMEOUT_SECONDS = 6 * 3600.0
-
-
-def _poll_job(
-    job: Any, progress_cb: Callable[[str], None] | None, *, interval: float = 0.5
-) -> None:
-    """Poll ``job.phase`` on the main thread, surface transitions to the spinner.
+def _poll_job(job: Any, progress_cb: Callable[[str], None] | None, *, end: float) -> None:
+    """Poll ``job.phase`` until it is terminal, surfacing transitions to the spinner.
 
     Replaces pyvo's blocking ``job.wait()`` so backend code can report
-    state transitions ("queued" → "running") to the user.  Each poll
-    sleeps ``interval`` seconds; in practice the foreground progress
-    *animation* runs at 10 Hz in a separate thread, so the spinner
-    keeps ticking visually while we wait for the server.
-
-    Stops when ``job.phase`` reaches a terminal state, when the safety
-    cap (``_POLL_TIMEOUT_SECONDS``) is exceeded, or when the caller
-    cancels via ``KeyboardInterrupt``.
+    state transitions ("queued" → "running") to the user.  The poll interval
+    grows from 0.5 s to 5 s.  Raises :class:`TapError` when the job is still
+    running at the ``time.monotonic()`` deadline ``end``.
     """
-    deadline = time.monotonic() + _POLL_TIMEOUT_SECONDS
-    while job.phase not in ("COMPLETED", "ERROR", "ABORTED"):
+    interval = _POLL_INTERVAL_S
+    while (phase := job.phase) not in ("COMPLETED", "ERROR", "ABORTED"):
         if progress_cb is not None:
             try:
-                progress_cb(f"phase: {job.phase.lower()}")
+                progress_cb(f"phase: {phase.lower()}")
             except Exception:  # noqa: BLE001 — never let a UI bug crash the download
                 logger.debug("progress_cb raised; ignoring", exc_info=True)
-        if time.monotonic() >= deadline:
-            logger.warning(
-                "TAP job exceeded %sh polling cap; abandoning.", _POLL_TIMEOUT_SECONDS // 3600
-            )
-            return
-        try:
-            time.sleep(interval)
-        except KeyboardInterrupt:
-            raise
+        left = end - time.monotonic()
+        if left <= 0:
+            raise TapError(f"TAP job still {phase} at the query deadline; abandoned.")
+        time.sleep(min(interval, left))
+        interval = min(interval * 1.5, _POLL_INTERVAL_MAX_S)
+
+
+def _check_overflow(result: Any, maxrec: int | None) -> None:
+    """Raise when the service truncated the result at its own row limit.
+
+    A result of exactly ``maxrec`` rows is the cap the caller asked for.
+    """
+    if str(result.status[0]).upper() != "OVERFLOW":
+        return
+    rows = len(result)
+    if maxrec is not None and rows == maxrec:
+        return
+    raise TapError(
+        f"TAP result truncated by the service at {rows} rows (MAXREC overflow); "
+        "narrow the query (smaller region or fewer rows) or mirror the table with "
+        "'xmatcher sync', which pages through it."
+    )
 
 
 def execute_tap_query(
@@ -72,10 +271,16 @@ def execute_tap_query(
     maxrec: int | None = None,
     *,
     progress_cb: Callable[[str], None] | None = None,
+    timeout_s: float = DEFAULT_QUERY_TIMEOUT_S,
 ):
     """Execute an ADQL query (async) and return the result as an astropy Table.
 
-    PyVO attempts to delete the submitted job on exit, including errors or cancellation.
+    PyVO deletes the submitted job on exit, including errors or cancellation
+    (the deletion is not bound by the query deadline).  ``timeout_s`` bounds
+    the query itself (submission, polling and result download); every HTTP
+    request inside it carries a timeout and is retried under the
+    :mod:`xmatcher.http_retry` policy.  A result the service truncated at its
+    row limit raises :class:`TapError`.
 
     ``progress_cb`` is invoked with short status strings at three points:
     on submission ("submitting TAP job"), every poll iteration
@@ -83,19 +288,26 @@ def execute_tap_query(
     ("fetching N rows").  Pass :data:`None` for silent operation.
     """
     logger.debug("ADQL: %s", query)
+    if not timeout_s > 0:
+        raise ValueError("timeout_s must be a positive number of seconds")
+    end = time.monotonic() + timeout_s
     try:
-        with tap_service.submit_job(query, maxrec=maxrec, language="ADQL") as job:
+        with _deadline_at(end):
+            job = tap_service.submit_job(query, maxrec=maxrec, language="ADQL")
+        with job, _deadline_at(end):
             if progress_cb is not None:
                 progress_cb("submitting TAP job")
             job.run()
-            _poll_job(job, progress_cb)
+            _poll_job(job, progress_cb, end=end)
             if job.phase != "COMPLETED":
                 message = getattr(job, "message", None) or job.phase
                 raise TapError(f"TAP job did not complete: {message}")
-            result = job.fetch_result().to_table()
+            result = job.fetch_result()
+            _check_overflow(result, maxrec)
+            table = result.to_table()
             if progress_cb is not None:
-                progress_cb(f"fetching {len(result)} rows")
-            return result
+                progress_cb(f"fetching {len(table)} rows")
+            return table
     except TapError:
         raise
     except Exception as exc:

@@ -8,10 +8,9 @@ The CLI is split into:
 * :class:`Console` — a tiny ANSI-colour helper that auto-disables for
   non-TTY streams, ``NO_COLOR`` (https://no-color.org/), ``XMATCHER_NO_COLOR``,
   or ``--no-color``.
-* Nine dedicated subcommand parsers (``match``, ``list``, ``describe``,
-  ``discover``, ``search``, ``adopt``, ``sync``, ``completion``, ``doctor``).
-  Each lives in its own function that produces an argparse ``Namespace`` plus
-  a colour-aware printer so help, output, and errors are easy to scan.
+* One parser builder and one runner per subcommand, registered in the
+  :data:`COMMANDS` table.  The table drives dispatch, the top-level help and
+  every shell-completion script, so they cannot disagree.
 * :func:`main` which dispatches to the requested subcommand, or defaults to
   ``match`` when given positional catalogues directly (``xmatcher cat1 cat2``).
 """
@@ -29,6 +28,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     import polars as pl
 
     from .crossmatch import CrossMatch
+    from .sources import CatalogueSource
 
 import yaml
 
@@ -44,14 +45,18 @@ import yaml
 # where a command needs them.
 from . import __version__
 from .discovery import (
+    TapEndpoint,
+    archive_name_for_url,
     catalogue_entry_from_schema,
     discover_tables,
-    endpoint_archive,
     get_public_endpoints,
     get_table_schema,
+    resolve_tap_endpoint,
+    tap_endpoints,
 )
-from .exceptions import ConfigError, CrossMatchError
+from .exceptions import ConfigError, CrossMatchError, InputError
 from .side_options import SIDE_SOURCE_OPTIONS
+from .tap import deadline
 from .user_config import append_catalogue_to_user_config, format_catalogue_yaml, user_config_path
 
 logger = logging.getLogger(__name__)
@@ -294,22 +299,6 @@ def _make_console(no_color: bool = False) -> Console:
 # ────────────────────────────────────────────────────────────────────────────
 
 
-SUBCOMMANDS = (
-    "match",
-    "list",
-    "describe",
-    "discover",
-    "search",
-    "adopt",
-    "completion",
-    "sync",
-    "project-hats",
-    "export-hats",
-    "qa-hats",
-    "convert",
-    "doctor",
-)
-
 TAGLINE = (
     "Cross-match two or more astronomical catalogues — local files, HATS "
     "directories,\nor the name of a configured remote catalogue (TAP or "
@@ -392,12 +381,15 @@ DESCRIBE_EXAMPLES = """\
 Examples:
   xmatcher describe gaia
   xmatcher describe nsc_noao
+  xmatcher describe vizier:II/349/ps1
+  xmatcher describe tap:noirlab/nsc_dr2.object
 """
 
 DISCOVER_EXAMPLES = """\
 Examples:
   xmatcher discover noirlab
   xmatcher discover noirlab --schema nsc_dr2.object
+  xmatcher discover noao_datalab --schema nsc_dr2.object --json
   xmatcher discover https://gea.esac.esa.int/tap-server/tap
 """
 
@@ -405,6 +397,7 @@ SEARCH_EXAMPLES = """\
 Examples:
   xmatcher search           # all tables on every known endpoint
   xmatcher search gaia      # only tables whose name matches "gaia"
+  xmatcher search gaia --json --timeout 10
 """
 
 ADOPT_EXAMPLES = """\
@@ -414,6 +407,9 @@ Examples:
 
   # Preview the YAML without writing
   xmatcher adopt noirlab catwise2020.main --name catwise --dry-run
+
+  # Any TAP service: a configured archive name or a full URL
+  xmatcher adopt https://ws.cadc-ccda.hia-iha.nrc-cnrc.gc.ca/tap cfht.megapipe --dry-run
 
   # Draft an entry from a shared HATS catalogue
   xmatcher adopt hats /data/surveys/vhs/dr7 --name vhs_dr7 --dry-run
@@ -558,13 +554,15 @@ def _collect_completion_names(
 # ────────────────────────────────────────────────────────────────────────────
 
 
-def _add_global_options(parser: argparse.ArgumentParser) -> None:
+def _add_global_options(parser: argparse.ArgumentParser, *, config: bool = True) -> None:
     """Add the flags every subcommand supports.
 
     ``-v/--verbose``, ``--config``, ``--no-color``, ``--version``, and
     ``--help`` are attached to every subparser so users can use them
     either before or after the subcommand keyword (e.g. both
     ``xmatcher -v list`` and ``xmatcher list --no-color`` work).
+    ``config=False`` leaves out ``--config`` for commands that never read
+    the configuration (``convert``, ``qa-hats``), so it is rejected there.
     """
     parser.add_argument(
         "-v",
@@ -573,11 +571,13 @@ def _add_global_options(parser: argparse.ArgumentParser) -> None:
         default=0,
         help="Increase verbosity (-v for INFO, -vv for DEBUG).",
     )
-    parser.add_argument(
-        "--config",
-        dest="config_file",
-        help="Path to a custom xmatcher.yaml (default: bundled or ~/.config/xmatcher/xmatcher.yaml).",
-    )
+    if config:
+        parser.add_argument(
+            "--config",
+            dest="config_file",
+            help="Path to a custom xmatcher.yaml (default: bundled or "
+            "~/.config/xmatcher/xmatcher.yaml).",
+        )
     parser.add_argument(
         "--no-color",
         dest="no_color",
@@ -593,17 +593,7 @@ def _add_global_options(parser: argparse.ArgumentParser) -> None:
 
 
 def _suggest_endpoint(name: str, cm: CrossMatch, n: int = 3, cutoff: float = 0.4) -> str:
-    endpoints = get_public_endpoints()
-    pool = list(endpoints.keys())
-    for archive_key, archive in cm.archives_config.items():
-        pool.append(archive_key)
-        for svc_key, svc in archive.items():
-            if isinstance(svc, dict) and "access_url" in svc:
-                pool.append(svc_key)
-
-    if not pool:
-        return ""
-
+    pool = [endpoint.name for endpoint in tap_endpoints(cm.archives_config)]
     lower_to_orig = {cand.lower(): cand for cand in pool}
     matches = difflib.get_close_matches(
         name.lower(),
@@ -617,22 +607,18 @@ def _suggest_endpoint(name: str, cm: CrossMatch, n: int = 3, cutoff: float = 0.4
     return ""
 
 
-def _resolve_discovery_endpoint(name: str, cm: CrossMatch) -> str:
-    """Resolve a short endpoint name (e.g. 'vizier') to a full TAP URL."""
-    endpoints = get_public_endpoints()
-    if name.lower() in endpoints:
-        return endpoints[name.lower()]["url"]
-    if name.startswith("http://") or name.startswith("https://"):
-        return name
-    for archive_key, archive in cm.archives_config.items():
-        for svc_key, svc in archive.items():
-            if (
-                isinstance(svc, dict)
-                and "access_url" in svc
-                and (svc_key == name.lower() or archive_key == name.lower())
-            ):
-                return svc["access_url"]
-    return ""
+def _report_unknown_endpoint(
+    exc: InputError, endpoint: str, cm: CrossMatch, console: Console
+) -> int:
+    console.error(str(exc))
+    suggestion = _suggest_endpoint(endpoint, cm)
+    if suggestion:
+        console.hint(f"  {suggestion}")
+    console.hint("Known endpoints (or pass a full TAP URL):")
+    for known in tap_endpoints(cm.archives_config):
+        label = known.description or console.dim("(configured archive)")
+        sys.stderr.write(f"  {_pad(console.cyan(known.name), 14)}{label}\n")
+    return 1
 
 
 def _suggest(cm: CrossMatch, name: str, *, n: int = 3) -> str:
@@ -679,6 +665,27 @@ def _positive_int(raw: str) -> int:
     if value <= 0:
         raise argparse.ArgumentTypeError(f"{raw!r} must be a positive integer")
     return value
+
+
+def _bounded_int(low: int, high: int) -> Callable[[str], int]:
+    """Argparse type: an integer in ``[low, high]``."""
+
+    def parse(raw: str) -> int:
+        try:
+            value = int(raw)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"invalid int value: {raw!r}") from exc
+        if not low <= value <= high:
+            raise argparse.ArgumentTypeError(f"{raw!r} must be an integer in [{low}, {high}]")
+        return value
+
+    return parse
+
+
+#: Argparse type: a finite number >= 0 (rates, day counts, GiB floors).
+_non_negative_float = _bounded_float(0.0, math.inf)
+#: Argparse type: any finite number.
+_finite_float = _bounded_float(-math.inf, math.inf)
 
 
 _MATCH_METHOD_NAMES = {
@@ -1391,7 +1398,7 @@ def _build_sync_subparser() -> argparse.ArgumentParser:
         "--rate-limit",
         "--rate-limit-rps",
         dest="rate_limit_rps",
-        type=float,
+        type=_non_negative_float,
         help="Requests/sec per remote host (default 1.0; 0 disables throttling).",
     )
     parser.add_argument(
@@ -1412,13 +1419,14 @@ def _build_sync_subparser() -> argparse.ArgumentParser:
         dest="output_dir",
         metavar="DIR",
         help="Mirror a single remote HATS catalogue directly into this directory "
-        "(flat HATS tree with atomic .part downloads and clean resume).",
+        "(flat HATS tree with atomic .part downloads and clean resume). The cache, "
+        "replica and community roots are not used.",
     )
     parser.add_argument(
         "--threads",
         "--workers",
         dest="workers",
-        type=int,
+        type=_positive_int,
         default=8,
         help="Parallel download workers (default 8).",
     )
@@ -1427,14 +1435,15 @@ def _build_sync_subparser() -> argparse.ArgumentParser:
         "--hats-threshold",
         dest="hats_threshold",
         metavar="ROWS",
-        type=int,
+        type=_positive_int,
         default=100_000,
         help="Subdivide a HEALPix cell above this row count when converting to HATS.",
     )
     parser.add_argument(
         "--fresh-after",
         dest="fresh_after",
-        type=float,
+        metavar="DAYS",
+        type=_non_negative_float,
         help="Skip the change-probe for copies fully synced within this many days "
         "(default: always probe).",
     )
@@ -1443,7 +1452,7 @@ def _build_sync_subparser() -> argparse.ArgumentParser:
         "--min-free-gb",
         dest="min_free_gb",
         metavar="GIB",
-        type=float,
+        type=_non_negative_float,
         help="Fail fast when the cache root has less free space than this many GiB "
         "(default 10.0; env XMATCHER_MIN_FREE_GB overrides).",
     )
@@ -1499,14 +1508,14 @@ def _build_project_hats_subparser() -> argparse.ArgumentParser:
         "--hats-threshold",
         dest="hats_threshold",
         metavar="ROWS",
-        type=int,
+        type=_positive_int,
         default=100_000,
         help="Subdivide a HEALPix cell above this row count when converting to HATS.",
     )
     parser.add_argument(
         "--rate-limit",
         dest="rate_limit_rps",
-        type=float,
+        type=_non_negative_float,
         default=1.0,
         help="Requests/sec when projecting an HTTPS HATS tree directly (default 1.0).",
     )
@@ -1607,7 +1616,7 @@ def _build_qa_hats_subparser() -> argparse.ArgumentParser:
         "--epoch",
         dest="epoch",
         metavar="JYEAR",
-        type=float,
+        type=_finite_float,
         help="Static catalogue coordinate epoch in Julian years (e.g. 2016.0); overrides hats_coordinate_epoch.",
     )
     parser.add_argument(
@@ -1632,7 +1641,7 @@ def _build_qa_hats_subparser() -> argparse.ArgumentParser:
         "--sample-parts",
         dest="sample_parts",
         metavar="N",
-        type=int,
+        type=_positive_int,
         help="Deterministically sample N partitions for row-level Layers 2-6 (Layer 1 always audits ALL partitions).",
     )
     parser.add_argument(
@@ -1659,7 +1668,7 @@ def _build_qa_hats_subparser() -> argparse.ArgumentParser:
         metavar="COL",
         help="Override Dec column name (default: hats_col_dec from properties).",
     )
-    _add_global_options(parser)
+    _add_global_options(parser, config=False)
     return parser
 
 
@@ -1693,7 +1702,7 @@ def _build_convert_subparser() -> argparse.ArgumentParser:
         "--hats-max-rows",
         dest="hats_max_rows",
         metavar="ROWS",
-        type=int,
+        type=_positive_int,
         default=1_000_000,
         help="Subdivide a HEALPix cell above this row count, up to --hats-max-order "
         "(default 1,000,000 rows).",
@@ -1701,7 +1710,8 @@ def _build_convert_subparser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--hats-max-order",
         dest="hats_max_order",
-        type=int,
+        metavar="ORDER",
+        type=_bounded_int(0, 29),
         default=10,
         help="Deepest HEALPix order of a HATS output (default 10).",
     )
@@ -1714,12 +1724,13 @@ def _build_convert_subparser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--batch-rows",
         dest="batch_rows",
-        type=int,
+        metavar="ROWS",
+        type=_positive_int,
         default=262_144,
         help="Rows per streamed batch (default 262,144).",
     )
     parser.add_argument("--overwrite", action="store_true", help="Replace an existing output.")
-    _add_global_options(parser)
+    _add_global_options(parser, config=False)
     return parser
 
 
@@ -1745,7 +1756,13 @@ def _build_list_subparser() -> argparse.ArgumentParser:
         "--hats",
         dest="show_hats",
         action="store_true",
-        help="List the HATS catalogues registered in the IVOA registry (cached).",
+        help="List the HATS catalogues registered in the IVOA registry. A snapshot is "
+        "cached for 7 days and used when the registry cannot be reached.",
+    )
+    parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help="With --hats, query the registry now instead of using the cached snapshot.",
     )
     _add_global_options(parser)
     return parser
@@ -1754,11 +1771,18 @@ def _build_list_subparser() -> argparse.ArgumentParser:
 def _build_describe_subparser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="xmatcher describe",
-        description="Print full metadata (columns, access info, defaults) for a named catalogue.",
+        description=(
+            "Print full metadata (columns, access info, defaults) for a configured catalogue\n"
+            "or an explicit identifier (resolved exactly as `xmatcher match` resolves it)."
+        ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=DESCRIBE_EXAMPLES,
     )
-    parser.add_argument("name", help="Catalogue name or alias (e.g. gaia, nsc_noao).")
+    parser.add_argument(
+        "name",
+        help="Catalogue name or alias (e.g. gaia, nsc_noao), or an explicit "
+        "vizier:<id>, tap:<endpoint>/<table> or hats:<url-or-name> identifier.",
+    )
     _add_global_options(parser)
     return parser
 
@@ -1772,13 +1796,20 @@ def _build_discover_subparser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "endpoint",
-        help="Endpoint short-name (vizier, noirlab, gaia, cadc) or full TAP URL.",
+        help="Endpoint short-name (vizier, noirlab, gaia, cadc), configured archive "
+        "name, or full TAP URL.",
     )
     parser.add_argument(
         "--schema",
         dest="schema_table",
         metavar="TABLE",
         help="Dump column schema for a single table and suggest a YAML snippet.",
+    )
+    parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Print the tables (or, with --schema, the columns) as JSON on stdout.",
     )
     _add_global_options(parser)
     return parser
@@ -1787,7 +1818,12 @@ def _build_discover_subparser() -> argparse.ArgumentParser:
 def _build_search_subparser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="xmatcher search",
-        description="Search every known TAP endpoint for tables whose name matches a substring.",
+        description=(
+            "Search every known TAP endpoint (public endpoints and configured archives,\n"
+            "each URL once, concurrently) for tables whose name matches a substring.\n"
+            "Endpoints that fail or time out are reported; the exit code is 1 when no\n"
+            "table matched."
+        ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=SEARCH_EXAMPLES,
     )
@@ -1796,6 +1832,20 @@ def _build_search_subparser() -> argparse.ArgumentParser:
         nargs="?",
         default="*",
         help="Substring to search for (default: '*' = all tables).",
+    )
+    parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Print the matching tables and any failed endpoints as JSON on stdout.",
+    )
+    parser.add_argument(
+        "--timeout",
+        dest="timeout_s",
+        metavar="SECONDS",
+        type=_bounded_float(0.0, 3600.0, low_open=True),
+        default=30.0,
+        help="Give up on an endpoint after this many seconds.",
     )
     _add_global_options(parser)
     return parser
@@ -1815,8 +1865,8 @@ def _build_adopt_subparser() -> argparse.ArgumentParser:
     parser.add_argument(
         "endpoint",
         help=(
-            "Endpoint short-name (vizier, noirlab, gaia), a known public TAP name, "
-            "or 'hats' to draft an entry from a HATS tree."
+            "Endpoint short-name (vizier, noirlab, gaia, cadc), configured archive "
+            "name, full TAP URL, or 'hats' to draft an entry from a HATS tree."
         ),
     )
     parser.add_argument(
@@ -1881,8 +1931,12 @@ def _build_doctor_subparser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="xmatcher doctor",
         description=(
-            "Validate the active xmatcher.yaml against the bundled baseline\n"
+            "Validate the active configuration against the bundled baseline\n"
             "and report drift.\n\n"
+            "Without --config, the active configuration is the baseline with\n"
+            "your overlays (~/.config/xmatcher/xmatcher.yaml, then ./xmatcher.yaml)\n"
+            "merged over it, as every command loads it; with no overlay there is\n"
+            "no user config. With --config FILE, that file is compared alone.\n\n"
             "Three categories of drift are tracked:\n\n"
             "  - outdated fields    : a catalogue/alias exists in both\n"
             "                         configs but differs in a structural\n"
@@ -1891,7 +1945,8 @@ def _build_doctor_subparser() -> argparse.ArgumentParser:
             "  - missing-in-user    : a bundled entry has been removed.\n"
             "                         Usually an intentional trim.\n"
             "  - user-only          : an entry is present in the user's\n"
-            "                         config but not the baseline.\n"
+            "                         config but not the baseline (an\n"
+            "                         overlay addition, e.g. from `adopt`).\n"
             "                         Usually a deliberate local addition.\n\n"
             "Default exit code is 0 unless at least one outdated field is\n"
             "found, or ``--strict`` is set and the topology has drifted."
@@ -1972,10 +2027,17 @@ def _fish_quote(s: str) -> str:
     return "'" + s.replace("'", "\\'") + "'"
 
 
+def _names_with(kind: str) -> list[str]:
+    """Subcommands whose first positional completes as ``kind``."""
+    return [name for name, command in COMMANDS.items() if command.completes == kind]
+
+
 def _emit_bash(catalogues: Sequence[str], endpoints: Sequence[str]) -> str:
     """Return the bash completion-script body."""
     cat_array = "\n".join(f"    {_bash_quote_array_entry(c)}" for c in catalogues)
     ep_array = "\n".join(f"    {_bash_quote_array_entry(c)}" for c in endpoints)
+    names = " ".join(COMMANDS)
+    keywords = "|".join(COMMANDS)
     return f"""\
 # bash completion for xmatcher — generated by `xmatcher completion bash`.
 # Install (current shell only):
@@ -1990,7 +2052,7 @@ _xmatcher_endpoints=(
 {ep_array}
 )
 _xmatcher_shells=( bash zsh fish )
-_xmatcher_subcommands=( match list describe discover search adopt completion sync project-hats export-hats qa-hats convert doctor )
+_xmatcher_subcommands=( {names} )
 
 _xmatcher() {{
     local cur="" words="" cword=0 i subcmd=""
@@ -2012,7 +2074,7 @@ _xmatcher() {{
     # Skip past leading flag tokens to locate the subcommand keyword.
     for ((i = 1; i < cword; i++)); do
         case "${{words[i]}}" in
-            match|list|describe|discover|search|adopt|completion|sync)
+            {keywords})
                 subcmd="${{words[i]}}"; break ;;
         esac
     done
@@ -2030,14 +2092,20 @@ _xmatcher() {{
     fi
 
     case "$subcmd" in
-        match|describe|sync)
+        {"|".join(_names_with("catalogue"))})
             COMPREPLY=( $(compgen -W "${{_xmatcher_catalogues[*]}}" -- "$cur") )
             ;;
-        discover|adopt)
+        {"|".join(_names_with("endpoint"))})
             COMPREPLY=( $(compgen -W "${{_xmatcher_endpoints[*]}}" -- "$cur") )
             ;;
-        completion)
+        {"|".join(_names_with("shell"))})
             COMPREPLY=( $(compgen -W "${{_xmatcher_shells[*]}}" -- "$cur") )
+            ;;
+        {"|".join(_names_with("command"))})
+            COMPREPLY=( $(compgen -W "${{_xmatcher_subcommands[*]}}" -- "$cur") )
+            ;;
+        {"|".join(_names_with("file"))})
+            COMPREPLY=( $(compgen -f -- "$cur") )
             ;;
     esac
     return 0
@@ -2050,6 +2118,9 @@ def _emit_zsh(catalogues: Sequence[str], endpoints: Sequence[str]) -> str:
     """Return the zsh completion-script body."""
     cat_array = " ".join(_zsh_quote(c) for c in catalogues)
     ep_array = " ".join(_zsh_quote(c) for c in endpoints)
+    described = "\n".join(
+        f"    {_zsh_quote(f'{name}:{command.summary}')}" for name, command in COMMANDS.items()
+    )
     # The literal ``{{``/``}}`` in the script below are escaped because
     # this Python string is an f-string; raw zsh sees single braces.
     return f"""\
@@ -2059,17 +2130,7 @@ def _emit_zsh(catalogues: Sequence[str], endpoints: Sequence[str]) -> str:
 #   xmatcher completion zsh > "${{ZDOTDIR:-$HOME}}/.zsh/completions/_xmatcher"
 
 _xmatcher_subcommands=(
-    'match:cross-match two or more catalogues'
-    'sync:mirror remote catalogues into the local HATS cache'
-    'list:list every configured catalogue'
-    'describe:show columns and access info for a catalogue'
-    'discover:browse tables on a remote TAP endpoint'
-    'search:search every endpoint for tables matching a substring'
-    'adopt:save a remote table into the user config overlay'
-    'completion:emit a shell completion script'
-    'project-hats:write a narrow HATS tree with selected columns'
-    'convert:convert between FITS, Parquet, HATS and CSV'
-    'doctor:report drift against the bundled baseline'
+{described}
 )
 _xmatcher_catalogues=( {cat_array} )
 _xmatcher_endpoints=( {ep_array} )
@@ -2091,14 +2152,20 @@ _xmatcher() {{
                 return
             fi
             case $words[1] in
-                match|describe|sync)
+                {"|".join(_names_with("catalogue"))})
                     _describe 'catalogue' _xmatcher_catalogues
                     ;;
-                discover|adopt)
+                {"|".join(_names_with("endpoint"))})
                     _describe 'endpoint' _xmatcher_endpoints
                     ;;
-                completion)
+                {"|".join(_names_with("shell"))})
                     _describe 'shell' _xmatcher_shells
+                    ;;
+                {"|".join(_names_with("command"))})
+                    _describe 'subcommand' _xmatcher_subcommands
+                    ;;
+                {"|".join(_names_with("file"))})
+                    _files
                     ;;
             esac
             ;;
@@ -2112,6 +2179,12 @@ def _emit_fish(catalogues: Sequence[str], endpoints: Sequence[str]) -> str:
     """Return the fish completion-script body."""
     cat_lines = "\n".join(f"set -a _xmatcher_catalogues {_fish_quote(c)}" for c in catalogues)
     ep_lines = "\n".join(f"set -a _xmatcher_endpoints {_fish_quote(c)}" for c in endpoints)
+    names = " ".join(COMMANDS)
+    described = "\n".join(
+        f"complete -c xmatcher -f -n 'test (count (commandline -opc)) -eq 1' "
+        f"-a {_fish_quote(name)} -d {_fish_quote(command.summary)}"
+        for name, command in COMMANDS.items()
+    )
     return f"""\
 # fish completion for xmatcher — generated by `xmatcher completion fish`.
 # Install:
@@ -2120,7 +2193,7 @@ def _emit_fish(catalogues: Sequence[str], endpoints: Sequence[str]) -> str:
 function _xmatcher_subcmd
     for token in $argv
         switch $token
-            case match list describe discover search adopt completion sync
+            case {names}
                 echo $token
                 return
         end
@@ -2129,36 +2202,44 @@ end
 
 function _xmatcher_needs_catalogue
     set -l cmd (_xmatcher_subcmd $argv)
-    contains -- $cmd match describe
+    contains -- "$cmd" {" ".join(_names_with("catalogue"))}
 end
 
 function _xmatcher_needs_endpoint
     set -l cmd (_xmatcher_subcmd $argv)
-    contains -- $cmd discover adopt
+    contains -- "$cmd" {" ".join(_names_with("endpoint"))}
 end
 
 function _xmatcher_needs_shell
     set -l cmd (_xmatcher_subcmd $argv)
-    test "$cmd" = completion
+    contains -- "$cmd" {" ".join(_names_with("shell"))}
 end
 
-set -l _xmatcher_subcommands match list describe discover search adopt completion sync project-hats export-hats qa-hats convert doctor
+function _xmatcher_needs_command
+    set -l cmd (_xmatcher_subcmd $argv)
+    contains -- "$cmd" {" ".join(_names_with("command"))}
+end
+
+set -l _xmatcher_subcommands {names}
 
 {cat_lines}
 
 {ep_lines}
 
 # Subcommand keyword (1st positional, no subcommand typed yet).
-complete -c xmatcher -f -n 'test (count (commandline -opc)) -eq 1' -a '$_xmatcher_subcommands'
+{described}
 
-# Catalogue names for `xmatcher match <TAB>` and `xmatcher describe <TAB>`.
-complete -c xmatcher -f -n '_xmatcher_needs_catalogue; and test (count (commandline -opc)) -eq 2' -a '$_xmatcher_catalogues'
+# Catalogue names for `xmatcher match <TAB>`, `xmatcher describe <TAB>`, …
+complete -c xmatcher -f -n '_xmatcher_needs_catalogue (commandline -opc); and test (count (commandline -opc)) -eq 2' -a '$_xmatcher_catalogues'
 
-# Endpoint names for `xmatcher discover <TAB>`.
-complete -c xmatcher -f -n '_xmatcher_needs_endpoint; and test (count (commandline -opc)) -eq 2' -a '$_xmatcher_endpoints'
+# Endpoint names for `xmatcher discover <TAB>` and `xmatcher adopt <TAB>`.
+complete -c xmatcher -f -n '_xmatcher_needs_endpoint (commandline -opc); and test (count (commandline -opc)) -eq 2' -a '$_xmatcher_endpoints'
 
 # Shell names for `xmatcher completion <TAB>`.
-complete -c xmatcher -f -n '_xmatcher_needs_shell; and test (count (commandline -opc)) -eq 2' -a 'bash zsh fish'
+complete -c xmatcher -f -n '_xmatcher_needs_shell (commandline -opc); and test (count (commandline -opc)) -eq 2' -a 'bash zsh fish'
+
+# Command names for `xmatcher help <TAB>`.
+complete -c xmatcher -f -n '_xmatcher_needs_command (commandline -opc); and test (count (commandline -opc)) -eq 2' -a '$_xmatcher_subcommands'
 """
 
 
@@ -2175,22 +2256,12 @@ def _build_top_parser() -> argparse.ArgumentParser:
     ``xmatcher --help`` see the friendly one-screen summary instead of the
     full flat-form help.
     """
+    width = max(len(name) for name in COMMANDS)
+    listing = "".join(
+        f"  {name:<{width}}  {command.summary}\n" for name, command in COMMANDS.items()
+    )
     subcommand_blurb = (
-        "\n\nAvailable commands:\n"
-        "  match       cross-match catalogues (the default for `xmatcher CAT1 CAT2`)\n"
-        "  list        list configured catalogues and their aliases\n"
-        "  describe    show columns & access info for a catalogue\n"
-        "  discover    browse tables and columns on a remote TAP endpoint\n"
-        "  search      search every endpoint for tables matching a substring\n"
-        "  adopt       add a remote table or HATS catalogue to your configuration\n"
-        "  sync        store a local copy of remote catalogues in the HATS cache\n"
-        "  project-hats  write selected columns to a new HATS catalogue\n"
-        "  export-hats   write a HATS catalogue to one Parquet or FITS file\n"
-        "  qa-hats     run 6-layer bounded-memory QA on a HATS catalogue\n"
-        "  convert     convert between FITS, Parquet, HATS and CSV (any direction)\n"
-        "  completion  emit a shell tab-completion script (bash | zsh | fish)\n"
-        "  doctor      report drift between your xmatcher.yaml and the bundled baseline\n"
-        "\n"
+        "\n\nAvailable commands:\n" + listing + "\n"
         "Catalogue inputs: a configured name/alias, a local file or HATS directory,\n"
         "or an explicit vizier:<id>, tap:<endpoint>/<table>, hats:<url> identifier.\n"
         "\n"
@@ -2269,18 +2340,19 @@ def list_catalogues(cm: CrossMatch, console: Console, *, show_aliases: bool = Fa
         console.hint("Run 'xmatcher list --aliases' to see all short names.")
 
 
-def list_hats_catalogues(console: Console) -> int:
+def list_hats_catalogues(console: Console, *, refresh: bool = False) -> int:
     """Print the HATS catalogues registered in the IVOA registry.
 
     These are the names ``hats:<name>`` accepts; the URL is what the mirror
     would sync.  An entry registered under a scheme no reader supports is
     listed with that reason rather than hidden, because hiding it would make
-    the registry look smaller than it is.
+    the registry look smaller than it is.  The registry snapshot is cached
+    for a week (and used offline); ``refresh`` queries the registry now.
     """
     from .hats_registry import hats_catalogues  # noqa: PLC0415 - keeps --help offline
     from .sources import is_remote_hats_uri  # noqa: PLC0415 - keeps --help offline
 
-    catalogues = hats_catalogues()
+    catalogues = hats_catalogues(refresh=refresh)
     console.header(f"{'NAME':<26}  HATS URL")
     console.dim_print("\u2500" * 78)
     readable = 0
@@ -2300,7 +2372,23 @@ def list_hats_catalogues(console: Console) -> int:
     return 0
 
 
+_EXPLICIT_PREFIXES = frozenset({"vizier", "tap", "hats"})
+
+
 def describe(cm: CrossMatch, name: str, console: Console) -> bool:
+    """Describe a configured catalogue, or an explicit ``vizier:``/``tap:``/``hats:`` id.
+
+    Explicit identifiers resolve exactly as ``xmatcher match`` resolves them
+    (a curated entry for the same table is described as that entry).
+    """
+    prefix, sep, _ = name.partition(":")
+    if sep and prefix.casefold() in _EXPLICIT_PREFIXES:
+        source = cm.resolve_source(name, {})
+        if source.name in cm.catalogues_config:
+            _describe_entry(cm, source.name, name, console)
+        else:
+            _describe_source(source, name, console)
+        return True
     resolved = cm.resolve_name(name)
     if resolved not in cm.catalogues_config:
         console.error(f"  Catalogue '{name}' not found.")
@@ -2308,20 +2396,26 @@ def describe(cm: CrossMatch, name: str, console: Console) -> bool:
         if suggestion:
             console.hint(f"  {suggestion}")
         return False
+    _describe_entry(cm, resolved, name, console)
+    return True
+
+
+def _kv(console: Console, label: str, value: object) -> None:
+    sys.stdout.write(f"  {_pad(console.dim(label + ':'), 20)}{console.cyan(str(value))}\n")
+
+
+def _describe_entry(cm: CrossMatch, resolved: str, shown_as: str, console: Console) -> None:
     cat = cm.catalogues_config[resolved]
     # Single styled line so the contiguous substring ``"Catalogue: NAME"``
     # is visible on real terminals too (ANSI escapes wrap the whole line,
     # not interleaved between the label and the name).
     console.header(f"Catalogue: {resolved}")
-    label_width = 18
 
-    def kv(label: str, value) -> None:
-        sys.stdout.write(
-            f"  {_pad(console.dim(label + ':'), label_width + 2)}{console.cyan(str(value))}\n"
-        )
+    def kv(label: str, value: object) -> None:
+        _kv(console, label, value)
 
-    if name.casefold() != resolved.casefold():
-        kv("Alias", f"{name} -> {resolved}")
+    if shown_as.casefold() != resolved.casefold():
+        kv("Identifier" if ":" in shown_as else "Alias", f"{shown_as} -> {resolved}")
     kv("Description", cat.get("description", "—"))
     kv("Archive", cat.get("archive", "?"))
     kv("Service", cat.get("service_id", "?"))
@@ -2349,85 +2443,155 @@ def describe(cm: CrossMatch, name: str, console: Console) -> bool:
         kv("Parallax column", cat["parallax_column"])
     if cat.get("radial_velocity_column"):
         kv("Radial velocity", cat["radial_velocity_column"])
-    return True
 
 
-def _discover_with_case_fallback(url: str, pattern: str | None, auth_session) -> pl.DataFrame:
+def _describe_source(source: CatalogueSource, identifier: str, console: Console) -> None:
+    """Describe an explicit identifier that no configured catalogue covers."""
+    console.header(f"Catalogue: {source.name}")
+
+    def kv(label: str, value: object) -> None:
+        _kv(console, label, value)
+
+    kv("Identifier", identifier)
+    kv("Access", source.access_method or "local")
+    if source.archive:
+        kv("Archive", source.archive)
+    if source.tap_url:
+        kv("Endpoint", source.tap_url)
+    kv("Table" if source.access_method != "hats" else "Location", source.access_identifier or "?")
+    kv("RA column", source.ra_column or "—")
+    kv("Dec column", source.dec_column or "—")
+    kv("ID column", source.id_column or "—")
+    if source.ra_err_column:
+        kv("RA err column", source.ra_err_column)
+    if source.dec_err_column:
+        kv("Dec err column", source.dec_err_column)
+    kv("Epoch", source.epoch if source.epoch is not None else "—")
+    if source.default_columns:
+        kv("Default cols", console.yellow(", ".join(str(c) for c in source.default_columns)))
+    console.hint("Not in your configuration; 'xmatcher adopt' saves it under a name.")
+
+
+def _discover_with_case_fallback(
+    url: str, pattern: str | None, auth_session, *, timeout_s: float = 30.0
+) -> pl.DataFrame:
     """Run a TAP name filter, retrying lowercased when it matches nothing.
 
     TAP ``TAP_SCHEMA`` filters are server-side ``LIKE`` matches, which almost
     every service evaluates case-sensitively; ``xmatcher search unWISE``
-    should still find ``unwise_dr1`` tables.
+    should still find ``unwise_dr1`` tables.  Both queries share one
+    ``timeout_s`` budget.
     """
-    tables = discover_tables(url, name_filter=pattern, auth_session=auth_session)
-    if tables.height == 0 and pattern and any(ch.isupper() for ch in pattern):
-        tables = discover_tables(url, name_filter=pattern.lower(), auth_session=auth_session)
+    with deadline(timeout_s):
+        tables = discover_tables(
+            url, name_filter=pattern, auth_session=auth_session, timeout_seconds=timeout_s
+        )
+        if tables.height == 0 and pattern and any(ch.isupper() for ch in pattern):
+            tables = discover_tables(
+                url,
+                name_filter=pattern.lower(),
+                auth_session=auth_session,
+                timeout_seconds=timeout_s,
+            )
     return tables
 
 
-def handle_search(cm: CrossMatch, pattern: str, console: Console) -> int:
-    endpoints = get_public_endpoints()
-    found_any = False
-    effective_pattern = pattern if pattern != "*" else "%"
-    if not effective_pattern.startswith("%"):
-        effective_pattern = f"%{effective_pattern}%"
+def _table_records(tables: pl.DataFrame) -> list[dict[str, str]]:
+    return [
+        {
+            "schema_name": str(row.get("schema_name") or ""),
+            "table_name": str(row.get("table_name") or ""),
+            "description": str(row.get("description") or ""),
+        }
+        for row in tables.iter_rows(named=True)
+    ]
 
-    for name, info in sorted(endpoints.items()):
-        console.header(f"── {console.bold(name)}  {console.dim(info['description'])} ──")
-        try:
-            with Progress(f"Discovering tables on {name} …", enabled=console.enabled):
-                tables = _discover_with_case_fallback(
-                    info["url"],
-                    effective_pattern if effective_pattern != "%" else None,
-                    (
-                        cm.auth_config.get_auth_session(info["archive"])
-                        if info.get("archive")
-                        else None
-                    ),
-                )
-        except Exception as exc:
-            console.error(f"  [{console.dim('unreachable')}: {exc}]")
-            continue
-        if tables.height == 0:
+
+def _write_tables(records: list[dict[str, str]], *, name_width: int, desc_width: int) -> None:
+    for record in records:
+        schema, table, desc = record["schema_name"], record["table_name"], record["description"]
+        full = f"{schema}.{table}" if schema else table
+        desc_short = (desc[:desc_width] + "…") if len(desc) > desc_width else desc
+        sys.stdout.write(f"  {_pad(full, name_width)} {desc_short}\n")
+
+
+def handle_search(
+    cm: CrossMatch,
+    pattern: str,
+    console: Console,
+    *,
+    as_json: bool = False,
+    timeout_s: float = 30.0,
+) -> int:
+    """Search every known TAP endpoint, each URL once and concurrently.
+
+    Endpoints that fail or do not answer within ``timeout_s`` are reported
+    (never silently treated as "no matching tables").  Returns 0 when at
+    least one table matched, else 1.
+    """
+    from concurrent.futures import ThreadPoolExecutor, wait  # noqa: PLC0415
+
+    endpoints = tap_endpoints(cm.archives_config)
+    name_filter = None if pattern in ("*", "%") else pattern
+    if name_filter is not None and not name_filter.startswith("%"):
+        name_filter = f"%{name_filter}%"
+
+    def query(endpoint: TapEndpoint) -> pl.DataFrame:
+        session = cm.auth_config.get_auth_session(endpoint.archive) if endpoint.archive else None
+        return _discover_with_case_fallback(endpoint.url, name_filter, session, timeout_s=timeout_s)
+
+    pool = ThreadPoolExecutor(max_workers=max(1, min(8, len(endpoints))))
+    try:
+        with Progress(
+            f"Searching {len(endpoints)} TAP endpoint(s) …", enabled=console.enabled and not as_json
+        ):
+            futures = [(endpoint, pool.submit(query, endpoint)) for endpoint in endpoints]
+            # Each query is bounded by its own deadline; the margin covers
+            # thread start-up and a slow final read.
+            wait([future for _, future in futures], timeout=timeout_s + 1.0)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    results: list[dict[str, Any]] = []
+    for endpoint, future in futures:
+        entry: dict[str, Any] = {
+            "name": endpoint.name,
+            "url": endpoint.url,
+            "archive": endpoint.archive,
+            "tables": [],
+            "error": None,
+        }
+        if not future.done():
+            entry["error"] = f"no answer within {timeout_s:g} s"
+        elif future.exception() is not None:
+            entry["error"] = str(future.exception())
+        else:
+            entry["tables"] = _table_records(future.result())
+        results.append(entry)
+    failed = [entry for entry in results if entry["error"] is not None]
+    found_any = any(entry["tables"] for entry in results)
+
+    if as_json:
+        payload = {"pattern": pattern, "endpoints": results, "failed": [e["name"] for e in failed]}
+        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+        return 0 if found_any else 1
+
+    for entry in results:
+        label = entry["name"]
+        console.header(
+            f"\u2500\u2500 {console.bold(label)}  {console.dim(entry['url'])} \u2500\u2500"
+        )
+        if entry["error"] is not None:
+            console.error(f"  [{console.dim('unreachable')}: {entry['error']}]")
+        elif not entry["tables"]:
             console.dim_print("  (no matching tables)")
-            continue
-        found_any = True
-        for row in tables.iter_rows(named=True):
-            schema = str(row.get("schema_name", ""))
-            table = str(row.get("table_name", ""))
-            desc = str(row.get("description", ""))
-            full = f"{schema}.{table}" if schema else table
-            desc_short = (desc[:60] + "…") if len(desc) > 60 else desc
-            sys.stdout.write(f"  {_pad(console.cyan(full), 40)} {desc_short}\n")
-    for archive_key, archive in sorted(cm.archives_config.items()):
-        for svc_key, svc in archive.items():
-            if not isinstance(svc, dict) or "access_url" not in svc:
-                continue
-            url = svc["access_url"]
-            try:
-                with Progress(
-                    f"Discovering tables on {archive_key}/{svc_key} …", enabled=console.enabled
-                ):
-                    tables = _discover_with_case_fallback(
-                        url,
-                        effective_pattern if effective_pattern != "%" else None,
-                        cm.auth_config.get_auth_session(archive_key),
-                    )
-            except Exception:
-                continue
-            if tables.height:
-                found_any = True
-                console.header(
-                    f"\u2500\u2500 {console.bold(archive_key + '/' + svc_key)}  "
-                    f"{console.dim(url)} \u2500\u2500"
-                )
-                for row in tables.iter_rows(named=True):
-                    schema = str(row.get("schema_name", ""))
-                    table = str(row.get("table_name", ""))
-                    desc = str(row.get("description", ""))
-                    full = f"{schema}.{table}" if schema else table
-                    desc_short = (desc[:60] + "…") if len(desc) > 60 else desc
-                    sys.stdout.write(f"  {_pad(console.cyan(full), 40)} {desc_short}\n")
+        else:
+            _write_tables(entry["tables"], name_width=40, desc_width=60)
+    if failed:
+        console.error(
+            f"\n{len(failed)} of {len(results)} endpoint(s) failed: "
+            + ", ".join(entry["name"] for entry in failed)
+        )
     if not found_any:
         console.error("\nNo matching tables found.")
         console.hint("Tip: use 'xmatcher discover <endpoint>' for known endpoint names.")
@@ -2436,60 +2600,63 @@ def handle_search(cm: CrossMatch, pattern: str, console: Console) -> int:
     return 0
 
 
-def handle_discover(
-    cm: CrossMatch, endpoint: str, schema_table: str | None, console: Console
-) -> int:
-    url = _resolve_discovery_endpoint(endpoint, cm)
-    if not url:
-        console.error(f"Unknown endpoint '{endpoint}'.")
-        suggestion = _suggest_endpoint(endpoint, cm)
-        if suggestion:
-            console.hint(f"  {suggestion}")
-        console.hint("Known endpoints:")
-        for name, info in sorted(get_public_endpoints().items()):
-            sys.stderr.write(f"  {_pad(console.cyan(name), 14)}{info['description']}\n")
-        for archive_key in sorted(cm.archives_config):
-            sys.stderr.write(
-                f"  {_pad(console.cyan(archive_key), 14)}{console.dim('(configured archive)')}\n"
-            )
-        return 1
+def _suggested_entry(
+    tap: TapEndpoint, cm: CrossMatch, table: str, schema: dict[str, Any], name: str | None = None
+) -> tuple[str, dict[str, Any], dict[str, Any] | None]:
+    """``(name, entry, new_archive)``: a catalogue entry for ``table`` on ``tap``.
 
-    console.info(f"Endpoint: {console.cyan(url)}")
-
-    try:
-        auth_archive, _, _ = endpoint_archive(endpoint)
-    except Exception:
-        auth_archive = None
-    if auth_archive is None:
-        auth_archive = next(
-            (
-                info.get("archive")
-                for info in get_public_endpoints().values()
-                if info.get("url") == url and info.get("archive")
-            ),
-            None,
-        )
-    if auth_archive is None:
-        auth_archive = next(
-            (
-                name
-                for name, archive in cm.archives_config.items()
-                if name.lower() == endpoint.lower()
-                or any(
-                    isinstance(service, dict) and service.get("access_url") == url
-                    for service in archive.values()
-                )
-            ),
-            None,
-        )
-    auth_session = (
-        cm.auth_config.get_auth_session(auth_archive) if auth_archive is not None else None
+    ``new_archive`` is the archive block the entry needs when no configured
+    archive serves ``tap`` (``None`` otherwise).
+    """
+    archive_name, new_archive = _archive_for(tap, cm)
+    short, entry = catalogue_entry_from_schema(
+        table, schema, archive=archive_name, service_id=tap.service_id, name=name
     )
+    return short, entry, new_archive
+
+
+def _archive_for(tap: TapEndpoint, cm: CrossMatch) -> tuple[str, dict[str, Any] | None]:
+    if tap.archive is not None:
+        return tap.archive, None
+    name = tap.name if tap.name in get_public_endpoints() else archive_name_for_url(tap.url)
+    if name in cm.archives_config:
+        raise ConfigError(
+            f"Archive '{name}' is already configured for another service; add an archive "
+            f"for {tap.url} to your xmatcher.yaml and adopt with its name."
+        )
+    body = {
+        "description": tap.description or f"TAP service at {tap.url}",
+        tap.service_id: {
+            "access_url": tap.url,
+            "access_method": "tap",
+            "column_selection_supported": True,
+        },
+    }
+    return name, body
+
+
+def handle_discover(
+    cm: CrossMatch,
+    endpoint: str,
+    schema_table: str | None,
+    console: Console,
+    *,
+    as_json: bool = False,
+) -> int:
+    try:
+        tap = resolve_tap_endpoint(endpoint, cm.archives_config)
+    except InputError as exc:
+        return _report_unknown_endpoint(exc, endpoint, cm, console)
+    auth_session = cm.auth_config.get_auth_session(tap.archive) if tap.archive else None
+    if not as_json:
+        console.info(f"Endpoint: {console.cyan(tap.url)}")
 
     if schema_table:
         try:
-            with Progress(f"Fetching schema for '{schema_table}' …", enabled=console.enabled):
-                schema = get_table_schema(url, schema_table, auth_session=auth_session)
+            with Progress(
+                f"Fetching schema for '{schema_table}' …", enabled=console.enabled and not as_json
+            ):
+                schema = get_table_schema(tap.url, schema_table, auth_session=auth_session)
         except Exception as exc:
             console.error(f"Failed to query schema for '{schema_table}': {exc}")
             return 1
@@ -2497,6 +2664,28 @@ def handle_discover(
         if cols.height == 0:
             console.error(f"\nTable '{schema_table}' not found or has no columns.")
             return 1
+        snippet_error: str | None = None
+        short_name, new_archive = "", None
+        entry: dict[str, Any] = {}
+        try:
+            short_name, entry, new_archive = _suggested_entry(tap, cm, schema_table, schema)
+        except CrossMatchError as exc:
+            snippet_error = str(exc)
+        if as_json:
+            payload = {
+                "endpoint": endpoint,
+                "url": tap.url,
+                "archive": tap.archive,
+                "table": schema_table,
+                "access_identifier": schema["access_identifier"],
+                "ra_column": schema["ra_column"],
+                "dec_column": schema["dec_column"],
+                "columns": cols.to_dicts(),
+                "suggested_entry": {short_name: entry} if entry else None,
+                "suggested_archive": new_archive,
+            }
+            sys.stdout.write(json.dumps(payload, indent=2, default=str) + "\n")
+            return 0
         console.header(f"\nTable: {console.bold(schema_table)}  ({cols.height} columns)")
         if schema["ra_column"]:
             console.info(f"  Guessed RA column:  {console.green(schema['ra_column'])}")
@@ -2507,70 +2696,43 @@ def handle_discover(
             f"  {_pad('COLUMN', 30)}{_pad('TYPE', 20)}{_pad('UCD', 30)}{_pad('UNIT', 12)}"
         )
         for row in cols.iter_rows(named=True):
-            cname = str(row.get("column_name", ""))
-            dtype = str(row.get("datatype", ""))
-            ucd = str(row.get("ucd", ""))
-            unit = str(row.get("unit", ""))
             sys.stdout.write(
-                f"  {_pad(console.cyan(cname), 30)}"
-                f"{_pad(dtype, 20)}"
-                f"{_pad(ucd, 30)}"
-                f"{_pad(unit, 12)}\n"
+                f"  {_pad(console.cyan(str(row.get('column_name', ''))), 30)}"
+                f"{_pad(str(row.get('datatype', '')), 20)}"
+                f"{_pad(str(row.get('ucd', '')), 30)}"
+                f"{_pad(str(row.get('unit', '')), 12)}\n"
             )
-
-        # ── suggested YAML config snippet ───────────────────────────────
-        try:
-            archive_name, service_id, _ = endpoint_archive(endpoint)
-        except Exception:
-            archive_name, service_id = None, "tap_service"
-        if archive_name is None:
-            archive_name = endpoint.lower()
-        try:
-            short_name, entry = catalogue_entry_from_schema(
-                schema_table,
-                schema,
-                archive=archive_name,
-                service_id=service_id,
-            )
+        if snippet_error is not None:
+            console.hint(f"No YAML snippet: {snippet_error}")
+        else:
             tip = f"# ─── Suggested entry (or: xmatcher adopt {endpoint} {schema_table}) ───"
             sys.stdout.write(f"\n{console.dim(tip)}\n")
             sys.stdout.write(format_catalogue_yaml(short_name, entry))
-        except Exception as exc:
-            console.hint(f"Could not build a full snippet ({exc}); showing minimal stub.")
-            short_name = schema_table.rsplit(".", 1)[-1] if "." in schema_table else schema_table
-            sys.stdout.write(f"  {short_name}:\n")
-            sys.stdout.write(f'    archive: "{archive_name}"\n')
-            sys.stdout.write(f'    service_id: "{service_id}"\n')
-            sys.stdout.write(f'    access_identifier: "{schema_table}"\n')
-            if schema.get("ra_column"):
-                sys.stdout.write(f'    ra_column: "{schema["ra_column"]}"\n')
-            if schema.get("dec_column"):
-                sys.stdout.write(f'    dec_column: "{schema["dec_column"]}"\n')
         console.hint(
             f"Tip: `xmatcher adopt {endpoint} {schema_table}` writes this into {user_config_path()}."
         )
-    else:
-        try:
-            with Progress(f"Discovering tables on {endpoint} …", enabled=console.enabled):
-                tables = discover_tables(url, auth_session=auth_session)
-        except Exception as exc:
-            console.error(f"Failed to discover tables: {exc}")
-            return 1
-        if tables.height == 0:
-            console.error("\nNo tables found on this endpoint.")
-            return 1
-        console.info(f"\n{console.bold(str(tables.height))} table(s) on this endpoint:\n")
-        for row in tables.iter_rows(named=True):
-            schema_name = str(row.get("schema_name", ""))
-            table_name = str(row.get("table_name", ""))
-            desc = str(row.get("description", ""))
-            full = f"{schema_name}.{table_name}" if schema_name else table_name
-            desc_short = (desc[:80] + "…") if len(desc) > 80 else desc
-            sys.stdout.write(f"  {_pad(console.cyan(full), 45)}  {desc_short}\n")
-        console.hint(
-            f"Tip: use 'xmatcher discover {endpoint} --schema <table>' for column details."
-        )
-        console.hint(f"     or 'xmatcher adopt {endpoint} <table>' to save a user-config entry.")
+        return 0
+
+    try:
+        with Progress(
+            f"Discovering tables on {endpoint} …", enabled=console.enabled and not as_json
+        ):
+            tables = discover_tables(tap.url, auth_session=auth_session)
+    except Exception as exc:
+        console.error(f"Failed to discover tables: {exc}")
+        return 1
+    records = _table_records(tables)
+    if as_json:
+        payload = {"endpoint": endpoint, "url": tap.url, "archive": tap.archive, "tables": records}
+        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+        return 0 if records else 1
+    if not records:
+        console.error("\nNo tables found on this endpoint.")
+        return 1
+    console.info(f"\n{console.bold(str(len(records)))} table(s) on this endpoint:\n")
+    _write_tables(records, name_width=45, desc_width=80)
+    console.hint(f"Tip: use 'xmatcher discover {endpoint} --schema <table>' for column details.")
+    console.hint(f"     or 'xmatcher adopt {endpoint} <table>' to save a user-config entry.")
     return 0
 
 
@@ -2632,35 +2794,32 @@ def handle_adopt(
 ) -> int:
     """Probe *table* on *endpoint* and append it to the user config overlay.
 
-    ``endpoint == "hats"`` drafts the entry from a HATS tree's properties
-    (and schema) instead: *table* is then a local tree path or a remote URL.
+    *endpoint* is resolved like ``xmatcher discover`` resolves it (public
+    short name, configured archive, or TAP URL) and the archive's credentials
+    are used for the probe.  An endpoint no configured archive serves gets a
+    new archive block in the overlay.  ``endpoint == "hats"`` drafts the
+    entry from a HATS tree's properties (and schema) instead: *table* is then
+    a local tree path or a remote URL.
     """
     if endpoint.casefold() == "hats":
         return handle_adopt_hats(
             cm, table, console, catalogue_name=catalogue_name, alias=alias, dry_run=dry_run
         )
     try:
-        archive_name, service_id, tap_url = endpoint_archive(endpoint)
-    except Exception as exc:
+        tap = resolve_tap_endpoint(endpoint, cm.archives_config)
+    except InputError as exc:
+        return _report_unknown_endpoint(exc, endpoint, cm, console)
+    try:
+        archive_name, new_archive = _archive_for(tap, cm)
+    except ConfigError as exc:
         console.error(str(exc))
-        suggestion = _suggest_endpoint(endpoint, cm)
-        if suggestion:
-            console.hint(f"  {suggestion}")
         return 1
-    if archive_name is None:
-        console.error(
-            f"Endpoint '{endpoint}' has no bundled archive mapping; "
-            "cannot adopt into xmatcher.yaml yet."
-        )
-        return 1
-    if archive_name not in cm.archives_config:
-        console.error(f"Archive '{archive_name}' is not in the active config.")
-        return 1
+    auth_session = cm.auth_config.get_auth_session(archive_name)
 
-    console.info(f"Probing {console.cyan(table)} on {console.cyan(tap_url)} …")
+    console.info(f"Probing {console.cyan(table)} on {console.cyan(tap.url)} …")
     try:
         with Progress(f"Fetching schema for '{table}' …", enabled=console.enabled):
-            schema = get_table_schema(tap_url, table)
+            schema = get_table_schema(tap.url, table, auth_session=auth_session)
     except Exception as exc:
         console.error(f"Failed to query schema for '{table}': {exc}")
         return 1
@@ -2673,7 +2832,7 @@ def handle_adopt(
             table,
             schema,
             archive=archive_name,
-            service_id=service_id,
+            service_id=tap.service_id,
             name=catalogue_name,
         )
     except Exception as exc:
@@ -2684,6 +2843,8 @@ def handle_adopt(
     if dry_run:
         console.info(f"Dry run — would write to {user_config_path()}:\n")
         sys.stdout.write(snippet)
+        if new_archive is not None:
+            sys.stdout.write(f"  # adds archive: {archive_name} -> {tap.url}\n")
         if alias:
             sys.stdout.write(f"  # alias: {alias.lower()} -> {name}\n")
         return 0
@@ -2715,13 +2876,15 @@ def handle_adopt(
             name,
             entry,
             alias=alias,
-            archives={archive_name: cm.archives_config[archive_name]},
+            archives={archive_name: new_archive or cm.archives_config[archive_name]},
         )
     except ConfigError as exc:
         console.error(str(exc))
         return 1
 
     console.info(f"Adopted {console.bold(name)} → {path}")
+    if new_archive is not None:
+        console.info(f"Archive {console.cyan(archive_name)} → {tap.url}")
     if alias:
         console.info(f"Alias {console.cyan(alias.lower())} → {name}")
     console.hint(f"Try: xmatcher describe {alias or name}")
@@ -2890,6 +3053,8 @@ def _run_match_subcommand(argv: Sequence[str]) -> int:
 def _run_sync_subcommand(argv: Sequence[str]) -> int:
     parser = _build_sync_subparser()
     args = parser.parse_args(list(argv))
+    if args.output_dir and len(args.catalogues) > 1:
+        parser.error("--output-dir accepts a single catalogue at a time")
     setup_logging(args.verbose)
     console = _make_console(no_color=bool(getattr(args, "no_color", False)))
     cm = _load_cli_crossmatch(args.config_file, console)
@@ -2902,22 +3067,25 @@ def _run_sync_subcommand(argv: Sequence[str]) -> int:
         from .storage import all_cache_roots, community_roots
 
         cache_cfg = cm.config.get("cache", {}) if isinstance(cm.config, dict) else {}
-        roots = all_cache_roots(cache_cfg)
-        read_roots = community_roots(cache_cfg)
-        if args.cache_root:
-            roots = [args.cache_root, *(r for r in roots if r != args.cache_root)]
-        cache_root = roots[0]
+        cache_root: str | None = None
+        replicas: list[str] = []
+        read_roots: list[str] = []
+        if not args.output_dir:
+            # A direct --output-dir sync touches no cache, replica or community root.
+            roots = all_cache_roots(cache_cfg)
+            if args.cache_root:
+                roots = [args.cache_root, *(r for r in roots if r != args.cache_root)]
+            cache_root, replicas = roots[0], roots[1:]
+            read_roots = community_roots(cache_cfg)
         rate_limit = args.rate_limit_rps
         if rate_limit is None:
             rate_limit = float(cache_cfg.get("rate_limit_rps", 1.0))
-        if args.output_dir and len(args.catalogues) > 1:
-            raise CrossMatchError("--output-dir accepts a single catalogue at a time.")
         total = SyncStats()
         for name in args.catalogues:
             resolved = cm.resolve_name(name)
             cat_cfg = cm.catalogues_config.get(resolved, {})
             src = cm.resolve_source(name, {})
-            if not args.output_dir:
+            if cache_root is not None:
                 in_place = resolve_in_place(src, read_roots=read_roots, cache_root=cache_root)
                 if in_place is not None:
                     console.info(
@@ -2929,14 +3097,18 @@ def _run_sync_subcommand(argv: Sequence[str]) -> int:
             one_limit = rate_limit
             if args.rate_limit_rps is None:
                 one_limit = float((cat_cfg.get("sync") or {}).get("rate_limit_rps", rate_limit))
-            dest_label = f"dir: {args.output_dir}" if args.output_dir else f"cache: {cache_root}"
+            dest_label = (
+                f"output directory: {args.output_dir}"
+                if args.output_dir
+                else f"cache: {cache_root}"
+            )
             progress = Progress(f"Syncing {name} ({dest_label})", enabled=console.enabled)
             with progress:
                 stats = sync_catalogue(
                     src,
                     cache_root=cache_root,
                     output_dir=args.output_dir,
-                    replica_roots=roots[1:],
+                    replica_roots=replicas,
                     rate_limit_rps=one_limit,
                     workers=int(args.workers),
                     force=bool(args.force_sync),
@@ -2974,6 +3146,12 @@ def _run_project_hats(argv: Sequence[str]) -> int:
 
         columns = [c.strip() for c in args.columns.split(",") if c.strip()]
         source = cm.resolve_source(args.source, {})
+        if source.is_local and source.access_method != "hats":
+            raise InputError(
+                f"project-hats reads a HATS catalogue; '{args.source}' is a plain file. "
+                f"Convert it first: xmatcher convert {args.source} OUT.hats "
+                f"[--columns {args.columns}]"
+            )
         progress = Progress(f"Projecting {args.source}", enabled=console.enabled)
         with progress:
             stats = project_hats(
@@ -3192,36 +3370,76 @@ def _run_adopt_subcommand(argv: Sequence[str]) -> int:
     )
 
 
-def _run_no_pos_subcommand(argv: Sequence[str], name: str) -> int:
-    """Dispatch a subcommand with no required positional (list, discover, search)."""
-    parser_builders = {
-        "list": _build_list_subparser,
-        "discover": _build_discover_subparser,
-        "search": _build_search_subparser,
-    }
-    if name not in parser_builders:
-        raise ValueError(f"_run_no_pos_subcommand got unknown name {name!r}")
-    parser = parser_builders[name]()
+def _run_list(argv: Sequence[str]) -> int:
+    parser = _build_list_subparser()
     args = parser.parse_args(list(argv))
+    if args.refresh and not args.show_hats:
+        parser.error("--refresh applies to --hats only")
     setup_logging(args.verbose)
-    console = _make_console(no_color=bool(getattr(args, "no_color", False)))
+    console = _make_console(no_color=bool(args.no_color))
     cm = _load_cli_crossmatch(args.config_file, console)
     if cm is None:
         return 1
 
     def body() -> int:
-        if name == "list":
-            if getattr(args, "show_hats", False):
-                return list_hats_catalogues(console)
-            list_catalogues(cm, console, show_aliases=bool(getattr(args, "show_aliases", False)))
-            return 0
-        if name == "discover":
-            return handle_discover(cm, args.endpoint, args.schema_table, console)
-        if name == "search":
-            return handle_search(cm, args.pattern, console)
-        raise AssertionError(f"unreachable: {name}")  # pragma: no cover
+        if args.show_hats:
+            return list_hats_catalogues(console, refresh=bool(args.refresh))
+        list_catalogues(cm, console, show_aliases=bool(args.show_aliases))
+        return 0
 
     return _guarded(cm, console, body)
+
+
+def _run_discover(argv: Sequence[str]) -> int:
+    args = _build_discover_subparser().parse_args(list(argv))
+    setup_logging(args.verbose)
+    console = _make_console(no_color=bool(args.no_color))
+    cm = _load_cli_crossmatch(args.config_file, console)
+    if cm is None:
+        return 1
+    return _guarded(
+        cm,
+        console,
+        lambda: handle_discover(
+            cm, args.endpoint, args.schema_table, console, as_json=args.as_json
+        ),
+    )
+
+
+def _run_search(argv: Sequence[str]) -> int:
+    args = _build_search_subparser().parse_args(list(argv))
+    setup_logging(args.verbose)
+    console = _make_console(no_color=bool(args.no_color))
+    cm = _load_cli_crossmatch(args.config_file, console)
+    if cm is None:
+        return 1
+    return _guarded(
+        cm,
+        console,
+        lambda: handle_search(
+            cm, args.pattern, console, as_json=args.as_json, timeout_s=args.timeout_s
+        ),
+    )
+
+
+def _build_help_subparser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="xmatcher help",
+        description="Show the top-level help, or the help of one command.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("command", nargs="?", choices=list(COMMANDS), help="Command to describe.")
+    return parser
+
+
+def _run_help(argv: Sequence[str]) -> int:
+    """``xmatcher help [COMMAND]``: print the requested help and exit 0."""
+    args = _build_help_subparser().parse_args(list(argv))
+    if args.command in (None, "help"):
+        _build_top_parser().print_help()
+    else:
+        COMMANDS[args.command].parser().print_help()
+    return 0
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -3470,39 +3688,60 @@ def _doctor_exit_code(report: dict[str, Any], *, strict: bool = False) -> int:
     return 0
 
 
+def _doctor_summary(report: dict[str, Any], *, overlays: bool) -> str:
+    added = "overlay addition(s)" if overlays else "user-only"
+    return (
+        f"{len(report['outdated_fields'])} outdated, "
+        f"{len(report['alias_redirects'])} alias redirect(s), "
+        f"{len(report['missing_in_user'])} missing, {len(report['user_only'])} {added}"
+    )
+
+
 def _emit_doctor_human(
     report: dict[str, Any],
     *,
     console: Console,
     active_path: Path | None,
+    overlays: Sequence[Path],
     bundled_path: Path,
     strict: bool,
     quiet: bool,
 ) -> int:
-    """Render the drift report to stdout, then return the chosen exit code."""
+    """Render the drift report to stdout, then return the chosen exit code.
+
+    ``active_path`` is an explicit ``--config`` file (compared alone);
+    ``overlays`` are the user/project overlays merged over the baseline.
+    With neither there is no user config and nothing can drift.
+    """
     rc = _doctor_exit_code(report, strict=strict)
+    no_user_config = active_path is None and not overlays
+    summary = _doctor_summary(report, overlays=bool(overlays))
 
     if quiet:
-        n_outdated = len(report["outdated_fields"])
-        n_missing = len(report["missing_in_user"])
-        n_user_only = len(report["user_only"])
-        n_alias = len(report["alias_redirects"])
+        if no_user_config:
+            sys.stdout.write("xmatcher doctor: no user config — the bundled baseline is active.\n")
+            return rc
         marker = "[strict] " if strict and rc == 0 else ""
         verb = "drift" if rc else "matches baseline"
-        sys.stdout.write(
-            f"xmatcher doctor: {n_outdated} outdated, "
-            f"{n_alias} alias redirect(s), {n_missing} missing, "
-            f"{n_user_only} user-only — {marker}{verb}.\n"
-        )
+        sys.stdout.write(f"xmatcher doctor: {summary} — {marker}{verb}.\n")
         return rc
 
     # ---- header ---------------------------------------------------
     console.header("xmatcher doctor — configuration drift report")
-    console.info(
-        f"  active config:   {console.cyan(str(active_path) if active_path else '(bundled default)')}"
-    )
+    if active_path is not None:
+        console.info(f"  active config:    {console.cyan(str(active_path))} (compared alone)")
+    elif overlays:
+        console.info(
+            f"  user overlays:    {console.cyan(', '.join(str(path) for path in overlays))} "
+            "(merged over the baseline)"
+        )
+    else:
+        console.info(f"  active config:    {console.cyan('bundled default (no user config)')}")
     console.info(f"  bundled baseline: {console.dim(str(bundled_path))}")
     sys.stdout.write("\n")
+    if no_user_config:
+        console.info("xmatcher doctor: no user config — the bundled baseline is active.")
+        return rc
 
     # ---- outdated fields ------------------------------------------
     if report["outdated_fields"]:
@@ -3552,31 +3791,22 @@ def _emit_doctor_human(
     else:
         console.dim_print("  [ MISSING IN USER ] — none.\n")
 
-    # ---- user-only -------------------------------------------------
+    # ---- user-only / overlay additions ----------------------------
+    added_label = "[ OVERLAY ADDITIONS ]" if overlays else "[ USER-ONLY ]"
     if report["user_only"]:
-        console.header(console.cyan("[ USER-ONLY ] — local additions"))
+        console.header(console.cyan(f"{added_label} — local additions"))
         for entry in report["user_only"]:
             kind = entry["section_type"]
             sys.stdout.write(f"  + {kind}: {console.cyan(entry['name'])}\n")
         sys.stdout.write("\n")
     else:
-        console.dim_print("  [ USER-ONLY ] — none.\n")
+        console.dim_print(f"  {added_label} — none.\n")
 
     # ---- verdict ---------------------------------------------------
-    n_outdated = len(report["outdated_fields"])
-    n_missing = len(report["missing_in_user"])
-    n_user_only = len(report["user_only"])
-    n_alias = len(report["alias_redirects"])
     if rc == 0:
-        console.info(
-            f"xmatcher doctor: {n_outdated} outdated, {n_alias} alias redirect(s), "
-            f"{n_missing} missing, {n_user_only} user-only — matches baseline."
-        )
+        console.info(f"xmatcher doctor: {summary} — matches baseline.")
     else:
-        console.error(
-            f"xmatcher doctor: {n_outdated} outdated, {n_alias} alias redirect(s), "
-            f"{n_missing} missing, {n_user_only} user-only — drift detected."
-        )
+        console.error(f"xmatcher doctor: {summary} — drift detected.")
     return rc
 
 
@@ -3584,6 +3814,7 @@ def _emit_doctor_json(
     report: dict[str, Any],
     *,
     active_path: Path | None,
+    overlays: Sequence[Path],
     bundled_path: Path,
     strict: bool,
 ) -> int:
@@ -3592,7 +3823,9 @@ def _emit_doctor_json(
     payload = {
         "drift": rc != 0,
         "strict": strict,
+        "user_config": active_path is not None or bool(overlays),
         "config_active": str(active_path) if active_path else None,
+        "config_overlays": [str(path) for path in overlays],
         "config_bundled": str(bundled_path),
         "outdated_fields": [
             {k: v for k, v in e.items() if k != "_bucket"} for e in report["outdated_fields"]
@@ -3617,16 +3850,21 @@ def _emit_doctor_json(
 
 
 def _run_doctor(argv: Sequence[str]) -> int:
-    """Dispatch ``xmatcher doctor``: compare active config to bundled baseline.
+    """Dispatch ``xmatcher doctor``: compare the active config to the bundled baseline.
 
-    Loads the user's active ``xmatcher.yaml`` (via :class:`CrossMatch` so the
-    resolver logic matches every other subcommand) and the bundled yaml via
-    :func:`_load_bundled_config`, builds a drift report, then renders it
-    either human-readable or JSON based on the flags.
+    With ``--config FILE`` the file is the whole configuration and is compared
+    alone.  Otherwise the active configuration is the bundled baseline with
+    the user (``~/.config/xmatcher/xmatcher.yaml``) and project
+    (``./xmatcher.yaml``) overlays merged over it, exactly as every command
+    loads it; the merged view is compared, so entries an overlay does not
+    mention are not "missing", and the entries it adds are reported as
+    overlay additions.  Without an overlay there is no user config.
 
     Exit codes: 0 (matches baseline / informational only), 1 (drift detected),
-    2 (cannot load / invalid — handled by argparse).
+    2 (cannot load / invalid).
     """
+    from .user_config import deep_merge, load_yaml_mapping, overlay_paths  # noqa: PLC0415
+
     parser = _build_doctor_subparser()
     args = parser.parse_args(list(argv))
     setup_logging(args.verbose)
@@ -3640,45 +3878,142 @@ def _run_doctor(argv: Sequence[str]) -> int:
         console.error(f"Error: {exc}")
         return 2
 
-    # Load the user's active config.  We use CrossMatch directly so the
-    # default-resolution chain (--config > ~/.config/xmatcher > bundled) is
-    # shared with every other subcommand.  Falling back to the bundled
-    # config here would be misleading — the user just asked "how does my
-    # config differ?" and the answer is "there is no user config".
-    user_path: Path | None = None
-    user_cfg: dict[str, Any] = {}
     from .crossmatch import CrossMatch  # noqa: PLC0415 - keeps --help light
 
+    active_path: Path | None = None
+    overlays: list[Path] = []
     try:
-        cm = CrossMatch(config_file=args.config_file)
-        user_path = cm.config_file
-        # Re-load raw YAML so we keep the user's field form (we want to
-        # report what the user actually wrote, not the merged view).
-        with open(user_path) as fh:
-            user_cfg = yaml.safe_load(fh) or {}
+        # Validates the active configuration exactly as every command loads it.
+        CrossMatch(config_file=args.config_file)
+        if args.config_file:
+            active_path = Path(args.config_file)
+            active_cfg = load_yaml_mapping(active_path)
+        else:
+            overlays = overlay_paths()
+            active_cfg = bundled_cfg
+            for overlay in overlays:
+                active_cfg = deep_merge(active_cfg, load_yaml_mapping(overlay))
     except (ConfigError, OSError, yaml.YAMLError) as exc:
         console.error(f"Error: could not load active config: {exc}")
         return 2
-    if not isinstance(user_cfg, dict):
-        console.error("Error: active config is not a YAML mapping.")
-        return 2
 
-    report = _diff_configs(bundled_cfg, user_cfg)
+    report = _diff_configs(bundled_cfg, active_cfg)
+    strict = bool(args.strict)
     if args.as_json:
         return _emit_doctor_json(
             report,
-            active_path=user_path,
+            active_path=active_path,
+            overlays=overlays,
             bundled_path=bundled_path,
-            strict=getattr(args, "strict", False),
+            strict=strict,
         )
     return _emit_doctor_human(
         report,
         console=console,
-        active_path=user_path,
+        active_path=active_path,
+        overlays=overlays,
         bundled_path=bundled_path,
-        strict=getattr(args, "strict", False),
-        quiet=getattr(args, "quiet", False),
+        strict=strict,
+        quiet=bool(args.quiet),
     )
+
+
+@dataclass(frozen=True)
+class Command:
+    """One subcommand: its help summary, parser, runner and completion kind.
+
+    ``completes`` is what its first positional completes as in the shell
+    scripts: ``catalogue``, ``endpoint``, ``shell``, ``command``, ``file``, or
+    ``None`` for nothing.
+    """
+
+    summary: str
+    parser: Callable[[], argparse.ArgumentParser]
+    run: Callable[[Sequence[str]], int]
+    completes: str | None = None
+
+
+#: Every subcommand, in help order.  Dispatch, the top-level help and the
+#: bash / zsh / fish completion scripts are all generated from this table.
+COMMANDS: dict[str, Command] = {
+    "match": Command(
+        "cross-match catalogues (the default for `xmatcher CAT1 CAT2`)",
+        _build_match_subparser,
+        _run_match_subcommand,
+        "catalogue",
+    ),
+    "list": Command(
+        "list configured catalogues and their aliases", _build_list_subparser, _run_list
+    ),
+    "describe": Command(
+        "show columns & access info for a catalogue",
+        _build_describe_subparser,
+        _run_simple_describe,
+        "catalogue",
+    ),
+    "discover": Command(
+        "browse tables and columns on a remote TAP endpoint",
+        _build_discover_subparser,
+        _run_discover,
+        "endpoint",
+    ),
+    "search": Command(
+        "search every TAP endpoint for tables matching a substring",
+        _build_search_subparser,
+        _run_search,
+    ),
+    "adopt": Command(
+        "add a remote table or HATS catalogue to your configuration",
+        _build_adopt_subparser,
+        _run_adopt_subcommand,
+        "endpoint",
+    ),
+    "sync": Command(
+        "store a local copy of remote catalogues in the HATS cache",
+        _build_sync_subparser,
+        _run_sync_subcommand,
+        "catalogue",
+    ),
+    "project-hats": Command(
+        "write selected columns to a new HATS catalogue",
+        _build_project_hats_subparser,
+        _run_project_hats,
+        "catalogue",
+    ),
+    "export-hats": Command(
+        "write a HATS catalogue to one Parquet or FITS file",
+        _build_export_hats_subparser,
+        _run_export_hats,
+        "catalogue",
+    ),
+    "qa-hats": Command(
+        "run 6-layer bounded-memory QA on a HATS catalogue",
+        _build_qa_hats_subparser,
+        _run_qa_hats,
+        "file",
+    ),
+    "convert": Command(
+        "convert between FITS, Parquet, HATS and CSV (any direction)",
+        _build_convert_subparser,
+        _run_convert,
+        "file",
+    ),
+    "completion": Command(
+        "emit a shell tab-completion script (bash | zsh | fish)",
+        _build_completion_subparser,
+        _run_completion,
+        "shell",
+    ),
+    "doctor": Command(
+        "report drift between your xmatcher.yaml and the bundled baseline",
+        _build_doctor_subparser,
+        _run_doctor,
+    ),
+    "help": Command(
+        "show the help of xmatcher or of one command", _build_help_subparser, _run_help, "command"
+    ),
+}
+SUBCOMMANDS = tuple(COMMANDS)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3690,8 +4025,8 @@ def main(argv: list[str] | None = None) -> int:
       subcommands and a few examples (via :func:`_build_top_parser`).
     * ``xmatcher --version``            → handled natively by every parser
       via ``argparse``'s ``action="version"`` (prints version, exits 0).
-    * ``xmatcher <subcommand> …``      → dedicated subcommand parser, with
-      grouped options and colour-aware output.
+    * ``xmatcher <subcommand> …``      → the :data:`COMMANDS` entry's parser
+      and runner (``xmatcher help [COMMAND]`` prints a help text).
     * Anything else                    → defaults to the ``match`` subcommand
       so ``xmatcher cat1 cat2`` works directly without an explicit ``match``
       keyword.
@@ -3709,31 +4044,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     cmd, remaining = _split_subcommand(argv_list)
-
-    if cmd == "match":
-        return _run_match_subcommand(remaining)
-    if cmd == "sync":
-        return _run_sync_subcommand(remaining)
-    if cmd == "project-hats":
-        return _run_project_hats(remaining)
-    if cmd == "export-hats":
-        return _run_export_hats(remaining)
-    if cmd == "qa-hats":
-        return _run_qa_hats(remaining)
-    if cmd == "convert":
-        return _run_convert(remaining)
-    if cmd == "describe":
-        return _run_simple_describe(remaining)
-    if cmd == "adopt":
-        return _run_adopt_subcommand(remaining)
-    if cmd == "completion":
-        return _run_completion(remaining)
-    if cmd == "doctor":
-        return _run_doctor(remaining)
-    if cmd in ("list", "discover", "search"):
-        return _run_no_pos_subcommand(remaining, cmd)
-
-    return _run_match_subcommand(argv_list)
+    if cmd is None:
+        return _run_match_subcommand(argv_list)
+    return COMMANDS[cmd].run(remaining)
 
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@ from typing import Any
 _VOT = """<?xml version="1.0"?>
 <VOTABLE version="1.4">
 <RESOURCE type="results">
+<INFO name="QUERY_STATUS" value="%s"/>
 <TABLE>
 %s
 <DATA><TABLEDATA>
@@ -56,7 +57,7 @@ def _field_xml(col: str, value: Any) -> str:
     return f'<FIELD name="{col}" datatype="{dtype}"/>'
 
 
-def _votable(cols: Sequence[str], rows: Sequence[dict[str, Any]]) -> str:
+def _votable(cols: Sequence[str], rows: Sequence[dict[str, Any]], status: str = "OK") -> str:
     first = rows[0] if rows else None
     fields = "".join(_field_xml(c, first.get(c) if first else 0) for c in cols)
     lines = [
@@ -65,7 +66,7 @@ def _votable(cols: Sequence[str], rows: Sequence[dict[str, Any]]) -> str:
         + "</TR>"
         for r in rows
     ]
-    return _VOT % (fields, "\n".join(lines))
+    return _VOT % (status, fields, "\n".join(lines))
 
 
 def _parse_literal(text: str) -> Any:
@@ -126,6 +127,8 @@ class FakeTAPServer:
         self.rows: list[dict[str, Any]] = [dict(r) for r in rows]
         self.queries: list[str] = []
         self.jobs: dict[str, dict[str, Any]] = {}
+        # QUERY_STATUS of every result ("OVERFLOW" mimics a MAXREC truncation).
+        self.status = "OK"
         self._lock = threading.Lock()
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), self._handler_cls())
         self.port = self.httpd.server_address[1]
@@ -214,7 +217,7 @@ class FakeTAPServer:
                 elif suffix == "/results":
                     job_rows = server.jobs[jid]["rows"]
                     cols = list(job_rows[0].keys()) if job_rows else server.cols
-                    self._send(200, _votable(cols, job_rows))
+                    self._send(200, _votable(cols, job_rows, server.status))
                 else:
                     base = f"http://127.0.0.1:{server.port}"
                     self._send(200, _JOB_XML.format(jid=jid, base=base))

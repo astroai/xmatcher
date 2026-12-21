@@ -6,8 +6,6 @@ import hashlib
 import json
 import math
 import os
-import shutil
-import tempfile
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -16,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 import polars as pl
+
+from .release_io import is_sha256_hex, publish_directory, write_durable
 
 # Persisted v1 wire names stay fixed across the package rename to preserve IDs.
 ASSOCIATION_SCHEMA_VERSION = "xmatch.association.v1"
@@ -90,25 +90,16 @@ def _exact_keys(data: Mapping[str, Any], expected: set[str], name: str) -> None:
 
 def _sha256(value: str, name: str) -> str:
     digest = _text(value, name)
-    if not digest.startswith("sha256:") or len(digest) != 71:
-        raise ValueError(f"{name} must be 'sha256:' followed by 64 hexadecimal digits")
-    try:
-        int(digest[7:], 16)
-    except ValueError as exc:
-        raise ValueError(f"{name} must be 'sha256:' followed by 64 hexadecimal digits") from exc
+    if not digest.startswith("sha256:") or not is_sha256_hex(digest[7:]):
+        raise ValueError(f"{name} must be 'sha256:' followed by 64 lowercase hexadecimal digits")
     return digest
 
 
 def _content_id(value: str, schema_version: str, name: str) -> str:
     identifier = _text(value, name)
     prefix = f"{schema_version}:"
-    digest = identifier.removeprefix(prefix)
-    if not identifier.startswith(prefix) or len(digest) != 64:
+    if not identifier.startswith(prefix) or not is_sha256_hex(identifier.removeprefix(prefix)):
         raise ValueError(f"{name} must identify {schema_version}")
-    try:
-        int(digest, 16)
-    except ValueError as exc:
-        raise ValueError(f"{name} must identify {schema_version}") from exc
     return identifier
 
 
@@ -533,13 +524,7 @@ def write_association_release(
             "parent_release_id",
         )
 
-    target = Path(directory)
-    if target.exists() or target.is_symlink():
-        raise FileExistsError(f"association release path already exists: {target}")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = Path(tempfile.mkdtemp(prefix=f".{target.name}.tmp-", dir=target.parent))
-
-    try:
+    with publish_directory(directory, what="association release") as temporary:
         digest = hashlib.sha256()
         count = 0
         previous_id: str | None = None
@@ -578,21 +563,8 @@ def write_association_release(
             release_id=_release_id(**identity),
             **identity,
         )
-        manifest_path = temporary / _RELEASE_MANIFEST
-        with manifest_path.open("xb") as handle:
-            handle.write(_canonical_json(manifest.to_dict()) + b"\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-
-        if target.exists() or target.is_symlink():
-            raise FileExistsError(f"association release path already exists: {target}")
-        # one local publisher owns a target path; concurrent object-store
-        # publication should use the provider's conditional-create primitive.
-        temporary.rename(target)
-        return manifest
-    except BaseException:
-        shutil.rmtree(temporary, ignore_errors=True)
-        raise
+        write_durable(temporary / _RELEASE_MANIFEST, _canonical_json(manifest.to_dict()) + b"\n")
+    return manifest
 
 
 @dataclass(frozen=True)
@@ -984,12 +956,7 @@ def write_association_member_equivalence_release(
     if current_manifest.parent_release_id != parent_manifest.release_id:
         raise ValueError("association releases are not direct parent/current lineage")
 
-    target = Path(directory)
-    if target.exists() or target.is_symlink():
-        raise FileExistsError(f"association member equivalence path already exists: {target}")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = Path(tempfile.mkdtemp(prefix=f".{target.name}.tmp-", dir=target.parent))
-    try:
+    with publish_directory(directory, what="association member equivalence") as temporary:
         digest = hashlib.sha256()
         count = 0
         previous_id: str | None = None
@@ -1046,20 +1013,8 @@ def write_association_member_equivalence_release(
             equivalence_release_id=_member_equivalence_release_id(**identity),
             **identity,
         )
-        manifest_path = temporary / _RELEASE_MANIFEST
-        with manifest_path.open("xb") as handle:
-            handle.write(_canonical_json(manifest.to_dict()) + b"\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        if target.exists() or target.is_symlink():
-            raise FileExistsError(f"association member equivalence path already exists: {target}")
-        # one local publisher owns a target path; object stores need
-        # their native conditional-create primitive for concurrent publication.
-        temporary.rename(target)
-        return manifest
-    except BaseException:
-        shutil.rmtree(temporary, ignore_errors=True)
-        raise
+        write_durable(temporary / _RELEASE_MANIFEST, _canonical_json(manifest.to_dict()) + b"\n")
+    return manifest
 
 
 def _current_to_parent_equivalences(
@@ -1618,13 +1573,7 @@ def write_association_component_release(
             raise ValueError("parent component release does not match association release lineage")
         parent_component_release_id = parent_manifest.component_release_id
 
-    target = Path(directory)
-    if target.exists() or target.is_symlink():
-        raise FileExistsError(f"association component release path already exists: {target}")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = Path(tempfile.mkdtemp(prefix=f".{target.name}.tmp-", dir=target.parent))
-
-    try:
+    with publish_directory(directory, what="association component release") as temporary:
         digest = hashlib.sha256()
         component_count = 0
         membership_count = 0
@@ -1697,21 +1646,8 @@ def write_association_component_release(
             component_release_id=_component_release_id(**identity),
             **identity,
         )
-        manifest_path = temporary / _RELEASE_MANIFEST
-        with manifest_path.open("xb") as handle:
-            handle.write(_canonical_json(manifest.to_dict()) + b"\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-
-        if target.exists() or target.is_symlink():
-            raise FileExistsError(f"association component release path already exists: {target}")
-        # one local publisher owns a target path; concurrent object-store
-        # publication should use the provider's conditional-create primitive.
-        temporary.rename(target)
-        return manifest
-    except BaseException:
-        shutil.rmtree(temporary, ignore_errors=True)
-        raise
+        write_durable(temporary / _RELEASE_MANIFEST, _canonical_json(manifest.to_dict()) + b"\n")
+    return manifest
 
 
 def _component_partition(
@@ -2476,12 +2412,7 @@ def write_association_component_delta_release(
         current_component_directory,
         member_equivalence_directory=member_equivalence_directory,
     )
-    target = Path(directory)
-    if target.exists() or target.is_symlink():
-        raise FileExistsError(f"association component delta path already exists: {target}")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = Path(tempfile.mkdtemp(prefix=f".{target.name}.tmp-", dir=target.parent))
-    try:
+    with publish_directory(directory, what="association component delta") as temporary:
         digest = hashlib.sha256()
         deltas_path = temporary / _COMPONENT_DELTAS
         with deltas_path.open("xb") as handle:
@@ -2503,17 +2434,5 @@ def write_association_component_delta_release(
             delta_release_id=_component_delta_release_id(**identity),
             **identity,
         )
-        manifest_path = temporary / _RELEASE_MANIFEST
-        with manifest_path.open("xb") as handle:
-            handle.write(_canonical_json(manifest.to_dict()) + b"\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        if target.exists() or target.is_symlink():
-            raise FileExistsError(f"association component delta path already exists: {target}")
-        # one local publisher owns a target path; object stores need
-        # their native conditional-create operation for concurrent publication.
-        temporary.rename(target)
-        return manifest
-    except BaseException:
-        shutil.rmtree(temporary, ignore_errors=True)
-        raise
+        write_durable(temporary / _RELEASE_MANIFEST, _canonical_json(manifest.to_dict()) + b"\n")
+    return manifest

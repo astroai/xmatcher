@@ -8,13 +8,10 @@ scientific likelihoods before adopting associations.
 from __future__ import annotations
 
 import dataclasses
-import hashlib
 import itertools
 import json
 import math
-import os
 import shutil
-import tempfile
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
@@ -24,11 +21,13 @@ from .exceptions import CrossMatchError
 from .io_utils import FrameLike, to_lazy
 from .matchers import MatchSpec
 from .out_of_core import match_to_output
+from .release_io import canonical_json, content_id, file_sha256, publish_directory, write_durable
 from .request import MatchRequest
 from .sources import CatalogueSource
 
-# Persisted v1 wire names stay fixed across the package rename to preserve releases.
-_SCHEMA = "xmatch.candidates.release.v1"
+# v2: prefixed file checksums, no score semantics (pairs carry no score), and
+# verified namespace-order, epoch and survey-pair invariants.
+_SCHEMA = "xmatch.candidates.release.v2"
 _PAIR_SCHEMA = {
     "source_id": pl.String,
     "candidate_id": pl.String,
@@ -37,14 +36,6 @@ _PAIR_SCHEMA = {
     "sep_arcsec": pl.Float64,
     "evaluation_epoch_jyear": pl.Float64,
 }
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def write_candidate_release(
@@ -70,7 +61,7 @@ def write_candidate_release(
 
     output = Path(directory)
     if output.exists() or output.is_symlink():
-        raise FileExistsError(output)
+        raise FileExistsError(f"candidate release path already exists: {output}")
     if not sources or any(not source.is_local for source in sources):
         raise ValueError("sources must contain local CatalogueSource inputs")
     if any(source.frame.lower() != "icrs" for source in sources):
@@ -111,12 +102,7 @@ def write_candidate_release(
         if not requested <= set(combinations):
             raise ValueError("survey_pairs must name distinct registered release namespaces")
         combinations = sorted(requested)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    lock = output.parent / f".{output.name}.lock"
-    lock.mkdir()
-    temporary: Path | None = None
-    try:
-        temporary = Path(tempfile.mkdtemp(prefix=f".{output.name}-", dir=output.parent))
+    with publish_directory(output, what="candidate release") as temporary:
         scratch = temporary / "scratch"
         scratch.mkdir()
         normalized: dict[str, CatalogueSource] = {}
@@ -240,7 +226,7 @@ def write_candidate_release(
         ).sort("source_id").sink_parquet(temporary / "sources.parquet", engine="streaming")
         files = {
             name: {
-                "sha256": _sha256(temporary / name),
+                "sha256": file_sha256(temporary / name),
                 "rows": pl.scan_parquet(temporary / name)
                 .select(pl.len())
                 .collect(engine="streaming")
@@ -259,69 +245,133 @@ def write_candidate_release(
                 "target_epoch": target_epoch,
                 "survey_pairs": combinations,
             },
-            "score_semantics": "ranking_score",
             "association_state": "unevaluated_candidates",
             "provenance": provenance or {},
             "execution": statistics,
         }
-        manifest["release_id"] = (
-            f"{_SCHEMA}:"
-            + hashlib.sha256(
-                json.dumps(
-                    {key: value for key, value in manifest.items() if key != "execution"},
-                    sort_keys=True,
-                    separators=(",", ":"),
-                    allow_nan=False,
-                ).encode()
-            ).hexdigest()
-        )
-        (temporary / "manifest.json").write_text(
-            json.dumps(manifest, indent=2, allow_nan=False) + "\n"
+        manifest = json.loads(canonical_json(manifest))
+        manifest["release_id"] = content_id(_SCHEMA, _identity(manifest))
+        write_durable(
+            temporary / "manifest.json",
+            (json.dumps(manifest, indent=2, allow_nan=False) + "\n").encode(),
         )
         shutil.rmtree(scratch)
         manifest = verify_candidate_release(temporary)
-        if output.exists() or output.is_symlink():
-            raise FileExistsError(output)
-        os.rename(temporary, output)
-        return manifest
-    finally:
-        if temporary is not None and temporary.exists():
-            shutil.rmtree(temporary)
-        lock.rmdir()
+    return manifest
+
+
+_MANIFEST_KEYS = {
+    "schema_version",
+    "release_id",
+    "source_count",
+    "candidate_count",
+    "input_release_ids",
+    "files",
+    "parameters",
+    "association_state",
+    "provenance",
+    "execution",
+}
+
+
+def _identity(manifest: dict) -> dict:
+    """The manifest minus its ID and the run's execution statistics."""
+    return {key: value for key, value in manifest.items() if key not in {"release_id", "execution"}}
+
+
+def _verified_parameters(manifest: dict) -> tuple[float, float | None, list[tuple[str, str]]]:
+    namespaces = manifest["input_release_ids"]
+    if (
+        not isinstance(namespaces, list)
+        or not namespaces
+        or any(not isinstance(name, str) or not name.strip() for name in namespaces)
+        or namespaces != sorted(set(namespaces))
+    ):
+        raise ValueError("input_release_ids must be sorted, unique release namespaces")
+    parameters = manifest["parameters"]
+    if not isinstance(parameters, dict) or set(parameters) != {
+        "radius_arcsec",
+        "target_epoch",
+        "survey_pairs",
+    }:
+        raise ValueError("unexpected candidate release parameters")
+    radius = parameters["radius_arcsec"]
+    if (
+        isinstance(radius, bool)
+        or not isinstance(radius, (int, float))
+        or not math.isfinite(radius)
+        or not 0 < radius <= 648000
+    ):
+        raise ValueError("invalid candidate release radius")
+    epoch = parameters["target_epoch"]
+    if epoch is not None and (
+        isinstance(epoch, bool)
+        or not isinstance(epoch, (int, float))
+        or not math.isfinite(epoch)
+        or epoch <= 0
+    ):
+        raise ValueError("target_epoch must be null or a finite positive Julian year")
+    raw_pairs = parameters["survey_pairs"]
+    if not isinstance(raw_pairs, list) or any(
+        not isinstance(pair, list)
+        or len(pair) != 2
+        or not all(isinstance(name, str) for name in pair)
+        for pair in raw_pairs
+    ):
+        raise ValueError("survey_pairs must be a list of namespace pairs")
+    pairs = [(left, right) for left, right in raw_pairs]
+    if pairs != sorted(set(pairs)) or not set(pairs) <= set(itertools.combinations(namespaces, 2)):
+        raise ValueError(
+            "survey_pairs must be sorted, unique (smaller, larger) pairs of input_release_ids"
+        )
+    return float(radius), epoch, pairs
 
 
 def verify_candidate_release(directory: str | Path) -> dict:
-    """Verify immutable payload hashes, counts and endpoint referential integrity."""
+    """Verify a candidate release's payload and its documented invariants.
+
+    Checks the file hashes and row counts, the content identity, the
+    parameters (finite radius, a null or finite positive target epoch, survey
+    pairs drawn from the input namespaces), endpoint referential integrity,
+    that every pair's source side has the lexicographically smaller namespace
+    and belongs to a declared survey pair, and that every row's
+    ``evaluation_epoch_jyear`` is the release's target epoch.
+    """
     root = Path(directory)
     manifest = json.loads((root / "manifest.json").read_text())
-    if manifest.get("schema_version") != _SCHEMA:
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != _SCHEMA:
         raise ValueError("unsupported candidate release schema")
+    if set(manifest) != _MANIFEST_KEYS:
+        raise ValueError(f"candidate release manifest fields must be {sorted(_MANIFEST_KEYS)}")
     if set(manifest["files"]) != {"sources.parquet", "candidates.parquet"}:
         raise ValueError("unexpected candidate release files")
     for name, metadata in manifest["files"].items():
-        if _sha256(root / name) != metadata["sha256"]:
+        if file_sha256(root / name) != metadata["sha256"]:
             raise ValueError(f"checksum mismatch for {name}")
         if (
             pl.scan_parquet(root / name).select(pl.len()).collect(engine="streaming").item()
             != metadata["rows"]
         ):
             raise ValueError(f"row count mismatch for {name}")
-    sources, pairs = (
-        pl.scan_parquet(root / "sources.parquet"),
-        pl.scan_parquet(root / "candidates.parquet"),
-    )
+    if manifest["release_id"] != content_id(_SCHEMA, _identity(manifest)):
+        raise ValueError("candidate release manifest identity mismatch")
     if (
         manifest["source_count"] != manifest["files"]["sources.parquet"]["rows"]
         or manifest["candidate_count"] != manifest["files"]["candidates.parquet"]["rows"]
     ):
         raise ValueError("candidate release summary count mismatch")
-    radius = manifest["parameters"]["radius_arcsec"]
+    radius, target_epoch, survey_pairs = _verified_parameters(manifest)
+    sources, pairs = (
+        pl.scan_parquet(root / "sources.parquet"),
+        pl.scan_parquet(root / "candidates.parquet"),
+    )
     if (
-        not isinstance(radius, (int, float))
-        or not math.isfinite(radius)
-        or not 0 < radius <= 648000
+        sources.filter(~pl.col("release_namespace").is_in(manifest["input_release_ids"]))
+        .select(pl.len())
+        .collect(engine="streaming")
+        .item()
     ):
-        raise ValueError("invalid candidate release radius")
+        raise ValueError("candidate release source outside input_release_ids")
     endpoints = pl.concat(
         [pairs.select("source_id"), pairs.select(pl.col("candidate_id").alias("source_id"))]
     )
@@ -366,6 +416,30 @@ def verify_candidate_release(directory: str | Path) -> dict:
     if invalid:
         raise ValueError("invalid candidate separation or endpoint namespace")
     if (
+        pairs.select((pl.col("source_namespace") >= pl.col("candidate_namespace")).any())
+        .collect(engine="streaming")
+        .item()
+    ):
+        raise ValueError("candidate pair source namespace must sort before its candidate's")
+    declared = pl.LazyFrame(
+        {
+            "source_namespace": [left for left, _ in survey_pairs],
+            "candidate_namespace": [right for _, right in survey_pairs],
+        },
+        schema={"source_namespace": pl.String, "candidate_namespace": pl.String},
+    )
+    if (
+        pairs.join(declared, on=["source_namespace", "candidate_namespace"], how="anti")
+        .select(pl.len())
+        .collect(engine="streaming")
+        .item()
+    ):
+        raise ValueError("candidate pair outside the declared survey_pairs")
+    epoch = pl.col("evaluation_epoch_jyear")
+    wrong_epoch = epoch.is_not_null() if target_epoch is None else epoch.ne_missing(target_epoch)
+    if pairs.select(wrong_epoch.any()).collect(engine="streaming").item():
+        raise ValueError("evaluation_epoch_jyear differs from the release target_epoch")
+    if (
         pairs.select(pl.struct("source_id", "candidate_id").is_duplicated().any())
         .collect(engine="streaming")
         .item()
@@ -385,17 +459,6 @@ def verify_candidate_release(directory: str | Path) -> dict:
     )
     if invalid_count:
         raise ValueError("source candidate_count mismatch")
-    identity = {
-        key: value for key, value in manifest.items() if key not in {"release_id", "execution"}
-    }
-    expected = (
-        f"{_SCHEMA}:"
-        + hashlib.sha256(
-            json.dumps(identity, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-        ).hexdigest()
-    )
-    if manifest["release_id"] != expected:
-        raise ValueError("candidate release manifest identity mismatch")
     return manifest
 
 

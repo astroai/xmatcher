@@ -26,13 +26,16 @@ xmatcher match a.parquet b.csv -r 1.5
 
 ## Global options
 
-Every subcommand accepts these options, before or after the subcommand name:
+Every subcommand accepts these options, before or after the subcommand name
+(except `--config`, as noted). A numeric option outside its range (a zero
+worker count, a negative rate limit, ...) is a usage error: the command prints
+the usage line and exits with status 2.
 
 | Option | Default | Description |
 |---|---|---|
 | `-h`, `--help` | | Show help and exit. |
 | `-v`, `--verbose` | `0` | Increase log verbosity (`-v` for INFO, `-vv` for DEBUG). |
-| `--config CONFIG_FILE` | bundled or `~/.config/xmatcher/xmatcher.yaml` | Path to a custom `xmatcher.yaml`. `convert` does not read the catalogue configuration. |
+| `--config CONFIG_FILE` | bundled, with `~/.config/xmatcher/xmatcher.yaml` and `./xmatcher.yaml` merged over it | Path to a custom `xmatcher.yaml`, used alone. `convert` and `qa-hats` do not read the catalogue configuration and reject `--config`. |
 | `--no-color` | | Disable ANSI colour output. Colour is also off when `NO_COLOR` or `XMATCHER_NO_COLOR` is set, or when the output is not a terminal. |
 | `--version` | | Print the version and exit. |
 
@@ -55,6 +58,7 @@ Every subcommand accepts these options, before or after the subcommand name:
 | [`convert`](#xmatcher-convert) | Convert a local catalogue between FITS, Parquet, HATS and CSV, in any direction. |
 | [`completion`](#xmatcher-completion) | Emit a shell completion script for `bash`, `zsh`, or `fish`. |
 | [`doctor`](#xmatcher-doctor) | Compare the active configuration with the bundled baseline and report drift. |
+| `help` | Print the top-level help, or one command's help (`xmatcher help sync`). |
 
 ---
 
@@ -256,7 +260,7 @@ matched case-insensitively by every command, and explicit identifiers
 entry.
 
 ```bash
-xmatcher list [--aliases] [--hats]
+xmatcher list [--aliases] [--hats [--refresh]]
 ```
 
 ### Options
@@ -264,17 +268,23 @@ xmatcher list [--aliases] [--hats]
 | Option | Description |
 |---|---|
 | `--aliases` | Also print alias → catalogue mappings. |
-| `--hats` | List the HATS catalogues registered in the IVOA registry (cached snapshot; see [HATS sources](hats-sources.md)). |
+| `--hats` | List the HATS catalogues registered in the IVOA registry. A snapshot is cached for 7 days and used when the registry cannot be reached (see [HATS sources](hats-sources.md)). |
+| `--refresh` | With `--hats`, query the registry now instead of using the cached snapshot. |
 
 ---
 
 ## `xmatcher describe`
 
 Prints columns, coordinate conventions, access method and defaults for a
-configured catalogue name or alias.
+configured catalogue name or alias, or for an explicit `vizier:<id>`,
+`tap:<endpoint>/<table>` or `hats:<url-or-name>` identifier. An identifier is
+resolved exactly as `xmatcher match` resolves it: a table that a configured
+entry already covers is described as that entry; any other is described from
+what resolution learns (a TAP table's schema, a HATS tree's location) without
+being saved.
 
 ```bash
-xmatcher describe <name>
+xmatcher describe <name-or-identifier>
 ```
 
 ### Example
@@ -282,6 +292,8 @@ xmatcher describe <name>
 ```bash
 xmatcher describe gaia
 xmatcher describe nsc
+xmatcher describe vizier:II/349/ps1
+xmatcher describe tap:noirlab/nsc_dr2.object
 ```
 
 ---
@@ -291,33 +303,45 @@ xmatcher describe nsc
 Lists the tables on a remote TAP endpoint, or dumps the schema of one table.
 
 ```bash
-xmatcher discover <endpoint> [--schema TABLE]
+xmatcher discover <endpoint> [--schema TABLE] [--json]
 ```
 
 ### Arguments & options
 
-- `endpoint`: short name (`vizier`, `noirlab`, `gaia`, `cadc`) or a full TAP
-  endpoint URL.
+- `endpoint`: short name (`vizier`, `noirlab`, `gaia`, `cadc`), a configured
+  archive name (e.g. `noao_datalab`, or `archive/service`), or a full TAP
+  endpoint URL. The credentials of the archive serving the endpoint are used.
 - `--schema TABLE`: print column names, types and descriptions for one table,
   and a suggested `xmatcher.yaml` snippet.
+- `--json`: print the table list (or, with `--schema`, the columns, the
+  guessed coordinate columns and the suggested entry) as JSON on stdout.
 
 ---
 
 ## `xmatcher search`
 
 Searches every known TAP endpoint for tables whose name contains a substring.
+The endpoints are the public short names and the configured archives, each
+URL once, queried concurrently with the configured archive's credentials.
+An endpoint that fails or does not answer within `--timeout` is reported by
+name; the command exits with status 1 when no table matched.
 
 ```bash
-xmatcher search [pattern]
+xmatcher search [pattern] [--json] [--timeout SECONDS]
 ```
 
 `pattern` defaults to `*` (all tables).
+
+| Option | Default | Description |
+|---|---|---|
+| `--json` | off | Print each endpoint's matching tables, or its error, as JSON on stdout. |
+| `--timeout SECONDS` | `30` | Give up on an endpoint after this many seconds. |
 
 ### Example
 
 ```bash
 xmatcher search gaia
-xmatcher search des
+xmatcher search des --json --timeout 10
 ```
 
 ---
@@ -333,8 +357,11 @@ xmatcher adopt <endpoint> <table> [--name NAME] [--alias ALIAS] [--dry-run]
 xmatcher adopt hats <path-or-url> [--name NAME] [--alias ALIAS] [--dry-run]
 ```
 
-- `endpoint`: short name (`vizier`, `noirlab`, `gaia`), a known public TAP
-  name, or `hats`.
+- `endpoint`: short name (`vizier`, `noirlab`, `gaia`, `cadc`), a configured
+  archive name, a full TAP URL, or `hats`. The table is probed with the
+  serving archive's credentials. An endpoint that no configured archive
+  serves gets a new archive block in the user configuration (named after the
+  public short name, else `tap_<host>`).
 - `table`: table id (e.g. `II/349/ps1` or `ls_dr10.tractor`); with `hats`, a
   local tree path or an `http(s)` HATS URL.
 
@@ -380,11 +407,11 @@ replica root inside a read-only root is refused.
 | `--rate-limit FLOAT` | catalogue `sync.rate_limit_rps`, else `cache.rate_limit_rps`, else `1.0` | Requests/sec per remote host; `0` disables throttling. |
 | `--force` | off | Refetch every file or page, ignoring the incremental manifest. |
 | `--cache-root PATH` | as for `match` | Durable cache root for mirrored HATS catalogues. |
-| `--output-dir DIR` | none | Mirror one remote HATS catalogue straight into `DIR` as a flat HATS tree, downloading to `.part` files and resuming cleanly. `DIR` may not hold another catalogue's or release's mirror unless `--force` is given, and readers refuse it until a sync has finished (`sync.json` records `fetched_at`). |
+| `--output-dir DIR` | none | Mirror one remote HATS catalogue straight into `DIR` as a flat HATS tree, downloading to `.part` files and resuming cleanly. The cache, replica and community roots are not used, and the free-space check applies to `DIR`. `DIR` may not hold another catalogue's or release's mirror unless `--force` is given, and readers refuse it until a sync has finished (`sync.json` records `fetched_at`). |
 | `--threads INT`, `--workers INT` | `8` | Parallel download workers. |
 | `--hats-split-rows INT` | `100000` | Subdivide a HEALPix cell above this row count when a TAP table is converted to HATS. |
 | `--fresh-after DAYS` | always probe | Skip the change-probe for copies fully synced within this many days. |
-| `--min-free-gib FLOAT` | `10.0` | Fail fast when the cache root has less free space than this many GiB. `XMATCHER_MIN_FREE_GB` overrides the default. |
+| `--min-free-gib FLOAT` | `10.0` | Fail fast when the cache root (or `--output-dir`) has less free space than this many GiB. `XMATCHER_MIN_FREE_GB` overrides the default. |
 
 ---
 
@@ -399,7 +426,9 @@ xmatcher project-hats <source> <output> --columns <col1,col2,...> [options]
 ```
 
 `source` is a configured name or alias, a HATS URL, or a local HATS directory;
-`output` is the destination HATS directory.
+`output` is the destination HATS directory. A plain local file (Parquet, FITS,
+CSV) is refused: convert it with
+[`xmatcher convert`](#xmatcher-convert) (`--columns` selects columns there too).
 
 ### Options
 
@@ -409,8 +438,8 @@ xmatcher project-hats <source> <output> --columns <col1,col2,...> [options]
 | `--no-sync` | off | Do not mirror a remote source; require an existing cached copy. |
 | `--resume` | off | Resume an interrupted projection; requires a matching `project.state`. |
 | `--cache-root PATH` | as for `match` | Durable cache root for mirrored HATS catalogues. |
-| `--hats-split-rows INT` | `100000` | Subdivide a HEALPix cell above this row count when a source is converted to HATS. |
-| `--rate-limit FLOAT` | `1.0` | Requests/sec when projecting an HTTPS HATS tree directly. |
+| `--hats-split-rows INT` | `100000` | Subdivide a HEALPix cell above this row count when a TAP source is mirrored to HATS. |
+| `--rate-limit FLOAT` | `1.0` | Requests/sec when projecting an HTTPS HATS tree directly; `0` disables throttling. |
 
 ---
 
@@ -540,7 +569,7 @@ xmatcher convert survey.hats survey.fits --overwrite
 | `--hdu HDU` | `1` | FITS table HDU (number or EXTNAME). |
 | `--ra-col COL`, `--dec-col COL` | auto | Position columns of a HATS output. Defaults to the source's HATS position columns, else the single matching common name (`ra`, `RA_ICRS`, ...); an ambiguous or missing match is an error. |
 | `--hats-split-rows INT` | `1000000` | Subdivide a HEALPix cell above this row count, up to `--hats-max-order`. |
-| `--hats-max-order INT` | `10` | Deepest HEALPix order of a HATS output. |
+| `--hats-max-order INT` | `10` | Deepest HEALPix order of a HATS output (0 to 29). |
 | `--keep-healpix29` | off | Keep a HATS input's `_healpix_29` column. |
 | `--batch-rows INT` | `262144` | Rows per streamed batch. |
 | `--overwrite` | off | Replace an existing output. |
@@ -600,13 +629,22 @@ xmatcher completion fish > ~/.config/fish/completions/xmatcher.fish
 
 ## `xmatcher doctor`
 
-Compares the active `xmatcher.yaml` with the bundled baseline and reports
+Compares the active configuration with the bundled baseline and reports
 three kinds of drift: outdated fields (an entry present in both differs in a
 structural field such as `ra_column`), entries missing from the user
 configuration, and user-only entries.
 
+Without `--config`, the active configuration is the bundled baseline with the
+user overlay (`~/.config/xmatcher/xmatcher.yaml`) and a project
+`./xmatcher.yaml` merged over it, as every command loads it. The merged view
+is compared, so an overlay that lists one catalogue does not make the others
+"missing"; the entries it adds are reported as overlay additions, and the
+overlays used are listed (`config_overlays` in JSON). With no overlay, the
+report says there is no user config. With `--config FILE`, that file is the
+whole configuration and is compared alone.
+
 ```bash
-xmatcher doctor [--strict] [--quiet] [--json]
+xmatcher doctor [--config FILE] [--strict] [--quiet] [--json]
 ```
 
 Exit status: `0` when no outdated field is found, `1` on drift (any drift

@@ -561,3 +561,75 @@ def test_mirrored_cone_falls_back_to_tap_when_column_missing(cm, monkeypatch, tm
     cm.crossmatch(local, "gaia_cds", radius_arcsec=1.0, columns_2=["ra", "dec", "source_id"])
 
     assert {"ra", "dec", "source_id", "RA_ICRS", "DE_ICRS"}.issubset(captured["columns"])
+
+
+def test_tap_self_join_without_default_columns_keeps_every_column(monkeypatch):
+    """Like the local engines, a side without default_columns keeps all its columns."""
+    from astropy.table import Table
+
+    import xmatcher.discovery as discovery
+    import xmatcher.remote_tap as rt
+
+    captured = {}
+    schemas = {"t1": ["id", "ra", "dec", "g"], "t2": ["id", "ra", "dec", "w1"]}
+    monkeypatch.setattr(
+        discovery,
+        "get_table_schema",
+        lambda url, table, auth_session=None: {"columns_list": schemas[table]},
+    )
+    monkeypatch.setattr(rt, "get_tap_service", lambda url, auth_session=None: object())
+
+    def fake_execute(service, query, maxrec=None):
+        captured["query"] = query
+        return Table({"id": [1], "sep_arcsec": [0.1]})
+
+    monkeypatch.setattr(rt, "execute_tap_query", fake_execute)
+    sources = [
+        CatalogueSource(
+            name=name,
+            is_local=False,
+            access_method="tap",
+            ra_column="ra",
+            dec_column="dec",
+            tap_url="http://x/tap",
+            access_identifier=name,
+        )
+        for name in ("t1", "t2")
+    ]
+    rt.tap_self_join(*sources, MatchSpec(radius_arcsec=1.0, find="all"))
+    query = captured["query"]
+    for fragment in ('a."g" AS "g"', 'b."w1" AS "w1"', 'b."id" AS "id_2"', 'b."ra" AS "ra_2"'):
+        assert fragment in query
+
+
+def test_cds_download_retries_transient_http_errors(monkeypatch):
+    import requests
+    from astropy.table import Table
+
+    import xmatcher.remote_cds as rc
+    import xmatcher.tap as tap
+
+    monkeypatch.setattr(tap, "backoff_sleep", lambda delay, attempt: None)
+    created = {}
+    calls = []
+
+    class FlakyVizier:
+        def __init__(self, **kwargs):
+            created.update(kwargs)
+
+        def query_region(self, center, *, radius, catalog):
+            calls.append(catalog)
+            if len(calls) == 1:
+                raise requests.ConnectionError("reset by peer")
+            return [Table({"source_id": [1]})]
+
+    fake_module = types.ModuleType("astroquery.vizier")
+    fake_module.Vizier = FlakyVizier
+    monkeypatch.setitem(sys.modules, "astroquery.vizier", fake_module)
+    src = CatalogueSource(
+        name="viz", is_local=False, access_identifier="I/355/gaiadr3", access_method="cds"
+    )
+    out = rc.download_from_cds(src, ra=10.0, dec=0.0, radius_arcsec=1.0)
+    assert out["source_id"].to_list() == [1]
+    assert len(calls) == 2
+    assert created["timeout"] == tap.READ_TIMEOUT_S

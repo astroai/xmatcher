@@ -11,6 +11,7 @@ from .exceptions import CrossMatchError
 from .io_utils import astropy_table_to_polars
 from .matchers import _RIGHT_SUFFIX, SEP_COLUMN, MatchSpec
 from .sources import CatalogueSource
+from .tap import DEFAULT_QUERY_TIMEOUT_S, READ_TIMEOUT_S, call_with_retry, deadline
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,9 @@ def download_from_cds(
     **_: Any,
 ) -> pl.DataFrame:
     """Download a VizieR catalogue (cone-limited if a region is given).
+
+    Requests time out after :data:`xmatcher.tap.READ_TIMEOUT_S` and are
+    retried under the :mod:`xmatcher.http_retry` policy.
 
     ``progress_cb`` (when supplied) is invoked with short status strings
     before (``"querying VizieR"``) and after (``"received N tables"`` /
@@ -67,13 +71,20 @@ def download_from_cds(
             "Install it with `pip install 'xmatcher[cds]'` or `pip install astroquery`."
         ) from exc
 
-    vizier = Vizier(columns=list(columns or src.default_columns or ["*"]), row_limit=-1)
+    vizier = Vizier(
+        columns=list(columns or src.default_columns or ["*"]),
+        row_limit=-1,
+        timeout=READ_TIMEOUT_S,
+    )
     center = SkyCoord(ra=ra % 360.0 * u.deg, dec=dec * u.deg, frame="icrs")
     if progress_cb is not None:
         progress_cb("querying VizieR")
-    tables = vizier.query_region(
-        center, radius=radius_arcsec * u.arcsec, catalog=src.access_identifier
-    )
+    with deadline(DEFAULT_QUERY_TIMEOUT_S):
+        tables = call_with_retry(
+            lambda: vizier.query_region(
+                center, radius=radius_arcsec * u.arcsec, catalog=src.access_identifier
+            )
+        )
     if not tables:
         if progress_cb is not None:
             progress_cb("no tables returned")
@@ -148,13 +159,16 @@ def cds_xmatch_local_remote(
 
     upload = polars_to_astropy(local.select([key_col, ra_col, dec_col]))
 
-    result_table = XMatch().query(
-        cat1=upload,
-        cat2=f"vizier:{remote_src.access_identifier}",
-        max_distance=spec.radius_arcsec * u.arcsec,
-        colRA1=ra_col,
-        colDec1=dec_col,
-    )
+    with deadline(DEFAULT_QUERY_TIMEOUT_S):
+        result_table = call_with_retry(
+            lambda: XMatch().query(
+                cat1=upload,
+                cat2=f"vizier:{remote_src.access_identifier}",
+                max_distance=spec.radius_arcsec * u.arcsec,
+                colRA1=ra_col,
+                colDec1=dec_col,
+            )
+        )
     if result_table is None:
         matched = pl.DataFrame(schema={key_col: local[key_col].dtype, "angDist": pl.Float64})
     else:
