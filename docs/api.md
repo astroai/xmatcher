@@ -804,9 +804,16 @@ def project_hats(
   the full tree. Other remote sources are mirrored first; with `sync=False`
   a cached mirror must already exist.
 - Unknown columns, an empty column list, and an output that overlaps its
-  input raise `CrossMatchError`. A non-empty output is rejected unless
-  `resume=True`, which requires a matching `project.state` fingerprint and
+  input raise `CrossMatchError` before anything is written. A non-empty
+  output is rejected unless `resume=True`, which requires a matching
+  `project.state` fingerprint (the source, the columns, and every input
+  partition file with its size or, for a local tree, its fingerprint) and
   reuses finished partitions.
+- The output's properties keep the source's name, epoch and description,
+  and a column key (`hats_col_ra`, `hats_cols_survey_id`, ...) only when its
+  columns are selected. A projection without the position columns (an ID
+  sidecar) is written, but `hats` and the spatial engines cannot open it as
+  an object catalogue.
 - Returns a dict with `rows`, `columns` and `partitions`.
 
 ### `export_hats` and `scan_hats`

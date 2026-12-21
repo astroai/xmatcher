@@ -7,8 +7,9 @@ module writes a narrow HATS tree with the same partition layout, so
 ``ray-anchor`` and ``ray-union`` can mirror only the columns they use.
 
 The projection is deliberately structural: partition order/pixel, row counts,
-and the ``properties``/``partition_info`` metadata are preserved.  It does not
-re-tile or re-order the catalogue.
+and the ``hats.properties``/``partition_info`` metadata are preserved.  It does
+not re-tile or re-order the catalogue.  The selection and the source's
+properties are validated before a resume state is written.
 """
 
 from __future__ import annotations
@@ -124,6 +125,21 @@ def _prepare_output(out: Path, fingerprint: dict[str, Any], *, resume: bool) -> 
     write_text_atomic(json.dumps(fingerprint, indent=2, sort_keys=True), out / _STATE_NAME)
 
 
+def _remote_properties(
+    root: str, files: Sequence[Mapping[str, Any]], bucket: Any
+) -> dict[str, str]:
+    """The properties of a remote tree (``hats.properties`` before a legacy ``properties``)."""
+    from .community import _parse_properties_text  # noqa: PLC0415
+    from .mirror import _http_request  # noqa: PLC0415
+
+    listed = {entry["rel"] for entry in files}
+    for name in ("hats.properties", "properties"):
+        if name in listed:
+            body, _ = _http_request(f"{root}/{name}", bucket)
+            return _parse_properties_text(body.decode("utf-8", "replace"))
+    return {}
+
+
 def _projected_props(
     props: dict[str, str], selected: Sequence[str], *, source: CatalogueSource
 ) -> dict[str, str]:
@@ -188,10 +204,18 @@ def _project_remote_http(
         first_body, _ = _http_request(f"{root}/{pixel_files[0]['rel']}", bucket)
         schema = pq.read_schema(io.BytesIO(first_body))
     selected = _validate_columns(schema.names, columns, source=source.name)
+    props = _remote_properties(root, files, bucket)
+    narrow_props = _projected_props(props, selected, source=source)
     expected = cast(pl.DataFrame, pl.from_arrow(schema.empty_table())).select(selected).schema
-    # The resume state names the validated selection, written only once the
-    # columns are known to exist.
-    _prepare_output(output, {"source": root, "columns": selected}, resume=resume)
+    # The resume state is written once everything is validated. It names the
+    # validated selection and the remote files, so a tree that changed since
+    # (a new release) is never resumed into a mix of both.
+    fingerprint = {
+        "source": root,
+        "columns": selected,
+        "input_files": sorted([e["rel"], e.get("size")] for e in pixel_files),
+    }
+    _prepare_output(output, fingerprint, resume=resume)
     # CDS accepts up to eight comma-separated column names on a partition URL;
     # other servers ignore the parameter, in which case the first response is
     # the full row group and we select locally.
@@ -240,16 +264,7 @@ def _project_remote_http(
         if progress_cb and (i + 1 == len(pixel_files) or (i + 1) % 100 == 0):
             progress_cb(f"project-hats: {i + 1}/{len(pixel_files)} remote partitions")
 
-    props: dict[str, str] = {}
-    for entry in files:
-        if entry["rel"] in ("properties", "hats.properties"):
-            body, _ = _http_request(f"{root}/{entry['rel']}", bucket)
-            for line in body.decode("utf-8", "replace").splitlines():
-                if "=" in line:
-                    key, _, value = line.partition("=")
-                    props[key.strip()] = value.strip()
-            break
-    stats = write_hats_metadata(out, info_rows, _projected_props(props, selected, source=source))
+    stats = write_hats_metadata(out, info_rows, narrow_props)
     return {"rows": stats["rows"], "columns": selected, "partitions": stats["partitions"]}
 
 
@@ -323,6 +338,7 @@ def project_hats(
     if not schema:
         raise CrossMatchError(f"catalogue '{source.name}': cannot read its HATS schema")
     selected = _validate_columns(schema, columns, source=source.name)
+    narrow_props = _projected_props(props, selected, source=source)
     expected = {c: schema[c] for c in selected}
 
     input_path = Path(storage.root) / rel if isinstance(storage, LocalStorage) else None
@@ -355,7 +371,7 @@ def project_hats(
         if progress_cb and (i + 1 == len(parts) or (i + 1) % 100 == 0):
             progress_cb(f"project-hats: {i + 1}/{len(parts)} partitions")
 
-    stats = write_hats_metadata(out, info_rows, _projected_props(props, selected, source=source))
+    stats = write_hats_metadata(out, info_rows, narrow_props)
     logger.info("project-hats: wrote %d rows x %d columns to %s", stats["rows"], len(selected), out)
     return {"rows": stats["rows"], "columns": selected, "partitions": stats["partitions"]}
 
