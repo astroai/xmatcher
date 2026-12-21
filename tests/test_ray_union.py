@@ -770,6 +770,40 @@ def test_driver_progress_state_and_run_log(tmp_path: Path) -> None:
         assert stats["seconds"] >= 0 and stats["peak_rss_gib"] > 0
         assert "centre_rows" in stats and "pool_rows" in stats
 
+    # The end-of-run QA summary counts rows by membership.
+    by_sources = joined["_src_cats"].value_counts().iter_rows()
+    assert state["qa"]["rows_by_sources"] == dict(sorted(by_sources))
+    assert state["qa"]["matched_rows"] == 2
+    assert state["qa"]["ambiguous_centre_rows"] == 0
+    # the pipeline's done event carries it too (the driver wrapper logs its own)
+    assert [e["qa"] for e in events if e["event"] == "done" and "qa" in e] == [state["qa"]]
+
+
+def test_union_counts_centre_rows_with_several_mates(tmp_path: Path) -> None:
+    """A centre row with two candidate mates in one catalogue leads two row
+    sets: the chunk reports it as ambiguous."""
+    sources = [
+        _pixeled_catalogue(tmp_path / "a", "a", pl.DataFrame({"ra": [10.0], "dec": [0.0]}), 6),
+        _pixeled_catalogue(
+            tmp_path / "b",
+            "b",
+            pl.DataFrame({"ra": [10.0, 10.0 + 0.5 / 3600], "dec": [0.0, 0.0]}),
+            6,
+        ),
+    ]
+    plan = ray_union.build_union_plan(
+        sources,
+        sep_arcsec=1.0,
+        hats_threshold=100,
+        task_rows=100,
+        chunk_memory_gb=1.0,
+        max_tuples=10,
+        out_dir=str(tmp_path / "out"),
+    )
+    result = ray_union._run_chunk(plan, plan.chunks[0])
+    assert result["rows"] == 2
+    assert result["stats"]["ambiguous_centre_rows"] == 1
+
 
 def test_union_tasks_run_one_per_worker_process(monkeypatch) -> None:
     """A fresh worker per task returns the pools' memory and makes the peak

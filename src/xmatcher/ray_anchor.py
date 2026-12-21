@@ -61,6 +61,7 @@ from .hats_properties import hats_properties
 from .ray_union import (
     _GIB,
     _TASK_BASE_BYTES,
+    _TREE_METADATA,
     CataloguePlan,
     PartitionPlan,
     _atomic_write_parquet,
@@ -276,7 +277,10 @@ def _build_catalogue_plan(
     anchor_id_name: str,
     cache_root: str | None,
     hats_threshold: int,
+    used: set[str],
 ) -> CataloguePlan:
+    """Plan one input; its output column names are allocated from ``used``
+    (the names already taken in the master row) and added to it."""
     root, rel = _catalogue_root(src, cache_root)
     storage = open_storage(root)
     parts = _list_partitions(rel, storage)
@@ -348,14 +352,11 @@ def _build_catalogue_plan(
     schema = {c: schema[c] for c in cols}
 
     final_cols: list[str] = []
-    used: set[str] = set()
     for column in cols:
-        if is_anchor and column == src.id_column and column != anchor_id_name:
-            final = anchor_id_name
-        elif is_anchor:
-            final = column
-        else:
-            final = f"{column}_{tag}"
+        if is_anchor and column == src.id_column:
+            final_cols.append(anchor_id_name)  # reserved by the caller
+            continue
+        final = column if is_anchor else f"{column}_{tag}"
         while final in used:
             final = f"{final}_x"
         used.add(final)
@@ -520,6 +521,15 @@ def build_anchor_plan(
         raise CrossMatchError("anchor_id_name must not be empty")
 
     used_tags: set[str] = set()
+    tags = [_safe_tag(source.name, used_tags) for source in surveys]
+    # One namespace for the master row: the anchor id and every survey's
+    # metadata columns keep their documented names; an anchor or survey
+    # column that would duplicate a name already taken gets an ``_x`` suffix.
+    names = {anchor_id_name, *(c for tag in tags for c in _survey_meta_columns(tag))}
+    if len(names) != 1 + 6 * len(tags):
+        raise CrossMatchError(
+            f"anchor_id_name '{anchor_id_name}' is also a survey metadata column name"
+        )
     anchor_plan = _build_catalogue_plan(
         anchor,
         tag="anchor",
@@ -527,6 +537,7 @@ def build_anchor_plan(
         anchor_id_name=anchor_id_name,
         cache_root=cache_root,
         hats_threshold=hats_threshold,
+        used=names,
     )
     subset = parse_anchor_partitions(anchor_partitions)
     if subset is not None:
@@ -540,21 +551,18 @@ def build_anchor_plan(
             )
         keep = set(subset)
         anchor_plan.partitions = [p for p in anchor_plan.partitions if (p.order, p.pix) in keep]
-    survey_plans: list[CataloguePlan] = []
-    tags: list[str] = []
-    for source in surveys:
-        tag = _safe_tag(source.name, used_tags)
-        survey_plans.append(
-            _build_catalogue_plan(
-                source,
-                tag=tag,
-                is_anchor=False,
-                anchor_id_name=anchor_id_name,
-                cache_root=cache_root,
-                hats_threshold=hats_threshold,
-            )
+    survey_plans = [
+        _build_catalogue_plan(
+            source,
+            tag=tag,
+            is_anchor=False,
+            anchor_id_name=anchor_id_name,
+            cache_root=cache_root,
+            hats_threshold=hats_threshold,
+            used=names,
         )
-        tags.append(tag)
+        for source, tag in zip(surveys, tags, strict=True)
+    ]
 
     if motion_halo_arcsec is None:
         motion_halo_arcsec = DEFAULT_MOTION_HALO_ARCSEC if target_epoch is not None else 0.0
@@ -658,9 +666,10 @@ def _read_frame(
     """Read selected columns from the given partitions, rename, and align epochs.
 
     With ``invalid`` (a survey read), rows with a non-finite coordinate or
-    ``|dec| > 90`` are dropped and counted per partition index into it;
-    without it (the anchor) such rows abort the task.  ``stats`` receives the
-    partitions and rows read and the read seconds.
+    ``|dec| > 90``, as read or after propagation to the target epoch, are
+    dropped and counted per partition index into it; without it (the anchor)
+    such rows abort the task.  ``stats`` receives the partitions and rows
+    kept and the read seconds.
     """
     started = time.perf_counter()
     if stats is not None:
@@ -699,6 +708,8 @@ def _read_frame(
         if bad and invalid is not None:
             invalid[index] = bad
         frames.append(frame)
+    # partition index of each concatenated row, run-length encoded
+    owners = ([index for index, _, _ in results], [frame.height for frame in frames])
     del results
     frame = pl.concat(frames, how="diagonal_relaxed")
     del frames
@@ -728,11 +739,30 @@ def _read_frame(
             propagate_covariance=False,
             fallback_policy=plan.fallback_policy,
         )
+        # Propagation of a row with broken astrometry can leave a non-finite
+        # position: it aborts an anchor read and is dropped (and counted) from
+        # a survey, exactly like an invalid input coordinate.
+        ok = _valid_coords(frame, cat.ra, cat.dec)
+        if not ok.all():
+            if invalid is None:
+                raise CrossMatchError(
+                    f"{int((~ok).sum())} rows of catalogue '{cat.name}' have non-finite or "
+                    f"out-of-range coordinates after propagation to epoch {plan.target_epoch} "
+                    f"(first at row {int(np.flatnonzero(~ok)[0])}); check its proper-motion, "
+                    "parallax and radial-velocity columns"
+                )
+            rows_of = np.repeat(np.asarray(owners[0], dtype=np.int64), owners[1])
+            for index, count in zip(*np.unique(rows_of[~ok], return_counts=True), strict=True):
+                invalid[int(index)] = invalid.get(int(index), 0) + int(count)
+            frame = frame.filter(pl.Series(ok))
+            before = before[ok]
+            if stats is not None:
+                stats["rows"] = int(frame.height)
         after = matchers._radec_to_xyz(
             frame[cat.ra].cast(pl.Float64).to_numpy(), frame[cat.dec].cast(pl.Float64).to_numpy()
         )
         moved = np.linalg.norm(after - before, axis=1)
-        moved_deg = matchers._chord_to_arcsec(float(np.nanmax(moved))) / 3600.0
+        moved_deg = matchers._chord_to_arcsec(float(moved.max(initial=0.0))) / 3600.0
         # Survey candidates are chosen from the catalogue-epoch tiling with a
         # cone of (cell radius + radius + halo) around each anchor cell centre;
         # the halo is split between anchor and survey motion.  A larger move
@@ -882,6 +912,18 @@ def _output_rel(part: PartitionPlan) -> str:
     return f"Norder={part.order}/Dir={_hats_dir(part.pix)}/Npix={part.pix}.parquet"
 
 
+def _check_anchor_ids(frame: pl.DataFrame, plan: AnchorPlan, part: PartitionPlan) -> None:
+    """Every master row is keyed by its anchor id: refuse null or repeated ids."""
+    ids = frame[plan.anchor_id]
+    nulls = ids.null_count()
+    repeated = int(ids.is_duplicated().sum())
+    if nulls or repeated:
+        raise CrossMatchError(
+            f"anchor partition {part.rel}: the id column '{plan.anchor_id}' has {nulls} null "
+            f"and {repeated} repeated value(s); every master row needs a unique id"
+        )
+
+
 def run_anchor_partition(plan: AnchorPlan, index: int) -> dict[str, Any]:
     """Process one anchor partition and write its output partition.
 
@@ -908,6 +950,7 @@ def run_anchor_partition(plan: AnchorPlan, index: int) -> dict[str, Any]:
 
     if anchor_frame.height == 0:
         return finish({"index": index, "rows": 0, "rel": _output_rel(part), "invalid": {}})
+    _check_anchor_ids(anchor_frame, plan, part)
     output = anchor_frame.select(plan.anchor.final_cols)
     invalid: dict[str, dict[int, int]] = {}
     for survey, tag in zip(plan.surveys, plan.survey_tags, strict=True):
@@ -1158,7 +1201,7 @@ def _clean_output(out: Path) -> None:
         path = out / name
         if path.exists():
             shutil.rmtree(path)
-    for name in ("properties", "hats.properties", "partition_info.csv", "partition_info.parquet"):
+    for name in _TREE_METADATA:
         (out / name).unlink(missing_ok=True)
 
 

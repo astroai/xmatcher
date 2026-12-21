@@ -42,7 +42,8 @@ The anchor's selected columns are preserved: its whole schema, or the
 identifier, error and epoch/motion columns. The anchor ID column is
 renamed to `source_id` by default (`--anchor-id-name` changes it). An anchor
 whose schema has no column that can serve as an identifier is rejected, rather
-than producing a master that cannot be keyed. Each survey contributes:
+than producing a master that cannot be keyed, and a task stops when an anchor
+partition holds a null or repeated identifier. Each survey contributes:
 
 | Column | Meaning |
 |---|---|
@@ -60,6 +61,11 @@ produces the tag `sdss_dr16_hats` and `ps1_hats` produces `ps1_dr2_hats`.
 
 Survey measurements keep their original names with a `_<survey>` suffix,
 e.g. `objID_sdss_dr16_hats`, `upmag_sdss_dr16_hats`, `gmag_ps1_dr2_hats`.
+All output names come from one namespace. The anchor ID and every
+`<survey>_…` metadata column above keep their names. An anchor column, then a
+survey column, that would repeat a name already taken gets an `_x` suffix:
+an anchor column `a_sep_arcsec` becomes `a_sep_arcsec_x`, and the `ra` column
+of survey `a` becomes `ra_a_x` when the anchor already has `ra_a`.
 Only the columns listed in the catalogue's `default_columns` are carried by
 default, plus the configured position, identifier, error and epoch/motion
 columns; a HATS input passed without a configured projection carries its
@@ -122,7 +128,9 @@ radius plus a motion halo (`motion_halo_arcsec`, 600 arcsec by default with
 `--target-epoch`, 0 without). The anchor and survey motions may each use half
 of it: if propagation moves a source further than 0.5 × the halo, the run
 stops with an error that names the catalogue, rather than missing pairs the
-partition plan never read. This usually indicates wrong proper-motion columns
+partition plan never read. Coordinates are checked again after propagation:
+an anchor row left non-finite stops the run, and a survey row is dropped and
+counted with the survey's other invalid rows. This usually indicates wrong proper-motion columns
 or units. The halo is part of the resume fingerprint, so changing it recomputes
 finished partitions.
 

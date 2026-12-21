@@ -1742,8 +1742,10 @@ def _run_chunk(plan: UnionPlan, chunk: ChunkPlan) -> dict[str, Any]:
     # memory estimate allows is split in two, down to one centre row (whose
     # max_tuples sets always fit), so the task stays within its reservation.
     block_budget = _block_rows(n, plan.max_tuples)
+    ambiguous = 0
 
     def match_block(b0: int, b1: int) -> pl.DataFrame | None:
+        nonlocal ambiguous
         block_centre_err: Any = None
         if centre_err is not None:
             if plan.matcher == "skyerr":
@@ -1777,6 +1779,8 @@ def _run_chunk(plan: UnionPlan, chunk: ChunkPlan) -> dict[str, Any]:
         )
         if not len(seps):
             return None
+        # A centre row in more than one row set has several candidate mates.
+        ambiguous += int((np.unique(centre_ids, return_counts=True)[1] > 1).sum())
         sel_global = {partner_globals[kk]: cat_sel[kk] for kk in range(len(partner_globals))}
         return _assemble_block(
             plan, chunk.center, centre_frame, cat_frames, sel_global, seps, srcs, centre_ids
@@ -1822,6 +1826,7 @@ def _run_chunk(plan: UnionPlan, chunk: ChunkPlan) -> dict[str, Any]:
     stats = {
         "centre_rows": n,
         "pool_rows": {str(k + 1): int(len(pools[kk][0])) for kk, k in enumerate(partner_globals)},
+        "ambiguous_centre_rows": ambiguous,
     }
     return {"key": chunk.key, "rows": rows, "stats": stats}
 
@@ -2310,10 +2315,13 @@ def _assemble(plan: UnionPlan) -> dict[str, Any]:
     )
     max_hub_order = max(p.order for p in hub_parts)
     route = _hub_router(hub_parts, max_hub_order)
+    by_sources: dict[str, int] = {}
     for src in files:
         for frame in pl.scan_parquet(src).collect_batches(
             chunk_size=_HUB_BLOCK, engine="streaming"
         ):
+            for label, count in frame["_src_cats"].value_counts().iter_rows():
+                by_sources[str(label)] = by_sources.get(str(label), 0) + int(count)
             # Every emitted row uses its lowest-indexed member's coordinates.
             # Route all chunks (including moved sources and secondary-only rows)
             # through the hub tiling; copying each input's tile creates overlapping
@@ -2386,7 +2394,34 @@ def _assemble(plan: UnionPlan) -> dict[str, Any]:
         raise CrossMatchError(
             f"ray-union assembly wrote {stats['rows']} rows from chunks holding {chunk_rows}"
         )
-    return {"chunks": len(info), "rows": stats["rows"]}
+    return {
+        "chunks": len(info),
+        "rows": stats["rows"],
+        "rows_by_sources": dict(sorted(by_sources.items())),
+    }
+
+
+def _union_qa(
+    plan: UnionPlan, assembled: dict[str, Any], task_stats: dict[str, Any]
+) -> dict[str, Any]:
+    """End-of-run summary of a union, kept under ``qa`` in ``resume.state``.
+
+    ``rows_by_sources`` counts output rows by catalogue membership
+    (``_src_cats``, e.g. ``"1+2"``) and ``matched_rows`` those with more than
+    one catalogue; ``ambiguous_centre_rows`` counts centre rows that lead
+    more than one row set (several candidate mates in one catalogue).
+    Every coordinate was checked finite when it was read and moved, and the
+    assembly checked that it wrote every chunk row exactly once.
+    """
+    by_sources = assembled.get("rows_by_sources", {})
+    keys = {c.key for c in plan.chunks}
+    return {
+        "rows_by_sources": by_sources,
+        "matched_rows": sum(n for label, n in by_sources.items() if "+" in label),
+        "ambiguous_centre_rows": sum(
+            int((task_stats.get(key) or {}).get("ambiguous_centre_rows", 0)) for key in keys
+        ),
+    }
 
 
 def _partition_schema(schemas: Iterable[pl.Schema], plan: UnionPlan) -> pl.Schema:
@@ -2827,7 +2862,14 @@ def _run_union(
     )
     assembled = _assemble(plan)
     rows = int(assembled.get("rows", 0))  # assembled total, not the task delta
-    write_state("done", chunks=assembled["chunks"], rows=rows)
-    _append_event(out, "done", rows=rows, chunks=assembled["chunks"])
+    qa = _union_qa(plan, assembled, task_stats)
+    logger.info(
+        "ray-union QA: %d rows by catalogue membership %s; %d centre rows in more than one row set",
+        rows,
+        qa["rows_by_sources"],
+        qa["ambiguous_centre_rows"],
+    )
+    write_state("done", chunks=assembled["chunks"], rows=rows, qa=qa)
+    _append_event(out, "done", rows=rows, chunks=assembled["chunks"], qa=qa)
     if progress_cb:
         progress_cb(f"ray-union: {total} tasks, {rows} rows, {assembled['chunks']} partitions")

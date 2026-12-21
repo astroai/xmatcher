@@ -176,6 +176,122 @@ def test_anchor_tasks_check_the_worker_and_limit_threads(monkeypatch) -> None:
     assert calls == [{"python": "3.13"}]
 
 
+def _moving_plan(tmp_path: Path, frames: list[pl.DataFrame]):
+    from xmatcher import ray_anchor
+    from xmatcher.ray_union import CataloguePlan, PartitionPlan
+
+    for i, frame in enumerate(frames):
+        frame.write_parquet(tmp_path / f"p{i}.parquet")
+    cols = ["ra", "dec", "pmra", "pmdec"]
+    cat = CataloguePlan(
+        "moving",
+        str(tmp_path),
+        "",
+        "ra",
+        "dec",
+        partitions=[PartitionPlan(0, i, f"p{i}.parquet") for i in range(len(frames))],
+        cols=cols,
+        final_cols=cols,
+        dtypes=dict.fromkeys(cols, pl.Float64),
+        epoch=2016.0,
+        pm_ra_column="pmra",
+        pm_dec_column="pmdec",
+    )
+    plan = ray_anchor.AnchorPlan(
+        anchor=cat,
+        surveys=[],
+        survey_tags=[],
+        sep_arcsec=1.0,
+        delta_deg=1.0,
+        out_dir=str(tmp_path),
+        anchor_id="source_id",
+        out_columns=[],
+        target_epoch=2017.0,
+    )
+    return plan, cat
+
+
+def test_rows_made_non_finite_by_propagation_are_not_kept(tmp_path: Path, monkeypatch) -> None:
+    """A position propagation leaves non-finite is caught after propagation:
+    a survey drops and counts it against its partition, an anchor aborts.
+    (np.nanmax skipped it, so it reached the matcher and the output.)"""
+    from xmatcher import matchers, ray_anchor
+
+    real = matchers._apply_proper_motion
+
+    def broken(left, *args, **kwargs):
+        moved, right = real(left, *args, **kwargs)
+        bad = moved["pmra"] > 50.0
+        return moved.with_columns(
+            pl.when(bad).then(float("nan")).otherwise("ra").alias("ra")
+        ), right
+
+    monkeypatch.setattr(matchers, "_apply_proper_motion", broken)
+    rows = {"dec": [5.0, 5.0], "pmdec": [0.0, 0.0]}
+    plan, cat = _moving_plan(
+        tmp_path,
+        [
+            pl.DataFrame({"ra": [10.0, 10.1], "pmra": [1.0, 2.0]} | rows),
+            pl.DataFrame({"ra": [20.0, 20.1], "pmra": [3.0, 99.0]} | rows),
+        ],
+    )
+    invalid: dict[int, int] = {}
+    stats: dict[str, object] = {}
+    frame = ray_anchor._read_frame(cat, [0, 1], plan, invalid=invalid, stats=stats)
+    assert frame["ra"].to_list() == pytest.approx([10.0, 10.1, 20.0], abs=1e-3)
+    assert invalid == {1: 1}
+    assert stats["rows"] == 3
+    with pytest.raises(CrossMatchError, match="after propagation to epoch 2017.0"):
+        ray_anchor._read_frame(cat, [0, 1], plan)
+
+
+def test_master_columns_share_one_namespace(tmp_path: Path) -> None:
+    """Anchor columns that look like survey columns or survey metadata no
+    longer duplicate them (hstack refused the partition): the metadata keeps
+    its documented name and the later column takes an ``_x`` suffix."""
+    from xmatcher import ray_anchor
+
+    anchor = pl.DataFrame(
+        {"id": [1], "ra": [10.0], "dec": [5.0], "ra_a": [1.0], "a_sep_arcsec": [2.0]}
+    )
+    survey = pl.DataFrame({"sid": [7], "ra": [10.0], "dec": [5.0]})
+    _write_cat(tmp_path / "anchor", anchor)
+    _write_cat(tmp_path / "a", survey)
+    plan = build_anchor_plan(
+        _source("anchor", tmp_path / "anchor"),
+        [_source("a", tmp_path / "a", id_column="sid")],
+        sep_arcsec=1.0,
+        out_dir=str(tmp_path / "out"),
+    )
+    assert len(plan.out_columns) == len(set(plan.out_columns))
+    assert {"ra_a", "a_sep_arcsec_x", "ra_a_x", "a_sep_arcsec"} <= set(plan.out_columns)
+    ray_anchor.run_anchor_partition(plan, 0)
+    (written,) = (tmp_path / "out" / "dataset").rglob("*.parquet")
+    row = pl.read_parquet(written).row(0, named=True)
+    assert row["a_sep_arcsec_x"] == 2.0  # the anchor's own column
+    assert row["a_sep_arcsec"] == pytest.approx(0.0, abs=1e-6)  # the match
+    assert row["ra_a"] == 1.0 and row["ra_a_x"] == 10.0
+
+
+@pytest.mark.parametrize(
+    ("ids", "message"), [([1, 1], "0 null and 2 repeated"), ([1, None], "1 null and 0 repeated")]
+)
+def test_anchor_ids_must_be_unique_and_present(tmp_path: Path, ids, message) -> None:
+    from xmatcher import ray_anchor
+
+    anchor = pl.DataFrame({"id": ids, "ra": [10.0, 10.1], "dec": [5.0, 5.0]})
+    _write_cat(tmp_path / "anchor", anchor)
+    _write_cat(tmp_path / "a", pl.DataFrame({"sid": [7], "ra": [10.0], "dec": [5.0]}))
+    plan = build_anchor_plan(
+        _source("anchor", tmp_path / "anchor"),
+        [_source("a", tmp_path / "a", id_column="sid")],
+        sep_arcsec=1.0,
+        out_dir=str(tmp_path / "out"),
+    )
+    with pytest.raises(CrossMatchError, match=message):
+        ray_anchor.run_anchor_partition(plan, 0)
+
+
 def test_hats_aliases_resolve_without_network() -> None:
     cm = CrossMatch()
     expected = {
