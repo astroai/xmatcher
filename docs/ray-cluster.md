@@ -83,7 +83,7 @@ come from the nodes' environment. Choose how they get there:
   export XMATCHER_RAY_RUNTIME_ENV=@/arc/projects/myproject/xmatcher-runtime-env.json
   ```
 
-  with the file holding `{"uv": ["polars==2.1.0", "pyarrow==26.0.1", "torchsky==0.6.0", "hats==0.11.2"]}`
+  with the file holding `{"uv": ["polars==2.1.0", "pyarrow==26.0.1", "torchsky==0.6.0", "hats==0.12.0"]}`
   and the other checked libraries listed below.
 
 `XMATCHER_RAY_RUNTIME_ENV` holds a Ray `runtime_env` as JSON, or `@path` to a
@@ -103,8 +103,10 @@ image, from a `py_executable` that exists on the head, or through a `uv` or
 
 ## Preflight checks
 
-`ray-union` and `ray-anchor` join the cluster and run these checks before
-they plan, so a stopped cluster, a refused token, a missing Ray install or
+Before mirroring any input, `ray-union` and `ray-anchor` check that Ray is
+installed (`ray-union` without it stops with an error naming the `ray` extra),
+that the cluster looks alive and that its token exists. They then join the
+cluster and run these checks before they plan, so a stopped cluster, a refused token, a missing Ray install or
 a worker with other software is reported before the planner reads every
 partition footer.
 

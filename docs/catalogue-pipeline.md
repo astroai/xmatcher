@@ -85,10 +85,13 @@ release directory holds:
 Namespaced source IDs distinguish identical native IDs in different releases.
 `candidate_count` is graph degree, not confidence or the number of physical objects.
 `verify_candidate_release` rechecks checksums, counts, endpoint references and
-the release ID, and the documented invariants: each pair's source side has the
-smaller namespace and belongs to a declared survey pair, `target_epoch` is null
-or a finite positive Julian year, and every row's `evaluation_epoch_jyear` is
-that target epoch.
+the release ID, and the documented invariants: `input_release_ids` are sorted
+and unique, every source belongs to one of them, `survey_pairs` are sorted,
+unique (smaller, larger) pairs of them, the radius is finite and in
+(0, 648000] arcsec, each pair's source side has the smaller namespace and
+belongs to a declared survey pair, every separation is finite and within the
+radius, `target_epoch` is null or a finite positive Julian year, and every
+row's `evaluation_epoch_jyear` is that target epoch.
 
 ## Candidate scope and association alternatives
 
@@ -99,16 +102,17 @@ for Polars scans, sorting, or graph inference. Pair outputs avoid the N-survey
 Cartesian product. `survey_pairs` can explicitly restrict the searched release
 pairs; omitted pairs are outside the release's candidate scope.
 
-`target_epoch` aligns coordinates before repartitioning. Rows at a different
-reference epoch need known finite proper motion. Unknown epochs or missing
-motion fail rather than silently assuming stationary sources. The search radius
+`target_epoch` aligns coordinates before repartitioning. A source that declares
+neither an epoch nor proper motions is taken to be at the target epoch. Rows
+at another epoch without finite motion, and rows of a moving source without
+any epoch, fail (candidate generation runs with `fallback_policy="error"`). The search radius
 still needs to cover the caller's declared astrometric/physical uncertainty.
 Raw astrometry remains in the inventory; pair records carry the evaluation epoch.
 
 Covariance transport for target-epoch matching outside candidate releases is
 described under [epoch propagation](algorithms.md#a-epoch-propagation-target_epoch);
-the missing-motion prior is an assumed population model and is not supported
-by spill execution. Epoch and memory behaviour of `ray-union` and the native
+the missing-motion prior is an assumed population model, and candidate
+releases do not apply it. Epoch and memory behaviour of `ray-union` and the native
 HATS path are in the
 [user guide](usage.md#distributed-full-sky-union-ray-union). Every entry point
 validates declared frames instead of comparing incompatible coordinates.

@@ -454,7 +454,10 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_reg.add_argument(
         "--endpoint",
-        help=more("TAP endpoint for ad-hoc table ids (vizier, noirlab, gaia, cadc)."),
+        help=more(
+            "TAP endpoint for ad-hoc table ids, as a configured archive name "
+            "(vizier, noirlab, gaia, cadc, ...) or a TAP URL."
+        ),
     )
 
     g_pm.add_argument(

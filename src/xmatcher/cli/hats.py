@@ -357,7 +357,7 @@ def build_qa_match_parser():
             "Summarise and check a pairwise match result (any file with a sep_arcsec\n"
             "column): separations, matched fraction and, for a match run with\n"
             "--diagnostics, how ambiguous its pairs are.\n\n"
-            "Exit code is 0 for PASS/WARN and 1 if a check fails."
+            "Exit code is 0 for PASS/WARN, 1 if a check fails and 2 for a usage error."
         ),
         epilog=(
             "Examples:\n"

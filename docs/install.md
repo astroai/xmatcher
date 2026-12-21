@@ -10,6 +10,7 @@ automatically:
 | Polars, PyArrow | In-memory and streamed tables, Parquet and HATS I/O |
 | Astropy, PyVO | Coordinate frames and units, TAP queries |
 | NumPy, SciPy, PyYAML | Numerics, spatial indexing and catalogue configuration |
+| cdshealpix | The HEALPix rule of HATS: every HATS writer, repair and QA check |
 
 An installed torchsky older than 0.6.0 is refused with an upgrade message.
 
@@ -55,8 +56,9 @@ A `vos:` (VOSpace) cache or output root needs the python `vos` client
 ## Developer environment (Pixi)
 
 The repository ships a locked [Pixi](https://pixi.sh) environment with Python
-3.13, conda-forge CPU PyTorch, HATS, Ray and CDS support. The `ml` extra adds
-the optional machine-learning matchers.
+3.13, conda-forge CPU PyTorch, HATS, Ray, CDS support, scikit-learn and CPU
+XGBoost (for `matcher="ml"` and `"xgb"`). With pip, the `ml` extra adds the
+machine-learning matchers.
 
 ```bash
 git clone https://github.com/astroai/xmatcher.git

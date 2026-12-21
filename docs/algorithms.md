@@ -53,7 +53,7 @@ Publishing evaluated pairs as content-addressed records is a separate step ([sec
 | `matcher="xgb"` | `ml_color_columns` | Gradient-boosted-tree score | `xgb_score` | As `ml`, with boosted trees. |
 | `matcher="auf"` | RA, Dec | Background-subtracted separation histogram | `auf_prob` | Empirical radial offset model. |
 | `matcher="macauff"` | RA, Dec; optional `macauff_flux_columns` | `auf` log-odds plus magnitude-difference log likelihood ratios | `macauff_prob` | `auf` with photometric re-weighting. |
-| `epoch_candidates()` | RA, Dec and an epoch or epoch window per row; a HATS reference with proper motions | Closest approach over the window $\le R$ | `sep_arcsec`, `sep_max_arcsec`, `epoch_closest`, `rank` | Survey or literature rows against Gaia, each at its own epoch. |
+| `epoch_candidates()` | RA, Dec and an epoch or epoch window per row (Julian years, JD or MJD: `epoch_unit`); a HATS reference with proper motions; rows without a finite position get no candidates | Closest approach over the window $\le R$ | `sep_arcsec`, `sep_max_arcsec`, `epoch_closest`, `rank` | Survey or literature rows against Gaia, each at its own epoch. |
 | `fof_match()` | RA, Dec, $\ge 2$ catalogues | Connected components of the match graph | `bundle_id`, `n_cats`, `_src_cats` | Grouping blends or multi-catalogue bundles. |
 
 $R$ is `radius_arcsec` and $N_\sigma$ is `max_error` (default 3). `matcher="lr"` (two catalogues) requires `lr_magnitude_column`; `skyerr` and `skyellipse` without error metadata on both sides fall back to `sky` with a warning, or fail under `fallback_policy="error"` (and always for target-epoch `skyerr`).
@@ -62,7 +62,7 @@ $R$ is `radius_arcsec` and $N_\sigma$ is `max_error` (default 3). `matcher="lr"`
 
 ## 3. Candidate search
 
-The engines and their limits are listed in the [API reference](api.md#execution-engines). The `fast` engine, the Ray tasks of `engine="ray"` and `ray-anchor` all use torchsky's declination-zone index (`SkyIndex`); `astropy` uses `match_to_catalog_sky` for `sky` with `find="best"` and `search_around_sky` otherwise.
+The engines and their limits are listed in the [API reference](api.md#execution-engines). The `fast` engine, the Ray tasks of `engine="ray"`, `ray-union` and `ray-anchor` all use torchsky's declination-zone index (`SkyIndex`); `astropy` uses `match_to_catalog_sky` for `sky` with `find="best"` and `search_around_sky` otherwise.
 
 ### Declination-zone index
 
@@ -377,7 +377,7 @@ $$
 f(\Delta) = \frac{1}{2\pi\sigma^2}\exp\left(-\frac{\Delta^2}{2\sigma^2}\right), \qquad \sigma^2 = \frac{\sigma_1^2 + \sigma_2^2}{2}
 $$
 
-where $\sigma_1, \sigma_2$ are the radial errors of [section 4B](#b-sigma-adaptive-matching-matcherskyerr) (0.5″ when a catalogue has none), so $\sigma^2$ is the combined per-axis variance. $f$ peaks at zero offset. The Rayleigh density $2\pi\Delta f(\Delta)$ is the density of the offset length, not a surface density, and would make $LR$ vanish for a coincident counterpart.
+where $\sigma_1, \sigma_2$ are the radial errors of [section 4B](#b-sigma-adaptive-matching-matcherskyerr) (both catalogues need errors or `default_pos_error_arcsec`), so $\sigma^2$ is the combined per-axis variance. $f$ peaks at zero offset. The Rayleigh density $2\pi\Delta f(\Delta)$ is the density of the offset length, not a surface density, and would make $LR$ vanish for a coincident counterpart.
 
 **Background $n(m)$**: the secondary catalogue's surface density $\nu$ over its footprint (a HEALPix order-10 coverage map built from its positions) times the magnitude distribution of all its sources, $n(m) = \nu\,b(m)$.
 
@@ -444,7 +444,7 @@ $$
 - $\nu_c$ is catalogue $c$'s background surface density over its footprint.
 - $\rho_c = q_c/b_c$ is the photometric ratio of the member (1 without terms): the secondary's magnitude (`lr_magnitude_column`, or `lr_magnitude_column_<n>` for catalogue $n$), the colour against `lr_color_column`, and, for `nway_match`, one colour term secondary − primary per `prior_columns` entry. Each is a histogram ratio learnt by EM, as in [section 6A](#a-sutherland--saunders-1992-likelihood-ratio-matcherlr).
 
-Candidates pass the same $\chi^2_2$ gate ($p = 10^{-4}$) and the `radius_arcsec` ceiling. A secondary catalogue with no gated pair is left out (completeness 0). Each secondary source is the counterpart of at most one primary (Bethe posteriors of that constraint). Primaries with more hypotheses than the budget (4096 for `matcher="lr"`; `max_tuples_per_source`, default 10,000, for `nway_match`, where 0 means no limit) are enumerated best-first, and the posterior mass left out is bounded rather than silently dropped.
+Candidates pass the same $\chi^2_2$ gate ($p = 10^{-4}$) and the `radius_arcsec` ceiling. A secondary catalogue with no gated pair is left out (completeness 0). Each secondary source is the counterpart of at most one primary (Bethe posteriors of that constraint). Primaries with more hypotheses than the budget (4096 for `matcher="lr"`; `max_tuples_per_source`, CLI `--max-combinations-per-source`, default 10,000, for `nway_match`, where 0 means no limit) are enumerated best-first, and the posterior mass left out is bounded rather than silently dropped.
 
 `matcher="lr"` with three or more catalogues accepts `join_type="1and2"` or `"all1"` (which adds a null-score row for each primary without a counterpart) and rejects `filter_expr`, `extra_distance_cols`, `prior_columns` and `probabilistic`.
 
@@ -514,7 +514,7 @@ graph TD
 
 ### Procedure
 
-1. **Edges**: for every pair of catalogues, all matches with `find="all"`: the `fast` engine with the matcher's filter, or the `ray` engine with `engine="ray"`. Edges join sources of different catalogues only.
+1. **Edges**: for every pair of catalogues, all matches with `find="all"` (any other `find` is rejected): the `fast` engine with the matcher's filter, or the `ray` engine with `engine="ray"`. Edges join sources of different catalogues only.
 2. **Components**: `scipy.sparse.csgraph.connected_components`, $O(|V| + |E|)$. Components are numbered in order of their lowest node, so a bundle's id is fixed by its first primary row.
 3. **Bundles**: components with at least one primary source are kept, one row each. The first primary row's columns are kept unchanged. For each other catalogue, float columns are NaN-ignoring means, RA/Dec are averaged as unit vectors, and every other column takes the first member's value with its dtype (so int64 IDs are never cast to float).
 

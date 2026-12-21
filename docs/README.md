@@ -11,14 +11,14 @@ flowchart LR
     end
 
     subgraph SEARCH["Candidate search"]
-        E1["fast / zone<br/>torchsky declination-zone index"]
+        E1["fast<br/>torchsky declination-zone index"]
         E2["astropy · stilts<br/>reference engines"]
         E3["ray · ray-union · ray-anchor<br/>Ray cluster, HEALPix partitions"]
     end
 
     subgraph SCORE["Scoring and association"]
         M1["sky · skyerr · skyellipse"]
-        M2["lr · N-way Bayesian · ml / xgb · auf"]
+        M2["lr · N-way Bayesian · ml / xgb · auf · macauff"]
         M3["Friends-of-Friends"]
     end
 
@@ -40,7 +40,8 @@ flowchart LR
   choosing an execution path, Friends-of-Friends.
 - [CLI reference](cli.md): every subcommand (`match`, `list`, `describe`,
   `discover`, `search`, `adopt`, `sync`, `project-hats`, `export-hats`,
-  `convert`, `completion`, `doctor`) and its options.
+  `convert`, `qa-hats`, `qa-match`, `completion`, `doctor`, `help`) and its
+  options.
 - [Python API](api.md): `CrossMatch`, `MatchRequest`, `MatchSpec`, the engines,
   I/O helpers, mirroring, association records and exceptions.
 

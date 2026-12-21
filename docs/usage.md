@@ -99,7 +99,9 @@ A single-file output (`.parquet`, `.csv`, `.tsv`, FITS) is written to a
 temporary file beside it and renamed into place, so an interrupted write
 leaves the previous file, never a truncated one. FITS output is a standard
 binary table: integer nulls use `TNULL`, float nulls NaN, and a null string
-is written blank, so it reads back as null like an empty string.
+is written blank, so it reads back as null like an empty string. A `.hats`
+output of a match at `target_epoch` records that epoch as
+`hats_coordinate_epoch` in its `hats.properties`.
 
 ### Converting and flattening catalogues
 
@@ -523,6 +525,11 @@ Epochs outside 1000–3000 as Julian years are an error, since they come from a
 wrong unit (a Julian Date read as years) or from placeholders for unknown
 epochs (`0`, `-999`), which should be null.
 
+A local HATS tree takes its position columns and coordinate epoch from its
+`hats.properties` (`hats_col_ra`, `hats_col_dec`, `hats_coordinate_epoch`)
+unless they are given. A declared epoch that is not a Julian year (`B1950`)
+is an error until `epoch_<n>` (CLI `--epoch-N`) is given.
+
 #### Rows without proper motion
 
 A catalogue with proper-motion columns can still lack a motion for some rows:
@@ -662,7 +669,8 @@ surveys of different resolution (e.g. radio to optical), computed by torchsky
 second catalogue's magnitude distribution of counterparts against background,
 learnt by EM; `lr_q` (default 0.8) is the prior probability that a source in
 the first catalogue has a counterpart. `lr_magnitude_column` (a column of the
-second catalogue) is required. Formulas, gate and defaults:
+second catalogue) is required, and both catalogues need positional errors or
+`default_pos_error_arcsec`. Formulas, gate and defaults:
 [algorithms §6A](algorithms.md#a-sutherland--saunders-1992-likelihood-ratio-matcherlr).
 
 ```python
@@ -673,7 +681,13 @@ spec = MatchSpec(
     lr_q=0.8,
 )
 result = cm.crossmatch_request(
-    MatchRequest(cat1="radio_catalog.csv", cat2="optical_catalog.parquet", spec=spec)
+    MatchRequest(
+        cat1="radio_catalog.csv",
+        cat2="optical_catalog.parquet",
+        spec=spec,
+        side1=SideOverrides(default_pos_error_arcsec=1.5),
+        side2=SideOverrides(default_pos_error_arcsec=0.2),
+    )
 )
 # Adds 'log_lr' (natural log of the likelihood ratio) and 'reliability' (R, in [0, 1]);
 # find="best" keeps the highest-reliability counterpart per primary row.
@@ -716,6 +730,17 @@ result = cm.crossmatch_multi(
 On the CLI, `--lr-magnitude-column` names the magnitude column of every
 secondary, and `--lr-magnitude-column-N` that of catalogue `N` (e.g.
 `--lr-magnitude-column-2 W1mag --lr-magnitude-column-3 Jmag`).
+
+`nway_match` (CLI `--nway`) runs the same association as its own output:
+one row per counterpart hypothesis with `p_match`, `log_lr`, `p_any` and
+`nway_best` (`find="all"` by default; `find="best"` keeps each primary's MAP
+hypothesis), one colour term secondary − primary per `prior_columns` entry
+(CLI `--priors`), and each catalogue's completeness fitted by EM unless
+`lr_q` (CLI `--lr-counterpart-fraction`) fixes it. Primaries with more than
+`max_tuples_per_source` hypotheses (CLI `--max-combinations-per-source`,
+default 10,000) are enumerated best-first with a bound on the mass left out.
+Other match options are an error. See
+[algorithms §6C](algorithms.md#c-simultaneous-n-way-association-nway_match-matcherlr-with-n-ge-3).
 
 ### G. Machine-learning classifiers (`matcher="ml"`, `matcher="xgb"`)
 
@@ -955,7 +980,10 @@ and `"mutual"`, N-way matching, post-filters, Bayesian priors and
 probabilistic scoring, extra-distance columns, per-pair epochs and
 diagnostics (an `OptionError`). Convert FITS inputs to Parquet first
 (`xmatcher convert`). The budget bounds an internal batch-memory proxy, not all
-Python, Polars or OS memory, and scratch disk space is required.
+Python, Polars or OS memory, and scratch disk space is required. A budget
+given with HATS or remote inputs is dropped with a warning (an `OptionError`
+under `fallback_policy="error"`), and `crossmatch_multi` with three or more
+catalogues rejects it.
 `--partition-order` (`auto`, or 0–12) sets the sky-zone partitioning. The
 progress line names the zone being matched (`zone 12/40`).
 
@@ -985,7 +1013,8 @@ CANFAR cluster, else a private local cluster. See
 software, preflight checks and task pacing.
 
 `engine="ray"` groups both inputs by HEALPix pixel (order 5) and runs one Ray
-task per pixel group. The driver reads both inputs into frames and
+task per pixel group; a pixel with more than 200,000 left rows is split into
+several tasks. The driver reads both inputs into frames and
 assembles the final candidate result, so coordinator memory still grows with
 the input and output. Use it when parallel candidate search is useful and the
 coordinator can hold those data; it does not turn a flat-file match into an
@@ -1038,9 +1067,12 @@ options, and extra columns. Compressed interval planning handles mixed HATS
 orders and RING ordering, and distributed tasks apply measured per-source
 uncertainty or epoch-motion halos. With `target_epoch`, planning reads each
 moving partition's propagation columns (as Ray tasks) to bound its largest
-move, which widens only that partition's reach. `target_epoch`
-requires valid epoch and motion metadata for rows needing propagation. Missing
-motion without declared finite errors requires an explicit `pm_prior` model.
+move, which widens only that partition's reach. Rows that
+cannot move follow the alignment rules of
+[algorithms §5A](algorithms.md#a-epoch-propagation-target_epoch): they keep
+their position with a warning (an error under `fallback_policy="error"`, and
+for `skyerr` unless `pm_prior` is set). A row left non-finite by propagation
+stops the run.
 Valid zero-row HATS inputs retain their advertised schema. The first nonempty
 input supplies output tiling without changing catalogue order or column suffixes;
 when every input is empty, the output is still a readable zero-row HATS catalogue.
@@ -1066,6 +1098,11 @@ xmatcher match gaia allwise twomass \
   --union --engine ray-union \
   -o ./master_union.hats
 ```
+
+Tasks are sized from each partition's Parquet footer row count and the column
+types (on local and `vos:` roots); an unreadable footer is an error naming the
+file. A partition too large for `--task-rows`/`--chunk-memory-gb` stops
+planning: re-tile that input with `xmatcher convert --hats-split-rows`.
 
 Tuning options: `--task-rows` (target rows per Ray chunk, default 2,000,000),
 `--max-combinations-per-source` (counterpart combinations per source, default 10,000),
@@ -1117,7 +1154,8 @@ resulting tree for other tools, see
 ## 7. Friends-of-Friends output policy
 
 `fof_match` (CLI `--fof`) searches cross-catalogue edges across all input
-catalogue pairs, then forms connected components. An A–B and B–C chain
+catalogue pairs (`find="all"`; any other `find` is an `OptionError`), then
+forms connected components. An A–B and B–C chain
 therefore places all three detections in one component even if A and C are
 farther apart than the link radius. Output is primary-anchored: only
 components containing a source from the first catalogue are emitted, and

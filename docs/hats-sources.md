@@ -54,6 +54,12 @@ HTTPS, VOSpace, S3 or Hugging Face:
   with `collection.properties` beside the tree and its margin caches) resolves
   the same way, so `xmatcher match ./gaia_dr3 targets.parquet` uses
   `./gaia_dr3/gaia`.
+- A local tree given as a path takes `hats_col_ra`/`hats_col_dec` and its
+  coordinate epoch (`hats_coordinate_epoch`, or `hats_epoch`) from
+  `hats.properties` unless they are given. A dated tree without motion
+  columns matched at another `target_epoch` keeps its positions with a
+  warning; a declared epoch that is not a Julian year (`B1950`) is an error
+  until `epoch_<n>` is given.
 
 ## Verified sources
 
@@ -231,7 +237,8 @@ xmatcher match hats:gaia_dr3 hats:two_mass --engine ray-union -r 2.0 -o union.ha
 
 `match` with the in-memory engines needs a mirrored tree under the default
 cache root, because a remote HATS catalogue cannot be zoned locally without
-downloading it; the error names the `xmatcher sync` command to run.
+downloading it; the error names the `xmatcher sync` command to run and
+`--engine ray-union`.
 `ray-union` and `ray-anchor` mirror remote inputs themselves into
 `--cache-root`, and with `--no-sync` they refuse to start without an existing
 copy.

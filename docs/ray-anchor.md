@@ -290,14 +290,14 @@ including why SDSS DR16 is the photometry source, are in
   in its HATS schema).
 - The current engine supports `matcher="sky"` and keeps the best counterpart
   per survey. Use `ray-union` for `skyerr`/`skyellipse`.
-- The output always keeps every row from the first catalogue. Use the
-  engine's default output selection. The accepted values `matched` and
-  `all-sources` also use this layout.
-- The engine rejects `--matches all`,
-  `--id-join`, `--probabilistic`, `--priors`, `--post-match-filter`,
-  `--extra-distance-cols`, `--columns-1`/`--columns-2`,
-  `--memory-budget-bytes`, `--pm-prior`, and a region
-  (`--cone-ra-deg`/`--cone-dec-deg`/`--cone-radius-deg`).
+- The output always keeps every row from the first catalogue: leave
+  `--keep-rows` unset or give `all-from-1`; any other value is an error.
+- The engine rejects (exit 2) any `--match-method` but
+  `angular-separation`, `--matches` other than `best`, `--keep-rows` other
+  than `all-from-1`, `--id-join`, `--probabilistic`, `--priors`,
+  `--post-match-filter`, `--extra-distance-cols`, `--diagnostics`,
+  `--pairwise-epochs`, `--columns-1`/`--columns-2`, `--memory-budget-bytes`,
+  `--pm-prior`, and a region (`--cone-ra-deg`/`--cone-dec-deg`/`--cone-radius-deg`).
 - The output is a local HATS directory; a `vos:` output is refused (stage it
   with `xmatcher sync` afterwards).
 - Planning stops with an actionable error when one anchor partition would

@@ -37,7 +37,7 @@ the usage line and exits with status 2.
 |---|---|---|
 | `-h`, `--help` | | Show help and exit. |
 | `-v`, `--verbose` | `0` | Increase log verbosity (`-v` for INFO, `-vv` for DEBUG). |
-| `--config CONFIG_FILE` | bundled, with `~/.config/xmatcher/xmatcher.yaml` and `./xmatcher.yaml` merged over it | Path to a custom `xmatcher.yaml`, used alone. `convert` and `qa-hats` do not read the catalogue configuration and reject `--config`. |
+| `--config CONFIG_FILE` | bundled, with `~/.config/xmatcher/xmatcher.yaml` and `./xmatcher.yaml` merged over it | Path to a custom `xmatcher.yaml`, used alone. `convert`, `qa-hats` and `qa-match` do not read the catalogue configuration and reject `--config`. |
 | `--no-color` | | Disable ANSI colour output. Colour is also off when `NO_COLOR` or `XMATCHER_NO_COLOR` is set, or when the output is not a terminal. |
 | `--version` | | Print the version and exit. |
 
@@ -132,7 +132,7 @@ The coordinate columns of each catalogue are inferred, or named with
 | `--extra-distance-cols COLUMN:WEIGHT,...` | none | Rank eligible pairs using sky position and weighted column differences (e.g. `g:0.5,bp_rp:0.3`). |
 | `--keep-rows ROWS` | `matched` (`all-sources` with `--union`) | Select output rows after match selection. See the table below. |
 | `--union` | off | Include unmatched sources from all inputs. Use `--keep-rows all-sources` if you set row selection explicitly. |
-| `--fof` | off | Group sources linked by chains of matches (Friends-of-Friends). Retain groups containing a source from catalogue 1. |
+| `--fof` | off | Group sources linked by chains of matches (Friends-of-Friends). Retain groups containing a source from catalogue 1. Only `--matches all`. `--fof`, `--union` and `--nway` exclude each other (a usage error). |
 | `--nway` | off | Bayesian N-way association (`nway_match`): one row per counterpart hypothesis of each catalogue-1 source with `p_match`, `log_lr`, `p_any` and `nway_best` (`--matches best` keeps each source's best). Reads `--priors`, `--lr-magnitude-column` (or `--lr-magnitude-column-N`), `--lr-primary-magnitude-column`, `--lr-counterpart-fraction` and `--max-combinations-per-source`; other match options are an error. |
 | `--diagnostics` | off | Add each pair's ambiguity columns, counted over every admitted candidate: `n_within`, `second_sep_arcsec`, `shared_right_count` and `chance_match_prob` (see [algorithms §4](algorithms.md#4-score-columns)). Two catalogues, in-memory engines. |
 | `-o FILE`, `--output FILE` | CSV on stdout | Output path (`.parquet`, `.csv`, `.fits`, `.hats`). An existing file is overwritten unless `--no-clobber` is given. |
@@ -156,7 +156,7 @@ first catalogue. See its [engine limits](ray-anchor.md#limits).
 | `--target-epoch JYEAR` | none | Propagate positions with available motion measurements to this Julian-year epoch, for example `2016.0`. |
 | `--pairwise-epochs` | off | Instead of one target epoch, compare each pair at the epoch of its row in the catalogue without proper motions (for example 2MASS `jdate`), adding the annual parallax when that catalogue was observed from the Earth (`observer=earth`). Matcher `sky`, two catalogues. |
 | `--pm-prior` | off | Add estimated drift uncertainty for sources lacking measured proper motions (Wilson 2023), including rows of a catalogue with proper motions whose motion is missing. Requires `--target-epoch`. |
-| `--pm-prior-mag-col COL` | none | Magnitude column used to refine the proper-motion drift dispersion. |
+| `--pm-prior-mag-col COL` | none | Magnitude column used to refine the proper-motion drift dispersion. Requires `--pm-prior`. |
 
 ### Match by source identifier
 
@@ -216,11 +216,11 @@ xmatcher match xray.fits optical.parquet --match-method scaled-positional-errors
 
 | Option | Default | Description |
 |---|---|---|
-| `--lr-magnitude-column COL` | none | Magnitude column of every comparison catalogue for likelihood-ratio matching; `--lr-magnitude-column-N COL` names catalogue `N`'s. With three or more inputs this runs one [N-way association](api.md#nway_match). |
+| `--lr-magnitude-column COL` | none | Magnitude column of every comparison catalogue for likelihood-ratio matching; `--lr-magnitude-column-N COL` names catalogue `N`'s. With `--match-method likelihood-ratio` and three or more inputs this runs one [N-way association](api.md#nway_match). Likelihood ratios need positional errors (or `--default-pos-error-arcsec-N`) on every catalogue. |
 | `--lr-primary-magnitude-column COL` | none | Use comparison magnitude minus primary magnitude as the likelihood-ratio photometric term (e.g. supply `G` for W1 − G). |
 | `--lr-counterpart-fraction FRACTION` | `0.8`; fitted with `--nway` | Prior fraction of primary sources expected to have a counterpart in a comparison catalogue (0–1). With `--nway` each catalogue's fraction is fitted by EM unless this is given. |
 | `--ml-color-cols COLS` | none | Photometry columns for `ml` or `xgb` (required by both). |
-| `--ml-model-path PATH` | none | Random Forest model file: loaded when it exists, else written after training. A pickle: use only files you trust. |
+| `--ml-model-path PATH` | none | Random Forest model file: loaded when it exists, else written after training. An existing file must be an xmatcher model for the same matcher and feature list, or the match fails; a new one is written atomically with its matcher, features, radius and version. A pickle: use only files you trust. |
 | `--xgb-model-path PATH` | none | As `--ml-model-path`, for the XGBoost model. |
 | `--macauff-magnitude-columns COLS` | none | Shared magnitude columns for `macauff` photometric likelihoods. The default scatter is 0.1 mag when magnitude errors are unavailable. |
 
@@ -235,8 +235,8 @@ xmatcher match xray.fits optical.parquet --match-method scaled-positional-errors
 
 | Option | Default | Description |
 |---|---|---|
-| `--hats-split-rows INT` | `100000` | Row count above which HATS writers subdivide a HEALPix cell. |
-| `--memory-budget-bytes INT` | none | Memory budget for two local CSV or Parquet catalogues. Above this size the match uses temporary files. |
+| `--hats-split-rows INT` | `100000` | Row count above which HATS writers subdivide a HEALPix cell: HATS outputs of the in-memory and bounded-memory paths, and TAP tables mirrored to HATS. `ray-union`/`ray-anchor` tasks follow the input trees' partitions (re-tile an input with `xmatcher convert --hats-split-rows`). |
+| `--memory-budget-bytes INT` | none | Memory budget for two local CSV or Parquet catalogues. Above this size the match uses temporary files. With HATS or remote inputs the budget is ignored with a warning (an error under `--fallback-policy error`); with three or more catalogues it is an error. |
 | `--scratch-dir PATH` | system temp | Parent directory for memory-limited matching. Its work there is checkpointed: rerunning an interrupted command resumes it. |
 | `--partition-order ORDER` | `auto` | Sky partition order for memory-limited matching, from 0 to 12 or `auto`. |
 
@@ -458,7 +458,7 @@ replica root inside a read-only root is refused.
 | `--rate-limit FLOAT` | catalogue `sync.rate_limit_rps`, else `cache.rate_limit_rps`, else `1.0` | Requests/sec per remote host; `0` disables throttling. |
 | `--force` | off | Refetch every file or page, ignoring the incremental manifest. |
 | `--cache-root PATH` | as for `match` | Durable cache root for mirrored HATS catalogues. |
-| `--output-dir DIR` | none | Mirror one remote HATS catalogue straight into `DIR` as a flat HATS tree, downloading to `.part` files and resuming cleanly. The cache, replica and community roots are not used, and the free-space check applies to `DIR`. `DIR` may not hold another catalogue's or release's mirror unless `--force` is given, and readers refuse it until a sync has finished (`sync.json` records `fetched_at`). |
+| `-o DIR`, `--output-dir DIR` | none | Mirror one remote HATS catalogue straight into `DIR` as a flat HATS tree, downloading to `.part` files and resuming cleanly. The cache, replica and community roots are not used, and the free-space check applies to `DIR`. `DIR` may not hold another catalogue's or release's mirror unless `--force` is given, and readers refuse it until a sync has finished (`sync.json` records `fetched_at`). |
 | `--workers INT` | `8` | Parallel download workers. |
 | `--hats-split-rows INT` | `100000` | Subdivide a HEALPix cell above this row count when a TAP table is converted to HATS. |
 | `--fresh-after DAYS` | always probe | Skip the change-probe for copies fully synced within this many days. |
@@ -697,7 +697,7 @@ xmatcher convert survey.hats survey.fits --overwrite
 | `--hats-max-order INT` | `10` | Deepest HEALPix order of a HATS output (0 to 29). |
 | `--keep-healpix29` | off | Keep a HATS input's `_healpix_29` column. |
 | `--batch-rows INT` | `262144` | Rows per streamed batch. |
-| `--epoch JYEAR` | the HATS source's | Coordinate epoch of the positions, a Julian year, recorded as `hats_coordinate_epoch` in a HATS output. Without it a HATS source's declared epoch is kept and other sources record none. An epoch with another output format, one that differs from a HATS source's declared epoch (`convert` does not move positions), or an implausible Julian year (such as a Julian Date) is an error. |
+| `--epoch JYEAR` | the HATS source's | Coordinate epoch of the positions, a Julian year, recorded as `hats_coordinate_epoch` in a HATS output. Without it a HATS source's declared epoch is kept and other sources record none. An epoch with another output format, one that differs from a HATS source's declared epoch (`convert` does not move positions), or a value outside the Julian years 1000–3000 (such as a Julian Date) is an error (exit 2). |
 | `--overwrite` | off | Replace an existing output. |
 
 ### Behaviour
