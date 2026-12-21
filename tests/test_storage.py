@@ -3,14 +3,17 @@ VOSpace CLI argv seam, and traversal rejection at the storage boundary."""
 
 from __future__ import annotations
 
+import io
 import os
 import stat
 import subprocess
 import sys
 import threading
+import types
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 import pytest
 
@@ -729,3 +732,90 @@ def test_vospace_requires_backend(monkeypatch) -> None:
     finally:
         if saved is not None:
             sys.modules["vos"] = saved
+
+
+class _RangeClient:
+    """A python-vos client serving files with HTTP range requests, counting the bytes."""
+
+    def __init__(self, files: dict[str, Path], *, honour_range: bool = True) -> None:
+        self.files = files
+        self.honour_range = honour_range
+        self.bytes_served = 0
+        self.ranges: list[str] = []
+
+    def get_node(self, uri: str):
+        if uri in self.files:
+            return types.SimpleNamespace(
+                type="vos:DataNode", props={"length": str(self.files[uri].stat().st_size)}
+            )
+        if any(u.startswith(uri.rstrip("/") + "/") for u in self.files):
+            return types.SimpleNamespace(type="vos:ContainerNode", props={})
+        raise FileNotFoundError(uri)
+
+    def isdir(self, uri: str) -> bool:
+        return self.get_node(uri).type == "vos:ContainerNode"
+
+    def listdir(self, uri: str) -> list[str]:
+        prefix = uri.rstrip("/") + "/"
+        return sorted({u[len(prefix) :].split("/")[0] for u in self.files if u.startswith(prefix)})
+
+    def copy(self, source: str, destination: str) -> None:
+        raise AssertionError(f"a footer read copied the whole of {source}")
+
+    def open(self, uri: str, view: str | None = None, byte_range: str | None = None):
+        assert view == "data" and byte_range is not None and byte_range.startswith("bytes=")
+        self.ranges.append(byte_range)
+        body = self.files[uri].read_bytes()
+        start, end = (int(v) for v in byte_range.removeprefix("bytes=").split("-"))
+        payload = body[start : end + 1] if self.honour_range else body
+        self.bytes_served += len(payload)
+        stream = io.BytesIO(payload)
+        status = 206 if self.honour_range else 200
+        return types.SimpleNamespace(
+            read=stream.read, close=stream.close, resp=types.SimpleNamespace(status_code=status)
+        )
+
+
+def _range_store(client: _RangeClient) -> VOSpaceStorage:
+    store = VOSpaceStorage.__new__(VOSpaceStorage)
+    store.root = "vos:probe/root"
+    store._binary = None
+    store._client = client
+    return store
+
+
+def test_vospace_footers_are_read_with_byte_ranges_not_whole_files(tmp_path: Path) -> None:
+    """Row counts and schemas of a vos: partition read only its footer (audit 2.7)."""
+    rng = np.random.default_rng(0)
+    big = pl.DataFrame({"id": np.arange(200_000), "flux": rng.normal(size=200_000)})
+    big.write_parquet(tmp_path / "big.parquet", compression="uncompressed")
+    pl.DataFrame({"id": [1, 2], "flux": [0.5, 0.25]}).write_parquet(tmp_path / "a.parquet")
+    pl.DataFrame({"id": [3], "flux": [0.125]}).write_parquet(tmp_path / "b.parquet")
+    client = _RangeClient(
+        {
+            "vos:probe/root/Npix=1.parquet": tmp_path / "big.parquet",
+            "vos:probe/root/Npix=2/a.parquet": tmp_path / "a.parquet",
+            "vos:probe/root/Npix=2/b.parquet": tmp_path / "b.parquet",
+        }
+    )
+    store = _range_store(client)
+    size = (tmp_path / "big.parquet").stat().st_size
+    assert store.parquet_row_count("Npix=1.parquet") == 200_000
+    assert store.parquet_schema("Npix=1.parquet") == {"id": pl.Int64, "flux": pl.Float64}
+    assert client.bytes_served < size / 20, (client.bytes_served, size)
+    assert store.parquet_row_count("Npix=2") == 3
+    assert [f.num_rows for f in store.parquet_footers("Npix=2")] == [2, 1]
+    with pytest.raises(FileNotFoundError):
+        store.parquet_footers("Npix=9.parquet")
+    local = LocalStorage(tmp_path)
+    assert local.parquet_row_count("big.parquet") == 200_000
+
+
+def test_vospace_footer_read_refuses_a_server_that_ignores_the_range(tmp_path: Path) -> None:
+    frame = pl.DataFrame({"id": np.arange(200_000)})
+    frame.write_parquet(tmp_path / "f.parquet", compression="uncompressed")
+    store = _range_store(
+        _RangeClient({"vos:probe/root/f.parquet": tmp_path / "f.parquet"}, honour_range=False)
+    )
+    with pytest.raises(OSError, match="ignored the byte range"):
+        store.parquet_row_count("f.parquet")

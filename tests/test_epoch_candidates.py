@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import subprocess
 import sys
 
@@ -26,11 +27,14 @@ def _sep_arcsec(ra1, dec1, ra2, dec2):
 
 
 def _moved(ra, dec, pmra, pmdec, epoch):
+    # a source with either component missing has no motion (the model)
+    pmra, pmdec = np.asarray(pmra, float), np.asarray(pmdec, float)
+    known = np.isfinite(pmra) & np.isfinite(pmdec)
     lon, lat = torchsky_wcs.propagate_proper_motion(
         np.asarray(ra, float),
         np.asarray(dec, float),
-        np.nan_to_num(np.asarray(pmra, float)),
-        np.nan_to_num(np.asarray(pmdec, float)),
+        np.where(known, pmra, 0.0),
+        np.where(known, pmdec, 0.0),
         source_epoch_jyear=T,
         target_epoch_jyear=np.asarray(epoch, float),
     )
@@ -45,7 +49,7 @@ def test_closest_approach_matches_sampled_tracks():
     ra[-2:] = [359.9999, 0.0001]  # across RA 0/360
     pmra = rng.normal(0, 3000, n)
     pmdec = rng.normal(0, 3000, n)
-    pmra[:20] = np.nan  # no motion: static
+    pmra[:20] = np.nan  # no motion: static, even with pmdec known
     dt0 = rng.uniform(-30, 5, n)
     dt1 = dt0 + rng.uniform(0, 30, n)
     # the fixed points: near each track at a random time inside or outside its window
@@ -343,3 +347,41 @@ def test_invalid_positions_are_errors(sky):
     kw = dict(radius="r", epoch=("t0", "t1"), max_pm_mas_yr=20000)
     with pytest.raises(InputError, match="dec"):
         epoch_candidates(meas.with_columns(pl.lit(95.0).alias("dec")), root, **kw)
+
+
+def test_one_missing_motion_component_leaves_the_source_static():
+    # pmra missing, pmdec known: the source has no proper motion, not a
+    # motion along Dec only (NaN must not read as a real 0)
+    s_min, s_max, _ = closest_approach(
+        [10.0], [20.0 + 5.0 / 3600], [10.0], [20.0], [np.nan], [1000.0], [-5.0], [5.0]
+    )
+    assert s_min[0] == pytest.approx(5.0, abs=1e-6) and s_max[0] == pytest.approx(5.0, abs=1e-6)
+
+
+def test_rows_without_motion_are_counted_and_reported_once(tmp_path, caplog):
+    """Reference rows without proper motion stay static and are reported once, as a warning.
+
+    A real zero motion is not counted; a null, a NaN or one missing component is.
+    """
+    n = 40
+    ref = pl.DataFrame(
+        {
+            "source_id": np.arange(n, dtype=np.int64),
+            "ra": np.linspace(0.5, 1.5, n),
+            "dec": np.linspace(29.5, 30.5, n),
+            "pmra": [0.0] * 10 + [None] * 3 + [float("nan")] * 2 + [5.0] * 25,
+            "pmdec": [0.0] * 10 + [1.0] * 3 + [1.0] * 2 + [None] + [5.0] * 24,
+        }
+    )
+    root = _write_tree(tmp_path / "ref", ref, split=-1)
+    meas = pl.DataFrame({"ra": [1.0], "dec": [30.0], "t": [2020.0]})
+    with caplog.at_level(logging.WARNING, logger="xmatcher.epoch_window"):
+        epoch_candidates(meas, root, radius=7200.0, epoch="t", max_pm_mas_yr=100)
+    reports = [r.getMessage() for r in caplog.records if "no proper motion" in r.getMessage()]
+    assert len(reports) == 1 and "6 of 40 reference rows" in reports[0]
+    caplog.clear()
+    moving = ref.with_columns(pl.lit(1.0).alias("pmra"), pl.lit(1.0).alias("pmdec"))
+    root = _write_tree(tmp_path / "moving", moving, split=-1)
+    with caplog.at_level(logging.WARNING, logger="xmatcher.epoch_window"):
+        epoch_candidates(meas, root, radius=7200.0, epoch="t", max_pm_mas_yr=100)
+    assert not [r for r in caplog.records if "no proper motion" in r.getMessage()]

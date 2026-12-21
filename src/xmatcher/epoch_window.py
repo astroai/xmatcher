@@ -32,7 +32,8 @@ unit vector at ``T`` and ``v`` the proper motion as a tangent vector. With
 ``t* = b / (a e)``: the closest approach when ``a > 0`` (the source is within
 90 degrees of the measurement), the largest separation when ``a < 0``. The
 other extreme over the window is at one of its ends. A source without a
-proper motion stays at its position at ``T``.
+proper motion (either component null or NaN) stays at its position at ``T``;
+how many such rows the partitions read hold is logged once, as a warning.
 
 **Search.** The reference is read one HATS partition at a time, each once,
 and only the partitions within ``r_i + mu_max * dt_i`` of some measurement
@@ -51,7 +52,6 @@ from __future__ import annotations
 import logging
 import math
 import multiprocessing
-import re
 from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -63,6 +63,7 @@ import polars as pl
 from . import _torchsky
 from .astro_utils import check_jyear_epochs, epoch_to_jyear
 from .exceptions import InputError
+from .hats_properties import properties_epoch
 
 logger = logging.getLogger(__name__)
 
@@ -97,16 +98,15 @@ def closest_approach(
     """Closest and largest separation (arcsec) of moving sources from fixed points.
 
     Source ``k`` is at ``(ra, dec)`` at its reference epoch and moves with
-    ``(pmra, pmdec)`` (mas/yr, ``pmra`` including cos dec; NaN as zero); the
+    ``(pmra, pmdec)`` (mas/yr, ``pmra`` including cos dec); a source with
+    either component not finite has no proper motion and stays put. The
     window is ``[dt0, dt1]`` years from that epoch. Returns
     ``(sep_min, sep_max, dt_min)``, ``dt_min`` the time of the closest approach.
     """
     q = _unit(np.asarray(q_ra, float), np.asarray(q_dec, float))
     ra, dec = np.asarray(ra, float), np.asarray(dec, float)
     p = _unit(ra, dec)
-    v = _velocity(
-        ra, dec, np.nan_to_num(np.asarray(pmra, float)), np.nan_to_num(np.asarray(pmdec, float))
-    )
+    v = _velocity(ra, dec, *_static_if_missing(np.asarray(pmra, float), np.asarray(pmdec, float)))
     dt0, dt1 = np.asarray(dt0, float), np.asarray(dt1, float)
     a = np.einsum("ij,ij->i", p, q)
     b = np.einsum("ij,ij->i", v, q)
@@ -139,6 +139,16 @@ def closest_approach(
     return sep_min, sep_max, t_min
 
 
+def _static_if_missing(pmra: np.ndarray, pmdec: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Both components zeroed where either is not finite (no proper motion).
+
+    A row with one finite component is not half a motion: zeroing only the
+    missing one would move it along one axis.
+    """
+    known = np.isfinite(pmra) & np.isfinite(pmdec)
+    return np.where(known, pmra, 0.0), np.where(known, pmdec, 0.0)
+
+
 def _column(frame: pl.DataFrame, value: str | float, name: str) -> np.ndarray:
     if isinstance(value, str):
         if value not in frame.columns:
@@ -151,14 +161,16 @@ def _reference_epoch(props: dict[str, str], given: float | None) -> float:
     if given is not None:
         epoch = float(given)
     else:
-        text = props.get("hats_coordinate_epoch") or props.get("hats_epoch") or ""
-        found = re.fullmatch(r"J?(\d+(?:\.\d*)?)", text.strip())
-        if not found:
+        try:
+            declared = properties_epoch(props)
+        except ValueError as exc:
+            raise InputError(f"the reference's {exc}; pass reference_epoch") from exc
+        if declared is None:
             raise InputError(
                 "the reference names no hats_coordinate_epoch or hats_epoch; pass "
                 "reference_epoch (Julian year)"
             )
-        epoch = float(found.group(1))
+        epoch = declared
     check_jyear_epochs([epoch], name="reference", unit="jyear")
     return epoch
 
@@ -174,8 +186,12 @@ def _require_sky(ra: np.ndarray, dec: np.ndarray, what: str) -> None:
         )
 
 
-def _partition_candidates(task: tuple[Any, ...]) -> pl.DataFrame | None:
-    """Worker: the candidates of one reference partition."""
+def _partition_candidates(task: tuple[Any, ...]) -> tuple[pl.DataFrame | None, int, int]:
+    """Worker: the candidates of one reference partition.
+
+    Returns them (``None`` when there are none), the partition's positioned
+    rows and, of those, the rows without a proper motion.
+    """
     files, ra_col, dec_col, pm, columns, epoch, max_pm, rows, q_ra, q_dec, t0, t1, r = task
     catalogs = _torchsky.require("catalogs", "epoch candidates")
     read = list(dict.fromkeys([ra_col, dec_col, *pm, *columns]))
@@ -192,19 +208,23 @@ def _partition_candidates(task: tuple[Any, ...]) -> pl.DataFrame | None:
     ra = ref[ra_col].cast(pl.Float64).to_numpy()
     dec = ref[dec_col].cast(pl.Float64).to_numpy()
     _require_sky(ra, dec, f"reference partition {files[0].parent}")
+    n_static = 0
     if pm:
         pmra = ref[pm[0]].cast(pl.Float64).fill_null(float("nan")).to_numpy()
         pmdec = ref[pm[1]].cast(pl.Float64).fill_null(float("nan")).to_numpy()
+        # Counted before zeroing, so a missing motion is never taken for a real 0.
+        n_static = int(np.count_nonzero(~(np.isfinite(pmra) & np.isfinite(pmdec))))
+        pmra, pmdec = _static_if_missing(pmra, pmdec)
     else:
         pmra = pmdec = np.zeros(ref.height)
-    mu = np.nan_to_num(np.hypot(pmra, pmdec))
+    mu = np.hypot(pmra, pmdec)
     if mu.size and mu.max() > max_pm:
         raise InputError(
             f"{files[0].parent}: a proper motion of {mu.max():.0f} mas/yr exceeds "
             f"max_pm_mas_yr={max_pm:g}"
         )
     if not ref.height:
-        return None
+        return None, 0, 0
     # A source moves at most mu * gap over any window here. Searching the
     # sources in groups of that reach, in powers of two, keeps one fast star
     # from widening the search of all the others.
@@ -223,8 +243,8 @@ def _partition_candidates(task: tuple[Any, ...]) -> pl.DataFrame | None:
     keep = s_min <= r[i]
     i, j = i[keep], j[keep]
     if not i.size:
-        return None
-    return pl.concat(
+        return None, ref.height, n_static
+    found_rows = pl.concat(
         [
             pl.DataFrame(
                 {
@@ -238,6 +258,27 @@ def _partition_candidates(task: tuple[Any, ...]) -> pl.DataFrame | None:
         ],
         how="horizontal",
     )
+    return found_rows, ref.height, n_static
+
+
+def _report_static(root: Path, pm: tuple[str, str], n_static: int, n_read: int) -> None:
+    """Log, once, the reference rows read that have no proper motion.
+
+    They stay at their position at the reference epoch (the model), as rows
+    without motion do in a pairwise match (``matchers._report_missing_motion``).
+    """
+    if n_static:
+        logger.warning(
+            "epoch candidates ('%s'): %d of %d reference rows read have no proper motion "
+            "(%s/%s null or NaN) and stay at their reference-epoch position; "
+            "fill_missing_motion() copies motion from a companion table (e.g. the Gaia "
+            "DR4 NSS solutions).",
+            root,
+            n_static,
+            n_read,
+            pm[0],
+            pm[1],
+        )
 
 
 def _init_worker() -> None:
@@ -406,10 +447,12 @@ def epoch_candidates(
     if workers > 1 and len(tasks) > 1:
         ctx = multiprocessing.get_context("spawn")
         with ProcessPoolExecutor(workers, mp_context=ctx, initializer=_init_worker) as ex:
-            parts = list(ex.map(_partition_candidates, tasks))
+            results = list(ex.map(_partition_candidates, tasks))
     else:
-        parts = [_partition_candidates(task) for task in tasks]
-    found_parts = [part for part in parts if part is not None]
+        results = [_partition_candidates(task) for task in tasks]
+    if pm:
+        _report_static(root, pm, sum(r[2] for r in results), sum(r[1] for r in results))
+    found_parts = [part for part, _, _ in results if part is not None]
     if not found_parts:
         return empty
     found = pl.concat(found_parts, how="vertical_relaxed").sort(

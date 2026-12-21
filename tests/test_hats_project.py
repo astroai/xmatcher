@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import json
 import threading
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -384,6 +385,59 @@ def test_https_resume_state_names_the_validated_columns(wide_hats: Path, tmp_pat
         # The same projection asked without the repeated column resumes.
         stats = project_hats(remote, out, ["id", "ra"], rate_limit_rps=0.0, resume=True)
     assert stats["columns"] == ["id", "ra"]
+    state = json.loads((out / "project.state").read_text())
+    assert state["input_files"] and all(rel.endswith(".parquet") for rel, _ in state["input_files"])
+
+
+def test_https_resume_refuses_a_remote_tree_that_changed(wide_hats: Path, tmp_path: Path) -> None:
+    """The resume state names the remote partition files and sizes.
+
+    Without them a new release served at the same URL would be resumed into
+    a mix of old and new partitions.
+    """
+    out = tmp_path / "remote_narrow"
+    columns = ["id", "ra", "dec", "mag"]
+    with _Served(wide_hats) as remote:
+        project_hats(remote, out, columns, rate_limit_rps=0.0)
+        # A new release at the same URL: one more row, so another partition size.
+        release = pl.DataFrame(
+            {
+                "id": [1, 2, 3, 4],
+                "ra": [10.0, 20.0, 30.0, 11.0],
+                "dec": [0.0, 1.0, -1.0, 0.5],
+                "mag": [12.0, 13.0, 14.0, 15.0],
+                "extra": ["a", "b", "c", "d"],
+            }
+        )
+        _write_hats_native(release, wide_hats, ra_column="ra", dec_column="dec")
+        with pytest.raises(CrossMatchError, match="does not match"):
+            project_hats(remote, out, columns, rate_limit_rps=0.0, resume=True)
+
+
+def test_https_projection_reads_the_properties_before_writing_state(
+    wide_hats: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A source whose properties cannot be read leaves no resume state behind."""
+    import xmatcher.mirror as mirror
+
+    real_request, real_listing = mirror._http_request, mirror._remote_hats_listing
+
+    def request(url: str, *args: object, **kwargs: object) -> tuple[bytes | None, int | None]:
+        if url.endswith("properties"):
+            raise CrossMatchError("properties unreadable")
+        return real_request(url, *args, **kwargs)  # type: ignore[arg-type]
+
+    def listing(*args: object, **kwargs: object) -> list[dict[str, object]]:
+        # The tree lists fine; reading its properties afterwards fails.
+        files = real_listing(*args, **kwargs)  # type: ignore[arg-type]
+        monkeypatch.setattr(mirror, "_http_request", request)
+        return files
+
+    monkeypatch.setattr(mirror, "_remote_hats_listing", listing)
+    out = tmp_path / "remote_narrow"
+    with _Served(wide_hats) as remote, pytest.raises(CrossMatchError, match="unreadable"):
+        project_hats(remote, out, ["id", "ra", "dec"], rate_limit_rps=0.0)
+    assert not (out / "project.state").exists()
 
 
 @pytest.mark.parametrize("remote", [False, True])

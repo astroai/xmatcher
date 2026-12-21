@@ -24,20 +24,24 @@ Layers
 4. **Astrometry, epochs & PM-sign physics**: epoch range (``1990-2030``) and
    sentinel detection (``0``, ``-999``, ``99.9``), positional error quantiles
    and extreme-tail rates (``> 10"``), 2x2 / 5x5 covariance positive-definite
-   check, and (with ``--gaia-ref``) high-PM (``mu > 50 mas/yr``) epoch
-   propagation sign verification.
+   check, and (with ``--gaia-ref``) high-PM (default ``mu > 50 mas/yr``)
+   epoch propagation sign verification.
 5. **Photometry, units, morphology & colour-locus**: per-band finite fraction,
    streaming quantiles (min/p01/p50/p99/max), sentinel audit (``-99``, ``99``,
    ``-999``, errors ``<= 0``, ivars ``< 0``; an ivar of ``0`` is the usual
    "no measurement" and is only counted), optional ``--ps1-ndet-audit``
    (``nDetections`` / ``nStackDetections`` finite-photometry matrix), and
-   (with ``--gaia-ref``) bright-star (``15 < G < 18``) colour-locus median/MAD
-   sanity check.
+   (with ``--gaia-ref``) bright-star (default ``15 < G < 18``) colour-locus
+   median/MAD sanity check, Gaia moved to each row's epoch.
 6. **End-user usability & ACL**: a 60" cone search through the partition
    index (the partitions the cone overlaps, neighbours included, must return
    the row at its centre), column projection smoke test, and POSIX mode/ACL
-   check of every sampled partition and file (``public`` -> ``o+rX``;
+   check of every directory and file of the tree (``public`` -> ``o+rX``;
    ``private`` -> ``o-rwx``).
+
+``QAConfig.column_kinds`` says what a column is (:data:`COLUMN_KINDS`) where
+its name does not, and ``QAConfig.gaia_checks`` (:class:`GaiaChecks`) holds the
+thresholds of the Gaia checks.
 """
 
 from __future__ import annotations
@@ -50,7 +54,7 @@ import re
 import resource
 import stat
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -342,6 +346,80 @@ class _ReservoirStats:
         return out
 
 
+#: What a column is checked as (``QAConfig.column_kinds``): photometry
+#: (layer 5, ``mag`` also in the colour locus), a photometric error or inverse
+#: variance (layer 5), a positional error in a given unit (layer 4), or none.
+COLUMN_KINDS: dict[str, str] = {
+    "mag": "photometry: a magnitude",
+    "flux": "photometry: a flux",
+    "phot_error": "photometric error (must be > 0)",
+    "phot_ivar": "photometric inverse variance (0 is no measurement)",
+    "pos_error_mas": "positional error in mas",
+    "pos_error_arcsec": "positional error in arcsec",
+    "pos_error_deg": "positional error in degrees",
+    "pos_ivar_deg2": "positional inverse variance in 1/deg^2",
+    "ignore": "no photometric or positional check",
+}
+_PHOT_KINDS = ("mag", "flux")
+_PHOT_ERR_KINDS = ("phot_error", "phot_ivar")
+_POS_ERR_UNITS = {
+    "pos_error_mas": "mas",
+    "pos_error_arcsec": "arcsec",
+    "pos_error_deg": "deg",
+    "pos_ivar_deg2": "ivar_deg2",
+}
+
+
+@dataclass(frozen=True)
+class GaiaChecks:
+    """Thresholds of the ``gaia_ref`` checks.
+
+    The layer 4 proper-motion sign check uses stars moving faster than
+    ``pm_min_mas_yr``, matched within ``pm_radius_arcsec`` (or
+    ``pm_unknown_epoch_radius_arcsec`` when the epoch is unknown). The layer
+    5 colour locus uses ``locus_g_min < G < locus_g_max`` stars matched within
+    ``locus_radius_arcsec`` and warns on a band whose ``band - G`` median
+    exceeds ``locus_max_abs_median`` or whose MAD exceeds ``locus_max_mad``
+    (magnitudes). Each check stops after ``max_matches`` matched stars.
+    """
+
+    pm_min_mas_yr: float = 50.0
+    pm_radius_arcsec: float = 1.5
+    pm_unknown_epoch_radius_arcsec: float = 5.0
+    locus_radius_arcsec: float = 1.0
+    locus_g_min: float = 15.0
+    locus_g_max: float = 18.0
+    locus_max_abs_median: float = 10.0
+    locus_max_mad: float = 5.0
+    max_matches: int = 50_000
+
+    def __post_init__(self) -> None:
+        for name in (
+            "pm_min_mas_yr",
+            "pm_radius_arcsec",
+            "pm_unknown_epoch_radius_arcsec",
+            "locus_radius_arcsec",
+            "locus_max_abs_median",
+            "locus_max_mad",
+        ):
+            value = getattr(self, name)
+            if not (isinstance(value, int | float) and math.isfinite(value) and value > 0):
+                raise CrossMatchError(f"GaiaChecks.{name} must be a positive number; got {value!r}")
+        if not (math.isfinite(self.locus_g_min) and math.isfinite(self.locus_g_max)) or not (
+            self.locus_g_min < self.locus_g_max
+        ):
+            raise CrossMatchError(
+                "GaiaChecks needs locus_g_min < locus_g_max; got "
+                f"{self.locus_g_min!r}, {self.locus_g_max!r}"
+            )
+        if isinstance(self.max_matches, bool) or not (
+            isinstance(self.max_matches, int) and self.max_matches >= 1
+        ):
+            raise CrossMatchError(
+                f"GaiaChecks.max_matches must be a positive integer; got {self.max_matches!r}"
+            )
+
+
 @dataclass
 class QAConfig:
     """Configuration for a 6-layer HATS QA run."""
@@ -350,7 +428,12 @@ class QAConfig:
     output_dir: Path
     id_cols: list[str] = field(default_factory=list)
     phot_cols: list[str] = field(default_factory=list)
+    #: Photometric error and inverse-variance columns (layer 5).
     err_cols: list[str] = field(default_factory=list)
+    #: Column name -> a :data:`COLUMN_KINDS` key; overrides name detection,
+    #: ``phot_cols`` and ``err_cols`` for that column.
+    column_kinds: dict[str, str] = field(default_factory=dict)
+    gaia_checks: GaiaChecks = field(default_factory=GaiaChecks)
     epoch: float | None = None
     epoch_col: str | None = None
     epoch_format: str | None = None  # "jyear" | "mjd" | "jd" | None (auto)
@@ -778,7 +861,12 @@ def _run_layer1(
         for fld in ref_schema:
             if not _is_arrow_string_or_binary(fld.type):
                 continue
-            if fld.name in explicit_phot or _is_string_photometry(fld.name):
+            kind = cfg.column_kinds.get(fld.name)
+            if (
+                kind in _PHOT_KINDS
+                if kind is not None
+                else fld.name in explicit_phot or _is_string_photometry(fld.name)
+            ):
                 string_phot_cols.append({"column": fld.name, "arrow_type": str(fld.type)})
     if string_phot_cols:
         names = ", ".join(item["column"] for item in string_phot_cols[:10])
@@ -1341,23 +1429,18 @@ def _run_layer3(
 # Layer 4: Astrometry, epochs & PM-sign physics
 # --------------------------------------------------------------------------- #
 def _detect_pos_err_cols(cfg: QAConfig, schema: pa.Schema) -> list[tuple[str, str]]:
-    """Return ``[(col_name, unit), ...]`` for positional error columns."""
+    """Return ``[(col_name, unit), ...]`` for positional error columns.
+
+    Columns given a positional kind in ``cfg.column_kinds`` are used with its
+    unit; without any, the first known RA/Dec error pair the schema holds.
+    """
     col_set = set(schema.names)
-    if cfg.err_cols:
-        out: list[tuple[str, str]] = []
-        for c in cfg.err_cols:
-            if c not in col_set:
-                continue
-            if _is_ivar(c):
-                unit = "ivar_deg2"
-            elif c in ("ra_error", "dec_error", "e_raj2000", "e_dej2000"):
-                unit = "mas"
-            else:
-                unit = "arcsec"
-            out.append((c, unit))
-        return out
+    kinds = cfg.column_kinds
+    given = [(c, _POS_ERR_UNITS[k]) for c, k in kinds.items() if k in _POS_ERR_UNITS]
+    if given:
+        return [(c, unit) for c, unit in given if c in col_set]
     for ra_e, dec_e, unit in _DEFAULT_ERR_PAIRS:
-        if ra_e in col_set and dec_e in col_set:
+        if ra_e in col_set and dec_e in col_set and ra_e not in kinds and dec_e not in kinds:
             return [(ra_e, unit), (dec_e, unit)]
     return []
 
@@ -1383,8 +1466,9 @@ def _run_gaia_pm_check(
     target_epoch_col: str | None,
     target_epoch_format: str | None,
     gaia_root: Path,
+    checks: GaiaChecks,
 ) -> dict[str, Any]:
-    """Verify proper-motion propagation sign on high-PM Gaia stars (mu > 50 mas/yr)."""
+    """Verify proper-motion propagation sign on high-PM Gaia stars (``checks.pm_min_mas_yr``)."""
     gaia_props = read_properties(gaia_root) or {}
     gaia_ra_col = gaia_props.get("hats_col_ra") or "ra"
     gaia_dec_col = gaia_props.get("hats_col_dec") or "dec"
@@ -1416,9 +1500,10 @@ def _run_gaia_pm_check(
     g_cols = [gaia_ra_col, gaia_dec_col, pmra_col, pmdec_col] + (
         [g_epoch_col] if g_epoch_col else []
     )
-    max_matches = 50_000
+    max_matches = checks.max_matches
     n_collected = 0
-    aperture_arcsec = 1.5
+    aperture_arcsec = checks.pm_radius_arcsec
+    min_mu2 = checks.pm_min_mas_yr**2
 
     for order, pix, ppath in target_parts:
         if n_collected >= max_matches:
@@ -1446,7 +1531,7 @@ def _run_gaia_pm_check(
                                 pl.col(pmra_col).cast(pl.Float64).pow(2)
                                 + pl.col(pmdec_col).cast(pl.Float64).pow(2)
                             )
-                            > 2500.0  # mu > 50 mas/yr
+                            > min_mu2
                         )
                     )
                     if gdf.height:
@@ -1510,7 +1595,7 @@ def _run_gaia_pm_check(
         unknown_epoch = target_static_epoch is None and target_epoch_col is None
         if unknown_epoch:
             v_unprop = _radec_to_unit_vec(g_ra, g_dec)
-            d_u, i_u = tree.query(v_unprop, 5.0)
+            d_u, i_u = tree.query(v_unprop, checks.pm_unknown_epoch_radius_arcsec)
             matched_u = np.isfinite(d_u)
             if not np.any(matched_u):
                 continue
@@ -1600,6 +1685,7 @@ def _run_gaia_pm_check(
                 "skipped PM propagation sign check"
             ),
             "n_high_pm_matches": n_u,
+            "capped": n_u >= max_matches,
             "median_sep_unpropagated_arcsec": med_u_only,
         }
 
@@ -1607,7 +1693,10 @@ def _run_gaia_pm_check(
         return {
             "status": "warn",
             "n_high_pm_matches": 0,
-            "reason": "no high-PM (mu > 50 mas/yr) Gaia counterparts matched within 1.5 arcsec",
+            "reason": (
+                f"no high-PM (mu > {checks.pm_min_mas_yr:g} mas/yr) Gaia counterparts matched "
+                f"within {aperture_arcsec:g} arcsec"
+            ),
         }
 
     su = np.concatenate(sep_unprop_all)
@@ -1640,6 +1729,7 @@ def _run_gaia_pm_check(
         "status": status,
         "diagnosis": diag,
         "n_high_pm_matches": n_m,
+        "capped": n_m >= max_matches,
         "median_abs_dt_yr": round(med_abs_dt, 4),
         "median_sep_unpropagated_arcsec": round(med_u, 5),
         "median_sep_propagated_arcsec": round(med_p, 5),
@@ -1870,6 +1960,7 @@ def _run_layer4(
             target_epoch_col=epoch_col,
             target_epoch_format=detected_epoch_fmt,
             gaia_root=cfg.gaia_ref,
+            checks=cfg.gaia_checks,
         )
         if pm_report.get("status") == "fail":
             issues.append(
@@ -1943,7 +2034,31 @@ def _select_phot_and_err_cols(
             ):
                 err_cols.append(name)
 
+    # A column given a kind goes only to that kind's checks.
+    kinds = cfg.column_kinds
+    phot_cols = [c for c in phot_cols if kinds.get(c, "mag") in _PHOT_KINDS]
+    str_phot = [c for c in str_phot if kinds.get(c, "mag") in _PHOT_KINDS]
+    err_cols = [c for c in err_cols if kinds.get(c, "phot_error") in _PHOT_ERR_KINDS]
+    for fld in schema:
+        kind = kinds.get(fld.name)
+        if kind in _PHOT_KINDS and fld.name not in phot_cols and fld.name not in str_phot:
+            if _is_arrow_numeric(fld.type):
+                phot_cols.append(fld.name)
+            elif _is_arrow_string_or_binary(fld.type):
+                str_phot.append(fld.name)
+        elif kind in _PHOT_ERR_KINDS and fld.name not in err_cols and _is_arrow_numeric(fld.type):
+            err_cols.append(fld.name)
     return phot_cols, err_cols, str_phot
+
+
+def _is_ivar_col(cfg: QAConfig, name: str) -> bool:
+    kind = cfg.column_kinds.get(name)
+    return kind == "phot_ivar" if kind is not None else _is_ivar(name)
+
+
+def _is_mag_col(cfg: QAConfig, name: str) -> bool:
+    kind = cfg.column_kinds.get(name)
+    return kind == "mag" if kind is not None else _is_mag_column(name)
 
 
 def _ndet_bucket(arr: np.ndarray) -> np.ndarray:
@@ -1960,15 +2075,40 @@ def _ndet_bucket(arr: np.ndarray) -> np.ndarray:
 _NDET_LABELS = ("null_or_neg", "eq_0", "eq_1", "eq_2", "ge_3")
 
 
+def _gaia_epochs(
+    gdf: pl.DataFrame, epoch_col: str | None, declared: float | None
+) -> np.ndarray | None:
+    """Each Gaia row's epoch: its ``ref_epoch`` column, else the declared one.
+
+    ``None`` when neither is known; a row with neither is NaN.
+    """
+    if epoch_col is None:
+        return None if declared is None else np.full(gdf.height, declared, dtype=np.float64)
+    ep = gdf[epoch_col].cast(pl.Float64).fill_null(np.nan).to_numpy()
+    good = np.isfinite(ep) & (ep > 1990.0)
+    return np.where(good, ep, np.nan if declared is None else declared)
+
+
 def _run_gaia_colour_locus(
     target_parts: list[tuple[int, int, Path]],
     target_ra_col: str,
     target_dec_col: str,
     target_static_epoch: float | None,
+    target_epoch_col: str | None,
+    target_epoch_format: str | None,
     phot_cols: list[str],
     gaia_root: Path,
+    checks: GaiaChecks,
 ) -> dict[str, Any]:
-    """Bright-star (15 < G < 18) colour-locus median/MAD sanity check vs Gaia G."""
+    """Bright-star colour-locus median/MAD sanity check against Gaia G.
+
+    Gaia stars with ``checks.locus_g_min < G < checks.locus_g_max`` are moved
+    to each target row's epoch (its ``target_epoch_col`` value, else
+    ``target_static_epoch``) when both epochs are known, and matched within
+    ``checks.locus_radius_arcsec``; a star without proper motion (either
+    component missing) stays where it is. With an epoch unknown, positions
+    are compared as they are, and the report says so.
+    """
     if not phot_cols:
         return {"status": "skipped", "reason": "no numeric photometric columns"}
 
@@ -1992,25 +2132,25 @@ def _run_gaia_colour_locus(
         return {"status": "warn", "reason": "Gaia ref missing phot_g_mean_mag / Gmag"}
     pmra_col = "pmra" if "pmra" in g_names else ("pmRA" if "pmRA" in g_names else None)
     pmdec_col = "pmdec" if "pmdec" in g_names else ("pmDE" if "pmDE" in g_names else None)
+    g_epoch_col = "ref_epoch" if "ref_epoch" in g_names else None
+    has_pm = pmra_col is not None and pmdec_col is not None
 
     g_cols = [g_ra_col, g_dec_col, g_mag_col]
     if pmra_col and pmdec_col:
         g_cols.extend([pmra_col, pmdec_col])
+    if g_epoch_col:
+        g_cols.append(g_epoch_col)
 
-    # Limit bands to first 10 mag-like columns for speed & memory.
-    bands = phot_cols[:10]
+    bands = list(phot_cols)
     t_cols = [target_ra_col, target_dec_col, *bands]
+    if target_epoch_col:
+        t_cols.append(target_epoch_col)
     color_samples: dict[str, list[np.ndarray]] = {b: [] for b in bands}
-    max_matches = 50_000
+    max_matches = checks.max_matches
+    radius = checks.locus_radius_arcsec
     n_matched_total = 0
-    # Gaia is moved to the target epoch only when both epochs are declared;
-    # otherwise positions are compared as they are, and the report says so.
-    dt_static = (
-        target_static_epoch - gaia_epoch
-        if target_static_epoch is not None and gaia_epoch is not None
-        else 0.0
-    )
-    aperture_arcsec = 1.0
+    dt_used: list[np.ndarray] = []
+    g_lo, g_hi = checks.locus_g_min, checks.locus_g_max
 
     for order, pix, ppath in target_parts:
         if n_matched_total >= max_matches:
@@ -2029,25 +2169,33 @@ def _run_gaia_colour_locus(
                     gdf = gdf.filter(
                         pl.col(g_ra_col).cast(pl.Float64).is_finite()
                         & pl.col(g_dec_col).cast(pl.Float64).is_finite()
-                        & (pl.col(g_mag_col).cast(pl.Float64) > 15.0)
-                        & (pl.col(g_mag_col).cast(pl.Float64) < 18.0)
+                        & (pl.col(g_mag_col).cast(pl.Float64) > g_lo)
+                        & (pl.col(g_mag_col).cast(pl.Float64) < g_hi)
                     )
                     if gdf.height:
                         g_frames.append(gdf)
         if not g_frames:
             continue
         gdf_all = pl.concat(g_frames, how="vertical_relaxed")
-        if gdf_all.height > 20_000:
-            gdf_all = gdf_all.head(20_000)
         g_ra = gdf_all[g_ra_col].cast(pl.Float64).to_numpy()
         g_dec = gdf_all[g_dec_col].cast(pl.Float64).to_numpy()
         g_mag = gdf_all[g_mag_col].cast(pl.Float64).to_numpy()
-        if pmra_col and pmdec_col and abs(dt_static) > 0.05:
-            pmr = np.nan_to_num(gdf_all[pmra_col].cast(pl.Float64).to_numpy(), nan=0.0)
-            pmd = np.nan_to_num(gdf_all[pmdec_col].cast(pl.Float64).to_numpy(), nan=0.0)
-            g_vec = _propagate_unit_vec(g_ra, g_dec, pmr, pmd, dt_static)
+        known_ep = _gaia_epochs(gdf_all, g_epoch_col, gaia_epoch)
+        if has_pm and known_ep is not None:
+            assert pmra_col is not None and pmdec_col is not None
+            pmr = gdf_all[pmra_col].cast(pl.Float64).fill_null(np.nan).to_numpy()
+            pmd = gdf_all[pmdec_col].cast(pl.Float64).fill_null(np.nan).to_numpy()
+            # No proper motion (either component missing): the star is static.
+            moving = np.isfinite(pmr) & np.isfinite(pmd) & np.isfinite(known_ep)
+            pmr = np.where(moving, pmr, 0.0)
+            pmd = np.where(moving, pmd, 0.0)
+            g_ep = np.where(moving, known_ep, 0.0)
+            mu_max = float(np.max(np.hypot(pmr, pmd))) if pmr.size else 0.0
         else:
-            g_vec = _radec_to_unit_vec(g_ra, g_dec)
+            moving = np.zeros(g_ra.size, dtype=bool)
+            pmr = pmd = g_ep = np.zeros(g_ra.size)
+            mu_max = 0.0
+        v_static = _radec_to_unit_vec(g_ra, g_dec)
 
         for tf in _pixel_parquet_files(ppath):
             if n_matched_total >= max_matches:
@@ -2057,24 +2205,53 @@ def _run_gaia_colour_locus(
                 assert isinstance(tdf, pl.DataFrame)
                 tra = tdf[target_ra_col].cast(pl.Float64).to_numpy()
                 tdec = tdf[target_dec_col].cast(pl.Float64).to_numpy()
-                ok = (
-                    np.isfinite(tra)
-                    & np.isfinite(tdec)
-                    & (tra >= 0.0)
-                    & (tra < 360.0)
-                    & (np.abs(tdec) <= 90.0)
-                )
+                ok = _valid_radec(tra, tdec)
                 if not np.any(ok):
                     continue
+                ok_rows = np.where(ok)[0]
+                t_ep = np.full(ok_rows.size, np.nan)
+                if target_epoch_col:
+                    raw = tdf[target_epoch_col].cast(pl.Float64).fill_null(np.nan).to_numpy()
+                    t_ep, _ = _epoch_to_jyear(
+                        raw[ok_rows], epoch_format=target_epoch_format, col_name=target_epoch_col
+                    )
+                    t_ep = np.where(
+                        np.isfinite(t_ep) & (t_ep >= 1990.0) & (t_ep <= 2030.0), t_ep, np.nan
+                    )
+                if target_static_epoch is not None:
+                    t_ep = np.where(np.isfinite(t_ep), t_ep, target_static_epoch)
                 t_vec = _radec_to_unit_vec(tra[ok], tdec[ok])
-                dists, idx = _NearestTarget(t_vec).query(g_vec, aperture_arcsec)
-                hit = np.isfinite(dists)
-                if not np.any(hit):
+                tree = _NearestTarget(t_vec)
+                known = np.isfinite(t_ep)
+                if np.any(moving) and np.any(known):
+                    # Associate at the batch's median epoch with a radius wide
+                    # enough for the epoch spread, then measure each pair at
+                    # its own target row's epoch.
+                    approx = float(np.median(t_ep[known]))
+                    spread = float(np.max(np.abs(t_ep[known] - approx)))
+                    wide = radius + mu_max * spread / 1000.0
+                    v_g = _propagate_unit_vec(
+                        g_ra, g_dec, pmr, pmd, np.where(moving, approx - g_ep, 0.0)
+                    )
+                    dists, idx = tree.query(v_g, wide)
+                    g_hit = np.where(np.isfinite(dists))[0]
+                    t_hit = idx[g_hit]
+                    row_ep = np.where(known[t_hit], t_ep[t_hit], approx)
+                    dt = np.where(moving[g_hit], row_ep - g_ep[g_hit], 0.0)
+                    v_exact = _propagate_unit_vec(
+                        g_ra[g_hit], g_dec[g_hit], pmr[g_hit], pmd[g_hit], dt
+                    )
+                    close = _angsep_arcsec_vecs(v_exact, t_vec[t_hit]) <= radius
+                    g_hit, t_hit, dt = g_hit[close], t_hit[close], dt[close]
+                    dt_used.append(dt[moving[g_hit]])
+                else:
+                    dists, idx = tree.query(v_static, radius)
+                    g_hit = np.where(np.isfinite(dists))[0]
+                    t_hit = idx[g_hit]
+                if not g_hit.size:
                     continue
-                g_hit = np.where(hit)[0]
-                t_hit = idx[g_hit]
                 n_matched_total += int(g_hit.size)
-                ok_idx = np.where(ok)[0][t_hit]
+                ok_idx = ok_rows[t_hit]
                 g_sub = g_mag[g_hit]
                 for b in bands:
                     b_vals = tdf[b].cast(pl.Float64).to_numpy()[ok_idx]
@@ -2097,23 +2274,43 @@ def _run_gaia_colour_locus(
             "median_band_minus_G": round(med, 4),
             "mad_sigma": round(mad, 4),
         }
-        if abs(med) > 10.0 or mad > 5.0:
+        if abs(med) > checks.locus_max_abs_median or mad > checks.locus_max_mad:
             locus_warnings.append(
                 f"Colour locus {b} - G looks anomalous (median={med:.2f}, MAD={mad:.2f})"
             )
 
+    epochs_known = (
+        has_pm
+        and (gaia_epoch is not None or g_epoch_col is not None)
+        and (target_static_epoch is not None or target_epoch_col is not None)
+    )
+    dts = np.concatenate(dt_used) if dt_used else np.empty(0)
+    common = {
+        "n_matched": n_matched_total,
+        "capped": n_matched_total >= max_matches,
+        "gaia_epoch": gaia_epoch,
+        "target_epoch": target_epoch_col or target_static_epoch,
+        "proper_motion_applied": epochs_known,
+        "median_abs_dt_yr": round(float(np.median(np.abs(dts))), 3) if dts.size else 0.0,
+    }
+    if not epochs_known:
+        common["reason_not_propagated"] = "Gaia proper motions not applied: " + (
+            "the Gaia reference has no pmra/pmdec"
+            if not has_pm
+            else "the Gaia or target epoch is unknown"
+        )
     if not band_reports:
         return {
             "status": "warn",
-            "n_matched": n_matched_total,
+            **common,
             "bands": {},
-            "reason": "no bright (15 < G < 18) magnitude-like matches for colour locus",
+            "reason": (
+                f"no bright ({g_lo:g} < G < {g_hi:g}) magnitude-like matches for colour locus"
+            ),
         }
     return {
         "status": "warn" if locus_warnings else "pass",
-        "n_matched": n_matched_total,
-        "gaia_epoch": gaia_epoch,
-        "proper_motion_applied_yr": round(dt_static, 3) if pmra_col and pmdec_col else 0.0,
+        **common,
         "bands": band_reports,
         "warnings": locus_warnings,
     }
@@ -2121,12 +2318,13 @@ def _run_gaia_colour_locus(
 
 def _run_layer5(
     cfg: QAConfig,
-    props: dict[str, str],
     sample_parts: list[tuple[int, int, Path]],
     schema: pa.Schema | None,
     ra_col: str,
     dec_col: str,
+    epochs: dict[str, Any],
 ) -> dict[str, Any]:
+    """Photometry checks; ``epochs`` is layer 4's epoch report (static, column, format)."""
     issues: list[str] = []
     warnings: list[str] = []
 
@@ -2147,8 +2345,8 @@ def _run_layer5(
     # (never count/std/min/max helper columns like *MeanPSFMagNpt).
     ps1_mag_cols: list[str] = []
     if cfg.ps1_ndet_audit:
-        if cfg.phot_cols:
-            ps1_mag_cols = [c for c in phot_cols if _is_mag_column(c)] or list(phot_cols)
+        if cfg.phot_cols or cfg.column_kinds:
+            ps1_mag_cols = [c for c in phot_cols if _is_mag_col(cfg, c)] or list(phot_cols)
         else:
             ps1_mag_cols = [
                 c
@@ -2156,7 +2354,7 @@ def _run_layer5(
                 if _PS1_MAG_COL_RE.match(c) and _is_arrow_numeric(schema.field(c).type)
             ]
             if not ps1_mag_cols:
-                ps1_mag_cols = [c for c in phot_cols if _is_mag_column(c)]
+                ps1_mag_cols = [c for c in phot_cols if _is_mag_col(cfg, c)]
             for c in ps1_mag_cols:
                 if c not in phot_cols:
                     phot_cols.append(c)
@@ -2238,7 +2436,11 @@ def _run_layer5(
         looks_mag_range = (p50 is not None and 5.0 <= float(p50) <= 32.0) or (
             p99 is not None and 5.0 <= float(p99) <= 35.0
         )
-        if _is_mag_column(c) and looks_mag_range:
+        # A column declared a magnitude is one; a name is trusted only when
+        # the values look like magnitudes.
+        if cfg.column_kinds.get(c) == "mag" or (
+            c not in cfg.column_kinds and _is_mag_column(c) and looks_mag_range
+        ):
             mag_like_cols.append(c)
 
     err_report: dict[str, Any] = {}
@@ -2251,7 +2453,7 @@ def _run_layer5(
         err_report[c] = s
         # An inverse variance of 0 is the usual "no measurement" (SDSS, DESI, Legacy Surveys);
         # only a negative one is invalid. An error must be positive.
-        bad, rel = (st.le_zero - st.zero, "< 0") if _is_ivar(c) else (st.le_zero, "<= 0")
+        bad, rel = (st.le_zero - st.zero, "< 0") if _is_ivar_col(cfg, c) else (st.le_zero, "<= 0")
         if bad > 0:
             warnings.append(
                 f"Error/ivar column {c!r} has {bad} values {rel} ({bad / max(1, st.finite):.2%})"
@@ -2286,14 +2488,16 @@ def _run_layer5(
 
     colour_report: dict[str, Any] | None = None
     if cfg.gaia_ref is not None:
-        static_epoch = cfg.epoch if cfg.epoch is not None else _parse_static_epoch(props)
         colour_report = _run_gaia_colour_locus(
             target_parts=sample_parts,
             target_ra_col=ra_col,
             target_dec_col=dec_col,
-            target_static_epoch=static_epoch,
+            target_static_epoch=epochs.get("static_epoch_jyear"),
+            target_epoch_col=epochs.get("epoch_column"),
+            target_epoch_format=epochs.get("epoch_format"),
             phot_cols=mag_like_cols,
             gaia_root=cfg.gaia_ref,
+            checks=cfg.gaia_checks,
         )
         for w in colour_report.get("warnings") or []:
             warnings.append(w)
@@ -2315,57 +2519,60 @@ def _run_layer5(
 # --------------------------------------------------------------------------- #
 # Layer 6: End-user usability & ACL
 # --------------------------------------------------------------------------- #
-def _check_acl_paths(
-    root: Path, sample_parts: list[tuple[int, int, Path]], expect_acl: str | None
-) -> dict[str, Any]:
-    paths: list[Path] = [root]
-    for rel in (*PROPERTIES_NAMES, *_PARTITION_INDEXES, "dataset"):
-        p = root / rel
-        if p.exists():
-            paths.append(p)
-    for _, _, ppath in sample_parts:
-        if ppath.exists():
-            paths.append(ppath)
-        paths.extend(_pixel_parquet_files(ppath))
+def _check_acl_paths(root: Path, expect_acl: str | None) -> dict[str, Any]:
+    """Check the world-access mode of every directory and file under ``root``.
 
-    # Deduplicate while preserving order.
-    uniq_paths: list[Path] = []
-    seen: set[Path] = set()
-    for p in paths:
-        if p not in seen:
-            seen.add(p)
-            uniq_paths.append(p)
-
+    The whole tree is walked (``--sample-parts`` does not limit it): one
+    unreadable partition is enough to break a public catalogue. Violations
+    are counted exactly and the first :data:`_MAX_LISTED` listed.
+    """
     violations: list[dict[str, str]] = []
+    n_violations = 0
+    n_checked = 0
     root_mode = oct(stat.S_IMODE(os.stat(root).st_mode))
-    for p in uniq_paths:
-        st = os.stat(p)
+
+    def check(path: Path, st: os.stat_result) -> None:
+        nonlocal n_violations, n_checked
+        n_checked += 1
+        if expect_acl is None:
+            return
         mode = stat.S_IMODE(st.st_mode)
         is_dir = stat.S_ISDIR(st.st_mode)
         if expect_acl == "public":
             req = 0o005 if is_dir else 0o004
-            if (mode & req) != req:
-                violations.append(
-                    {
-                        "path": str(p.relative_to(root)) if p != root else ".",
-                        "kind": "dir" if is_dir else "file",
-                        "mode": oct(mode),
-                        "expected": "o+rX" if is_dir else "o+r",
-                    }
-                )
-        elif expect_acl == "private" and (mode & 0o007) != 0:
+            if (mode & req) == req:
+                return
+            expected = "o+rX" if is_dir else "o+r"
+        elif (mode & 0o007) != 0:
+            expected = "o-rwx (zero world access)"
+        else:
+            return
+        n_violations += 1
+        if len(violations) < _MAX_LISTED:
             violations.append(
                 {
-                    "path": str(p.relative_to(root)) if p != root else ".",
+                    "path": str(path.relative_to(root)) if path != root else ".",
                     "kind": "dir" if is_dir else "file",
                     "mode": oct(mode),
-                    "expected": "o-rwx (zero world access)",
+                    "expected": expected,
                 }
             )
+
+    check(root, os.stat(root))
+    for dirpath, dirnames, filenames in os.walk(root):
+        base = Path(dirpath)
+        for name in sorted(dirnames) + sorted(filenames):
+            path = base / name
+            try:
+                st = os.stat(path)
+            except OSError:  # a broken link: there is nothing to read
+                continue
+            check(path, st)
     return {
         "expect_acl": expect_acl,
         "root_mode": root_mode,
-        "paths_checked": len(uniq_paths),
+        "paths_checked": n_checked,
+        "n_violations": n_violations,
         "violations": violations,
     }
 
@@ -2519,11 +2726,11 @@ def _run_layer6(
             issues.append(f"Column projection smoke test failed: {exc}")
 
     # 3. POSIX mode / ACL check.
-    acl_report = _check_acl_paths(root, sample_parts, cfg.expect_acl)
-    if acl_report["violations"]:
-        n_v = len(acl_report["violations"])
+    acl_report = _check_acl_paths(root, cfg.expect_acl)
+    if acl_report["n_violations"]:
         issues.append(
-            f"ACL check (--expect-acl {cfg.expect_acl}) failed on {n_v} path(s); "
+            f"ACL check (--expect-acl {cfg.expect_acl}) failed on "
+            f"{acl_report['n_violations']} of {acl_report['paths_checked']} path(s); "
             f"first: {acl_report['violations'][0]}"
         )
 
@@ -2646,7 +2853,7 @@ def _render_markdown(report: dict[str, Any]) -> str:
         for nc, bmap in l5["ps1_ndet_audit"].items():
             lines.append(f"- `{nc}`: `{bmap}`")
     if l5.get("gaia_colour_locus"):
-        lines.append(f"- Gaia colour locus (15 < G < 18): `{l5['gaia_colour_locus']}`")
+        lines.append(f"- Gaia colour locus: `{l5['gaia_colour_locus']}`")
 
     l6 = layers["layer6_usability_acl"]
     lines.extend(
@@ -2655,7 +2862,7 @@ def _render_markdown(report: dict[str, Any]) -> str:
             "## Layer 6 — End-User Usability & ACL",
             f"- Cone search: `{l6.get('cone_search')}`",
             f"- Column projection smoke: `{l6.get('column_projection_smoke')}`",
-            f"- ACL (`expect={l6.get('acl', {}).get('expect_acl')}`): root mode `{l6.get('acl', {}).get('root_mode')}`, violations=`{len(l6.get('acl', {}).get('violations', []))}`",
+            f"- ACL (`expect={l6.get('acl', {}).get('expect_acl')}`): root mode `{l6.get('acl', {}).get('root_mode')}`, violations=`{l6.get('acl', {}).get('n_violations', 0)}` of `{l6.get('acl', {}).get('paths_checked')}` paths",
         ]
     )
     lines.append("")
@@ -2678,11 +2885,17 @@ def qa_hats(
     ps1_ndet_audit: bool = False,
     ra_col: str | None = None,
     dec_col: str | None = None,
+    column_kinds: Mapping[str, str] | None = None,
+    gaia_checks: GaiaChecks | None = None,
 ) -> dict[str, Any]:
     """Run the 6-layer Per-HATS QA suite and write ``qa_report.json`` + ``QA_REPORT.md``.
 
-    Returns the full report dictionary (``report["overall_verdict"]`` is
-    ``"PASS"``, ``"WARN"``, or ``"FAIL"``).
+    ``err_cols`` are photometric error or inverse-variance columns.
+    ``column_kinds`` maps a column to a :data:`COLUMN_KINDS` key, which
+    decides the checks that read it (positional error columns and their unit
+    are given this way); ``gaia_checks`` holds the thresholds of the
+    ``gaia_ref`` checks. Returns the full report dictionary
+    (``report["overall_verdict"]`` is ``"PASS"``, ``"WARN"``, or ``"FAIL"``).
     """
     root = Path(hats_path).expanduser().resolve()
     if not root.is_dir():
@@ -2698,6 +2911,12 @@ def qa_hats(
         raise CrossMatchError(
             f"Invalid epoch_format={epoch_format!r}; expected 'jyear', 'mjd', or 'jd'."
         )
+    kinds = {str(c).strip(): str(k).strip() for c, k in (column_kinds or {}).items()}
+    unknown = sorted({k for k in kinds.values() if k not in COLUMN_KINDS})
+    if unknown or "" in kinds:
+        raise CrossMatchError(
+            f"Invalid column kind(s) {unknown or ['']}; expected one of {sorted(COLUMN_KINDS)}."
+        )
     gaia_path: Path | None = None
     if gaia_ref is not None:
         gaia_path = Path(gaia_ref).expanduser().resolve()
@@ -2710,6 +2929,8 @@ def qa_hats(
         id_cols=[c.strip() for c in (id_cols or []) if c.strip()],
         phot_cols=[c.strip() for c in (phot_cols or []) if c.strip()],
         err_cols=[c.strip() for c in (err_cols or []) if c.strip()],
+        column_kinds=kinds,
+        gaia_checks=gaia_checks or GaiaChecks(),
         epoch=epoch,
         epoch_col=epoch_col,
         epoch_format=epoch_format,
@@ -2728,7 +2949,7 @@ def qa_hats(
     layer2 = _run_layer2(props, all_parts, sampled, schema, resolved_ra, resolved_dec)
     layer3 = _run_layer3(cfg, props, sampled, schema)
     layer4 = _run_layer4(cfg, props, sampled, schema, resolved_ra, resolved_dec)
-    layer5 = _run_layer5(cfg, props, sampled, schema, resolved_ra, resolved_dec)
+    layer5 = _run_layer5(cfg, sampled, schema, resolved_ra, resolved_dec, layer4.get("epoch") or {})
     layer6 = _run_layer6(cfg, all_parts, sampled, schema, resolved_ra, resolved_dec)
 
     layers = {
@@ -2762,4 +2983,4 @@ def qa_hats(
     return report
 
 
-__all__ = ["QAConfig", "qa_hats"]
+__all__ = ["COLUMN_KINDS", "GaiaChecks", "QAConfig", "qa_hats"]

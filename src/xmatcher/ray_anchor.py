@@ -57,11 +57,10 @@ import polars as pl
 
 from . import _torchsky, matchers, ray_cluster
 from .exceptions import CrossMatchError
-from .hats_properties import hats_properties
+from .hats_properties import TREE_METADATA, hats_properties, partition_rel, write_hats_metadata
 from .ray_union import (
     _GIB,
     _TASK_BASE_BYTES,
-    _TREE_METADATA,
     CataloguePlan,
     PartitionPlan,
     _atomic_write_parquet,
@@ -73,7 +72,6 @@ from .ray_union import (
     _est_rows,
     _footer_row_count,
     _gather_rows,
-    _hats_dir,
     _input_fingerprint,
     _list_partitions,
     _local_input_roots,
@@ -88,7 +86,6 @@ from .ray_union import (
     _row_bytes,
     _sweep_temporaries,
     _validate_partition_inventory,
-    _write_hats_tree,
 )
 from .sources import CatalogueSource
 from .storage import LocalStorage, open_storage
@@ -909,7 +906,7 @@ def _match_survey(
 
 
 def _output_rel(part: PartitionPlan) -> str:
-    return f"Norder={part.order}/Dir={_hats_dir(part.pix)}/Npix={part.pix}.parquet"
+    return partition_rel(part.order, part.pix)
 
 
 def _check_anchor_ids(frame: pl.DataFrame, plan: AnchorPlan, part: PartitionPlan) -> None:
@@ -1099,7 +1096,7 @@ def _write_metadata(
         )
     anchor_storage = open_storage(plan.anchor.root)
     local = LocalStorage(str(out))
-    info_rows: list[dict[str, Any]] = []
+    info_rows: list[tuple[int, int, int]] = []
     for part in plan.anchor.partitions:
         dest = dataset / _output_rel(part)
         if not dest.is_file():
@@ -1113,17 +1110,7 @@ def _write_metadata(
                 f"ray-anchor: {dest.name} holds {count} rows but anchor partition "
                 f"{part.rel} has {expected}"
             )
-        info_rows.append(
-            {
-                "Norder": int(part.order),
-                "Dir": int(_hats_dir(part.pix)),
-                "Npix": int(part.pix),
-                "Nfiles": 1,
-                "file_loc": _output_rel(part).removesuffix(".parquet"),
-                "file_size": int(dest.stat().st_size),
-                "count": int(count),
-            }
-        )
+        info_rows.append((part.order, part.pix, count))
     # The positions written are the anchor's, moved to the target epoch when
     # one is given; an anchor with no declared epoch records none.
     epoch = plan.target_epoch if plan.target_epoch is not None else plan.anchor_epoch
@@ -1144,7 +1131,7 @@ def _write_metadata(
     if plan.anchor_subset is not None:
         # A partial master (pilot): name the anchor partitions it covers.
         props["xmatcher_anchor_partitions"] = " ".join(f"{o}/{p}" for o, p in plan.anchor_subset)
-    return _write_hats_tree(out, info_rows, props)
+    return write_hats_metadata(out, info_rows, props)
 
 
 # --------------------------------------------------------------------------- #
@@ -1201,7 +1188,7 @@ def _clean_output(out: Path) -> None:
         path = out / name
         if path.exists():
             shutil.rmtree(path)
-    for name in _TREE_METADATA:
+    for name in TREE_METADATA:
         (out / name).unlink(missing_ok=True)
 
 
