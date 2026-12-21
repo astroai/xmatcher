@@ -18,7 +18,9 @@ than mistaken for an empty catalogue.  ``XMATCHER_HF_ENDPOINT`` (or
 
 The tree endpoint paginates with ``Link: <…>; rel="next"`` and a HATS tree
 holds thousands of partitions, so every listing walks the cursor instead of
-trusting the first page.
+trusting the first page; a next page must stay on the configured endpoint.
+``exists``/``size`` probe with ``HEAD`` and keep it ``HEAD`` through the Hub's
+redirect to its file CDN, so a probe never downloads the file.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ import builtins
 import io
 import json
 import os
+import secrets
 import shutil
 import urllib.error
 import urllib.parse
@@ -135,6 +138,19 @@ class _Missing(Exception):
     """The requested entry does not exist (HTTP 404)."""
 
 
+class _KeepHeadRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect with the original ``HEAD`` (Python 3.12 re-sends a ``GET``)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        follow = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if follow is not None and req.get_method() == "HEAD":
+            follow.method = "HEAD"
+        return follow
+
+
+_OPENER = urllib.request.build_opener(_KeepHeadRedirect)
+
+
 class HFRemote:
     """Reader for one Hugging Face dataset prefix (or one directory inside it).
 
@@ -215,8 +231,8 @@ class HFRemote:
 
     def display(self, url: str) -> str:
         """``hf://…`` form of a request URL, for error messages."""
-        api = f"{self.endpoint}/api/datasets/{self.repo}/tree/"
-        resolve = f"{self.endpoint}/datasets/{self.repo}/resolve/"
+        api = f"{self.endpoint}/api/datasets/{self._repo_q}/tree/"
+        resolve = f"{self.endpoint}/datasets/{self._repo_q}/resolve/"
         root = self.uri[: len(self.uri) - len(self.path)].rstrip("/") if self.path else self.uri
         for prefix in (api, resolve):
             if url.startswith(prefix):
@@ -243,7 +259,7 @@ class HFRemote:
                 self._limiter.acquire()
             request = urllib.request.Request(url, method=method)  # noqa: S310 - https only
             try:
-                return urllib.request.urlopen(request, timeout=_TIMEOUT_S)  # noqa: S310
+                return _OPENER.open(request, timeout=_TIMEOUT_S)
             except urllib.error.HTTPError as exc:
                 if exc.code == 404:
                     exc.close()
@@ -272,9 +288,14 @@ class HFRemote:
         raise OSError(f"Hugging Face request failed for {self.display(url)}: {last}") from last
 
     def _pages(self, url: str) -> list[dict[str, Any]]:
-        """Every entry reachable from ``url``, following ``Link`` pagination."""
+        """Every entry reachable from ``url``, following ``Link`` pagination.
+
+        A next page off the configured endpoint (another scheme, host or
+        port) is refused rather than fetched.
+        """
         entries: list[dict[str, Any]] = []
         seen: set[str] = set()
+        home = urllib.parse.urlsplit(self.endpoint)
         for _ in range(_MAX_LIST_PAGES):
             if url in seen:
                 raise OSError(f"Hugging Face pagination repeated {self.display(url)}")
@@ -286,6 +307,13 @@ class HFRemote:
             following = next_page_url(link)
             if not following:
                 return entries
+            following = urllib.parse.urljoin(url, following)
+            target = urllib.parse.urlsplit(following)
+            if (target.scheme, target.netloc.lower()) != (home.scheme, home.netloc.lower()):
+                raise OSError(
+                    f"the Hugging Face listing for {self.uri} points its next page off "
+                    f"the endpoint {self.endpoint}: {following}"
+                )
             url = following
         raise OSError(f"the Hugging Face listing for {self.uri} did not terminate")
 
@@ -359,7 +387,7 @@ class HFRemote:
         """Download the file at ``rel`` to ``dest`` (streamed, atomic rename)."""
         dest = Path(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        partial = dest.with_name(f".{dest.name}.hfpart")
+        partial = dest.with_name(f".{dest.name}.{secrets.token_hex(8)}.hfpart")
         url = self.resolve_url(rel)
         try:
             with self._open(url) as resp, partial.open("wb") as out:

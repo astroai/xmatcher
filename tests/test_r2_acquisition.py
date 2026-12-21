@@ -10,7 +10,7 @@ from datetime import UTC
 
 import pytest
 
-from xmatcher import http_retry, mirror
+from xmatcher import hf, http_retry, mirror
 from xmatcher.hf import HFRemote
 from xmatcher.s3 import S3Remote
 
@@ -83,6 +83,7 @@ def _throttle_once(monkeypatch, retry_after: str) -> list[float]:
         return _Response(b"ok")
 
     monkeypatch.setattr(urllib.request, "urlopen", flaky)
+    monkeypatch.setattr(hf._OPENER, "open", flaky)  # HF keeps HEAD through redirects
     monkeypatch.setattr(http_retry.time, "sleep", sleeps.append)
     return sleeps
 
