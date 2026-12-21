@@ -8,6 +8,7 @@ import pytest
 
 from tests.test_ray_union import _pixeled_catalogue
 from xmatcher import hats_native, matchers, ray_union
+from xmatcher.healpix import healpix
 
 
 def _combos(pools, *, max_tuples=10000, matcher="sky", **kwargs):
@@ -152,17 +153,32 @@ def test_assemble_block_does_not_allocate_unused_null_frame(monkeypatch):
     assert result.select("id", "id_2").rows() == [(1, 2)]
 
 
-def test_union_plan_covers_actual_uncertainties(tmp_path):
+@pytest.mark.parametrize("matcher", ["skyerr", "skyellipse"])
+def test_union_plan_errors_never_widen_the_cone(tmp_path, monkeypatch, matcher):
+    """The radius is the hard ceiling of every matcher's pair test, so large
+    (or corrupt) positional errors cannot reach a pair beyond it: the plan
+    reads no partition to measure them and cones stay at the radius."""
+    from xmatcher.storage import LocalStorage
+
     sources = []
     for i, ra in enumerate([0.0, 0.15]):
         src = _pixeled_catalogue(
             tmp_path / str(i), str(i), pl.DataFrame({"ra": [ra], "dec": [0.0], "err": [400.0]}), 12
         )
         sources.append(dataclasses.replace(src, ra_err_column="err", dec_err_column="err"))
-    plan = _plan(sources, tmp_path / "out", matcher="skyerr")
-    assert plan.chunks[0].cand_idx.get(1) == [0]
+    reads = []
+    real_read = LocalStorage.read_parquet
+
+    def counted(self, rel, columns=None):
+        reads.append(rel)
+        return real_read(self, rel, columns)
+
+    monkeypatch.setattr(LocalStorage, "read_parquet", counted)
+    plan = _plan(sources, tmp_path / "out", matcher=matcher)
+    assert reads == []  # no data read while planning
+    assert plan.chunks[0].cand_idx.get(1) is None  # 540" away, radius 1"
     result = ray_union._run_chunk(plan, plan.chunks[0])
-    assert result["rows"] == 1
+    assert result["rows"] == 1  # the centre row alone
 
 
 def test_union_plan_covers_actual_motion(tmp_path):
@@ -179,6 +195,153 @@ def test_union_plan_covers_actual_motion(tmp_path):
     plan = _plan([moving, fixed], tmp_path / "out", target_epoch=2010.0)
     assert plan.chunks[0].cand_idx.get(1) == [0]
     assert ray_union._run_chunk(plan, plan.chunks[0])["rows"] == 1
+
+
+def test_union_motion_widens_only_the_moving_partitions_cone(tmp_path):
+    """Motion is measured per partition: one fast mover reaches its own
+    counterpart, but a static partition elsewhere keeps its narrow cone
+    instead of one widened by the catalogue-wide maximum."""
+    moving = _pixeled_catalogue(
+        tmp_path / "a",
+        "a",
+        pl.DataFrame(
+            {"ra": [0.0, 30.0], "dec": [0.0, 0.0], "pmra": [360000.0, 0.0], "pmdec": [0.0, 0.0]}
+        ),
+        10,
+    )
+    moving = dataclasses.replace(moving, epoch=2000.0, pm_ra_column="pmra", pm_dec_column="pmdec")
+    fixed = _pixeled_catalogue(
+        tmp_path / "b", "b", pl.DataFrame({"ra": [0.9998984794, 30.5], "dec": [0.0, 0.0]}), 10
+    )
+    plan = _plan([moving, fixed], tmp_path / "out", target_epoch=2010.0)
+
+    def index_of(cat, ra):
+        pix = int(healpix(np.array([ra]), np.array([0.0]), 10)[0])
+        return next(i for i, p in enumerate(cat.partitions) if p.pix == pix)
+
+    a, b = plan.catalogues
+    fast, static = index_of(a, 0.0), index_of(a, 30.0)
+    assert a.partitions[fast].motion_deg == pytest.approx(1.0, rel=1e-3)
+    assert a.partitions[static].motion_deg == 0.0
+    assert [p.motion_deg for p in b.partitions] == [0.0, 0.0]
+    by_centre = {c.center_idx: c for c in plan.chunks if c.center == 0}
+    # the fast mover reaches its counterpart; a static row 0.5 deg away does not
+    assert by_centre[fast].cand_idx.get(1) == [index_of(b, 0.9998984794)]
+    assert by_centre[static].cand_idx.get(1) is None
+    result = ray_union._run_chunk(plan, by_centre[fast])
+    assert result["rows"] == 1
+    out = pl.read_parquet(tmp_path / "out" / "chunks" / f"{by_centre[fast].key}.parquet")
+    assert out["_src_cats"].to_list() == ["1+2"]
+
+
+def test_union_motion_bounds_read_only_the_propagation_columns(tmp_path, monkeypatch):
+    from xmatcher.storage import LocalStorage
+
+    moving = _pixeled_catalogue(
+        tmp_path / "a",
+        "a",
+        pl.DataFrame(
+            {
+                "ra": [0.0],
+                "dec": [0.0],
+                "pmra": [1000.0],
+                "pmdec": [0.0],
+                "payload": ["x" * 1000],
+            }
+        ),
+        10,
+    )
+    moving = dataclasses.replace(moving, epoch=2000.0, pm_ra_column="pmra", pm_dec_column="pmdec")
+    fixed = _pixeled_catalogue(tmp_path / "b", "b", pl.DataFrame({"ra": [0.0], "dec": [0.0]}), 10)
+    reads = []
+    real_read = LocalStorage.read_parquet
+
+    def recorded(self, rel, columns=None):
+        reads.append(columns)
+        return real_read(self, rel, columns)
+
+    monkeypatch.setattr(LocalStorage, "read_parquet", recorded)
+    seen = []
+
+    def bounds(plan, items):
+        seen.extend(items)
+        return ray_union._local_motion_bounds(plan, items)
+
+    plan = _plan([moving, fixed], tmp_path / "out", target_epoch=2010.0, motion_bounds=bounds)
+    assert seen == [(0, 0)]  # the catalogue without proper motion is not read
+    assert reads == [["ra", "dec", "pmra", "pmdec"]]
+    assert plan.catalogues[0].partitions[0].motion_deg == pytest.approx(10.0 / 3600.0)
+
+
+def test_union_rejects_positions_that_propagation_makes_non_finite(tmp_path, monkeypatch):
+    """A non-finite propagated position is an error (as before propagation),
+    never a NaN that the motion bound or the matcher skips."""
+    from xmatcher.exceptions import CrossMatchError
+
+    real = matchers._apply_proper_motion
+
+    def broken(left, *args, **kwargs):
+        moved, right = real(left, *args, **kwargs)
+        return moved.with_columns(pl.lit(float("nan")).alias("ra")), right
+
+    monkeypatch.setattr(matchers, "_apply_proper_motion", broken)
+    moving = _pixeled_catalogue(
+        tmp_path / "a",
+        "a",
+        pl.DataFrame({"ra": [0.0], "dec": [0.0], "pmra": [10.0], "pmdec": [0.0]}),
+        10,
+    )
+    moving = dataclasses.replace(moving, epoch=2000.0, pm_ra_column="pmra", pm_dec_column="pmdec")
+    fixed = _pixeled_catalogue(tmp_path / "b", "b", pl.DataFrame({"ra": [0.0], "dec": [0.0]}), 10)
+    with pytest.raises(CrossMatchError, match="at epoch 2010.0"):
+        _plan([moving, fixed], tmp_path / "out", target_epoch=2010.0)
+
+
+def _spread_catalogue(path, name, n=24, order=4):
+    ra = np.linspace(5.0, 355.0, n)
+    dec = np.linspace(-60.0, 60.0, n)
+    return _pixeled_catalogue(path, name, pl.DataFrame({"ra": ra, "dec": dec}), order)
+
+
+def test_union_planner_reads_footers_concurrently(tmp_path, monkeypatch):
+    """Footers are read on a thread pool: a planner reading them one after
+    another never has two readers in flight and the barrier breaks."""
+    import threading
+
+    source = _spread_catalogue(tmp_path / "a", "a")
+    barrier = threading.Barrier(2, timeout=10)
+    real = ray_union._footer_row_count
+
+    def paired(storage, rel):
+        barrier.wait()
+        return real(storage, rel)
+
+    monkeypatch.setattr(ray_union, "_footer_row_count", paired)
+    plan = _plan([source, source], tmp_path / "out")
+    assert sum(p.est_rows for p in plan.catalogues[0].partitions) == 24
+
+
+def test_union_planner_computes_cell_geometry_per_order(tmp_path, monkeypatch):
+    """One cdshealpix call per order, not one per partition."""
+    import cdshealpix
+
+    source = _spread_catalogue(tmp_path / "a", "a")
+    calls = []
+
+    class Counting:
+        def __getattr__(self, name):
+            return getattr(cdshealpix, name)
+
+        @staticmethod
+        def vertices(pixels, order):
+            calls.append(len(pixels))
+            return cdshealpix.vertices(pixels, order)
+
+    monkeypatch.setattr(ray_union, "_cdshealpix", lambda: Counting())
+    plan = _plan([source, source], tmp_path / "out")
+    assert calls == [24, 24]
+    expected = max(ray_union._pixel_diagonal_deg(4, p.pix) for p in plan.catalogues[0].partitions)
+    assert plan.delta_deg == pytest.approx(expected, rel=1e-12)
 
 
 def test_native_hats_handles_different_partition_orders(tmp_path):
@@ -389,8 +552,7 @@ def test_sparse_deep_cone_does_not_expand_full_sky(monkeypatch):
         "dec",
         partitions=[ray_union.PartitionPlan(29, pix, "") for pix in [0, 100, 2**58]],
     )
-    index = ray_union._partition_index(cat, 29)
-    got = ray_union._cone_candidate_idx(cat.partitions[0], [cat], [29], 180.0, pix_index=[index])
+    got = ray_union._cone_candidate_idx(cat.partitions[0], [cat], [29], 180.0)
     assert got == {0: [0, 1, 2]}
 
 

@@ -1249,6 +1249,12 @@ def test_ray_union_target_epoch_and_pm_prior(tmp_path: Path) -> None:
     df = _read_output(out)
     assert df.height == 1
     assert df["_src_cats"][0] == "1+2"
+    # The planner measured the move on the cluster and kept it per partition.
+    plan = ray_union.last_plan()
+    assert plan is not None
+    moved = plan.catalogues[0].partitions[0].motion_deg * 3600.0
+    assert moved == pytest.approx(1.6, rel=1e-3)
+    assert plan.catalogues[1].partitions[0].motion_deg == 0.0  # no proper motion
 
 
 def test_resume_invalidates_changed_input_and_preserves_existing_ray(tmp_path):

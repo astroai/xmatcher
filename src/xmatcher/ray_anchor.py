@@ -74,11 +74,14 @@ from .ray_union import (
     _input_fingerprint,
     _list_partitions,
     _local_input_roots,
+    _moves,
     _node_memory_cap,
     _output_lock,
     _partition_index,
     _plan_source,
+    _prefetch_est_rows,
     _read_hats_properties,
+    _ring_to_nested,
     _sweep_temporaries,
     _validate_partition_inventory,
     _write_hats_tree,
@@ -168,16 +171,6 @@ def _row_bytes(dtypes: dict[str, Any]) -> int:
         base = dtype.base_type() if hasattr(dtype, "base_type") else dtype
         total += _DTYPE_BYTES.get(base, 16)
     return total
-
-
-def _moves(cat: CataloguePlan, target_epoch: float | None) -> bool:
-    """Whether propagation to ``target_epoch`` can move this catalogue's rows."""
-    return bool(
-        target_epoch is not None
-        and cat.pm_ra_column
-        and cat.pm_dec_column
-        and (cat.epoch_column or cat.epoch is not None)
-    )
 
 
 def _task_memory_bytes(
@@ -323,11 +316,7 @@ def _build_catalogue_plan(
     _validate_partition_inventory(rel, storage, parts, props, source=src.name, count_rows=is_anchor)
     ordering = next((v for k, v in props.items() if k.lower() == "hats_ordering"), "")
     if ordering.upper() == "RING":
-        from .ray_union import _cdshealpix
-
-        cds = _cdshealpix()
-        for part in parts:
-            part.pix = int(cds.from_ring(np.asarray([part.pix], dtype=np.uint64), part.order)[0])
+        _ring_to_nested(parts)
     parts.sort(key=lambda p: (p.order, p.pix))
     # Row estimates (one footer read each) are made lazily for the partitions a
     # plan actually selects, not for every partition of every input.
@@ -507,21 +496,6 @@ def _candidate_partitions(
         last = int(np.searchsorted(starts, hi, side="left"))
         seen.update(indices[first:last].tolist())
     return sorted(seen)
-
-
-def _prefetch_est_rows(
-    parts: Sequence[tuple[PartitionPlan, Any]], fallback: int, *, threads: int
-) -> None:
-    """Fill ``est_rows`` (footer row counts) of ``parts`` with a thread pool."""
-    todo = [(part, storage) for part, storage in parts if part.est_rows is None]
-    if not todo:
-        return
-    if threads <= 1 or len(todo) == 1:
-        for part, storage in todo:
-            _est_rows(part, storage, fallback)
-        return
-    with ThreadPoolExecutor(max_workers=threads) as pool:
-        list(pool.map(lambda item: _est_rows(item[0], item[1], fallback), todo))
 
 
 def build_anchor_plan(

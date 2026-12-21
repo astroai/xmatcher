@@ -19,15 +19,17 @@ columns colliding with an earlier catalogue's names carry ``_k`` (mirroring
 the matcher's right-side rename convention).
 
 Chunking: each chunk owns exactly one centre partition (the template of a
-HATS output partition).  Candidate rows of each catalogue with a larger
-index are the partitions intersecting a cone of radius
-``2*delta + max(2, N-1)*sep`` degrees around the *centre partition pixel
-centre* (``sep`` converted to degrees and enlarged by measured
-errors/motion; ``delta`` = largest partition diagonal across all
-catalogues; ``N`` catalogues).  The margin keeps the covering
-conservative: every mate row lies inside its chunk's pool, and so does every
-row on the chain of lower-catalogue mates that decides whether a centre row
-leads its own row set.
+HATS output partition).  A partition ``Q`` of another catalogue is a
+candidate of centre partition ``P`` when ``Q``'s cell intersects a cone of
+radius ``2*delta + m_P + m_Q + max(2, N-1)*sep`` degrees around ``P``'s
+pixel centre: ``sep`` is the match radius (the hard ceiling of every
+matcher, so positional errors never widen it), ``delta`` the largest
+partition diagonal across all catalogues, ``N`` the number of catalogues and
+``m_P``/``m_Q`` the largest move of any row of ``P``/``Q`` to the target
+epoch (0 without one), measured per partition at planning time.  The margin
+keeps the covering conservative: every mate row lies inside its chunk's
+pool, and so does every row on the chain of lower-catalogue mates that
+decides whether a centre row leads its own row set.
 Every centre row belongs to exactly one chunk and its partners all live in
 that chunk's pool, so every row set is enumerated exactly once.  Partitions
 of catalogue *k* that no earlier catalogue's cone ever covers are emitted
@@ -62,6 +64,7 @@ import shutil
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -109,6 +112,8 @@ class PartitionPlan:
     pix: int  # nested pixel index at that order
     rel: str  # storage-relative path of the partition parquet file
     est_rows: int | None = None  # footer row count when cheap, else hats_threshold
+    #: Largest move of any row to the plan's target epoch, degrees (0 without one).
+    motion_deg: float = 0.0
 
 
 @dataclass
@@ -190,20 +195,48 @@ def _cdshealpix():
     return cdshealpix
 
 
+def _pixel_diagonals_deg(order: int, pixels: np.ndarray) -> np.ndarray:
+    """Great-circle diameter of each cell's corners, degrees (one cdshealpix call)."""
+    cds = _cdshealpix()
+    lon, lat = cds.vertices(np.asarray(pixels, dtype=np.uint64).reshape(-1), int(order))
+    lon_v = np.asarray(lon.value, dtype=float)  # (n, 4)
+    lat_v = np.asarray(lat.value, dtype=float)
+    xyz = np.stack(
+        [np.cos(lat_v) * np.cos(lon_v), np.cos(lat_v) * np.sin(lon_v), np.sin(lat_v)], axis=-1
+    )  # (n, 4, 3)
+    dots = np.einsum("nik,njk->nij", xyz, xyz)
+    return np.degrees(np.arccos(np.clip(dots.min(axis=(1, 2)), -1.0, 1.0)))
+
+
 def _pixel_diagonal_deg(order: int, pix: int = 0) -> float:
     """Great-circle diameter of the cell's corners, degrees."""
+    return float(_pixel_diagonals_deg(order, np.asarray([pix]))[0])
+
+
+def _max_pixel_diagonal_deg(parts: Sequence[PartitionPlan]) -> float:
+    """Largest corner diameter of ``parts``' cells: one cdshealpix call per order."""
+    by_order: dict[int, list[int]] = {}
+    for part in parts:
+        by_order.setdefault(part.order, []).append(part.pix)
+    return max(
+        (
+            float(_pixel_diagonals_deg(order, np.asarray(pix)).max())
+            for order, pix in by_order.items()
+        ),
+        default=0.0,
+    )
+
+
+def _ring_to_nested(parts: Sequence[PartitionPlan]) -> None:
+    """Renumber RING partition pixels as NESTED: one cdshealpix call per order."""
     cds = _cdshealpix()
-    lon, lat = cds.vertices(np.asarray([pix], dtype=np.uint64), int(order))
-    lon_v = np.asarray(lon.value, dtype=float)[0]
-    lat_v = np.asarray(lat.value, dtype=float)[0]
-    cos_l = np.cos(lon_v)
-    sin_l = np.sin(lon_v)
-    cos_b = np.cos(lat_v)
-    sin_b = np.sin(lat_v)
-    v3 = np.stack([cos_b * cos_l, cos_b * sin_l, sin_b], axis=1)  # (4, 3)
-    dots = v3 @ v3.T
-    np.fill_diagonal(dots, 1.0)
-    return float(np.degrees(np.max(np.arccos(np.clip(dots, -1.0, 1.0)))))
+    by_order: dict[int, list[PartitionPlan]] = {}
+    for part in parts:
+        by_order.setdefault(part.order, []).append(part)
+    for order, group in by_order.items():
+        nested = cds.from_ring(np.asarray([p.pix for p in group], dtype=np.uint64), order)
+        for part, pix in zip(group, nested, strict=True):
+            part.pix = int(pix)
 
 
 def _pixel_center_deg(order: int, pix: int) -> tuple[float, float]:
@@ -371,8 +404,7 @@ def _validate_partition_inventory(
     total = 0
     counted = count_rows and isinstance(storage, LocalStorage)
     if counted:
-        for part in parts:
-            count = _footer_row_count(storage, part.rel)
+        for part, count in zip(parts, _footer_row_counts(storage, parts), strict=True):
             if count is None:
                 raise CrossMatchError(
                     f"Catalogue '{source}': cannot read Parquet footer {part.rel}"
@@ -440,11 +472,58 @@ def _est_rows(part: PartitionPlan, storage: Storage, fallback: int) -> int:
     return part.est_rows
 
 
-def _partition_index(cat: CataloguePlan, depth: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Sorted disjoint tile intervals at the catalogue's deepest order."""
+#: Parquet footers read at once while planning (I/O bound: threads, not CPUs).
+_FOOTER_THREADS = 16
+
+
+def _footer_row_counts(
+    storage: Storage, parts: Sequence[PartitionPlan], threads: int = _FOOTER_THREADS
+) -> list[int | None]:
+    """:func:`_footer_row_count` of every partition, read on a thread pool."""
+    threads = min(threads, len(parts))
+    if threads <= 1:
+        return [_footer_row_count(storage, part.rel) for part in parts]
+    with ThreadPoolExecutor(max_workers=threads) as pool:
+        return list(pool.map(lambda part: _footer_row_count(storage, part.rel), parts))
+
+
+def _prefetch_est_rows(
+    parts: Sequence[tuple[PartitionPlan, Storage]],
+    fallback: int,
+    *,
+    threads: int = _FOOTER_THREADS,
+) -> None:
+    """Fill ``est_rows`` (footer row counts) of ``parts`` with a thread pool."""
+    todo = [(part, storage) for part, storage in parts if part.est_rows is None]
+    threads = min(threads, len(todo))
+    if threads <= 1:
+        for part, storage in todo:
+            _est_rows(part, storage, fallback)
+        return
+    with ThreadPoolExecutor(max_workers=threads) as pool:
+        list(pool.map(lambda item: _est_rows(item[0], item[1], fallback), todo))
+
+
+TileIndex = tuple[np.ndarray, np.ndarray, np.ndarray]
+#: A catalogue's tile intervals grouped by motion level: ``(level_deg, tiles)``.
+MotionIndex = list[tuple[float, TileIndex]]
+
+
+def _partition_index(
+    cat: CataloguePlan, depth: int, members: Sequence[int] | None = None
+) -> TileIndex:
+    """Sorted disjoint tile intervals at the catalogue's deepest order.
+
+    ``members`` restricts the index to those partition indices.
+    """
+    chosen = range(len(cat.partitions)) if members is None else members
     intervals = sorted(
-        (p.pix << (2 * (depth - p.order)), (p.pix + 1) << (2 * (depth - p.order)), i)
-        for i, p in enumerate(cat.partitions)
+        (
+            cat.partitions[i].pix << (2 * (depth - cat.partitions[i].order)),
+            (cat.partitions[i].pix + 1) << (2 * (depth - cat.partitions[i].order)),
+            i,
+        )
+        for i in chosen
     )
     starts, ends, indices = np.asarray(intervals, dtype=np.int64).reshape(-1, 3).T
     if np.any(starts[1:] < ends[:-1]):
@@ -452,32 +531,61 @@ def _partition_index(cat: CataloguePlan, depth: int) -> tuple[np.ndarray, np.nda
     return starts, ends, indices
 
 
+def _motion_level_deg(motion_deg: float) -> float:
+    """``motion_deg`` rounded up to a power-of-two number of arcsec (0 stays 0).
+
+    Partitions are grouped by this level, so a candidate search needs one
+    cone per level present rather than one per partition.
+    """
+    if motion_deg <= 0.0:
+        return 0.0
+    arcsec = motion_deg * 3600.0
+    return min(180.0, 2.0 ** max(0, math.ceil(math.log2(arcsec))) / 3600.0)
+
+
+def _motion_index(cat: CataloguePlan, depth: int) -> MotionIndex:
+    """Tile intervals of ``cat`` grouped by the motion level of each partition."""
+    _partition_index(cat, depth)  # every partition at once: overlaps are an error
+    levels: dict[float, list[int]] = {}
+    for i, part in enumerate(cat.partitions):
+        levels.setdefault(_motion_level_deg(part.motion_deg), []).append(i)
+    return [
+        (level, _partition_index(cat, depth, members)) for level, members in sorted(levels.items())
+    ]
+
+
 def _cone_candidate_idx(
     part: PartitionPlan,
     catalogues: Sequence[CataloguePlan],
     depths: Sequence[int],
-    cone_radius: float,
+    base_radius: float,
     centre: int | None = None,
-    pix_index: Sequence[tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None,
+    pix_index: Sequence[MotionIndex] | None = None,
 ) -> dict[int, list[int]]:
-    """Intersect compressed cone intervals with actual input tiles.
+    """Partitions of the other catalogues within reach of ``part``.
 
-    Expanding a fully covered parent into every deepest-order child can
-    exhaust memory on sparse, high-order catalogues. Binary searches on
-    disjoint tile intervals preserve every intersecting tile without expansion.
+    A partition ``Q`` is a candidate when its cell intersects the cone of
+    radius ``base_radius + m_Q`` around ``part``'s pixel centre, ``m_Q``
+    being ``Q``'s motion level (see :func:`_motion_index`): one fast-moving
+    partition widens only its own reach, never every chunk's cone.
+
+    Compressed cone intervals are intersected with actual input tiles:
+    expanding a fully covered parent into every deepest-order child can
+    exhaust memory on sparse, high-order catalogues, while binary searches on
+    disjoint tile intervals keep every intersecting tile without expansion.
     """
     cand: dict[int, list[int]] = {}
     for j, other in enumerate(catalogues):
-        if j == centre:
+        if j == centre or not other.partitions:
             continue
-        starts, ends, indices = (
-            pix_index[j] if pix_index is not None else _partition_index(other, depths[j])
-        )
+        levels = pix_index[j] if pix_index is not None else _motion_index(other, depths[j])
         seen: set[int] = set()
-        for lo, hi in _cone_ranges(part.order, part.pix, cone_radius, depths[j]):
-            first = np.searchsorted(ends, lo, side="right")
-            last = np.searchsorted(starts, hi, side="left")
-            seen.update(indices[first:last].tolist())
+        for level, (starts, ends, indices) in levels:
+            radius = min(180.0, base_radius + level)
+            for lo, hi in _cone_ranges(part.order, part.pix, radius, depths[j]):
+                first = np.searchsorted(ends, lo, side="right")
+                last = np.searchsorted(starts, hi, side="left")
+                seen.update(indices[first:last].tolist())
         if seen:
             cand[j] = sorted(seen)
     return cand
@@ -499,8 +607,16 @@ def build_union_plan(
     pm_prior: bool = False,
     pm_prior_magnitude_column: str | None = None,
     fallback_policy: str = "warn",
+    motion_bounds: MotionBounds | None = None,
 ) -> UnionPlan:
-    """Return a :class:`UnionPlan`; every source must be a local HATS dir."""
+    """Return a :class:`UnionPlan`; every source must be a local HATS dir.
+
+    With ``target_epoch``, every partition of a catalogue that can move is
+    read (only the columns its propagation uses) and its largest move is
+    stored in :attr:`PartitionPlan.motion_deg`.  ``motion_bounds`` measures
+    a list of ``(catalogue, partition)`` items; the default uses a local
+    thread pool, and the Ray driver passes one that runs them as Ray tasks.
+    """
     if not sources:
         raise CrossMatchError("union needs at least one catalogue")
     if not math.isfinite(sep_arcsec) or sep_arcsec <= 0:
@@ -542,20 +658,15 @@ def build_union_plan(
         # tiling) is NESTED, and the output is always NESTED hub tiling.
         ordering = next((v for k, v in props.items() if k.lower() == "hats_ordering"), "")
         if ordering.upper() == "RING":
-            cds = _cdshealpix()
-            for part in parts:
-                part.pix = int(
-                    cds.from_ring(np.asarray([part.pix], dtype=np.uint64), part.order)[0]
-                )
+            _ring_to_nested(parts)
             logger.info(
                 "catalogue '%s': hats_ordering=RING — converted %d partition pixel(s) to NESTED",
                 src.name,
                 len(parts),
             )
         parts.sort(key=lambda p: (p.order, p.pix))
-        for part in parts:
-            _est_rows(part, storage, hats_threshold)
-            max_delta = max(max_delta, _pixel_diagonal_deg(part.order, part.pix))
+        _prefetch_est_rows([(part, storage) for part in parts], hats_threshold)
+        max_delta = max(max_delta, _max_pixel_diagonal_deg(parts))
         schema_rel = (
             parts[0].rel
             if parts
@@ -636,12 +747,12 @@ def build_union_plan(
             )
         )
 
-    eff_arcsec = float(sep_arcsec)
-    max_motion_deg = 0.0
-    if matcher != "sky" or target_epoch is not None:
-        # Scan one partition at a time: fixed error/motion margins silently
-        # miss high-uncertainty or high-proper-motion sources. Use the same
-        # epoch propagation and covariance extraction as the workers.
+    if target_epoch is not None:
+        # Measure how far each partition's rows move to the target epoch: a
+        # fixed motion margin silently misses high-proper-motion sources, and
+        # one global maximum would let a single fast (or corrupt) row widen
+        # every chunk's cone.  Positional errors need no scan: the radius is
+        # the hard ceiling of every matcher's pair test.
         bounds_plan = UnionPlan(
             catalogues,
             sep_arcsec,
@@ -650,48 +761,30 @@ def build_union_plan(
             out_dir,
             matcher=matcher,
             max_error=float(max_error),
-            target_epoch=target_epoch,
+            target_epoch=float(target_epoch),
             pm_prior=pm_prior,
             pm_prior_magnitude_column=pm_prior_magnitude_column,
             fallback_policy=fallback_policy,
         )
-        max_sigma = 0.0
-        max_ra_var = max_dec_var = 0.0
-        for cat in catalogues:
-            for pi in range(len(cat.partitions)):
-                original = _cat_frame(cat, [pi])
-                aligned = (
-                    _cat_frame(cat, [pi], bounds_plan) if target_epoch is not None else original
-                )
-                if not aligned.height:
-                    continue
-                if target_epoch is not None:
-                    before = matchers._radec_to_xyz(
-                        original[cat.ra].to_numpy(), original[cat.dec].to_numpy()
-                    )
-                    after = matchers._radec_to_xyz(
-                        aligned[cat.ra].to_numpy(), aligned[cat.dec].to_numpy()
-                    )
-                    motion = matchers._chord_to_arcsec(np.linalg.norm(after - before, axis=1))
-                    max_motion_deg = max(max_motion_deg, float(np.max(motion)) / 3600.0)
-                err = _extract_matcher_err(aligned, cat, matcher)
-                if matcher == "skyerr":
-                    max_sigma = max(max_sigma, float(np.nanmax(err)))
-                elif matcher == "skyellipse":
-                    max_ra_var = max(max_ra_var, float(np.nanmax(err[0])))
-                    max_dec_var = max(max_dec_var, float(np.nanmax(err[1])))
-        if matcher == "skyerr":
-            eff_arcsec = max(eff_arcsec, 2.0 * float(max_error) * max_sigma)
-        elif matcher == "skyellipse":
-            eff_arcsec = max(
-                eff_arcsec, float(max_error) * math.sqrt(2.0 * (max_ra_var + max_dec_var))
-            )
-    sep_deg = eff_arcsec / 3600.0
+        items = [
+            (ci, pi)
+            for ci, cat in enumerate(catalogues)
+            if _moves(cat, target_epoch)
+            for pi in range(len(cat.partitions))
+        ]
+        measured = (motion_bounds or _local_motion_bounds)(bounds_plan, items)
+        for (ci, pi), motion in zip(items, measured, strict=True):
+            catalogues[ci].partitions[pi].motion_deg = float(motion)
+    sep_deg = float(sep_arcsec) / 3600.0
     # A centre row of catalogue k decides ownership through a chain of at most
     # k mates in lower catalogues (see _lower_position_rows), so the pool must
     # reach k radii beyond the row, not one.
     hops = max(2, len(catalogues) - 1)
-    cone_radius = min(180.0, 2.0 * (max_delta + max_motion_deg) + hops * sep_deg)
+
+    def base_radius(part: PartitionPlan) -> float:
+        # the candidate partition's own motion is added per motion level
+        return 2.0 * max_delta + part.motion_deg + hops * sep_deg
+
     depths = [max((p.order for p in c.partitions), default=0) for c in catalogues]
 
     chunks: list[ChunkPlan] = []
@@ -699,14 +792,14 @@ def build_union_plan(
     # Open each catalogue's storage once and build each pixel->partition index
     # once: both used to be rebuilt inside the per-partition (O(P)) loops.
     storages = [open_storage(cat.root) for cat in catalogues]
-    pix_index = [_partition_index(cat, depths[j]) for j, cat in enumerate(catalogues)]
+    pix_index = [_motion_index(cat, depths[j]) for j, cat in enumerate(catalogues)]
 
     for ci, cat in enumerate(catalogues):
         cat_storage = storages[ci]
         for pi, part in enumerate(cat.partitions):
             extra = _est_rows(part, cat_storage, hats_threshold)
             cand = _cone_candidate_idx(
-                part, catalogues, depths, cone_radius, centre=ci, pix_index=pix_index
+                part, catalogues, depths, base_radius(part), centre=ci, pix_index=pix_index
             )
             for j, seen in cand.items():
                 extra += sum(
@@ -745,7 +838,7 @@ def build_union_plan(
             if pi not in covered_set:
                 part = catalogues[ci].partitions[pi]
                 cand = _cone_candidate_idx(
-                    part, catalogues, depths, cone_radius, centre=ci, pix_index=pix_index
+                    part, catalogues, depths, base_radius(part), centre=ci, pix_index=pix_index
                 )
                 # lower-indexed mates are provably absent (the coverage proof);
                 # only higher catalogues can hold a mate of a rest row.
@@ -777,11 +870,6 @@ def build_union_plan(
 # --------------------------------------------------------------------------- #
 # task internals (run inside Ray workers; the plan arrives via ray.put)
 # --------------------------------------------------------------------------- #
-def _part_frame(cat: CataloguePlan, part: PartitionPlan) -> pl.DataFrame:
-    storage = open_storage(cat.root)
-    return storage.read_parquet(part.rel)
-
-
 def _check_coords(frame: pl.DataFrame, ra: str, dec: str, what: str) -> None:
     """Reject non-finite or out-of-range coordinates before they reach
     scipy's cKDTree (raises ValueError) or the cdshealpix Rust core (panics
@@ -823,65 +911,158 @@ def _plan_source(cat: CataloguePlan) -> CatalogueSource:
     )
 
 
-def _cat_frame(
-    cat: CataloguePlan, idxs: Sequence[int], plan: UnionPlan | None = None
+def _read_cat(
+    cat: CataloguePlan, idxs: Sequence[int], columns: Sequence[str] | None = None
 ) -> pl.DataFrame:
-    """Rows of the given partitions, renamed to final output column names."""
-    frames = [_part_frame(cat, cat.partitions[i]) for i in idxs]
+    """Rows of the given partitions, renamed to final output column names.
+
+    ``columns`` (final names) limits the read to those columns.
+    """
+    storage = open_storage(cat.root)
+    rename = dict(zip(cat.cols, cat.final_cols, strict=True))
+    wanted = None if columns is None else set(columns)
+    read = None if wanted is None else [orig for orig, final in rename.items() if final in wanted]
     # 0-row partitions read fine (polars keeps the schema); dropping them
-    # here would lose the column names and crash the rename below.
-    frames = [f for f in frames if f is not None]
+    # would lose the column names and crash the rename below.
+    frames = [storage.read_parquet(cat.partitions[i].rel, columns=read) for i in idxs]
     frame = (
         pl.concat(frames, how="diagonal_relaxed")
         if len(frames) > 1
         else (frames[0] if frames else pl.DataFrame())
     )
-    rename = dict(zip(cat.cols, cat.final_cols, strict=True))
-    if rename:
-        frame = frame.rename(rename)
-    _check_coords(frame, cat.ra, cat.dec, f"catalogue '{cat.name}'")
-    if plan is not None and plan.target_epoch is not None and frame.height > 0:
-        src_meta = _plan_source(cat)
-        target_epoch = float(plan.target_epoch)
-        if plan.matcher == "skyerr":
-            from .out_of_core import _align_epoch, _validate_sigma  # noqa: PLC0415
+    present = {orig: final for orig, final in rename.items() if orig in frame.columns}
+    return frame.rename(present) if present else frame
 
-            frame = _align_epoch(
-                frame.lazy(),
-                src_meta,
-                target_epoch,
-                propagate_covariance=True,
-                pm_prior=plan.pm_prior,
-                magnitude_column=plan.pm_prior_magnitude_column,
-            ).collect()
-            _validate_sigma(frame.lazy(), matchers._EPOCH_SIGMA, src_meta)
-        else:
-            empty_src = CatalogueSource(
-                name="_empty", is_local=True, ra_column="_ra", dec_column="_dec"
-            )
-            empty_df = pl.DataFrame(
-                {"_ra": pl.Series([], dtype=pl.Float64), "_dec": pl.Series([], dtype=pl.Float64)}
-            )
-            frame, _ = matchers._apply_proper_motion(
-                frame,
-                empty_df,
+
+def _align(frame: pl.DataFrame, cat: CataloguePlan, plan: UnionPlan) -> pl.DataFrame:
+    """Move ``frame``'s positions to the plan's target epoch, as every task does.
+
+    Coordinates are checked before and after: propagation of a row with
+    broken astrometry can produce a non-finite position, which must stop the
+    task rather than reach the matcher or the HEALPix index.
+    """
+    what = f"catalogue '{cat.name}'"
+    _check_coords(frame, cat.ra, cat.dec, what)
+    if plan.target_epoch is None or not frame.height:
+        return frame
+    src_meta = _plan_source(cat)
+    target_epoch = float(plan.target_epoch)
+    if plan.matcher == "skyerr":
+        from .out_of_core import _align_epoch, _validate_sigma  # noqa: PLC0415
+
+        frame = _align_epoch(
+            frame.lazy(),
+            src_meta,
+            target_epoch,
+            propagate_covariance=True,
+            pm_prior=plan.pm_prior,
+            magnitude_column=plan.pm_prior_magnitude_column,
+        ).collect()
+        _validate_sigma(frame.lazy(), matchers._EPOCH_SIGMA, src_meta)
+    else:
+        empty_src = CatalogueSource(
+            name="_empty", is_local=True, ra_column="_ra", dec_column="_dec"
+        )
+        empty_df = pl.DataFrame(
+            {"_ra": pl.Series([], dtype=pl.Float64), "_dec": pl.Series([], dtype=pl.Float64)}
+        )
+        frame, _ = matchers._apply_proper_motion(
+            frame,
+            empty_df,
+            src_meta,
+            empty_src,
+            target_epoch,
+            propagate_covariance=plan.matcher == "skyellipse",
+            fallback_policy=plan.fallback_policy,
+            pm_prior=plan.pm_prior,
+        )
+        if plan.pm_prior:
+            frame, _, _, _ = matchers._apply_pm_drift_prior(
                 src_meta,
                 empty_src,
+                frame,
+                empty_df,
                 target_epoch,
-                propagate_covariance=plan.matcher == "skyellipse",
-                fallback_policy=plan.fallback_policy,
-                pm_prior=plan.pm_prior,
+                magnitude_column=plan.pm_prior_magnitude_column,
             )
-            if plan.pm_prior:
-                frame, _, _, _ = matchers._apply_pm_drift_prior(
-                    src_meta,
-                    empty_src,
-                    frame,
-                    empty_df,
-                    target_epoch,
-                    magnitude_column=plan.pm_prior_magnitude_column,
-                )
+    _check_coords(frame, cat.ra, cat.dec, f"{what} at epoch {target_epoch}")
     return frame
+
+
+def _cat_frame(
+    cat: CataloguePlan, idxs: Sequence[int], plan: UnionPlan | None = None
+) -> pl.DataFrame:
+    """Rows of the given partitions, renamed, checked and (with ``plan``) aligned."""
+    frame = _read_cat(cat, idxs)
+    if plan is None:
+        _check_coords(frame, cat.ra, cat.dec, f"catalogue '{cat.name}'")
+        return frame
+    return _align(frame, cat, plan)
+
+
+def _moves(cat: CataloguePlan, target_epoch: float | None) -> bool:
+    """Whether propagation to ``target_epoch`` can move this catalogue's rows."""
+    return bool(
+        target_epoch is not None
+        and cat.pm_ra_column
+        and cat.pm_dec_column
+        and (cat.epoch_column or cat.epoch is not None)
+    )
+
+
+def _alignment_columns(cat: CataloguePlan, plan: UnionPlan) -> list[str]:
+    """The final columns :func:`_align` reads for ``cat``."""
+    used = {
+        cat.ra,
+        cat.dec,
+        cat.epoch_column,
+        cat.pm_ra_column,
+        cat.pm_dec_column,
+        cat.parallax_column,
+        cat.radial_velocity_column,
+        cat.ra_err_column,
+        cat.dec_err_column,
+        cat.corr_column,
+        plan.pm_prior_magnitude_column,
+        *(cat.astrometric_covariance_columns or {}).values(),
+    }
+    return [col for col in cat.final_cols if col in used]
+
+
+def _partition_motion_deg(plan: UnionPlan, ci: int, pi: int) -> float:
+    """Largest move, degrees, of any row of one partition to the target epoch.
+
+    Reads only the columns the propagation uses and moves them with
+    :func:`_align`, exactly as a chunk task will.
+    """
+    cat = plan.catalogues[ci]
+    frame = _read_cat(cat, [pi], _alignment_columns(cat, plan))
+    if not frame.height:
+        return 0.0
+    moved = _align(frame, cat, plan)
+    before = matchers._radec_to_xyz(
+        frame[cat.ra].cast(pl.Float64).to_numpy(), frame[cat.dec].cast(pl.Float64).to_numpy()
+    )
+    after = matchers._radec_to_xyz(
+        moved[cat.ra].cast(pl.Float64).to_numpy(), moved[cat.dec].cast(pl.Float64).to_numpy()
+    )
+    chord = float(np.max(np.linalg.norm(after - before, axis=1)))
+    return float(matchers._chord_to_arcsec(chord)) / 3600.0
+
+
+#: Measures ``(catalogue, partition)`` items of a plan: one motion per item.
+MotionBounds = Callable[["UnionPlan", Sequence[tuple[int, int]]], list[float]]
+#: Partitions measured at once by the local (thread pool) motion bounds.
+_BOUNDS_THREADS = 8
+
+
+def _local_motion_bounds(plan: UnionPlan, items: Sequence[tuple[int, int]]) -> list[float]:
+    """:func:`_partition_motion_deg` of every item, on a local thread pool."""
+    threads = min(_BOUNDS_THREADS, len(items))
+    if threads <= 1:
+        return [_partition_motion_deg(plan, ci, pi) for ci, pi in items]
+    with ThreadPoolExecutor(max_workers=threads) as pool:
+        return list(pool.map(lambda item: _partition_motion_deg(plan, *item), items))
 
 
 def _extract_matcher_err(frame: pl.DataFrame, cat: CataloguePlan, matcher: str) -> Any:
@@ -1711,6 +1892,46 @@ def _rest_task_factory() -> Any:
     return rest_task
 
 
+def _motion_task_factory() -> Any:
+    import ray  # noqa: PLC0415
+
+    # Small tasks (a few columns of one partition): workers are reused.
+    @ray.remote(num_cpus=1.0)
+    def motion_task(
+        plan: UnionPlan, ci: int, pi: int, expected: dict[str, Any] | None = None
+    ) -> float:
+        ray_cluster.start_task(expected)
+        return _partition_motion_deg(plan, ci, pi)
+
+    return motion_task
+
+
+def _ray_motion_bounds(ray: Any, session: ray_cluster.RaySession) -> MotionBounds:
+    """Motion bounds measured as Ray tasks, one per partition, across the cluster."""
+
+    def bounds(plan: UnionPlan, items: Sequence[tuple[int, int]]) -> list[float]:
+        if not items:
+            return []
+        task = _motion_task_factory()
+        plan_ref = ray_cluster.put(
+            ray, plan, session=session, engine="ray-union", what="motion-bound plan"
+        )
+        found: dict[int, float] = {}
+        ray_cluster.run_bounded(
+            ray,
+            list(enumerate(items)),
+            lambda item: task.remote(plan_ref, item[1][0], item[1][1], session.expected),
+            lambda item, motion: found.__setitem__(item[0], float(motion)),
+            settings=session.settings,
+            label="ray-union motion bounds",
+            request_of=lambda _item: {"CPU": 1.0},
+            target=session.target,
+        )
+        return [found[i] for i in range(len(items))]
+
+    return bounds
+
+
 # --------------------------------------------------------------------------- #
 # output assembly
 # --------------------------------------------------------------------------- #
@@ -2330,6 +2551,7 @@ def _run_union(
         pm_prior=pm_prior,
         pm_prior_magnitude_column=pm_prior_magnitude_column,
         fallback_policy=fallback_policy,
+        motion_bounds=_ray_motion_bounds(ray, session),
     )
     _LAST_PLAN = plan
     fingerprint: dict[str, Any] = {
