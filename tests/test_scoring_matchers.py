@@ -286,3 +286,24 @@ def test_scoring_matcher_without_pairs_keeps_its_score_column(matcher, column, e
     out = _match(left, right, radius_arcsec=1.0, matcher=matcher, **extra)
     assert out.height == 0
     assert out.schema[column] == pl.Float64
+
+
+@pytest.mark.parametrize("matcher, column", [("auf", "auf_prob"), ("macauff", "macauff_prob")])
+def test_three_catalogue_scored_chain_keeps_the_latest_score(tmp_path, matcher, column):
+    """Each step of crossmatch_multi adds its score; the accumulator's one is replaced."""
+    from xmatcher import CrossMatch
+
+    left, right = _field(400, 0.2, 0.3, seed=1)
+    third = right.with_columns(pl.col("dec") + 0.2 / 3600.0, pl.col("rid") + 1000)
+    paths = []
+    for name, frame in (("a", left), ("b", right), ("c", third)):
+        paths.append(tmp_path / f"{name}.parquet")
+        frame.write_parquet(paths[-1])
+    extra = {"macauff_flux_columns": ["mag"]} if matcher == "macauff" else {}
+    out = CrossMatch().crossmatch_multi(
+        [str(p) for p in paths], radius_arcsec=2.0, matcher=matcher, find="best", **extra
+    )
+    assert out is not None and out.height > 300
+    assert out.columns.count(column) == 1 and out.columns.count("sep_arcsec") == 1
+    # The latest step pairs catalogue 3, about 0.2-0.5" from catalogue 1's rows.
+    assert out[column].is_not_null().all() and out["sep_arcsec"].median() > 0.1
