@@ -780,7 +780,7 @@ def test_union_aligns_accumulated_positions_only_once():
 
 
 def test_ray_union_rejects_explicit_best_selection(union_frames, tmp_path):
-    with pytest.raises(CrossMatchError, match="does not support --matches best"):
+    with pytest.raises(CrossMatchError, match="ray-union' cannot honor find='best'"):
         CrossMatch().union_match(
             list(union_frames), output_file=tmp_path / "out.hats", engine="ray-union", find="best"
         )
@@ -1170,12 +1170,22 @@ def test_ray_cluster_is_checked_before_mirroring(monkeypatch, tmp_path, engine):
     monkeypatch.setattr(rc, "check_target", unreachable)
     for name in ("ensure_mirrored", "locate_mirrored"):
         monkeypatch.setattr(mirror, name, lambda *a, **k: pytest.fail("mirrored first"))
+    run = CrossMatch().union_match if engine == "ray-union" else CrossMatch().anchor_match
     with pytest.raises(CrossMatchError, match=f"{engine}: no cluster"):
-        CrossMatch().union_match(
+        run(
             [str(_tiny_hats(tmp_path, "a", 0.0, 0.0)), str(_tiny_hats(tmp_path, "b", 0.0, 0.0))],
             output_file=tmp_path / "out.hats",
             engine=engine,
             radius_arcsec=1.5,
+        )
+
+
+def test_union_match_is_not_an_anchor_join(tmp_path):
+    """union_match with engine='ray-anchor' used to write an anchor left join
+    silently; the anchor join keeps every anchor row, not a union."""
+    with pytest.raises(CrossMatchError, match="ray-anchor' cannot honor join_type='1or2'"):
+        CrossMatch().union_match(
+            ["a.parquet", "b.parquet"], output_file=tmp_path / "out.hats", engine="ray-anchor"
         )
 
 
@@ -1315,3 +1325,19 @@ def test_union_match_heterogeneous_names_four_way():
     out = cm.union_match([a, b, c, d], radius_arcsec=1.0)
     assert isinstance(out, pl.DataFrame)
     assert set(out["_src_cats"].to_list()) == {"1+2+3+4"}
+
+
+def test_memory_budget_on_hats_inputs_obeys_the_fallback_policy(tmp_path, caplog):
+    """The budget bounds the local spill only; HATS inputs used to ignore it silently."""
+    import logging
+
+    a = str(_tiny_hats(tmp_path, "a", 0.0, 0.0))
+    b = str(_tiny_hats(tmp_path, "b", 0.0, 0.0))
+    with pytest.raises(
+        CrossMatchError, match="HATS or remote inputs cannot honor memory_budget_bytes"
+    ):
+        CrossMatch().crossmatch(a, b, memory_budget_bytes=4096, fallback_policy="error")
+    with caplog.at_level(logging.WARNING, logger="xmatcher.capabilities"):
+        result = CrossMatch().crossmatch(a, b, memory_budget_bytes=4096)
+    assert result.height == 1
+    assert "running the match without a memory budget instead" in caplog.text

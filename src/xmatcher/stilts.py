@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 import polars as pl
 
+from . import capabilities
 from .exceptions import StiltsError
 from .sources import position_error_to_arcsec_factor
 
@@ -192,19 +193,7 @@ def stilts_sky_match(
     tmpdir=None,
     right_suffix: str = "_2",
 ) -> pl.DataFrame:
-    unsupported = []
-    if spec.matcher not in {"sky", "skyerr"}:
-        unsupported.append(f"matcher={spec.matcher!r}")
-    if spec.extra_distance_cols:
-        unsupported.append("extra_distance_cols")
-    if spec.prior_columns:
-        unsupported.append("prior_columns")
-    if spec.probabilistic:
-        unsupported.append("probabilistic scoring")
-    if spec.filter_expr:
-        unsupported.append("filter_expr")
-    if unsupported:
-        raise StiltsError("STILTS cannot honor " + ", ".join(unsupported))
+    capabilities.require("stilts", capabilities.spec_features(spec), error=StiltsError)
 
     base = _resolve_base_command(stilts_cmd_base)
     if base is None:

@@ -1,3 +1,5 @@
+import logging
+
 import numpy as np
 import polars as pl
 import pytest
@@ -508,21 +510,20 @@ def pm_frames():
     return left, right
 
 
+def _align(frame, src, epoch, **kwargs):
+    from xmatcher.matchers import align_to_epoch
+
+    return align_to_epoch(frame, src, epoch, **kwargs)
+
+
 def test_proper_motion_propagates_both_sides(pm_frames):
     """Both sides with PM columns should have coordinates shifted."""
-    from xmatcher.matchers import _apply_proper_motion
-
     left, right = pm_frames
     l_src = _src("a", pm_ra_column="pmra", pm_dec_column="pmdec", epoch_column="ref_epoch")
     r_src = _src("b", pm_ra_column="pmra", pm_dec_column="pmdec", epoch_column="ref_epoch")
 
-    new_left, new_right = _apply_proper_motion(
-        left,
-        right,
-        l_src,
-        r_src,
-        target_epoch=2016.0,
-    )
+    new_left = _align(left, l_src, 2016.0)
+    new_right = _align(right, r_src, 2016.0)
     # First left star has 100 mas/yr PM for 0.5 yr → ~50 mas → ~0.0139 deg RA shift
     delta_ra_left = abs(new_left["ra"][0] - left["ra"][0])
     assert delta_ra_left > 1e-7, f"Expected RA shift from PM, got {delta_ra_left}"
@@ -533,32 +534,22 @@ def test_proper_motion_propagates_both_sides(pm_frames):
     assert delta_ra_right > 1e-7, f"Expected RA shift on right side, got {delta_ra_right}"
 
 
-def test_proper_motion_nan_pm_treated_as_zero(pm_frames):
-    """NaN proper motions should be treated as zero (no propagation)."""
-    from xmatcher.matchers import _apply_proper_motion
-
-    left, right = pm_frames
-    # Set PM to NaN for first star
-    left = left.with_columns(pl.Series("pmra", [np.nan, 0.0]))
-    left = left.with_columns(pl.Series("pmdec", [np.nan, 0.0]))
-
+def test_proper_motion_row_without_motion_keeps_its_position(pm_frames, caplog):
+    """A row without finite motion stays put with a warning, or fails under "error"."""
+    left, _ = pm_frames
+    left = left.with_columns(pl.Series("pmra", [np.nan, 0.0]), pl.Series("pmdec", [np.nan, 0.0]))
     l_src = _src("a", pm_ra_column="pmra", pm_dec_column="pmdec", epoch_column="ref_epoch")
-    r_src = _src("b")  # no PM on right
 
-    new_left, new_right = _apply_proper_motion(
-        left,
-        right,
-        l_src,
-        r_src,
-        target_epoch=2016.0,
-    )
-    # NaN PM → no shift
+    with caplog.at_level(logging.WARNING, logger="xmatcher.matchers"):
+        new_left = _align(left, l_src, 2016.0)
     assert abs(new_left["ra"][0] - left["ra"][0]) < 1e-10
+    assert "1 of 2 rows have no proper motion" in caplog.text
+    with pytest.raises(CrossMatchError, match=r"needs finite proper motion.*\(1 rows"):
+        _align(left, l_src, 2016.0, fallback_policy="error")
 
 
 def test_proper_motion_uses_6d_only_for_complete_physical_rows(monkeypatch):
     from xmatcher import astro_utils
-    from xmatcher.matchers import _apply_proper_motion
 
     angular_calls = []
     space_calls = []
@@ -594,13 +585,7 @@ def test_proper_motion_uses_6d_only_for_complete_physical_rows(monkeypatch):
         radial_velocity_column="rv",
     )
 
-    moved, _ = _apply_proper_motion(
-        left,
-        pl.DataFrame({"ra": [0.0], "dec": [0.0]}),
-        source,
-        _src("reference"),
-        target_epoch=2025.0,
-    )
+    moved = _align(left, source, 2025.0)
 
     assert len(angular_calls) == 1
     assert len(space_calls) == 1
@@ -612,7 +597,7 @@ def test_proper_motion_uses_6d_only_for_complete_physical_rows(monkeypatch):
 
 def test_proper_motion_transports_gaia_covariance(monkeypatch):
     from xmatcher import astro_utils
-    from xmatcher.matchers import _apply_proper_motion, _pos_covariance
+    from xmatcher.matchers import _pos_covariance
     from xmatcher.sources import ASTROMETRIC_COVARIANCE_KEYS
 
     covariance_columns = {key: key for key in ASTROMETRIC_COVARIANCE_KEYS}
@@ -658,15 +643,7 @@ def test_proper_motion_transports_gaia_covariance(monkeypatch):
         "propagate_space_motion_with_jacobian",
         fake_with_jacobian,
     )
-    moved, _ = _apply_proper_motion(
-        frame,
-        pl.DataFrame({"ra": [0.0], "dec": [0.0]}),
-        source,
-        _src("reference"),
-        target_epoch=2026.0,
-        propagate_covariance=True,
-        fallback_policy="error",
-    )
+    moved = _align(frame, source, 2026.0, matcher="skyellipse", fallback_policy="error")
     covariance = _pos_covariance(moved, source)
 
     assert covariance is not None
@@ -680,7 +657,7 @@ def test_proper_motion_transports_gaia_covariance(monkeypatch):
 
 def test_angular_motion_transports_gaia_covariance_without_rv(monkeypatch):
     from xmatcher import astro_utils
-    from xmatcher.matchers import _apply_proper_motion, _pos_covariance
+    from xmatcher.matchers import _pos_covariance
     from xmatcher.sources import ASTROMETRIC_COVARIANCE_KEYS
 
     covariance_columns = {key: key for key in ASTROMETRIC_COVARIANCE_KEYS}
@@ -726,15 +703,7 @@ def test_angular_motion_transports_gaia_covariance_without_rv(monkeypatch):
         "propagate_proper_motion_with_jacobian",
         fake_with_jacobian,
     )
-    moved, _ = _apply_proper_motion(
-        frame,
-        pl.DataFrame({"ra": [0.0], "dec": [0.0]}),
-        source,
-        _src("reference"),
-        target_epoch=2026.0,
-        propagate_covariance=True,
-        fallback_policy="error",
-    )
+    moved = _align(frame, source, 2026.0, matcher="skyellipse", fallback_policy="error")
     covariance = _pos_covariance(moved, source)
 
     assert covariance is not None
@@ -839,8 +808,6 @@ def test_angular_covariance_remains_valid_without_parallax_uncertainty():
 
 
 def test_proper_motion_empty_frame_preserves_schema():
-    from xmatcher.matchers import _apply_proper_motion
-
     empty = pl.DataFrame(
         schema={
             "ra": pl.Float64,
@@ -851,14 +818,7 @@ def test_proper_motion_empty_frame_preserves_schema():
         }
     )
     source = _src("empty", pm_ra_column="pmra", pm_dec_column="pmdec", epoch_column="epoch")
-    moved, _ = _apply_proper_motion(
-        empty,
-        pl.DataFrame({"ra": [0.0], "dec": [0.0]}),
-        source,
-        _src("reference"),
-        target_epoch=2025.0,
-    )
-    assert moved.schema == empty.schema
+    assert _align(empty, source, 2025.0).schema == empty.schema
 
 
 def test_proper_motion_rejects_nonfinite_target_epoch():
@@ -867,88 +827,47 @@ def test_proper_motion_rejects_nonfinite_target_epoch():
 
 
 def test_proper_motion_no_pm_columns_returns_unchanged(pm_frames):
-    """When neither source has PM columns, frames are returned as-is."""
-    from xmatcher.matchers import _apply_proper_motion
-
-    left, right = pm_frames
-    l_src = _src("a")  # no PM columns
-    r_src = _src("b")  # no PM columns
-
-    new_left, new_right = _apply_proper_motion(
-        left,
-        right,
-        l_src,
-        r_src,
-        target_epoch=2016.0,
-    )
-    assert new_left is left
-    assert new_right is right
+    """A catalogue without PM columns is stationary."""
+    left, _ = pm_frames
+    assert _align(left, _src("a"), 2016.0).equals(left)
 
 
 def test_proper_motion_catalogue_level_epoch(pm_frames):
     """Catalogue-level epoch attribute should be used when epoch_column is absent."""
-    from xmatcher.matchers import _apply_proper_motion
-
-    left, right = pm_frames
+    left, _ = pm_frames
     # Drop the ref_epoch column; use catalogue-level epoch instead.
     left = left.drop("ref_epoch")
-    right = right.drop("ref_epoch")
-
     l_src = _src("a", pm_ra_column="pmra", pm_dec_column="pmdec", epoch=2015.5)
-    r_src = _src("b", pm_ra_column="pmra", pm_dec_column="pmdec", epoch=2015.5)
 
-    new_left, new_right = _apply_proper_motion(
-        left,
-        right,
-        l_src,
-        r_src,
-        target_epoch=2016.0,
-    )
+    new_left = _align(left, l_src, 2016.0)
     delta_ra = abs(new_left["ra"][0] - left["ra"][0])
     assert delta_ra > 1e-7, f"Expected RA shift using catalogue-level epoch, got {delta_ra}"
 
 
-def test_proper_motion_one_side_only(pm_frames):
-    """When only one side has PM info, only that side is propagated."""
-    from xmatcher.matchers import _apply_proper_motion
-
-    left, right = pm_frames
-    l_src = _src("a", pm_ra_column="pmra", pm_dec_column="pmdec", epoch_column="ref_epoch")
-    r_src = _src("b")  # no PM
-
-    new_left, new_right = _apply_proper_motion(
-        left,
-        right,
-        l_src,
-        r_src,
-        target_epoch=2016.0,
+def test_proper_motion_undated_rows_take_the_catalogue_epoch(pm_frames):
+    """A row without its own epoch moves from the catalogue epoch."""
+    left, _ = pm_frames
+    left = left.with_columns(pl.Series("ref_epoch", [None, 2015.5]))
+    dated = _src(
+        "a", pm_ra_column="pmra", pm_dec_column="pmdec", epoch_column="ref_epoch", epoch=2015.5
     )
-    # Left should shift
-    assert abs(new_left["ra"][0] - left["ra"][0]) > 1e-7
-    # Right unchanged
-    assert abs(new_right["ra"][0] - right["ra"][0]) < 1e-10
+    moved = _align(left, dated, 2016.0)
+    reference = _align(left.with_columns(pl.lit(2015.5).alias("ref_epoch")), dated, 2016.0)
+    assert moved["ra"].to_list() == reference["ra"].to_list()
+    assert abs(moved["ra"][0] - left["ra"][0]) > 1e-7
 
 
-def test_proper_motion_missing_epoch_skips(pm_frames):
-    """When no epoch info is available, PM propagation is skipped."""
-    from xmatcher.matchers import _apply_proper_motion
-
-    left, right = pm_frames
-    # Drop epoch column and don't set catalogue-level epoch.
+def test_proper_motion_missing_epoch_keeps_positions(pm_frames, caplog):
+    """Rows that cannot be dated stay put with a warning, or fail under "error"."""
+    left, _ = pm_frames
     left = left.drop("ref_epoch")
-    right = right.drop("ref_epoch")
-
     l_src = _src("a", pm_ra_column="pmra", pm_dec_column="pmdec")  # no epoch!
-    r_src = _src("b")
 
-    new_left, new_right = _apply_proper_motion(
-        left,
-        right,
-        l_src,
-        r_src,
-        target_epoch=2016.0,
-    )
-    assert new_left is left  # unchanged
+    with caplog.at_level(logging.WARNING, logger="xmatcher.matchers"):
+        assert _align(left, l_src, 2016.0)["ra"].to_list() == left["ra"].to_list()
+    assert "2 of 2 rows have no epoch" in caplog.text
+    with pytest.raises(CrossMatchError, match="2 rows without an epoch"):
+        _align(left, l_src, 2016.0, fallback_policy="error")
 
 
 def test_proper_motion_end_to_end_via_sky_match():
@@ -3239,3 +3158,29 @@ def test_stilts_skyerr_best_keeps_the_in_radius_candidate():
         for engine in ("fast", "stilts")
     }
     assert out["stilts"] == out["fast"] == [(1, 2)]
+
+
+def test_column_projection_keeps_the_epoch_column_the_alignment_reads(tmp_path, caplog):
+    """A catalogue dated by an epoch column, without motion or a catalogue
+    epoch, is checked against target_epoch row by row: projecting its columns
+    keeps the epoch column (it used to fail with a missing-column error)."""
+    from xmatcher import CrossMatch
+
+    pl.DataFrame(
+        {"id": [1, 2], "ra": [10.0, 20.0], "dec": [0.0, 0.0], "obs": [2010.0, 2012.0], "x": [1, 2]}
+    ).write_parquet(tmp_path / "a.parquet")
+    pl.DataFrame({"id": [1, 2], "ra": [10.0, 20.0], "dec": [0.0, 0.0]}).write_parquet(
+        tmp_path / "b.parquet"
+    )
+    with caplog.at_level(logging.WARNING, logger="xmatcher"):
+        result = CrossMatch().crossmatch(
+            str(tmp_path / "a.parquet"),
+            str(tmp_path / "b.parquet"),
+            target_epoch=2016.0,
+            epoch_column_1="obs",
+            columns_1=["id", "x"],
+            radius_arcsec=1.0,
+        )
+    assert result.height == 2
+    assert "obs" in result.columns
+    assert any("2 of 2 rows" in r.getMessage() for r in caplog.records)

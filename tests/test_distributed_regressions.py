@@ -343,13 +343,13 @@ def test_union_rejects_positions_that_propagation_makes_non_finite(tmp_path, mon
     never a NaN that the motion bound or the matcher skips."""
     from xmatcher.exceptions import CrossMatchError
 
-    real = matchers._apply_proper_motion
+    real = matchers._propagate_rows
 
-    def broken(left, *args, **kwargs):
-        moved, right = real(left, *args, **kwargs)
-        return moved.with_columns(pl.lit(float("nan")).alias("ra")), right
+    def broken(rows, *args, **kwargs):
+        ra, dec, covariance = real(rows, *args, **kwargs)
+        return np.full_like(ra, np.nan), dec, covariance
 
-    monkeypatch.setattr(matchers, "_apply_proper_motion", broken)
+    monkeypatch.setattr(matchers, "_propagate_rows", broken)
     moving = _pixeled_catalogue(
         tmp_path / "a",
         "a",
@@ -710,17 +710,29 @@ def test_nway_scores_use_propagated_covariance(monkeypatch):
 
     captured = _capture_nway_covariances(monkeypatch)
 
-    def propagate(left, right, *args, propagate_covariance=False, **kwargs):
-        assert propagate_covariance
-        return left.with_columns(
-            pl.lit(4.0).alias(matchers._PROPAGATED_COV_EE),
-            pl.lit(16.0).alias(matchers._PROPAGATED_COV_NN),
-            pl.lit(0.0).alias(matchers._PROPAGATED_COV_EN),
-        ), right
+    from xmatcher.sources import ASTROMETRIC_COVARIANCE_KEYS
 
-    monkeypatch.setattr(matchers, "_apply_proper_motion", propagate)
-    frame = pl.DataFrame({"ra": [42.0], "dec": [5.0], "err": [1.0]})
-    params = {f"{coord}_err_column_{side}": "err" for side in (1, 2) for coord in ("ra", "dec")}
+    def propagate(rows, src, *args, covariance=False, **kwargs):
+        assert covariance
+        transported = np.zeros((rows.height, 2, 2))
+        transported[:, 0, 0], transported[:, 1, 1] = 4.0, 16.0
+        return rows[src.ra_column].to_numpy(), rows[src.dec_column].to_numpy(), transported
+
+    monkeypatch.setattr(matchers, "_propagate_rows", propagate)
+    frame = pl.DataFrame(
+        {"ra": [42.0], "dec": [5.0], "pmra": [1.0], "pmdec": [0.0]}
+        | {key: [1.0] for key in ASTROMETRIC_COVARIANCE_KEYS[:5]}
+        | {key: [0.0] for key in ASTROMETRIC_COVARIANCE_KEYS[5:]}
+    )
+    covariance = {key: key for key in ASTROMETRIC_COVARIANCE_KEYS}
+    params: dict = {}
+    for side in (1, 2):
+        params |= {
+            f"astrometric_covariance_columns_{side}": covariance,
+            f"pm_ra_column_{side}": "pmra",
+            f"pm_dec_column_{side}": "pmdec",
+            f"epoch_{side}": 2016.0,
+        }
     CrossMatch().nway_match([frame, frame], target_epoch=2020.0, **params)
     # The full propagated covariance (4 and 16 arcsec^2), not an isotropic average.
     np.testing.assert_allclose(captured, np.full((2, 1, 2, 2), np.diag([4e6, 16e6])))
@@ -1104,14 +1116,13 @@ def test_native_hats_ray_task_checks_the_worker_and_limits_threads(monkeypatch):
     calls = []
     monkeypatch.setattr(ray_cluster, "start_task", lambda expected: calls.append(expected))
     monkeypatch.setattr(hats_native, "_pixel_task_payload", lambda *args: args)
-    assert hats_native._checked_pixel_task({"python": "3.13"}, [], 1, 2, 3, 4, 5, None, 7) == (
-        1,
+    # The plan and the shards are top-level object refs, resolved by Ray.
+    assert hats_native._checked_pixel_task({"python": "3.13"}, "plan", 2, "left", [], "a", "b") == (
+        "plan",
         2,
-        3,
-        4,
-        5,
+        "left",
         [],
-        7,
+        ("a", "b"),
     )
     assert calls == [{"python": "3.13"}]
 
@@ -1164,9 +1175,9 @@ def test_native_hats_pixel_tasks_read_only_their_right_margin(tmp_path, monkeypa
     seen = []
     real = hats_native._pixel_task_payload
 
-    def recorded(order, pix, path, index, right_hats, payload, *rest):
-        seen.append(sum(shard.height for shard in payload))
-        return real(order, pix, path, index, right_hats, payload, *rest)
+    def recorded(plan, pix_id, path, right_pixels, shards):
+        seen.append(sum(shard.height for shard in shards))
+        return real(plan, pix_id, path, right_pixels, shards)
 
     monkeypatch.setattr(hats_native, "_pixel_task_payload", recorded)
     got = hats_native.hats_native_crossmatch(src1, src2, spec, engine="fast")
@@ -1176,29 +1187,24 @@ def test_native_hats_pixel_tasks_read_only_their_right_margin(tmp_path, monkeypa
     assert (got["rid"] < 300).all()
 
 
-def test_native_hats_right_index_keeps_the_order(tmp_path):
-    """The right pixel index is keyed by (order, pixel): a pixel number alone
-    names a different cell at every order."""
-    from xmatcher.matchers import MatchSpec
-
-    src1, src2, _ = _native_pair(tmp_path, right_is_hats=True, threshold=10_000)
-    (left_order, left_pix, left_path), *_ = hats_native.list_hats_pixels(src1.path)
-    right_pixels = hats_native.list_hats_pixels(src2.path)
-    assert {order for order, _, _ in right_pixels} == {left_order}
-    index = {(order, pix): str(path) for order, pix, path in right_pixels}
-    frame = hats_native._pixel_task_payload(
-        left_order,
-        left_pix,
-        str(left_path),
-        index,
-        True,
-        [],
-        dataclasses.replace(src1, ra_column="ra", dec_column="dec"),
-        dataclasses.replace(src2, ra_column="ra", dec_column="dec"),
-        MatchSpec(radius_arcsec=2.0),
-        "_2",
+def test_native_hats_right_cells_are_keyed_by_order():
+    """Right cells are found by (order, pixel), at any order: a pixel number
+    alone names a different cell at every order."""
+    pix = 40_000  # order 6, base pixel 9
+    cells = hats_native._Cells(
+        [
+            (6, pix, "same cell"),
+            (8, pix << 4, "finer, inside it"),
+            (4, pix >> 4, "coarser, around it"),
+            (8, pix, "same number, base pixel 0"),
+            (6, 2_500, "the order-6 cell holding (8, pix), elsewhere"),
+        ]
     )
-    assert frame.height > 0
+    assert sorted(cells.around(6, pix, 2.0)) == [
+        "coarser, around it",
+        "finer, inside it",
+        "same cell",
+    ]
 
 
 def test_native_hats_ray_preflight_checks_the_input_trees(tmp_path, monkeypatch):
@@ -1223,18 +1229,27 @@ def test_native_hats_ray_preflight_checks_the_input_trees(tmp_path, monkeypatch)
     )
     monkeypatch.setattr(ray_cluster, "run_bounded", lambda *a, **k: 0)
     monkeypatch.setattr(ray, "put", lambda value: value)
-    left_pixels = hats_native.list_hats_pixels(src1.path)
-    args = ({}, False, {}, src1, src2, MatchSpec(), "_2", "ray")
+    tasks = [
+        hats_native._Task(i, str(path), [], [])
+        for i, (_, _, path) in enumerate(hats_native.list_hats_pixels(src1.path))
+    ]
+    plan = hats_native._PixelPlan(
+        src1,
+        src2,
+        MatchSpec(fallback_policy="error"),
+        MatchSpec(fallback_policy="error"),
+        "_2",
+        "ray",
+        right_hats=False,
+        left_schema=pl.Schema(),
+        right_schema=pl.Schema(),
+        pair_ids=False,
+        rank=False,
+    )
     from xmatcher.exceptions import CrossMatchError
 
     with pytest.raises(CrossMatchError, match="execution failed"):  # no task ran
-        hats_native._pixel_tasks_on_ray(
-            left_pixels,
-            args,
-            None,
-            MatchSpec(fallback_policy="error"),
-            paths=[src1.path],
-        )
+        hats_native._pixel_tasks_on_ray(tasks, plan, {}, paths=[src1.path])
     assert seen == [[src1.path]]
 
 

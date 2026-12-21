@@ -16,25 +16,22 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
-from . import io_utils
-from .astro_utils import JYEAR_PLAUSIBLE_RANGE, epoch_jyear_expr, implausible_epochs_error
+from . import capabilities, io_utils
 from .exceptions import CrossMatchError
 from .matchers import (
     _EPOCH_SIGMA,
-    _PROPAGATED_COV_EE,
-    _PROPAGATED_COV_NN,
     MatchSpec,
-    _apply_pm_drift_prior,
-    _apply_proper_motion,
-    _astrometric_covariance_mas,
-    _pos_sigma_arcsec,
+    _pos_sigma_values,
     _right_column_renames,
     _validate_coordinate_frames,
+    _validate_sigma,
+    align_to_epoch,
     match_columns,
+    resolve_error_matcher,
     sky_match,
 )
 from .request import MatchRequest, SideOverrides
-from .sources import CatalogueSource, position_error_to_arcsec_factor
+from .sources import CatalogueSource
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +44,7 @@ _RIGHT_SIGMA = f"{_INTERNAL_PREFIX}right_sigma"
 _RANK = f"{_INTERNAL_PREFIX}rank"
 _RESULT_GROUP = f"{_INTERNAL_PREFIX}result_group"
 _SUPPORTED_INPUT_SUFFIXES = {".csv", ".parquet"}
-_SUPPORTED_OUTPUT_SUFFIXES = {".csv", ".parquet"}
+_SUPPORTED_OUTPUT_SUFFIXES = {".csv", ".parquet", ".hats"}
 _MIN_BUDGET = 1024
 
 
@@ -109,6 +106,8 @@ def spill_required(req: MatchRequest, src1: CatalogueSource, src2: CatalogueSour
     )
     if estimate <= budget:
         return False
+    # The inputs exceed the budget: the request must be one the spill honours.
+    capabilities.require("spill", capabilities.request_features(req))
     suffixes = {path.suffix.lower() for path in paths if path is not None}
     if not suffixes <= _SUPPORTED_INPUT_SUFFIXES:
         raise CrossMatchError(
@@ -152,6 +151,7 @@ def match_to_output(
     *,
     right_suffix: str = "_2",
     source_tags: bool = False,
+    hats_threshold: int = 100_000,
     progress_cb: Callable[[str], None] | None = None,
 ) -> dict[str, int]:
     """Partition, batch-match, canonicalize, and atomically stream one result.
@@ -161,6 +161,12 @@ def match_to_output(
     matched zone are checkpointed, so rerunning an interrupted match resumes
     it. The directory is removed once the output is written. Without
     ``scratch_dir`` the work goes to a temporary directory.
+
+    A ``.hats`` output is the Parquet result converted by the streaming HATS
+    writer of :func:`xmatcher.convert.convert`, with batches sized from the
+    budget and partitions of at most ``hats_threshold`` rows.  Rows of an
+    outer join without a catalogue-1 position are placed by catalogue 2's
+    (``_union_ra``/``_union_dec``, as the in-memory writer does).
     """
     if req.output_file is None:
         raise CrossMatchError(
@@ -172,7 +178,7 @@ def match_to_output(
     out = Path(req.output_file)
     if out.suffix.lower() not in _SUPPORTED_OUTPUT_SUFFIXES:
         raise CrossMatchError(
-            f"Bounded-memory output currently supports .parquet and .csv only; got '{out.suffix}'."
+            f"Bounded-memory output supports .parquet, .csv and .hats only; got '{out.suffix}'."
         )
     _validate_semantics(req, src1, src2)
 
@@ -191,8 +197,12 @@ def match_to_output(
         key = _spill_key(req, src1, src2, order, right_suffix, source_tags)
         resume_root = scratch_parent / f"xmatcher-spill-{key}"
     out.parent.mkdir(parents=True, exist_ok=True)
+    hats_out = out.suffix.lower() == ".hats"
+    # A HATS output is converted from a Parquet result staged beside it.
     fd, temp_name = tempfile.mkstemp(
-        prefix=f".{out.stem}.xmatcher-", suffix=out.suffix, dir=out.parent
+        prefix=f".{out.stem}.xmatcher-",
+        suffix=".parquet" if hats_out else out.suffix,
+        dir=out.parent,
     )
     os.close(fd)
     temp_out = Path(temp_name)
@@ -208,6 +218,8 @@ def match_to_output(
         "observed_batch_bytes": 0,
         "minimum_batch_proxy_bytes": 0,
         "partitions_resumed": 0,
+        "estimated_candidate_rows": 0,
+        "estimated_candidate_bytes": 0,
     }
 
     def report(message: str) -> None:
@@ -250,6 +262,16 @@ def match_to_output(
         if left_count and right_count:
             left_zones = _zone_paths(left_dir)
             right_zones = _zone_paths(right_dir)
+            rows = _estimate_candidates(
+                left_zones, right_zones, src1, src2, effective_spec, n_ra, max_halo_arcsec, budget
+            )
+            pair_bytes = _row_bytes(left_lf) + _row_bytes(right_lf) + 24
+            size = rows * pair_bytes
+            stats["estimated_candidate_rows"], stats["estimated_candidate_bytes"] = rows, size
+            # One pair is the least any batch holds, whatever the budget.
+            _check_candidate_room(
+                rows, size, max(budget, pair_bytes), root, out, effective_spec, hats=hats_out
+            )
             halo_bands = math.ceil((max_halo_arcsec / 3600.0) / (180.0 / n_dec))
             for k, (left_zone, left_path) in enumerate(left_zones.items(), start=1):
                 report(f"Bounded-memory match: zone {k}/{len(left_zones)}")
@@ -323,8 +345,22 @@ def match_to_output(
             )
         else:
             result_lf = _public_result(canonical)
-        io_utils.write_frame(result_lf, temp_out)
-        os.replace(temp_out, out)
+        if hats_out:
+            _write_hats(
+                result_lf,
+                temp_out,
+                out,
+                left_lf,
+                right_lf,
+                src1,
+                src2,
+                req,
+                right_suffix,
+                hats_threshold,
+            )
+        else:
+            io_utils.write_frame(result_lf, temp_out)
+            os.replace(temp_out, out)
         finished = True
     finally:
         temp_out.unlink(missing_ok=True)
@@ -350,51 +386,8 @@ def match_to_output(
 
 def _validate_semantics(req: MatchRequest, src1: CatalogueSource, src2: CatalogueSource) -> None:
     _validate_coordinate_frames([src1, src2], target_epoch=req.spec.target_epoch)
-    if req.id_join:
-        raise CrossMatchError(
-            "Bounded-memory ID joins are not part of the first local spill tranche."
-        )
-    if req.spec.join_type not in {"1and2", "1or2", "all"}:
-        raise CrossMatchError(
-            "Bounded-memory matching currently supports join_type='1and2' or '1or2' only."
-        )
-    if req.spec.matcher not in {"sky", "skyerr"}:
-        raise CrossMatchError(
-            "Bounded-memory matching currently supports matcher='sky' and 'skyerr' only."
-        )
-    if req.spec.find in {"unique", "mutual"}:
-        raise CrossMatchError(
-            f"Bounded-memory matching does not support find={req.spec.find!r} (a one-to-one "
-            "selection over the whole candidate set); use find='best' or 'all', or raise the "
-            "memory budget."
-        )
-    if (
-        req.probabilistic
-        or req.spec.prior_columns
-        or req.spec.extra_distance_cols
-        or req.spec.filter_expr
-    ):
-        raise CrossMatchError(
-            "Bounded-memory matching does not yet support priors, extra-distance columns, "
-            "or filter expressions."
-        )
-    if req.spec.pm_prior:
-        raise CrossMatchError(
-            "Bounded-memory matching does not yet support a missing-motion prior."
-        )
-    if req.spec.pairwise_epochs:
-        raise CrossMatchError(
-            "Bounded-memory matching does not support pairwise_epochs; raise the memory "
-            "budget or match with one target_epoch."
-        )
-    if req.spec.diagnostics:
-        raise CrossMatchError(
-            "Bounded-memory matching does not support diagnostics (they count candidates "
-            "across chunks); raise the memory budget."
-        )
-    if req.spec.target_epoch is not None and (
-        not math.isfinite(req.spec.target_epoch) or req.spec.target_epoch <= 0
-    ):
+    capabilities.require("spill", capabilities.request_features(req))
+    if req.spec.target_epoch is not None and req.spec.target_epoch <= 0:
         raise CrossMatchError("target_epoch must be a finite positive Julian year.")
     for src in (src1, src2):
         if not src.ra_column or not src.dec_column:
@@ -427,6 +420,9 @@ def _required_columns(
     if spec.target_epoch is not None and spec.matcher == "skyerr":
         # The epoch-propagated covariance reads the five-parameter terms.
         required.update(dict.fromkeys((src.astrometric_covariance_columns or {}).values(), ""))
+    if spec.pm_prior and spec.pm_prior_magnitude_column in schema_names:
+        # The drift prior scales with magnitude where a catalogue holds it.
+        required[spec.pm_prior_magnitude_column] = ""
     selected_set = set(requested) | set(required)
     missing = selected_set - set(schema_names)
     if missing:
@@ -438,46 +434,12 @@ def _required_columns(
     return selected
 
 
-def _sigma_expr(src: CatalogueSource, alias: str) -> pl.Expr:
-    factor = position_error_to_arcsec_factor(src.pos_err_units)
-    floor = (
-        float(src.default_pos_error_arcsec) * math.sqrt(2.0)
-        if src.default_pos_error_arcsec is not None
-        else None
-    )
-    if src.ra_err_column and src.dec_err_column:
-        sigma = (
-            (pl.col(src.ra_err_column).cast(pl.Float64) * factor) ** 2
-            + (pl.col(src.dec_err_column).cast(pl.Float64) * factor) ** 2
-        ).sqrt()
-        if floor is not None:
-            sigma = sigma.fill_nan(floor).fill_null(floor).clip(lower_bound=floor)
-        return sigma.alias(alias)
-    if floor is not None:
-        return pl.lit(floor, dtype=pl.Float64).alias(alias)
-    return pl.lit(None, dtype=pl.Float64).alias(alias)
-
-
-def _has_errors(src: CatalogueSource) -> bool:
-    return bool(src.ra_err_column and src.dec_err_column) or (
-        src.default_pos_error_arcsec is not None
-    )
-
-
 def _prepare_inputs(
     req: MatchRequest,
     src1: CatalogueSource,
     src2: CatalogueSource,
 ) -> tuple[MatchSpec, pl.LazyFrame, pl.LazyFrame, float]:
-    spec = req.spec
-    matcher = spec.matcher
-    if matcher == "skyerr" and not (_has_errors(src1) and _has_errors(src2)):
-        if spec.fallback_policy == "error" or spec.target_epoch is not None:
-            raise CrossMatchError(
-                "matcher='skyerr' requires positional errors for the requested science"
-            )
-        logger.warning("skyerr lacks positional errors; bounded-memory matching falls back to sky.")
-        spec = dataclasses.replace(spec, matcher="sky")
+    spec = resolve_error_matcher(req.spec, src1, src2)
 
     names1 = src1.lazy().collect_schema().names()
     names2 = src2.lazy().collect_schema().names()
@@ -487,25 +449,23 @@ def _prepare_inputs(
     _validate_coordinates(lf2, src2)
     if spec.target_epoch is not None:
         # Repartition the moved positions, rather than guessing a motion halo.
-        lf1 = _align_epoch(
-            lf1, src1, spec.target_epoch, propagate_covariance=spec.matcher == "skyerr"
-        )
-        lf2 = _align_epoch(
-            lf2, src2, spec.target_epoch, propagate_covariance=spec.matcher == "skyerr"
+        lf1, lf2 = (
+            align_to_epoch(
+                lf,
+                src,
+                spec.target_epoch,
+                matcher=spec.matcher,
+                pm_prior=spec.pm_prior,
+                magnitude_column=spec.pm_prior_magnitude_column,
+                fallback_policy=spec.fallback_policy,
+            )
+            for lf, src in ((lf1, src1), (lf2, src2))
         )
     if spec.matcher == "sky":
         return spec, lf1, lf2, float(spec.radius_arcsec)
 
-    lf1 = lf1.with_columns(
-        pl.col(_EPOCH_SIGMA).alias(_LEFT_SIGMA)
-        if spec.target_epoch is not None
-        else _sigma_expr(src1, _LEFT_SIGMA)
-    )
-    lf2 = lf2.with_columns(
-        pl.col(_EPOCH_SIGMA).alias(_RIGHT_SIGMA)
-        if spec.target_epoch is not None
-        else _sigma_expr(src2, _RIGHT_SIGMA)
-    )
+    lf1 = _with_sigma(lf1, src1, _LEFT_SIGMA, aligned=spec.target_epoch is not None)
+    lf2 = _with_sigma(lf2, src2, _RIGHT_SIGMA, aligned=spec.target_epoch is not None)
     _validate_sigma(lf1, _LEFT_SIGMA, src1)
     _validate_sigma(lf2, _RIGHT_SIGMA, src2)
     max_left = lf1.select(pl.col(_LEFT_SIGMA).max()).collect(engine="streaming").item()
@@ -517,181 +477,28 @@ def _prepare_inputs(
     return spec, lf1, lf2, max_halo
 
 
-def _align_epoch(
-    lf: pl.LazyFrame,
-    src: CatalogueSource,
-    epoch: float,
-    *,
-    propagate_covariance: bool = False,
-    pm_prior: bool = False,
-    magnitude_column: str | None = None,
+def _with_sigma(
+    lf: pl.LazyFrame, src: CatalogueSource, alias: str, *, aligned: bool
 ) -> pl.LazyFrame:
-    """Align batches with measured motion and optional evaluated uncertainty.
+    """Each row's radial positional uncertainty (arcsec) in ``alias``.
 
-    ``skyerr`` uses sqrt(trace(C_position)) from the existing local Jacobian.
-    Five-parameter physical covariance conditions on a declared deterministic
-    radial velocity; uncertain RV is rejected instead of silently dropping its
-    variance. Reference-epoch rows retain their declared positional errors.
-    Explicit ``pm_prior`` supports the existing radial RMS drift model on
-    sides with no measured PM columns, and on the rows of a PM catalogue whose
-    motion is missing (e.g. Gaia DR4 acceleration solutions): those rows keep
-    their position and get the drift prior in their errors.  Without
-    ``pm_prior`` a moving row with no motion is an error.
+    The in-memory rule (:func:`~xmatcher.matchers._pos_sigma_values`):
+    the epoch-propagated uncertainty of aligned rows, otherwise the declared
+    errors, astrometric covariance or default error, batch by batch.
     """
-    if src.frame.lower() != "icrs":
-        raise CrossMatchError("Epoch alignment requires ICRS coordinates.")
-    if not math.isfinite(epoch) or epoch <= 0:
-        raise CrossMatchError("target_epoch must be a finite positive Julian year.")
-    assert src.ra_column and src.dec_column
-    lf = lf.with_columns(pl.col(src.ra_column, src.dec_column).cast(pl.Float64))
-    if propagate_covariance:
-        lf = lf.with_columns(_sigma_expr(src, _EPOCH_SIGMA))
-    prior_only = pm_prior and not (src.pm_ra_column or src.pm_dec_column)
-    has_motion = bool(src.pm_ra_column and src.pm_dec_column)
-    dated_by_column = bool(src.epoch_column and (has_motion or pm_prior or src.epoch is None))
-    if dated_by_column:
-        reference = epoch_jyear_expr(pl.col(src.epoch_column).cast(pl.Float64), src.epoch_unit)
-    elif src.epoch is not None:
-        # Without motion columns or the prior nothing moves, so the nominal
-        # epoch decides, even when each row is dated (2MASS at J2000.0).
-        reference = pl.repeat(float(src.epoch), pl.len(), dtype=pl.Float64)
-    else:
-        raise CrossMatchError(f"'{src.name}' needs a known epoch for proper motion alignment.")
-    invalid_epoch = reference.is_null() | ~reference.is_finite() | (reference <= 0)
-    # A JD or MJD column declared in Julian years dates its rows millennia away.
-    low, high = JYEAR_PLAUSIBLE_RANGE
-    outside = (reference < low) | (reference > high)
-    invalid, count, median = (
-        lf.select(
-            invalid_epoch.sum().alias("invalid"),
-            outside.sum().alias("outside"),
-            reference.filter(outside).median().alias("median"),
-        )
-        .collect(engine="streaming")
-        .row(0)
-    )
-    if invalid:
-        raise CrossMatchError(f"'{src.name}' contains invalid proper motion reference epochs.")
-    if count:
-        raise implausible_epochs_error(
-            src.name, src.epoch_unit if dated_by_column else "jyear", int(count), float(median)
-        )
-    moving = reference != epoch
-    if has_motion:
-        assert src.pm_ra_column and src.pm_dec_column
-        pmra = pl.col(src.pm_ra_column).cast(pl.Float64)
-        pmdec = pl.col(src.pm_dec_column).cast(pl.Float64)
-        no_motion = pmra.is_null() | pmdec.is_null() | ~pmra.is_finite() | ~pmdec.is_finite()
-        invalid_motion = moving & no_motion
-    else:
-        no_motion = pl.lit(True)
-        invalid_motion = moving & pl.lit(not prior_only)
-    stranded = lf.select(invalid_motion.sum()).collect(engine="streaming").item()
-    if stranded and not (pm_prior and has_motion):
-        raise CrossMatchError(
-            f"'{src.name}' needs finite proper motion for rows away from target_epoch "
-            f"({stranded} rows have none); set pm_prior to give them the drift prior, "
-            "fill their motion with fill_missing_motion(), or supply an explicitly "
-            "stationary model."
-        )
-    if stranded:
-        logger.info(
-            "'%s': %d rows away from target_epoch have no proper motion; they keep their "
-            "position and pm_prior adds the drift prior to their errors.",
-            src.name,
-            stranded,
-        )
-    if not lf.select(moving.any()).collect(engine="streaming").item():
-        return lf
+    if aligned:
+        return lf.with_columns(pl.col(_EPOCH_SIGMA).alias(alias))
+    schema = lf.collect_schema()
 
-    def prior_sigma(rows: pl.DataFrame) -> np.ndarray:
-        """Declared errors plus the drift prior, for rows that cannot be moved."""
-        inflated = _apply_pm_drift_prior(
-            src, src, rows, rows.head(0), epoch, magnitude_column=magnitude_column
-        )[0]
-        sigma = _pos_sigma_arcsec(inflated, src)
-        if sigma is None:
-            raise CrossMatchError(f"'{src.name}' needs positional errors for a motion prior.")
-        return sigma
+    def sigma(batch: pl.DataFrame) -> pl.DataFrame:
+        values = _pos_sigma_values(batch, src)
+        if values is None:
+            values = np.full(batch.height, np.nan)
+        return batch.with_columns(pl.Series(alias, values, dtype=pl.Float64))
 
-    def propagate(batch: pl.DataFrame) -> pl.DataFrame:
-        changed = batch.select(moving).to_series().to_numpy()
-        if not changed.any():
-            return batch
-        if prior_only:
-            if _EPOCH_SIGMA not in batch.columns:
-                return batch  # plain sky: the rows simply keep their positions
-            return batch.with_columns(pl.Series(_EPOCH_SIGMA, prior_sigma(batch)))
-        if pm_prior and has_motion:
-            # Rows with no motion keep their position and take the drift prior.
-            unmoved = changed & batch.select(no_motion).to_series().to_numpy()
-            changed &= ~unmoved
-            if unmoved.any() and _EPOCH_SIGMA in batch.columns:
-                sigma = batch[_EPOCH_SIGMA].to_numpy().copy()
-                sigma[unmoved] = prior_sigma(batch.filter(pl.Series(unmoved)))
-                batch = batch.with_columns(pl.Series(_EPOCH_SIGMA, sigma))
-            if not changed.any():
-                return batch
-        subset = batch.filter(pl.Series(changed))
-        if propagate_covariance:
-            covariance = _astrometric_covariance_mas(subset, src)
-            if covariance is None:
-                raise CrossMatchError(
-                    f"'{src.name}' needs measured astrometric covariance for target-epoch skyerr."
-                )
-            _, valid_physical, valid_angular = covariance
-            complete = np.zeros(subset.height, dtype=bool)
-            if src.parallax_column and src.radial_velocity_column:
-                parallax = subset[src.parallax_column].to_numpy().astype(float)
-                rv = subset[src.radial_velocity_column].to_numpy().astype(float)
-                complete = np.isfinite(parallax) & (parallax > 0) & np.isfinite(rv)
-            if (
-                complete.any()
-                and src.release_metadata.get("radial_velocity_uncertainty") != "deterministic"
-            ):
-                raise CrossMatchError(
-                    "target-epoch skyerr radial-velocity uncertainty must be explicitly deterministic; five-parameter covariance omits RV uncertainty."
-                )
-            if not np.where(complete, valid_physical, valid_angular).all():
-                raise CrossMatchError(
-                    f"'{src.name}' contains missing or invalid target-epoch astrometric covariance."
-                )
-        moved = _apply_proper_motion(
-            subset,
-            subset.head(0),
-            src,
-            src,
-            epoch,
-            propagate_covariance=propagate_covariance,
-            fallback_policy="error",
-        )[0]
-        columns = []
-        for name in (src.ra_column, src.dec_column):
-            values = batch[name].to_numpy().copy()
-            values[changed] = moved[name].to_numpy()
-            columns.append(pl.Series(name, values))
-        if propagate_covariance:
-            if _PROPAGATED_COV_EE not in moved or _PROPAGATED_COV_NN not in moved:
-                raise CrossMatchError(
-                    "Torchsky target-epoch covariance propagation is unavailable."
-                )
-            east = moved[_PROPAGATED_COV_EE].to_numpy()
-            north = moved[_PROPAGATED_COV_NN].to_numpy()
-            if not (np.isfinite(east) & np.isfinite(north) & (east >= 0) & (north >= 0)).all():
-                raise CrossMatchError("target-epoch positional covariance is invalid.")
-            sigma = batch[_EPOCH_SIGMA].to_numpy().copy()
-            evaluated = np.sqrt(east + north)
-            if src.default_pos_error_arcsec is not None:
-                evaluated = np.maximum(evaluated, src.default_pos_error_arcsec * math.sqrt(2))
-            sigma[changed] = evaluated
-            columns.append(pl.Series(_EPOCH_SIGMA, sigma))
-        return batch.with_columns(columns)
-
-    # This operation preserves row order, schema and identity. Blocking predicate
-    # pushdown ensures every motion row is validated before spatial filtering.
     return lf.map_batches(
-        propagate,
-        schema=lf.collect_schema(),
+        sigma,
+        schema=pl.Schema({**schema, alias: pl.Float64}),
         streamable=True,
         predicate_pushdown=False,
         projection_pushdown=False,
@@ -721,19 +528,6 @@ def _validate_coordinates(lf: pl.LazyFrame, src: CatalogueSource) -> None:
         raise CrossMatchError(
             f"'{src.name}' contains {invalid} invalid RA/Dec row(s); coordinates must be "
             "finite and declination must lie in [-90, 90] degrees."
-        )
-
-
-def _validate_sigma(lf: pl.LazyFrame, column: str, src: CatalogueSource) -> None:
-    sigma = pl.col(column)
-    invalid = (
-        lf.select((sigma.is_null() | ~sigma.is_finite() | (sigma < 0.0)).sum())
-        .collect(engine="streaming")
-        .item()
-    )
-    if invalid:
-        raise CrossMatchError(
-            f"'{src.name}' contains {invalid} invalid positional-uncertainty row(s)."
         )
 
 
@@ -790,9 +584,145 @@ def _bytes_per_row(path: Path, rows: int) -> int:
     return max(32, math.ceil(size / max(1, rows)))
 
 
+def _row_bytes(lf: pl.LazyFrame) -> int:
+    """In-memory bytes per row of ``lf``, from its first rows."""
+    sample = lf.head(1024).collect(engine="streaming")
+    return max(8, math.ceil(sample.estimated_size() / max(1, sample.height)))
+
+
 def _slices(rows: int, batch_rows: int) -> Iterable[tuple[int, int]]:
     for offset in range(0, rows, batch_rows):
         yield offset, min(batch_rows, rows - offset)
+
+
+def _candidate_find(spec: MatchSpec) -> str:
+    """The candidates a zone pair keeps: every pair, or each batch's best."""
+    return "all" if spec.find == "all" or spec.matcher == "skyerr" else "best"
+
+
+def _estimate_candidates(
+    left_zones: dict[int, Path],
+    right_zones: dict[int, Path],
+    src1: CatalogueSource,
+    src2: CatalogueSource,
+    spec: MatchSpec,
+    n_ra: int,
+    search_arcsec: float,
+    budget: int,
+) -> int:
+    """Estimated candidate rows of the zone matches.
+
+    Each zone's rows are counted on a grid of cells twice the search radius
+    ``h`` on a side (coarser where the counts would not fit the budget); a
+    cell holding ``n1`` and ``n2`` rows of the two
+    catalogues gives ``n1 * n2 * pi h**2 / area`` pairs, as for locally
+    uniform densities, so a dense field shows as many pairs.  A zone's best
+    candidates are at most its left rows.
+    """
+    h_deg = search_arcsec / 3600.0
+    cap = math.pi * h_deg * h_deg
+    n_dec = n_ra // 2
+    band = 180.0 / n_dec
+    ra_width = 360.0 / n_ra
+    best = _candidate_find(spec) == "best"
+    rows = 0.0
+    for zone, left_path in left_zones.items():
+        right_path = right_zones.get(zone)
+        if right_path is None:
+            continue
+        low = math.radians(-90.0 + (zone // n_ra) * band)
+        high = math.radians(-90.0 + (zone // n_ra + 1) * band)
+        area = ra_width * (math.sin(high) - math.sin(low)) * (180.0 / math.pi)
+        # A zone's counts (two keys and a count, 24 bytes a cell) fit the
+        # budget: its rows bound the cells it occupies, and a coarser grid
+        # bounds them where they do not.
+        side = 2.0 * h_deg
+        if (_row_count(left_path) + _row_count(right_path)) * 24 > budget:
+            side = max(side, math.sqrt(area * 24.0 / max(1, budget)))
+        cell_area = min(side * side, area)
+
+        joined = (
+            _cell_counts(left_path, src1, side, "n1")
+            .join(_cell_counts(right_path, src2, side, "n2"), on=["y", "x"])
+            .select((pl.col("n1") * pl.col("n2")).sum().alias("pairs"), pl.col("n1").sum())
+            .collect(engine="streaming")
+        )
+        pairs = float(joined["pairs"][0] or 0.0) * min(1.0, cap / cell_area)
+        rows += min(pairs, float(joined["n1"][0] or 0.0)) if best else pairs
+    return math.ceil(rows)
+
+
+def _cell_counts(path: Path, src: CatalogueSource, side: float, name: str) -> pl.LazyFrame:
+    """A staged zone's rows per grid cell of ``side`` degrees, in column ``name``."""
+    assert src.ra_column and src.dec_column
+    dec = pl.col(src.dec_column).cast(pl.Float64)
+    ra = pl.col(src.ra_column).cast(pl.Float64)
+    return (
+        _scan_partition(path)
+        .select(
+            ((dec + 90.0) / side).floor().cast(pl.Int64).alias("y"),
+            (ra * (dec * (math.pi / 180.0)).cos() / side).floor().cast(pl.Int64).alias("x"),
+        )
+        .group_by("y", "x")
+        .agg(pl.len().cast(pl.Float64).alias(name))
+    )
+
+
+def _check_candidate_room(
+    rows: int,
+    size: int,
+    limit: int,
+    root: Path,
+    out: Path,
+    spec: MatchSpec,
+    *,
+    hats: bool = False,
+) -> None:
+    """Refuse a match whose estimated candidates do not fit the free disk,
+    and report those beyond the memory budget before any zone is matched.
+
+    The candidates are written to the scratch directory, then ordered into
+    the output (through a canonical copy for the outer joins): a dense field
+    or a wide radius can need more disk than is free, which is an error (a
+    ``hats`` output is staged as Parquet beside it, then converted).
+    Ordering them holds them in memory: beyond ``limit`` (the memory budget,
+    or one pair's bytes when a pair alone exceeds it) that is an error under
+    ``fallback_policy="error"`` and a warning otherwise.
+    """
+    copies = 2 if spec.join_type in {"1or2", "all"} else 1
+    needs = {root: size * copies, out.parent: size * (2 if hats else 1)}
+    devices: dict[int, tuple[Path, int]] = {}
+    for path, need in needs.items():
+        device = path.stat().st_dev
+        first, total = devices.get(device, (path, 0))
+        devices[device] = (first, total + need)
+    for path, need in devices.values():
+        free = shutil.disk_usage(path).free
+        if need > free:
+            raise CrossMatchError(
+                f"The bounded-memory match would write about {rows:,} candidate pairs "
+                f"(~{_human_bytes(need)}) to {path}, which has {_human_bytes(free)} free. "
+                "Narrow radius_arcsec, match with find='best', or set scratch_dir and "
+                "output_file on a larger disk."
+            )
+    if size > limit:
+        message = (
+            f"The bounded-memory match estimates about {rows:,} candidate pairs "
+            f"(~{_human_bytes(size)}), more than the memory budget ({limit:,} bytes): ordering "
+            "them into the output may hold them in memory. Narrow radius_arcsec or match "
+            "with find='best' to keep within the budget."
+        )
+        if spec.fallback_policy == "error":
+            raise CrossMatchError(message)
+        logger.warning(message)
+
+
+def _human_bytes(n: float) -> str:
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TiB"  # pragma: no cover - the loop returns
 
 
 def _match_partition_pair(
@@ -817,16 +747,15 @@ def _match_partition_pair(
     right_bpr = _bytes_per_row(right_path, right_rows)
     result_bpr = left_bpr + right_bpr + 24
 
-    if spec.find == "all" or spec.matcher == "skyerr":
+    candidate_find = _candidate_find(spec)
+    if candidate_find == "all":
         max_pairs = max(1, budget // max(1, 2 * result_bpr))
         side = max(1, math.isqrt(max_pairs))
         left_batch_rows = min(left_rows, side)
         right_batch_rows = min(right_rows, side)
-        candidate_find = "all"
     else:
         left_batch_rows = min(left_rows, max(1, budget // max(1, 4 * left_bpr)))
         right_batch_rows = min(right_rows, max(1, budget // max(1, 4 * right_bpr)))
-        candidate_find = "best"
 
     def planned_bytes(left_count: int, right_count: int) -> int:
         result_count = left_count * right_count if candidate_find == "all" else left_count
@@ -852,7 +781,10 @@ def _match_partition_pair(
         find=candidate_find,
         join_type="1and2",
         prior_columns=[],
-        target_epoch=None,  # Positions were already aligned before spatial staging.
+        # Positions (and the drift prior) were aligned before spatial staging.
+        target_epoch=None,
+        pm_prior=False,
+        pm_prior_magnitude_column=None,
     )
     engine = "fast" if req.engine == "auto" else req.engine
     for left_offset, left_len in _slices(left_rows, left_batch_rows):
@@ -935,6 +867,60 @@ def _write_empty_candidate(
     empty.with_columns(pl.lit(None, dtype=pl.Float64).alias(_RANK)).write_parquet(output)
 
 
+def _right_renames(
+    left_lf: pl.LazyFrame, right_lf: pl.LazyFrame, right_suffix: str
+) -> dict[str, str]:
+    """The names of the right columns in the result, where they collide with the left's."""
+    left_columns = set(left_lf.collect_schema().names()) | {_LEFT_ROW, _ZONE}
+    right_columns = set(right_lf.collect_schema().names()) | {_RIGHT_ROW, _ZONE}
+    return _right_column_renames(left_columns, right_columns, right_suffix)
+
+
+def _write_hats(
+    result_lf: pl.LazyFrame,
+    staged: Path,
+    out: Path,
+    left_lf: pl.LazyFrame,
+    right_lf: pl.LazyFrame,
+    src1: CatalogueSource,
+    src2: CatalogueSource,
+    req: MatchRequest,
+    right_suffix: str,
+    hats_threshold: int,
+) -> None:
+    """Write the result as a HATS tree: staged as Parquet, then converted in batches."""
+    from .convert import convert  # noqa: PLC0415 - convert imports the matchers
+
+    assert src1.ra_column and src1.dec_column and src2.ra_column and src2.dec_column
+    ra, dec = src1.ra_column, src1.dec_column
+    if req.spec.join_type in {"1or2", "all"}:
+        rename = _right_renames(left_lf, right_lf, right_suffix)
+        fallback = [
+            (
+                rename.get(src2.ra_column, src2.ra_column),
+                rename.get(src2.dec_column, src2.dec_column),
+            )
+        ]
+        placed, ra, dec = io_utils._with_union_position(result_lf, ra, dec, fallback)
+        result_lf = io_utils.to_lazy(placed)
+    io_utils.write_frame(result_lf, staged)
+    budget = int(req.memory_budget_bytes or 0)
+    row = max(1, _row_bytes(pl.scan_parquet(staged)))
+    batch_rows = max(1, budget // (4 * row))
+    convert(
+        staged,
+        out,
+        ra_column=ra,
+        dec_column=dec,
+        hats_max_rows=hats_threshold,
+        batch_rows=batch_rows,
+        spill_rows=max(batch_rows, budget // (2 * row)),
+        overwrite=True,
+        # Positions moved to a target epoch are at that epoch.
+        epoch=req.spec.target_epoch,
+    )
+
+
 def _canonical_pairs(lf: pl.LazyFrame, spec: MatchSpec) -> pl.LazyFrame:
     pair_order = [_LEFT_ROW, _RIGHT_ROW, _RANK, "sep_arcsec"]
     lf = lf.sort(pair_order).unique(subset=[_LEFT_ROW, _RIGHT_ROW], keep="first")
@@ -974,9 +960,7 @@ def _outer_result(
     right_only_dir.mkdir()
     _write_unmatched(left_dir, left_ids_dir, left_only_dir, _LEFT_ROW)
 
-    left_columns = set(left_lf.collect_schema().names()) | {_LEFT_ROW, _ZONE}
-    right_columns = set(right_lf.collect_schema().names()) | {_RIGHT_ROW, _ZONE}
-    right_rename = _right_column_renames(left_columns, right_columns, right_suffix)
+    right_rename = _right_renames(left_lf, right_lf, right_suffix)
     _write_unmatched(
         right_dir,
         right_ids_dir,

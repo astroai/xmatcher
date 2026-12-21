@@ -30,7 +30,8 @@ from typing import Any
 
 import polars as pl
 
-from .exceptions import CrossMatchError, OptionError, UnknownOptionError
+from . import capabilities
+from .exceptions import OptionError, UnknownOptionError
 from .matchers import MatchSpec
 from .side_options import SIDE_SOURCE_OPTIONS
 
@@ -86,15 +87,10 @@ def check_match_params(params: dict[str, Any], *, method: str, n_catalogues: int
     ``radius_arcsec=5``) and run with the default. Per-catalogue keys must name
     an existing catalogue (``ra_column_3`` needs three inputs).
     """
-    for option in ("pairwise_epochs", "diagnostics"):
-        if params.get(option) and (
-            method not in ("crossmatch", "MatchRequest.from_params")
-            or str(params.get("engine") or "").lower().startswith("ray-")
-        ):
-            raise CrossMatchError(
-                f"{option} applies to two-catalogue crossmatch() with an in-memory engine, "
-                f"not {method}() with engine={params.get('engine')!r}."
-            )
+    capabilities.require(
+        capabilities.method_path(method, params.get("engine")),
+        {option: bool(params.get(option)) for option in ("pairwise_epochs", "diagnostics")},
+    )
     unknown = []
     for key in params:
         if key in _MATCH_PARAM_KEYS:

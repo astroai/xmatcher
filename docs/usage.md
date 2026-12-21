@@ -399,6 +399,22 @@ fixed-radius `sky` match. Use `--fallback-policy error` for reproducible
 science runs that must fail instead. Target-epoch `skyerr` without positional
 errors is an error under either policy.
 
+What each execution path honours is one table, `xmatcher.capabilities.PATHS`,
+read by every engine gate. A gap does one of three things:
+
+- **an error** when no other path can stand in: an option combination that
+  the chosen path does not run (`engine="ray-union"` with `find="best"`, a
+  bounded-memory match with `filter_expr`, `columns_1` on a HATS input) is an
+  `OptionError`, a usage error (CLI exit status 2), whatever the policy;
+- **a fallback** when another engine honours the request but is not the one
+  asked for (`engine="stilts"` with `skyellipse` runs `fast`;
+  `matcher="lr"` on `engine="astropy"`/`"ray"` runs torchsky's association):
+  a warning under `"warn"`, an `OptionError` under `"error"`;
+- **a reroute** when an internal optimisation gives way to a general path
+  that honours the request in full (a CDS XMatch or TAP self-join to a
+  download, HATS-native pixel tasks to one global match): logged at
+  information level, never an error.
+
 ### A. Simple positional matching (`matcher="sky"`)
 
 Fixed great-circle radius: $\text{sep} \le \theta_{\text{radius}}$.
@@ -513,7 +529,13 @@ A catalogue with proper-motion columns can still lack a motion for some rows:
 Gaia DR3 two-parameter sources, or, in Gaia DR4, every source with an
 acceleration solution (`nss_acceleration_astro`) and some with a two-body
 orbit. Such a row cannot be moved, so it is matched at its catalogue position;
-`xmatcher` logs how many rows of each catalogue this affects. Two remedies:
+`xmatcher` logs how many rows of each catalogue this affects, or refuses the
+match under `fallback_policy="error"`. The same holds for a dated catalogue
+without motion columns away from the target epoch, and for rows with no epoch
+at all; a row without its own epoch takes the catalogue `epoch`, and a
+catalogue declaring neither an epoch nor motion is taken to be at the target
+epoch. Every engine applies these rules alike
+([algorithms §5A](algorithms.md#a-epoch-propagation-target_epoch)). Two remedies:
 
 - `pm_prior=True` gives those rows the drift uncertainty of §E (with `skyerr`,
   without it such rows are an error rather than silently stationary);
@@ -917,19 +939,35 @@ xmatcher match large_a.parquet large_b.parquet \
 
 The spill path supports:
 
-- `sky` and `skyerr`, including `target_epoch`;
+- `sky` and `skyerr` (from error columns or the astrometric covariance),
+  including `target_epoch` and the missing-motion prior (`pm_prior`);
 - inner (`1and2`) and full-outer (`1or2`/`all`) joins, and two-catalogue
   `--union` output;
-- local CSV/Parquet inputs and a `.csv`/`.parquet` output file (required;
-  `lazy=True` is rejected).
+- local CSV/Parquet inputs and a `.csv`, `.parquet` or `.hats` output file
+  (required; `lazy=True` is rejected). A `.hats` output is the Parquet result
+  converted by the streaming HATS writer of `xmatcher convert`, with batches
+  sized from the budget and at most `hats_threshold` rows per partition;
+  outer-join rows found only in catalogue 2 are placed by its position
+  (`_union_ra`/`_union_dec`).
 
-It rejects ID joins, `skyellipse` and the scoring matchers, N-way matching,
-post-filters, Bayesian priors and probabilistic scoring, extra-distance
-columns, and the missing-motion prior. Convert FITS inputs to Parquet first
+It rejects ID joins, `skyellipse` and the scoring matchers, `find="unique"`
+and `"mutual"`, N-way matching, post-filters, Bayesian priors and
+probabilistic scoring, extra-distance columns, per-pair epochs and
+diagnostics (an `OptionError`). Convert FITS inputs to Parquet first
 (`xmatcher convert`). The budget bounds an internal batch-memory proxy, not all
 Python, Polars or OS memory, and scratch disk space is required.
 `--partition-order` (`auto`, or 0–12) sets the sky-zone partitioning. The
 progress line names the zone being matched (`zone 12/40`).
+
+Before any zone is matched, the spill estimates its candidate pairs: each
+zone's rows are counted on a grid twice the search radius on a side (coarser
+only where the counts would not fit the budget), so a dense field shows as
+many pairs. Candidates that would not fit the free disk of the scratch or
+output directory are an error. Candidates beyond the budget, which ordering
+them into the output may hold in memory, are a warning, or an error under
+`--fallback-policy error`: narrow the radius or match with `find="best"`. The
+estimate is in `CrossMatch.last_spill_stats` (`estimated_candidate_rows`,
+`estimated_candidate_bytes`).
 
 With `--scratch-dir`, the work lives in `xmatcher-spill-<key>` there, where
 the key names the inputs (path, size, modification time) and every match
@@ -967,16 +1005,29 @@ matches = CrossMatch().crossmatch_request(request)
 
 ### HATS-native matching
 
-When an input is a HATS tree, the native HATS matcher processes one left
-partition at a time against the matching right partition and its HEALPix
-neighbours. That partitioned path requires a HATS left input, a join of
-`1and2`, `all1` or `1not2`, fixed-radius `sky` matching with no scoring
-matcher, priors, probabilistic scoring, extra-distance columns or
-`target_epoch`, and, when both inputs are HATS, one common NESTED partition
-order. Any other request (mixed orders, RING ordering, `skyerr`/`skyellipse`,
-target-epoch alignment, outer joins) materializes both catalogues and runs one
-global match, which needs O(N) memory. Do not treat HATS partitioning alone as
-a promise of bounded memory.
+When the left input is a HATS tree, the native HATS matcher runs one task
+per left partition (serially, or as Ray tasks with `engine="ray"`). A task
+reads its partition and the right rows that can match it: the right HATS
+partitions, at any order, or the shards of a local right catalogue, that a
+cap around the partition covers. The cap's radius is `radius_arcsec`, which
+also bounds every `skyerr` and `skyellipse` pair, plus, with `target_epoch`,
+the largest move of the partition's rows and of any right row: one streaming
+pass over each HATS tree measures these motion halos (and reports rows that
+cannot move, once); a local right catalogue is moved first and sharded by
+its moved positions. Each task moves its rows to the target epoch and
+matches them as the in-memory engines do, so the result is the global
+match's, row for row.
+
+Every join type and `find` mode runs as partition tasks: `unique` and
+`mutual` reduce the pairs of every partition on the driver, and the outer
+joins add the right rows that no task matched. Mixed partition orders are
+supported. Requests that need whole-catalogue statistics (the scoring
+matchers, priors, probabilistic scoring, extra-distance columns,
+diagnostics) or per-pair epochs, a non-HATS left input and RING-ordered
+trees run one global match of the materialised catalogues instead, which
+needs O(N) memory; the reason is logged. The driver also holds the result,
+and a local right catalogue, in memory: HATS partitioning bounds the
+matching work per task, not the whole run.
 
 ### Distributed full-sky union (`ray-union`)
 

@@ -250,7 +250,15 @@ $$
 
 Epochs are Julian years $J$; an `epoch_column` in Julian Dates or Modified Julian Dates (`epoch_unit="jd"` or `"mjd"`) is converted with $J = 2000 + (\mathrm{JD} - 2451545)/365.25$ and $\mathrm{JD} = \mathrm{MJD} + 2400000.5$.
 
-For matchers other than `skyerr`, a NaN proper motion on the angular path is treated as zero and a NaN reference epoch as the target epoch, and a catalogue without proper-motion columns or epoch is left at its stored positions (unless `pm_prior` applies). Rows of a catalogue with proper-motion columns that lack a motion are counted and logged: a warning, or an information line when `pm_prior` gives them the drift prior. For target-epoch `skyerr` such rows are an error unless `pm_prior` is set. A catalogue without proper-motion columns is at the target epoch when its nominal `epoch` is, even if an `epoch_column` dates each row (2MASS from the registry, at J2000.0); `pm_prior` measures each row's drift from its own date.
+Every path moves positions with one function, `xmatcher.matchers.align_to_epoch`: the in-memory engines, the bounded-memory path, HATS-native pixel tasks, `fof_match`, the $N$-way association, `ray-union` and `ray-anchor`, so they agree row for row. Its rules:
+
+- A row moves when it has a finite proper motion and an epoch: its own (`epoch_column`) or, when that is null, the catalogue `epoch` (an information line counts these rows).
+- A catalogue that declares neither an epoch nor proper motions is taken to be at the target epoch (except for `skyerr`, whose uncertainty needs a date).
+- Any other row away from the target epoch that cannot move (no finite motion, a dated catalogue without motion columns, or no epoch at all) keeps its catalogue position: a warning that counts the rows, or an error under `fallback_policy="error"` and for target-epoch `skyerr`. `pm_prior` instead gives the dated ones the drift prior of §B (logged at information level).
+- A catalogue without proper-motion columns is at the target epoch when its nominal `epoch` is, even if an `epoch_column` dates each row (2MASS from the registry, at J2000.0); `pm_prior` measures each row's drift from its own date.
+- Epochs that are not plausible Julian years (1000–3000) are an error.
+
+`ray-anchor` moves only the catalogues that declare motion; it flags the others' rows with `pm_warn` instead of reporting them.
 
 ---
 
@@ -276,7 +284,7 @@ $$
 \sigma_{\text{drift}} = \sigma_\mu(b)\,S(m)\,\frac{|\Delta t|}{1000} \quad [\text{arcsec}]
 $$
 
-It is added in quadrature to the radial error used by `skyerr`, `lr`, `ml`, `xgb`, `auf` and `p_match`, and as $\sigma_{\text{drift}}^2/2$ to each tangent-plane variance for `skyellipse` and the $N$-way association. A catalogue whose baselines are all below 0.01 yr is left unchanged. The bounded-memory (spill) path rejects `pm_prior`.
+It is added in quadrature to the radial error used by `skyerr`, `lr`, `ml`, `xgb`, `auf` and `p_match`, and as $\sigma_{\text{drift}}^2/2$ to each tangent-plane variance for `skyellipse` and the $N$-way association. A catalogue whose baselines are all below 0.01 yr is left unchanged. The bounded-memory (spill) path and HATS-native pixel tasks apply the prior as the in-memory engines do (the drift widens errors; positions do not move).
 
 ---
 

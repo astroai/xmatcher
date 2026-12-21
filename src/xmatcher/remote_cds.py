@@ -7,6 +7,7 @@ from typing import Any
 
 import polars as pl
 
+from . import capabilities
 from .exceptions import CrossMatchError
 from .io_utils import astropy_table_to_polars
 from .matchers import _RIGHT_SUFFIX, SEP_COLUMN, MatchSpec
@@ -116,25 +117,7 @@ def cds_xmatch_local_remote(
     """
     if not remote_src.access_identifier:
         raise CrossMatchError(f"Missing access_identifier for CDS catalogue '{remote_src.name}'.")
-    unsupported = []
-    if spec.matcher != "sky":
-        unsupported.append(f"matcher={spec.matcher!r}")
-    if spec.find != "all":
-        unsupported.append("find='best'")
-    if spec.join_type != "1and2":
-        unsupported.append(f"join_type={spec.join_type!r}")
-    if spec.probabilistic:
-        unsupported.append("probabilistic")
-    if spec.prior_columns:
-        unsupported.append("prior_columns")
-    if spec.extra_distance_cols:
-        unsupported.append("extra_distance_cols")
-    if spec.filter_expr:
-        unsupported.append("filter_expr")
-    if spec.target_epoch is not None or spec.pm_prior:
-        unsupported.append("proper-motion options")
-    if unsupported:
-        raise CrossMatchError("CDS XMatch cannot honor " + ", ".join(unsupported))
+    capabilities.require("cds-server", capabilities.spec_features(spec))
 
     import astropy.units as u
 

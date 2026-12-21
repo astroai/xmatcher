@@ -417,3 +417,295 @@ def test_hats_native_ray_engine_matchers(tmp_path: Path, matcher: str):
     ray_out = hats_native.hats_native_crossmatch(src1, src2, spec, engine="ray").sort("id")
     assert ray_out.height == fast_out.height == 12
     assert ray_out["id_2"].to_list() == fast_out["id_2"].to_list()
+
+
+# --------------------------------------------------------------------------- #
+# partitioned pixel tasks against one global match
+# --------------------------------------------------------------------------- #
+_ALL_JOINS = ["1and2", "all1", "all2", "1or2", "all", "1not2", "2not1"]
+
+
+def _clustered_pair(tmp_path: Path, *, moving: bool = False, seed: int = 5):
+    """A left and a right HATS tree of mixed orders over a dense field.
+
+    ``moving``: true positions at 2016.0; the left catalogue is at 2016.0,
+    the right one at 1990.0, both with proper motions of up to 20"/yr (rows
+    move by several pixels of the finest order)."""
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    n = 1500
+    core = rng.normal(0.0, 0.15, (n // 2, 2))
+    halo = rng.uniform(-1.5, 1.5, (n - n // 2, 2))
+    xy = np.vstack([core, halo])
+    ra, dec = 150.0 + xy[:, 0], 2.0 + xy[:, 1]
+    pmra = rng.uniform(-20_000, 20_000, n) if moving else np.zeros(n)
+    pmdec = rng.uniform(-20_000, 20_000, n) if moving else np.zeros(n)
+    left = pl.DataFrame(
+        {
+            "id": np.arange(n),
+            "ra": ra + rng.normal(0, 0.3, n) / 3600,
+            "dec": dec + rng.normal(0, 0.3, n) / 3600,
+            "err": rng.uniform(0.1, 0.4, n),
+            "pmra": pmra,
+            "pmdec": pmdec,
+        }
+    )
+    # A counterpart for 80% of the rows, 0-1.5" away, plus unrelated sources.
+    has = rng.random(n) < 0.8
+    m = int(has.sum())
+    shift = 26.0 / 3.6e6  # 26 years of motion in mas/yr -> degrees
+    cos_dec = np.cos(np.radians(dec[has]))
+    extra = 400
+    right = pl.DataFrame(
+        {
+            "rid": np.arange(m + extra),
+            "ra": np.concatenate(
+                [
+                    ra[has] - pmra[has] * shift / cos_dec + rng.normal(0, 0.5, m) / 3600,
+                    150.0 + rng.uniform(-1.5, 1.5, extra),
+                ]
+            ),
+            "dec": np.concatenate(
+                [
+                    dec[has] - pmdec[has] * shift + rng.normal(0, 0.5, m) / 3600,
+                    2.0 + rng.uniform(-1.5, 1.5, extra),
+                ]
+            ),
+            "err": rng.uniform(0.1, 0.4, m + extra),
+            "pmra": np.concatenate([pmra[has], np.zeros(extra)]),
+            "pmdec": np.concatenate([pmdec[has], np.zeros(extra)]),
+        }
+    )
+    for name, frame in (("left", left), ("right", right)):
+        mirror._write_hats_native(
+            frame, tmp_path / name, ra_column="ra", dec_column="dec", threshold=60, max_order=11
+        )
+    motion = {"pm_ra_column": "pmra", "pm_dec_column": "pmdec"} if moving else {}
+    common = {
+        "ra_column": "ra",
+        "dec_column": "dec",
+        "ra_err_column": "err",
+        "dec_err_column": "err",
+    }
+    src1 = CatalogueSource(
+        name="L",
+        is_local=True,
+        path=tmp_path / "left",
+        access_method="hats",
+        epoch=2016.0 if moving else None,
+        **common,
+        **motion,
+    )
+    src2 = CatalogueSource(
+        name="R",
+        is_local=True,
+        path=tmp_path / "right",
+        access_method="hats",
+        epoch=1990.0 if moving else None,
+        **common,
+        **motion,
+    )
+    return src1, src2, right
+
+
+def _global(src1, src2, spec, right_frame=None):
+    """The in-memory match of the materialised catalogues (the global path)."""
+    right = right_frame if right_frame is not None else hats_native.load_hats_all(src2)
+    rsrc = src2 if right_frame is None else _local(src2)
+    return hats_native._match_frames(
+        src1, rsrc, hats_native.load_hats_all(src1), right, spec, "fast", "_2"
+    )
+
+
+def _local(src: CatalogueSource) -> CatalogueSource:
+    from dataclasses import replace
+
+    return replace(src, access_method=None, path=None)
+
+
+def _assert_same_rows(got: pl.DataFrame, expected: pl.DataFrame) -> None:
+    from polars.testing import assert_frame_equal
+
+    assert sorted(got.columns) == sorted(expected.columns)
+    assert_frame_equal(
+        got.select(sorted(got.columns)),
+        expected.select(sorted(expected.columns)),
+        check_row_order=False,
+    )
+
+
+def _tasks(monkeypatch) -> list[int]:
+    """Record the pixel tasks (proves the partitioned path ran)."""
+    seen: list[int] = []
+    real = hats_native._pixel_task_payload
+
+    def recorded(plan, pix_id, *rest):
+        seen.append(pix_id)
+        return real(plan, pix_id, *rest)
+
+    monkeypatch.setattr(hats_native, "_pixel_task_payload", recorded)
+    return seen
+
+
+@pytest.fixture(scope="module")
+def clustered(tmp_path_factory):
+    return _clustered_pair(tmp_path_factory.mktemp("clustered"))
+
+
+@pytest.fixture(scope="module")
+def clustered_moving(tmp_path_factory):
+    return _clustered_pair(tmp_path_factory.mktemp("moving"), moving=True)
+
+
+def test_clustered_trees_have_mixed_orders(clustered):
+    src1, src2, _ = clustered
+    for src in (src1, src2):
+        assert len({order for order, _, _ in hats_native.list_hats_pixels(src.path)}) > 2
+
+
+@pytest.mark.parametrize("join_type", _ALL_JOINS)
+@pytest.mark.parametrize("find", ["best", "all", "unique", "mutual"])
+def test_mixed_order_pixel_tasks_match_the_global_match(clustered, monkeypatch, join_type, find):
+    """Two HATS trees of mixed orders match as pixel tasks, every join and
+    find mode giving the rows of one global match."""
+    src1, src2, _ = clustered
+    spec = MatchSpec(radius_arcsec=2.0, find=find, join_type=join_type)
+    expected = _global(src1, src2, spec)
+    tasks = _tasks(monkeypatch)
+    got = hats_native.hats_native_crossmatch(src1, src2, spec)
+    assert tasks
+    _assert_same_rows(got, expected)
+
+
+@pytest.mark.parametrize("matcher", ["skyerr", "skyellipse"])
+@pytest.mark.parametrize("join_type", ["1and2", "all"])
+def test_error_matchers_run_as_pixel_tasks(clustered, monkeypatch, matcher, join_type):
+    """skyerr and skyellipse never admit a pair beyond radius_arcsec: the
+    radius is their pixel margin."""
+    src1, src2, _ = clustered
+    spec = MatchSpec(radius_arcsec=2.0, matcher=matcher, max_error=3.0, join_type=join_type)
+    expected = _global(src1, src2, spec)
+    tasks = _tasks(monkeypatch)
+    got = hats_native.hats_native_crossmatch(src1, src2, spec)
+    assert tasks
+    _assert_same_rows(got, expected)
+
+
+@pytest.mark.parametrize("join_type", ["1and2", "all1", "all", "2not1"])
+def test_local_right_outer_joins_run_as_pixel_tasks(clustered, monkeypatch, join_type):
+    src1, src2, right = clustered
+    local = _local(src2)
+    spec = MatchSpec(radius_arcsec=2.0, find="unique", join_type=join_type)
+    expected = _global(src1, src2, spec, right_frame=right)
+    tasks = _tasks(monkeypatch)
+    got = hats_native.hats_native_crossmatch(src1, local, spec, local_lf2=right.lazy())
+    assert tasks
+    _assert_same_rows(got, expected)
+
+
+@pytest.mark.parametrize("join_type", ["1and2", "all"])
+@pytest.mark.parametrize("right_hats", [True, False], ids=["hats-right", "local-right"])
+def test_target_epoch_pixel_tasks_widen_their_margin_by_the_motion(
+    clustered_moving, monkeypatch, join_type, right_hats
+):
+    """At a target epoch the rows move by several pixels: each pixel's margin
+    grows by its rows' largest move and the right side's (a local right
+    catalogue is moved, then sharded), and the result is the global match's.
+    Without the halos, pairs between HATS trees are lost."""
+    src1, src2, right = clustered_moving
+    if right_hats:
+        args, kwargs, expected_right = (src1, src2), {}, None
+    else:
+        args, kwargs, expected_right = (src1, _local(src2)), {"local_lf2": right.lazy()}, right
+    spec = MatchSpec(radius_arcsec=2.0, target_epoch=2000.0, join_type=join_type)
+    expected = _global(src1, src2, spec, right_frame=expected_right)
+    assert expected.filter(pl.col("rid").is_not_null() & pl.col("id").is_not_null()).height > 900
+    tasks = _tasks(monkeypatch)
+    got = hats_native.hats_native_crossmatch(*args, spec, **kwargs)
+    assert tasks
+    _assert_same_rows(got, expected)
+    if not right_hats:
+        return  # the coarse shards of this local catalogue reach far enough anyway
+
+    monkeypatch.setattr(
+        hats_native, "_pixel_halos", lambda root, pixels, *a, **k: [0.0] * len(pixels)
+    )
+    without = hats_native.hats_native_crossmatch(*args, spec, **kwargs)
+    pairs = pl.col("rid").is_not_null() & pl.col("id").is_not_null()
+    assert without.filter(pairs).height < expected.filter(pairs).height
+
+
+def test_target_epoch_pixel_tasks_report_rows_without_motion_once(tmp_path, caplog):
+    """The halo pass aligns the whole catalogue once: rows that cannot move
+    are reported once, not by every pixel task."""
+    import logging
+
+    import numpy as np
+
+    rng = np.random.default_rng(3)
+    n = 400
+    frame = pl.DataFrame(
+        {
+            "id": np.arange(n),
+            "ra": 150.0 + rng.uniform(-1, 1, n),
+            "dec": 2.0 + rng.uniform(-1, 1, n),
+            "pmra": np.where(np.arange(n) % 10 == 0, np.nan, 5.0),
+            "pmdec": np.zeros(n),
+        }
+    )
+    mirror._write_hats_native(frame, tmp_path / "t", ra_column="ra", dec_column="dec", threshold=40)
+    src = CatalogueSource(
+        name="T",
+        is_local=True,
+        path=tmp_path / "t",
+        access_method="hats",
+        ra_column="ra",
+        dec_column="dec",
+        epoch=2016.0,
+        pm_ra_column="pmra",
+        pm_dec_column="pmdec",
+    )
+    assert len(hats_native.list_hats_pixels(src.path)) > 3
+    spec = MatchSpec(radius_arcsec=1.0, target_epoch=2000.0)
+    with caplog.at_level(logging.WARNING, logger="xmatcher"):
+        hats_native.hats_native_crossmatch(src, _local(src), spec, local_lf2=frame.lazy())
+    left_reports = [
+        r for r in caplog.records if "'T'" in r.getMessage() and "40 of 400" in r.getMessage()
+    ]
+    # Once for the left tree (its halo pass) and once for the local right copy.
+    assert len(left_reports) == 2
+    with pytest.raises(CrossMatchError, match="40 rows have none"):
+        hats_native.hats_native_crossmatch(
+            src,
+            _local(src),
+            MatchSpec(radius_arcsec=1.0, target_epoch=2000.0, fallback_policy="error"),
+            local_lf2=frame.lazy(),
+        )
+
+
+@pytest.mark.parametrize(
+    ("options", "reason"),
+    [
+        ({"matcher": "lr", "lr_magnitude_column": "rid"}, "matcher='lr'"),
+        ({"prior_columns": ["err"]}, "prior_columns"),
+        ({"probabilistic": True}, "probabilistic scoring"),
+        ({"diagnostics": True}, "diagnostics"),
+        ({"extra_distance_cols": {"err": 1.0}}, "extra_distance_cols"),
+    ],
+)
+def test_whole_catalogue_requests_run_one_global_match(
+    clustered, monkeypatch, caplog, options, reason
+):
+    """The capability matrix sends requests that need whole-catalogue
+    statistics to one global match, logged with the reason."""
+    import logging
+
+    src1, src2, _ = clustered
+    tasks = _tasks(monkeypatch)
+    with caplog.at_level(logging.INFO, logger="xmatcher.hats_native"):
+        hats_native.hats_native_crossmatch(src1, src2, MatchSpec(radius_arcsec=2.0, **options))
+    assert tasks == []
+    assert any(
+        "global match" in r.getMessage() and reason in r.getMessage() for r in caplog.records
+    )

@@ -431,7 +431,8 @@ def test_anchor_task_guard_names_the_knobs(trees) -> None:
 
 
 def test_cli_anchor_requires_output_and_best_find(capsys) -> None:
-    assert main(["match", "gaia", "sdss", "--engine", "ray-anchor"]) == 1
+    # Option combinations the engine does not run are usage errors (exit 2).
+    assert main(["match", "gaia", "sdss", "--engine", "ray-anchor"]) == 2
     assert "requires an output HATS path" in capsys.readouterr().err
 
     assert (
@@ -448,9 +449,9 @@ def test_cli_anchor_requires_output_and_best_find(capsys) -> None:
                 "all",
             ]
         )
-        == 1
+        == 2
     )
-    assert "always keeps the best counterpart" in capsys.readouterr().err
+    assert "keeps the best counterpart per survey" in capsys.readouterr().err
 
 
 def test_cli_project_hats_writes_a_narrow_tree(tmp_path: Path, capsys) -> None:
