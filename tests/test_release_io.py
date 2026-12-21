@@ -170,3 +170,54 @@ def test_observation_release_detects_rerecorded_checksums(tmp_path):
     (target / "manifest.json").write_text(json.dumps(edited))
     with pytest.raises(ValueError, match="fields"):
         verify_observation_release(target)
+
+
+@pytest.mark.parametrize(("bucket_rows", "fanout"), [(1 << 21, 64), (40, 4), (5, 2)])
+@pytest.mark.parametrize("repeat", [None, "k517", "k3"])
+def test_distinct_keys_find_a_repeat_held_or_spilled(tmp_path, bucket_rows, fanout, repeat):
+    from xmatcher.release_io import DistinctKeys
+
+    with DistinctKeys(tmp_path, bucket_rows=bucket_rows, fanout=fanout) as keys:
+        for start in range(0, 1000, 100):
+            names = [f"k{index}" for index in range(start, start + 100)]
+            keys.add(pl.DataFrame({"release": ["r"] * 100, "member": names}))
+        if repeat is not None:
+            keys.add(pl.DataFrame({"release": ["r"], "member": [repeat]}))
+        # The same member under another release is another key.
+        keys.add(pl.DataFrame({"release": ["s"], "member": ["k5"]}))
+        assert keys.repeated() is (repeat is not None)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_distinct_keys_end_on_one_key_repeated_beyond_the_bucket(tmp_path):
+    from xmatcher.release_io import DistinctKeys
+
+    with DistinctKeys(tmp_path, bucket_rows=3, fanout=2) as keys:
+        for _ in range(20):
+            keys.add(pl.DataFrame({"member": ["same"]}))
+        assert keys.repeated()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_json_text_spells_identifiers_like_json_dumps():
+    from xmatcher.release_io import json_text
+
+    values = ["abc", 'q"x', "x\\y", "é", "中文", "tab\tid", "a b", "~!", "e\U0001f600", "nul\x00"]
+    assert json_text(pl.Series(values), "id").to_list() == [json.dumps(v) for v in values]
+    # str.strip whitespace, including the separators Unicode does not call spaces.
+    for bad in ["", " a", "a ", "\x1ca", "a\x1f", "\u00a0a", "a\u3000", "\u2028a"]:
+        with pytest.raises(ValueError, match="id must be a non-empty string"):
+            json_text(pl.Series(["fine", bad]), "id")
+    with pytest.raises(ValueError, match="id must be"):
+        json_text(pl.Series(["fine", None]), "id")
+
+
+def test_sha256_hex_hashes_utf8_bytes():
+    import hashlib
+
+    from xmatcher.release_io import sha256_hex
+
+    values = ["", "a", "é", '["x","y"]']
+    assert sha256_hex(pl.Series(values)).to_list() == [
+        hashlib.sha256(value.encode()).hexdigest() for value in values
+    ]

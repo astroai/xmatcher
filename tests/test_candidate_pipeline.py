@@ -509,3 +509,24 @@ def test_target_epoch_spill_rejects_missing_motion_instead_of_assuming_stationar
                 engine="fast",
             )
         )
+
+
+def test_candidate_release_hashes_each_source_id_once(tmp_path, monkeypatch):
+    # Before: the match input and sources.parquet each hashed every ID again.
+    import xmatcher.observations as observations
+
+    hashed: list[int] = []
+    original = observations.sha256_hex
+
+    def counting(payloads):
+        hashed.append(len(payloads))
+        return original(payloads)
+
+    monkeypatch.setattr(observations, "sha256_hex", counting)
+    sources = [
+        _source("a", [float(i) for i in range(50)], [0.0] * 50),
+        _source("b", [float(i) + 1e-5 for i in range(30)], [0.0] * 30),
+    ]
+    manifest = write_candidate_release(tmp_path / "release", sources, radius_arcsec=1.0)
+    assert manifest["source_count"] == 80
+    assert sum(hashed) == 80

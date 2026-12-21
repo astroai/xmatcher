@@ -102,9 +102,11 @@ coordinate frame transform.
 An equinox such as J2000 must not be used as an observation/reference epoch.
 Photometric times are supplied separately in the measurement mapping.
 
-`validate_source_inventory(parquet_path)` checks null/duplicate source identities
-using bounded Arrow batches and a temporary disk-backed SQLite index. It can
-also validate a projected candidate-input table containing `source_id`.
+`validate_source_inventory(parquet_path)` refuses null or repeated source
+identities. It reads `source_id` in Arrow batches and checks up to two million
+IDs in memory; a larger inventory is hash-partitioned into temporary spill
+files beside the file, each checked on its own, so memory stays bounded. It
+can also validate a projected candidate-input table containing `source_id`.
 
 ## Photometry mappings
 
@@ -194,7 +196,12 @@ training application can audit target leakage.
 ## Publication and verification
 
 `write_observation_release` streams separate inventory, photometry and evidence
-Parquet files for each namespace, which preserves heterogeneous native schemas:
+Parquet files for each namespace, which preserves heterogeneous native schemas.
+Each source is read once to write its inventory: that pass hashes every source
+ID and keeps it, with the mapped measurement columns, in a narrow scratch file
+from which each photometry and evidence mapping is built, so a source ID is
+hashed once however many mappings use it. Photometry rows are grouped by
+mapping, in mapping order. The release directory holds:
 
 ```text
 <release>/
