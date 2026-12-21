@@ -1,38 +1,70 @@
 """HATS-native crossmatch via xmatcher matchers.
 
-One task per left HATS pixel; right side loads the same pixel plus HEALPix
-neighbours for boundary-safe matching. Engines ``fast``/``ray``/…
-and matchers ``sky``/``skyerr``/``skyellipse`` are honored. Outer joins
-(``1or2``, …) materialize both sides then call :func:`sky_match` once.
+One task per left HATS pixel.  A task reads its left pixel and the right
+rows that can match it: the right HATS pixels, at any order, or the shards
+of a local right catalogue, that a cap around the pixel covers.  The cap's
+radius is the match radius plus, at a ``target_epoch``, the largest move of
+the pixel's rows and of any right row (motion halos, measured in one
+streaming pass before the tasks).  Each task moves its rows to the target
+epoch and matches them with :func:`~xmatcher.matchers.sky_match`, so a pixel
+task and one in-memory match agree row for row.
+
+Every join type and ``find`` mode is partitioned: ``unique``/``mutual``
+reduce the pairs of every pixel on the driver, and the right rows in no
+pair (``all2``, ``1or2``, ``all``, ``2not1``) are those whose identity no
+task returned.  Requests that need whole-catalogue statistics (scoring
+matchers, priors, probabilistic scoring, ``extra_distance_cols``,
+diagnostics) or per-pair epochs run one global match of the materialised
+catalogues, as declared by the ``hats-native`` entry of
+:mod:`xmatcher.capabilities`; so do a non-HATS left side and RING-ordered
+trees.
 """
 
 from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Sequence
-from dataclasses import replace
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import polars as pl
 
-from . import _torchsky
+from . import _torchsky, capabilities
 from .exceptions import CrossMatchError
-from .matchers import _ONE_TO_ONE_FIND_MODES, MatchSpec, sky_match
+from .matchers import (
+    _ONE_TO_ONE_FIND_MODES,
+    MatchSpec,
+    _motion_columns,
+    _require_declared_columns,
+    _right_column_renames,
+    align_to_epoch,
+    match_columns,
+    resolve_error_matcher,
+    sky_match,
+)
 from .sources import CatalogueSource, is_remote_hats_uri
 
 logger = logging.getLogger(__name__)
 
-# ``find="unique"`` and ``"mutual"`` on the pixel path: every pixel task
-# returns all its admitted pairs with these row identities and the pair's
-# rank, and the driver reduces them over all pixels (a counterpart near a
-# pixel boundary is a candidate of left rows in several pixels).
+# Row identities on the pixel path: a pixel's position in its catalogue's
+# pixel inventory (-1 for a local right catalogue) and the row's number in
+# it.  ``find="unique"`` and ``"mutual"`` reduce every pixel's admitted
+# pairs (with their rank) on the driver, as a counterpart near a pixel
+# boundary is a candidate of left rows in several pixels; the outer joins
+# find the right rows that no pixel matched.  Inventory positions keep the
+# global match's row order, and with it its tie-breaks.
 _LPIX, _LROW = "__xm_left_pix", "__xm_left_row"
 _RPIX, _RROW = "__xm_right_pix", "__xm_right_row"
 _RANK = "__xm_unique_rank"
 _UNIQUE_COLUMNS = (_LPIX, _LROW, _RPIX, _RROW, _RANK)
+_RIGHT_ROW_JOINS = frozenset({"all2", "1or2", "all", "2not1"})
+# The join each pixel task runs: matched pairs, with the left rows the
+# request keeps; the right rows in no pair are added on the driver.
+_TASK_JOIN = {"1and2": "1and2", "all2": "1and2", "2not1": "1and2", "1not2": "1not2"}
 # A local (non-HATS) right catalogue is sharded by HEALPix pixel; each shard
 # row keeps its original row number here, so a task restores the original
 # row order (and with it every tie-break) of the shards it reads.
@@ -245,20 +277,21 @@ def _with_row_ids(df: pl.DataFrame, pix: int, pix_column: str, row_column: str) 
 
 
 def _unique_over_pixels(
-    frame: pl.DataFrame, spec: MatchSpec, left_columns: Sequence[str]
+    frame: pl.DataFrame, spec: MatchSpec, join_type: str, left_columns: Sequence[str]
 ) -> pl.DataFrame:
     """One-to-one reduction over the pairs of every pixel (``unique``, ``mutual``).
 
-    *frame* holds every pixel's admitted pairs (and, for outer joins, its left
-    rows without any) with the row identities and rank columns. The pairs are
-    reduced as :func:`xmatcher.matchers._one_to_one` does in memory, then
-    ``filter_expr`` and the join type apply, as in :func:`sky_match`.
+    *frame* holds every pixel's admitted pairs (and, unless ``join_type`` is
+    ``"1and2"``, its left rows without any) with the row identities and rank
+    columns.  The pairs are reduced as :func:`xmatcher.matchers._one_to_one`
+    does in memory, then ``filter_expr`` and ``join_type`` (the pixel tasks'
+    join, see :data:`_TASK_JOIN`) apply, as in :func:`sky_match`.  The row
+    identities are kept for the caller.
     """
     from . import matchers  # noqa: PLC0415
 
-    internal = [c for c in _UNIQUE_COLUMNS if c in frame.columns]
     if _RROW not in frame.columns:
-        return frame.drop(internal)
+        return frame
     pairs = frame.filter(pl.col(_RROW).is_not_null())
 
     def dense(pix: str, row: str) -> np.ndarray:
@@ -288,8 +321,8 @@ def _unique_over_pixels(
         except Exception as exc:
             raise CrossMatchError(f"Invalid filter_expr {spec.filter_expr!r}: {exc}") from exc
     order = [_LPIX, _LROW]
-    if spec.join_type == "1and2":
-        return kept.sort(order).drop(internal)
+    if join_type == "1and2":
+        return kept.sort(order)
     left_ids = frame.select(order).unique()
     unmatched = (
         frame.join(left_ids.join(kept.select(order), on=order, how="anti"), on=order, how="semi")
@@ -297,9 +330,9 @@ def _unique_over_pixels(
         .select([c for c in left_columns if c in frame.columns])
         .sort(order)
     )
-    if spec.join_type == "1not2":
-        return unmatched.drop([c for c in internal if c in unmatched.columns])
-    return pl.concat([kept.sort(order), unmatched], how="diagonal_relaxed").drop(internal)
+    if join_type == "1not2":
+        return unmatched
+    return pl.concat([kept.sort(order), unmatched], how="diagonal_relaxed")
 
 
 def _frame_source(base: CatalogueSource, df: pl.DataFrame) -> CatalogueSource:
@@ -347,6 +380,189 @@ def _match_frames(
     return result.collect()
 
 
+# --------------------------------------------------------------------------- #
+# epoch alignment and motion halos
+# --------------------------------------------------------------------------- #
+@contextmanager
+def _alignment_reported() -> Iterator[None]:
+    """Silence the alignment's warnings: the driver reported them once.
+
+    A pixel task moves its rows with :func:`align_to_epoch`, which reports
+    the rows that cannot move; the driver's pass over the whole catalogue
+    (:func:`_pixel_halos`, or the alignment of a local right catalogue) has
+    already reported them, or raised.
+    """
+    matchers_logger = logging.getLogger("xmatcher.matchers")
+    level = matchers_logger.level
+    matchers_logger.setLevel(logging.ERROR)
+    try:
+        yield
+    finally:
+        matchers_logger.setLevel(level)
+
+
+def _aligned(
+    frame: pl.DataFrame, src: CatalogueSource, spec: MatchSpec, *, quiet: bool = True
+) -> pl.DataFrame:
+    """``frame`` moved to ``spec.target_epoch`` (unchanged without one)."""
+    if spec.target_epoch is None:
+        return frame
+    target = float(spec.target_epoch)
+
+    def align() -> pl.DataFrame:
+        return align_to_epoch(
+            frame,
+            src,
+            target,
+            matcher=spec.matcher,
+            pm_prior=spec.pm_prior,
+            magnitude_column=spec.pm_prior_magnitude_column,
+            fallback_policy=spec.fallback_policy,
+        )
+
+    if not quiet:
+        return align()
+    with _alignment_reported():
+        return align()
+
+
+def _alignment_columns(
+    names: Sequence[str], src: CatalogueSource, spec: MatchSpec, *, side: int
+) -> list[str]:
+    """The columns of ``names`` the epoch alignment of ``src`` reads."""
+    needed = {*match_columns(src, spec, side=side), *_motion_columns(src)}
+    if spec.pm_prior and spec.pm_prior_magnitude_column:
+        needed.add(spec.pm_prior_magnitude_column)
+    return [name for name in names if name in needed]
+
+
+def _moved_arcsec(ra0: pl.Expr, dec0: pl.Expr, ra: pl.Expr, dec: pl.Expr) -> pl.Expr:
+    """Great-circle distance between two positions in degrees, in arcsec (haversine)."""
+    rad = math.pi / 180.0
+    hav = ((dec - dec0) * (rad / 2)).sin() ** 2 + (dec0 * rad).cos() * (dec * rad).cos() * (
+        (ra - ra0) * (rad / 2)
+    ).sin() ** 2
+    return hav.sqrt().clip(upper_bound=1.0).arcsin() * (2.0 * 3600.0 / rad)
+
+
+def _pixel_halos(
+    root: Path,
+    pixels: Sequence[tuple[int, int, Path]],
+    src: CatalogueSource,
+    spec: MatchSpec,
+    *,
+    side: int,
+) -> list[float]:
+    """Each pixel's largest move to ``spec.target_epoch``, in arcsec.
+
+    One streaming pass over the columns the alignment reads.  It runs the
+    alignment of the whole catalogue once, so its checks raise and its
+    warnings are reported here, once (the pixel tasks align quietly).  A
+    pixel's rows move at most its halo away from it, so a match cap widened
+    by the halos finds every pair of moved rows.
+    """
+    halos = [0.0] * len(pixels)
+    if spec.target_epoch is None:
+        return halos
+    files = [
+        (i, str(file))
+        for i, (_, _, path) in enumerate(pixels)
+        for file in _pixel_parquet_files(path)
+    ]
+    ra, dec = src.ra_column or "ra", src.dec_column or "dec"
+    pix, file_column = "__xm_halo_pix", "__xm_halo_file"
+    ra0, dec0 = "__xm_halo_ra", "__xm_halo_dec"
+    columns = _alignment_columns(_pixel_schema(root, pixels).names(), src, spec, side=side)
+    if files:
+        lf = (
+            pl.scan_parquet([file for _, file in files], include_file_paths=file_column)
+            .select(*columns, file_column)
+            .with_columns(
+                pl.col(file_column)
+                .replace_strict(dict((file, i) for i, file in files), return_dtype=pl.Int64)
+                .alias(pix),
+                pl.col(ra).cast(pl.Float64).alias(ra0),
+                pl.col(dec).cast(pl.Float64).alias(dec0),
+            )
+            .drop(file_column)
+        )
+    else:
+        lf = pl.DataFrame(schema=_pixel_schema(root, pixels)).lazy().select(columns)
+    aligned = align_to_epoch(
+        lf,
+        src,
+        float(spec.target_epoch),
+        matcher=spec.matcher,
+        pm_prior=spec.pm_prior,
+        magnitude_column=spec.pm_prior_magnitude_column,
+        fallback_policy=spec.fallback_policy,
+    )
+    if not files or not (src.pm_ra_column and src.pm_dec_column):
+        return halos  # nothing moves
+    moved = (
+        aligned.select(
+            pix,
+            _moved_arcsec(
+                pl.col(ra0), pl.col(dec0), pl.col(ra).cast(pl.Float64), pl.col(dec)
+            ).alias("moved"),
+        )
+        .group_by(pix)
+        .agg(pl.col("moved").max())
+        .collect(engine="streaming")
+    )
+    for i, value in moved.iter_rows():
+        if value is not None and math.isfinite(value):
+            halos[int(i)] = float(value)
+    return halos
+
+
+# --------------------------------------------------------------------------- #
+# the right rows a left pixel can match
+# --------------------------------------------------------------------------- #
+class _Cells:
+    """Right-side cells by NESTED order: HATS pixels or the shards of a local
+    catalogue, each keyed by ``(order, pixel)`` to a payload."""
+
+    def __init__(self, cells: Sequence[tuple[int, int, Any]]) -> None:
+        self.by_order: dict[int, dict[int, Any]] = {}
+        for order, pix, payload in cells:
+            self.by_order.setdefault(int(order), {})[int(pix)] = payload
+        self._under: dict[tuple[int, int], dict[int, list[int]]] = {}
+
+    def around(self, order: int, pix: int, radius_arcsec: float) -> list[Any]:
+        """The payloads of the cells within ``radius_arcsec`` of a pixel.
+
+        A coarser or equal-order cell is found by the cover of the pixel's
+        ancestor at its order; a finer one by its ancestor at the pixel's
+        order, in the cover of the pixel.  Both covers include every cell
+        within the radius (they may include a few more).
+        """
+        found: list[Any] = []
+        cover: list[int] | None = None
+        for cell_order, cells in sorted(self.by_order.items()):
+            if cell_order <= order:
+                ancestor = int(pix) >> (2 * (int(order) - cell_order))
+                ids = _healpix_neighbors(cell_order, ancestor, radius_arcsec=radius_arcsec)
+                found.extend(cells[p] for p in ids if p in cells)
+                continue
+            if cover is None:
+                cover = _healpix_neighbors(order, pix, radius_arcsec=radius_arcsec)
+            under = self._descendants(cell_order, order)
+            for p in cover:
+                found.extend(cells[q] for q in under.get(p, ()))
+        return found
+
+    def _descendants(self, cell_order: int, order: int) -> dict[int, list[int]]:
+        key = (cell_order, order)
+        if key not in self._under:
+            shift = 2 * (cell_order - order)
+            under: dict[int, list[int]] = {}
+            for p in sorted(self.by_order[cell_order]):
+                under.setdefault(p >> shift, []).append(p)
+            self._under[key] = under
+        return self._under[key]
+
+
 def _shard_right(
     right_all: pl.DataFrame, src: CatalogueSource, order: int
 ) -> dict[int, pl.DataFrame]:
@@ -369,16 +585,6 @@ def _shard_right(
     }
 
 
-def _right_shards_for(
-    shards: dict[int, Any], shard_order: int, order: int, pix: int, radius_arcsec: float
-) -> list[Any]:
-    """The shards a left pixel can match: those covering a cap of the match
-    radius around its ancestor cell at ``shard_order``."""
-    ancestor = int(pix) >> (2 * (int(order) - int(shard_order)))
-    cover = _healpix_neighbors(shard_order, ancestor, radius_arcsec=radius_arcsec)
-    return [shards[p] for p in cover if p in shards]
-
-
 def _merge_shards(shards: Sequence[pl.DataFrame], schema: pl.Schema | None) -> pl.DataFrame:
     """Rows of ``shards`` in their original order, without ``_RORDER``."""
     if not shards:
@@ -386,48 +592,135 @@ def _merge_shards(shards: Sequence[pl.DataFrame], schema: pl.Schema | None) -> p
     return pl.concat(shards, how="vertical").sort(_RORDER).drop(_RORDER)
 
 
+# --------------------------------------------------------------------------- #
+# pixel tasks
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class _PixelPlan:
+    """What every pixel task shares (sent to a Ray cluster once)."""
+
+    src1: CatalogueSource
+    src2: CatalogueSource
+    spec: MatchSpec
+    """The request: the tasks move their rows to its ``target_epoch``."""
+    task_spec: MatchSpec
+    """What a task matches: the pixel join, on rows already moved."""
+    right_suffix: str
+    engine: str
+    right_hats: bool
+    left_schema: pl.Schema
+    right_schema: pl.Schema
+    """A HATS right pixel's schema, or a local right catalogue's (moved, tagged)."""
+    pair_ids: bool
+    """Tag rows with their identities (``unique``/``mutual``, or right rows kept)."""
+    rank: bool
+    """Return each pair's ``unique``/``mutual`` rank."""
+
+
+def _right_pixels_frame(plan: _PixelPlan, right_pixels: Sequence[tuple[int, str]]) -> pl.DataFrame:
+    """The right HATS pixels ``(inventory position, path)``, moved to the target epoch."""
+    frames = []
+    for j, path in right_pixels:
+        frame = _load_pixel_path(Path(path))
+        if frame.height > 0:
+            frames.append(_with_row_ids(frame, j, _RPIX, _RROW) if plan.pair_ids else frame)
+    if frames:
+        right = pl.concat(frames, how="diagonal_relaxed")
+    else:
+        right = pl.DataFrame(schema=plan.right_schema)
+        if plan.pair_ids:
+            right = _with_row_ids(right, -1, _RPIX, _RROW)
+    return _aligned(right, plan.src2, plan.spec)
+
+
+def _match_pixel(
+    plan: _PixelPlan, left: pl.DataFrame, pix_id: int, right: pl.DataFrame
+) -> pl.DataFrame:
+    """Match one left pixel against its right rows (moved and tagged)."""
+    if plan.pair_ids:
+        left = _with_row_ids(left, pix_id, _LPIX, _LROW)
+    return _match_frames(
+        plan.src1,
+        plan.src2,
+        _aligned(left, plan.src1, plan.spec),
+        right,
+        plan.task_spec,
+        plan.engine,
+        plan.right_suffix,
+        worker_task=True,
+        rank_column=_RANK if plan.rank else None,
+    )
+
+
+def _pixel_task_payload(
+    plan: _PixelPlan,
+    pix_id: int,
+    left_path: str,
+    right_pixels: Sequence[tuple[int, str]],
+    right_shards: Sequence[pl.DataFrame],
+) -> pl.DataFrame:
+    """One left pixel's task: its right HATS pixels or local shards, matched."""
+    right = (
+        _right_pixels_frame(plan, right_pixels)
+        if plan.right_hats
+        else _merge_shards(right_shards, plan.right_schema)
+    )
+    left = _load_pixel_path(Path(left_path))
+    if left.width == 0:  # a pixel directory without files
+        left = pl.DataFrame(schema=plan.left_schema)
+    return _match_pixel(plan, left, pix_id, right)
+
+
 def _checked_pixel_task(
-    expected: dict[str, Any] | None, shard_refs: Sequence[Any], *args: Any
+    expected: dict[str, Any] | None,
+    plan: _PixelPlan,
+    pix_id: int,
+    left_path: str,
+    right_pixels: Sequence[tuple[int, str]],
+    *right_shards: pl.DataFrame,
 ) -> pl.DataFrame:
     """:func:`_pixel_task_payload` on a worker checked against the driver,
     with PyTorch limited to the one CPU the task reserves.
 
-    ``shard_refs`` are object refs to the right shards this pixel can match
-    (a local right catalogue); Ray resolves only top-level refs, so they are
-    fetched here and passed on as the right payload.
+    The plan and the right shards arrive as top-level object refs, which
+    Ray resolves before the call.
     """
-    import ray  # noqa: PLC0415
-
     from . import ray_cluster  # noqa: PLC0415
 
     ray_cluster.start_task(expected)
-    order, pix, path, right_index, right_hats, _, *rest = args
-    shards = ray.get(list(shard_refs)) if shard_refs else []
-    return _pixel_task_payload(order, pix, path, right_index, right_hats, shards, *rest)
+    return _pixel_task_payload(plan, pix_id, left_path, right_pixels, right_shards)
+
+
+@dataclass(frozen=True)
+class _Task:
+    """One left pixel and the right rows it can match."""
+
+    pix_id: int
+    left_path: str
+    right_pixels: list[tuple[int, str]]
+    shard_keys: list[int]
 
 
 def _pixel_tasks_on_ray(
-    left_pixels: list[tuple[int, int, Path]],
-    args: tuple[Any, ...],
-    right_empty_schema: pl.Schema | None,
-    spec: MatchSpec,
-    pair_ids: bool = False,
+    tasks: Sequence[_Task],
+    plan: _PixelPlan,
+    shards: dict[int, pl.DataFrame],
+    *,
     paths: Sequence[Path] = (),
-    shard_order: int = 0,
-) -> pl.DataFrame | None:
-    """Match each left pixel as a Ray task; ``None`` to run them serially here.
+) -> list[pl.DataFrame] | None:
+    """Run the pixel tasks on Ray; ``None`` to run them serially here.
 
     Only a private local Ray may fall back to the serial path (and only under
     ``fallback_policy='warn'``): a named cluster that fails is an error.
     ``paths`` are the HATS roots the tasks read, checked by the preflight.  A
-    local right catalogue arrives as shards (``args[2]``, see
-    :func:`_shard_right`): each is put in the object store once and a task
-    receives only those of its own margin, not the whole catalogue.
+    local right catalogue's shards are put in the object store once and a
+    task receives only those of its own margin, not the whole catalogue.
     """
+    policy = plan.spec.fallback_policy
     try:
         import ray as ray_mod  # noqa: PLC0415
     except ImportError as exc:
-        if spec.fallback_policy == "error":
+        if policy == "error":
             raise CrossMatchError(f"HATS native Ray execution failed: {exc}") from exc
         logger.warning("HATS native Ray unavailable (%s); serial pixel tasks", exc)
         return None
@@ -436,42 +729,31 @@ def _pixel_tasks_on_ray(
     try:
         session = ray_cluster.connect(ray_mod, engine="ray")
     except ray_cluster.RayInitError as exc:
-        if spec.fallback_policy == "error" or exc.target.remote:
+        if policy == "error" or exc.target.remote:
             raise CrossMatchError(f"HATS native Ray execution failed: {exc}") from exc
         logger.warning("HATS native Ray unavailable (%s); serial pixel tasks", exc)
         return None
     try:
         ray_cluster.preflight(ray_mod, session, engine="ray", paths=paths)
-        right_index, right_hats, right_shards, *rest = args
         remote_fn: Any = ray_mod.remote(_checked_pixel_task)
-        index_ref = ray_mod.put(right_index)
-        shard_refs = {pix: ray_mod.put(shard) for pix, shard in (right_shards or {}).items()}
+        plan_ref = ray_mod.put(plan)
+        shard_refs = {key: ray_mod.put(shard) for key, shard in shards.items()}
         frames: dict[int, pl.DataFrame] = {}
 
-        def submit(item: tuple[int, tuple[int, int, Path]]) -> Any:
-            _, (order, pix, path) = item
-            margin = (
-                []
-                if right_hats
-                else _right_shards_for(shard_refs, shard_order, order, pix, spec.radius_arcsec)
-            )
+        def submit(item: tuple[int, _Task]) -> Any:
+            task = item[1]
             return remote_fn.remote(
                 session.expected,
-                margin,
-                order,
-                pix,
-                str(path),
-                index_ref,
-                right_hats,
-                None,
-                *rest,
-                right_empty_schema,
-                pair_ids,
+                plan_ref,
+                task.pix_id,
+                task.left_path,
+                task.right_pixels,
+                *(shard_refs[key] for key in task.shard_keys),
             )
 
         ray_cluster.run_bounded(
             ray_mod,
-            list(enumerate(left_pixels)),
+            list(enumerate(tasks)),
             submit,
             lambda item, frame: frames.__setitem__(item[0], frame),
             settings=session.settings,
@@ -479,11 +761,11 @@ def _pixel_tasks_on_ray(
             request_of=lambda _item: {"CPU": 1.0},
             target=session.target,
         )
-        return pl.concat([frames[i] for i in range(len(left_pixels))], how="diagonal_relaxed")
+        return [frames[i] for i in range(len(tasks))]
     except Exception as exc:
         # A named cluster that fails must not quietly turn into a serial
         # run on this machine.
-        if spec.fallback_policy == "error" or session.target.remote:
+        if policy == "error" or session.target.remote:
             raise CrossMatchError(f"HATS native Ray execution failed: {exc}") from exc
         logger.warning("HATS native Ray unavailable (%s); serial pixel tasks", exc)
         return None
@@ -493,57 +775,60 @@ def _pixel_tasks_on_ray(
             ray_mod.shutdown()
 
 
-def _pixel_task_payload(
-    order: int,
-    pix: int,
-    left_path: str,
-    right_index: dict[tuple[int, int], str],
-    right_hats: bool,
-    right_payload: Sequence[pl.DataFrame],
-    src1: CatalogueSource,
-    src2: CatalogueSource,
-    spec: MatchSpec,
-    right_suffix: str,
-    engine: str = "fast",
-    right_empty_schema: pl.Schema | None = None,
-    pair_ids: bool = False,
+def _unmatched_right(
+    plan: _PixelPlan,
+    matched: pl.DataFrame,
+    right_pixels: Sequence[tuple[int, int, Path]],
+    shards: dict[int, pl.DataFrame],
+    left_columns: Sequence[str],
 ) -> pl.DataFrame:
-    left_df = _load_pixel_path(Path(left_path))
-    if pair_ids:
-        left_df = _with_row_ids(left_df, pix, _LPIX, _LROW)
-    if right_hats:
-        marg = (
-            _healpix_neighbors(order, pix, radius_arcsec=spec.radius_arcsec) if right_index else []
-        )
-        frames = []
-        for p in marg:
-            if (order, p) not in right_index:
-                continue
-            frame = _load_pixel_path(Path(right_index[(order, p)]))
-            if frame.height > 0:
-                frames.append(_with_row_ids(frame, p, _RPIX, _RROW) if pair_ids else frame)
-        if frames:
-            right_df = pl.concat(frames, how="diagonal_relaxed")
-        else:
-            right_df = pl.DataFrame(schema=right_empty_schema)
-            if pair_ids:
-                right_df = _with_row_ids(right_df, -1, _RPIX, _RROW)
-    else:
-        # The shards of a local right catalogue around this pixel, in the
-        # catalogue's row order; they carry their row identities from the
-        # driver.
-        right_df = _merge_shards(right_payload, right_empty_schema)
-    return _match_frames(
-        src1,
-        src2,
-        left_df,
-        right_df,
-        spec,
-        engine,
-        right_suffix,
-        worker_task=True,
-        rank_column=_RANK if pair_ids else None,
+    """The right rows in no pair, moved and named as the in-memory match writes them."""
+    from .matchers import _EPOCH_SIGMA, _PM_DRIFT_COLUMN, _PROPAGATED_COV_PREFIX  # noqa: PLC0415
+
+    ids = (
+        matched.filter(pl.col(_RROW).is_not_null()).select(_RPIX, _RROW).unique()
+        if _RROW in matched.columns
+        else pl.DataFrame(schema={_RPIX: pl.Int64, _RROW: pl.Int64})
     )
+    if plan.right_hats:
+        frames = [_right_pixels_frame(plan, [])]
+        for j, (_, _, path) in enumerate(right_pixels):
+            frame = _load_pixel_path(path)
+            if frame.height == 0:
+                continue
+            frame = _with_row_ids(frame, j, _RPIX, _RROW).join(
+                ids.filter(pl.col(_RPIX) == j), on=[_RPIX, _RROW], how="anti"
+            )
+            frames.append(_aligned(frame, plan.src2, plan.spec))
+        rows = pl.concat(frames, how="diagonal_relaxed")
+    else:
+        rows = _merge_shards(list(shards.values()), plan.right_schema).join(
+            ids, on=[_RPIX, _RROW], how="anti", maintain_order="left"
+        )
+    # As _build_result: the alignment's columns go, the right columns are renamed.
+    internal = (_PM_DRIFT_COLUMN, _PROPAGATED_COV_PREFIX, _EPOCH_SIGMA)
+    rows = rows.drop([_RPIX, _RROW, *(c for c in rows.columns if c.startswith(internal))])
+    return rows.rename(_right_column_renames(left_columns, rows.columns, plan.right_suffix))
+
+
+def _global_reason(spec: MatchSpec, left_root: Path | None, right_root: Path | None) -> str | None:
+    """Why the request cannot run as pixel tasks, or ``None``.
+
+    The capability matrix decides for the request; the data decide the rest.
+    The global match honours every request (a ``reroute``), so this is
+    logged, never an error.
+    """
+    gap = capabilities.first_gap("hats-native", capabilities.spec_features(spec))
+    if gap is not None:
+        return gap.message()
+    if left_root is None:
+        return "the left catalogue is not a HATS tree (pixel tasks partition the left side)"
+    for root in (left_root, right_root):
+        if root is not None and _read_properties(root).get("hats_ordering", "NESTED").upper() == (
+            "RING"
+        ):
+            return f"'{root}' is RING-ordered; pixel tasks need NESTED pixels"
+    return None
 
 
 def hats_native_crossmatch(
@@ -574,39 +859,15 @@ def hats_native_crossmatch(
         ra, dec = _ra_dec_columns(src2, right_root)
         src2 = replace(src2, ra_column=ra, dec_column=dec)
 
-    needs_global_population = (
-        spec.matcher in ("lr", "ml", "xgb", "auf", "macauff")
-        or bool(spec.prior_columns)
-        or spec.probabilistic
-        or bool(spec.extra_distance_cols)
-        or spec.target_epoch is not None
-        or spec.pairwise_epochs
-        or spec.diagnostics
-        or any(
-            _read_properties(root).get("hats_ordering", "NESTED").upper() == "RING"
-            for root in (left_root, right_root)
-            if root is not None
-        )
-    )
-    if left_hats and right_hats:
-        orders = {order for order, _, _ in left_pixels} | {order for order, _, _ in right_pixels}
-        # ponytail: the pixel fast path needs one common NESTED order and a
-        # fixed angular radius. Global matching is O(N) memory for adaptive
-        # tiling/uncertainty; upgrade to interval-based margins with measured
-        # right-side uncertainty bounds before partitioning those cases.
-        needs_global_population |= len(orders) > 1 or spec.matcher in ("skyerr", "skyellipse")
-    can_partition_left = (
-        left_root is not None
-        and spec.join_type in ("1and2", "all1", "1not2")
-        and not needs_global_population
-    )
-
-    if not can_partition_left:
+    reason = _global_reason(spec, left_root, right_root)
+    if reason is not None:
         logger.info(
-            "HATS native global match (join=%s, matcher=%s, engine=%s): materializing catalogues",
+            "HATS native global match (join=%s, matcher=%s, engine=%s): %s; "
+            "materializing catalogues",
             spec.join_type,
             spec.matcher,
             eng,
+            reason,
         )
         left_df = (
             _load_hats_pixels(left_root, left_pixels)
@@ -630,125 +891,164 @@ def hats_native_crossmatch(
         )
 
     assert left_root is not None
-    left_inventory = left_pixels
-    # find="unique"/"mutual": pixels return all their admitted pairs (inner,
-    # or with their unmatched left rows for the outer joins); the reduction,
-    # the filter and the join type apply over all pixels (_unique_over_pixels).
-    unique = spec.find in _ONE_TO_ONE_FIND_MODES
-    pixel_spec = (
-        replace(
-            spec,
-            find="all",
-            filter_expr=None,
-            join_type="1and2" if spec.join_type == "1and2" else "all1",
-        )
-        if unique
-        else spec
+    return _partitioned(
+        src1,
+        src2,
+        resolve_error_matcher(spec, src1, src2),
+        eng,
+        right_suffix,
+        left_root,
+        left_pixels,
+        right_root,
+        right_pixels,
+        local_lf2,
     )
-    right_all = None
-    right_empty_schema = None
-    right_shards: dict[int, pl.DataFrame] | None = None
-    shard_order = min(order for order, _, _ in left_pixels) if left_pixels else 0
+
+
+def _partitioned(
+    src1: CatalogueSource,
+    src2: CatalogueSource,
+    spec: MatchSpec,
+    eng: str,
+    right_suffix: str,
+    left_root: Path,
+    left_pixels: list[tuple[int, int, Path]],
+    right_root: Path | None,
+    right_pixels: list[tuple[int, int, Path]],
+    local_lf2: pl.LazyFrame | None,
+) -> pl.DataFrame:
+    """The match as one task per left pixel (see the module docstring)."""
+    unique = spec.find in _ONE_TO_ONE_FIND_MODES
+    right_rows = spec.join_type in _RIGHT_ROW_JOINS
+    pair_ids = unique or right_rows
+    task_join = _TASK_JOIN.get(spec.join_type, "all1")
+    # find="unique"/"mutual": pixels return all their admitted pairs (with
+    # their unmatched left rows for the outer joins); the reduction, the
+    # filter and the join apply over all pixels (_unique_over_pixels).
+    task_spec = replace(
+        spec,
+        find="all" if unique else spec.find,
+        filter_expr=None if unique else spec.filter_expr,
+        join_type=("1and2" if task_join == "1and2" else "all1") if unique else task_join,
+        # Each task moves its rows itself (_aligned), then matches them.
+        target_epoch=None,
+        pm_prior=False,
+        pm_prior_magnitude_column=None,
+    )
+    left_schema = _pixel_schema(left_root, left_pixels)
+    right_lf = None
     if right_root is not None:
-        right_empty_schema = _pixel_schema(right_root, right_pixels)
+        right_schema = _pixel_schema(right_root, right_pixels)
     else:
         right_lf = local_lf2 if local_lf2 is not None else src2.lazy()
+        right_schema = right_lf.collect_schema()
+    _require_declared_columns(left_schema.names(), right_schema.names(), src1, src2, spec)
+
+    # Motion halos: a pixel's rows move at most its halo at the target epoch.
+    left_halos = _pixel_halos(left_root, left_pixels, src1, spec, side=0)
+    shards: dict[int, pl.DataFrame] = {}
+    base: dict[int, set[int]] = {}
+    if right_root is not None:
+        right_halo = max(_pixel_halos(right_root, right_pixels, src2, spec, side=1), default=0.0)
+        cells = _Cells(
+            [(order, pix, (j, str(path))) for j, (order, pix, path) in enumerate(right_pixels)]
+        )
+    else:
+        assert right_lf is not None
+        # A local right catalogue is moved here, once, and sharded by its
+        # moved positions: it needs no halo.
         right_all = right_lf.collect() if left_pixels else right_lf.limit(0).collect()
-        if unique:
+        if pair_ids:
             right_all = _with_row_ids(right_all, -1, _RPIX, _RROW)
-        # Pruning drops left pixels with no right source nearby: only an inner
-        # join may lose those rows, and the needed-pixel set is computed at a
-        # single order, so a mixed-order left tree is not pruned.  (Target-epoch
-        # matches take the global path above, so positions here do not move.)
-        if (
-            spec.join_type == "1and2"
-            and right_all.height > 0
-            and len({order for order, _, _ in left_pixels}) == 1
-        ):
-            import torch  # noqa: PLC0415 - a dependency of torchsky
+        right_all = _aligned(right_all, src2, spec, quiet=False)
+        right_schema = right_all.schema
+        right_halo = 0.0
+        shard_order = min(order for order, _, _ in left_pixels) if left_pixels else 0
+        shards = _shard_right(right_all, src2, shard_order)
+        cells = _Cells([(shard_order, pix, pix) for pix in shards])
+        base = _right_cells(right_all, src2, {order for order, _, _ in left_pixels})
+        del right_all  # the shards hold the rows now
 
-            ts_hp = _torchsky.require("sphere.healpix", "HATS pruning")
-            order0 = left_pixels[0][0]
-            ra2_c, dec2_c = src2.ra_column or "ra", src2.dec_column or "dec"
-            if ra2_c in right_all.columns and dec2_c in right_all.columns:
-                coords = right_all.select(
-                    pl.col(ra2_c).cast(pl.Float64), pl.col(dec2_c).cast(pl.Float64)
-                ).filter(pl.col(ra2_c).is_finite() & pl.col(dec2_c).is_finite())
-                base_pixs = (
-                    ts_hp.ang2pix(
-                        2 ** int(order0),
-                        torch.from_numpy(coords[ra2_c].to_numpy(writable=True)),
-                        torch.from_numpy(coords[dec2_c].to_numpy(writable=True)),
-                        nest=True,
-                        lonlat=True,
-                    )
-                    .unique()
-                    .tolist()
-                )
-                needed: set[int] = set()
-                for bp in base_pixs:
-                    needed.update(
-                        _healpix_neighbors(order0, int(bp), radius_arcsec=float(spec.radius_arcsec))
-                    )
-                left_pixels = [p for p in left_pixels if p[1] in needed]
+    plan = _PixelPlan(
+        src1,
+        src2,
+        spec,
+        task_spec,
+        right_suffix,
+        eng,
+        right_hats=right_root is not None,
+        left_schema=left_schema,
+        right_schema=right_schema,
+        pair_ids=pair_ids,
+        rank=unique,
+    )
+    # Joins that keep no unmatched left row skip pixels with nothing in reach.
+    prune = task_join == "1and2"
+    tasks = []
+    for i, (order, pix, path) in enumerate(left_pixels):
+        reach = spec.radius_arcsec + left_halos[i] + right_halo
+        if right_root is None and prune and not _in_reach(base[order], order, pix, reach):
+            continue
+        found = cells.around(order, pix, reach)
+        if prune and not found:
+            continue
+        if right_root is not None:
+            tasks.append(_Task(i, str(path), sorted(found), []))
+        else:
+            tasks.append(_Task(i, str(path), [], sorted(found)))
 
-    if not left_pixels:
-        empty = _match_frames(
-            src1,
-            src2,
-            pl.DataFrame(schema=_pixel_schema(left_root, left_inventory)),
-            right_all.head(0) if right_all is not None else pl.DataFrame(schema=right_empty_schema),
-            spec,
-            eng,
-            right_suffix,
-            worker_task=True,
-        )
-        return empty.drop([c for c in _UNIQUE_COLUMNS if c in empty.columns])
-
-    right_idx_str = {(order, pix): str(path) for order, pix, path in right_pixels}
-    if right_all is not None:
-        right_empty_schema = right_all.schema
-        right_shards = _shard_right(right_all, src2, shard_order)
-        right_all = None  # the shards hold the rows now
-
-    def finish(frame: pl.DataFrame) -> pl.DataFrame:
-        if not unique:
-            return frame
-        left_columns = [*_pixel_schema(left_root, left_inventory).names(), _LPIX, _LROW]
-        return _unique_over_pixels(frame, spec, left_columns)
-
-    if eng == "ray":
-        args = (right_idx_str, right_hats, right_shards, src1, src2, pixel_spec, right_suffix, eng)
-        on_ray = _pixel_tasks_on_ray(
-            left_pixels,
-            args,
-            right_empty_schema,
-            pixel_spec,
-            pair_ids=unique,
+    results: list[pl.DataFrame] | None = None
+    if tasks and eng == "ray":
+        results = _pixel_tasks_on_ray(
+            tasks,
+            plan,
+            shards,
             paths=[root for root in (left_root, right_root) if root is not None],
-            shard_order=shard_order,
         )
-        if on_ray is not None:
-            return finish(on_ray)
+    if results is None:
+        results = [
+            _pixel_task_payload(
+                plan,
+                task.pix_id,
+                task.left_path,
+                task.right_pixels,
+                [shards[k] for k in task.shard_keys],
+            )
+            for task in tasks
+        ]
+    if not results:
+        # Nothing to match: the join's columns, from empty frames.
+        empty_right = (
+            _right_pixels_frame(plan, []) if plan.right_hats else pl.DataFrame(schema=right_schema)
+        )
+        results = [_match_pixel(plan, pl.DataFrame(schema=left_schema), -1, empty_right)]
+    frame = pl.concat(results, how="diagonal_relaxed")
+    left_columns = [*left_schema.names(), _LPIX, _LROW]
+    if unique:
+        frame = _unique_over_pixels(frame, spec, task_join, left_columns)
+    if right_rows:
+        rest = _unmatched_right(plan, frame, right_pixels, shards, left_columns)
+        frame = (
+            rest if spec.join_type == "2not1" else pl.concat([frame, rest], how="diagonal_relaxed")
+        )
+    return frame.drop([c for c in _UNIQUE_COLUMNS if c in frame.columns])
 
-    results = [
-        _pixel_task_payload(
-            order,
-            pix,
-            str(path),
-            right_idx_str,
-            right_hats,
-            []
-            if right_shards is None
-            else _right_shards_for(right_shards, shard_order, order, pix, spec.radius_arcsec),
-            src1,
-            src2,
-            pixel_spec,
-            right_suffix,
-            eng,
-            right_empty_schema,
-            unique,
-        )
-        for order, pix, path in left_pixels
-    ]
-    return finish(pl.concat(results, how="diagonal_relaxed"))
+
+def _right_cells(
+    right: pl.DataFrame, src: CatalogueSource, orders: set[int]
+) -> dict[int, set[int]]:
+    """The pixels holding a right row, at each order of the left pixels."""
+    from .healpix import healpix  # noqa: PLC0415
+
+    ra2, dec2 = src.ra_column or "ra", src.dec_column or "dec"
+    if not right.height or ra2 not in right.columns or dec2 not in right.columns:
+        return {order: set() for order in orders}
+    ra = right[ra2].cast(pl.Float64).to_numpy()
+    dec = right[dec2].cast(pl.Float64).to_numpy()
+    cells29 = healpix(ra, dec, 29, label=f"catalogue '{src.name}' (right side)")
+    return {order: set(np.unique(cells29 >> (2 * (29 - order))).tolist()) for order in orders}
+
+
+def _in_reach(cells: set[int], order: int, pix: int, radius_arcsec: float) -> bool:
+    """Whether a pixel holding a right row lies within ``radius_arcsec`` of ``pix``."""
+    return any(p in cells for p in _healpix_neighbors(order, pix, radius_arcsec=radius_arcsec))

@@ -1116,14 +1116,13 @@ def test_native_hats_ray_task_checks_the_worker_and_limits_threads(monkeypatch):
     calls = []
     monkeypatch.setattr(ray_cluster, "start_task", lambda expected: calls.append(expected))
     monkeypatch.setattr(hats_native, "_pixel_task_payload", lambda *args: args)
-    assert hats_native._checked_pixel_task({"python": "3.13"}, [], 1, 2, 3, 4, 5, None, 7) == (
-        1,
+    # The plan and the shards are top-level object refs, resolved by Ray.
+    assert hats_native._checked_pixel_task({"python": "3.13"}, "plan", 2, "left", [], "a", "b") == (
+        "plan",
         2,
-        3,
-        4,
-        5,
+        "left",
         [],
-        7,
+        ("a", "b"),
     )
     assert calls == [{"python": "3.13"}]
 
@@ -1176,9 +1175,9 @@ def test_native_hats_pixel_tasks_read_only_their_right_margin(tmp_path, monkeypa
     seen = []
     real = hats_native._pixel_task_payload
 
-    def recorded(order, pix, path, index, right_hats, payload, *rest):
-        seen.append(sum(shard.height for shard in payload))
-        return real(order, pix, path, index, right_hats, payload, *rest)
+    def recorded(plan, pix_id, path, right_pixels, shards):
+        seen.append(sum(shard.height for shard in shards))
+        return real(plan, pix_id, path, right_pixels, shards)
 
     monkeypatch.setattr(hats_native, "_pixel_task_payload", recorded)
     got = hats_native.hats_native_crossmatch(src1, src2, spec, engine="fast")
@@ -1188,29 +1187,24 @@ def test_native_hats_pixel_tasks_read_only_their_right_margin(tmp_path, monkeypa
     assert (got["rid"] < 300).all()
 
 
-def test_native_hats_right_index_keeps_the_order(tmp_path):
-    """The right pixel index is keyed by (order, pixel): a pixel number alone
-    names a different cell at every order."""
-    from xmatcher.matchers import MatchSpec
-
-    src1, src2, _ = _native_pair(tmp_path, right_is_hats=True, threshold=10_000)
-    (left_order, left_pix, left_path), *_ = hats_native.list_hats_pixels(src1.path)
-    right_pixels = hats_native.list_hats_pixels(src2.path)
-    assert {order for order, _, _ in right_pixels} == {left_order}
-    index = {(order, pix): str(path) for order, pix, path in right_pixels}
-    frame = hats_native._pixel_task_payload(
-        left_order,
-        left_pix,
-        str(left_path),
-        index,
-        True,
-        [],
-        dataclasses.replace(src1, ra_column="ra", dec_column="dec"),
-        dataclasses.replace(src2, ra_column="ra", dec_column="dec"),
-        MatchSpec(radius_arcsec=2.0),
-        "_2",
+def test_native_hats_right_cells_are_keyed_by_order():
+    """Right cells are found by (order, pixel), at any order: a pixel number
+    alone names a different cell at every order."""
+    pix = 40_000  # order 6, base pixel 9
+    cells = hats_native._Cells(
+        [
+            (6, pix, "same cell"),
+            (8, pix << 4, "finer, inside it"),
+            (4, pix >> 4, "coarser, around it"),
+            (8, pix, "same number, base pixel 0"),
+            (6, 2_500, "the order-6 cell holding (8, pix), elsewhere"),
+        ]
     )
-    assert frame.height > 0
+    assert sorted(cells.around(6, pix, 2.0)) == [
+        "coarser, around it",
+        "finer, inside it",
+        "same cell",
+    ]
 
 
 def test_native_hats_ray_preflight_checks_the_input_trees(tmp_path, monkeypatch):
@@ -1235,18 +1229,27 @@ def test_native_hats_ray_preflight_checks_the_input_trees(tmp_path, monkeypatch)
     )
     monkeypatch.setattr(ray_cluster, "run_bounded", lambda *a, **k: 0)
     monkeypatch.setattr(ray, "put", lambda value: value)
-    left_pixels = hats_native.list_hats_pixels(src1.path)
-    args = ({}, False, {}, src1, src2, MatchSpec(), "_2", "ray")
+    tasks = [
+        hats_native._Task(i, str(path), [], [])
+        for i, (_, _, path) in enumerate(hats_native.list_hats_pixels(src1.path))
+    ]
+    plan = hats_native._PixelPlan(
+        src1,
+        src2,
+        MatchSpec(fallback_policy="error"),
+        MatchSpec(fallback_policy="error"),
+        "_2",
+        "ray",
+        right_hats=False,
+        left_schema=pl.Schema(),
+        right_schema=pl.Schema(),
+        pair_ids=False,
+        rank=False,
+    )
     from xmatcher.exceptions import CrossMatchError
 
     with pytest.raises(CrossMatchError, match="execution failed"):  # no task ran
-        hats_native._pixel_tasks_on_ray(
-            left_pixels,
-            args,
-            None,
-            MatchSpec(fallback_policy="error"),
-            paths=[src1.path],
-        )
+        hats_native._pixel_tasks_on_ray(tasks, plan, {}, paths=[src1.path])
     assert seen == [[src1.path]]
 
 
