@@ -1010,36 +1010,6 @@ class _SkySearch:
         return found, idx[found], res.separation_arcsec[:, 0].numpy()[found].astype(float)
 
 
-def _pixellate(hp_module, ra_deg, dec_deg, depth: int, *, label: str) -> np.ndarray:
-    """``lonlat_to_healpix`` that turns a Rust panic into a normal error.
-
-    ``cdshealpix`` asserts on invalid latitudes inside its Rust core; the
-    resulting ``PanicException`` is a ``BaseException`` and would otherwise
-    escape every ``except Exception`` handler on the way up (including Ray's
-    per-task error handling and the ray-union retry loop).
-    """
-
-    if len(ra_deg) and len(dec_deg):
-        from .astro_utils import require_finite_coordinates
-
-        require_finite_coordinates(ra_deg, dec_deg, label=label)
-    try:
-        from astropy.coordinates import Latitude, Longitude
-
-        return np.asarray(
-            hp_module.lonlat_to_healpix(
-                Longitude(np.radians(np.asarray(ra_deg, dtype=float)), unit="rad"),
-                Latitude(np.radians(np.asarray(dec_deg, dtype=float)), unit="rad"),
-                depth,
-            ),
-            dtype=np.int64,
-        )
-    except (KeyboardInterrupt, SystemExit, GeneratorExit):
-        raise
-    except BaseException as exc:  # noqa: BLE001 - pyo3 panics derive from BaseException
-        raise CrossMatchError(f"HEALPix pixelation failed for {label}: {exc}") from exc
-
-
 def _best_per_primary(
     left_idx: np.ndarray,
     right_idx: np.ndarray,

@@ -19,6 +19,7 @@ import pytest
 
 from xmatcher import hats_native, matchers, mirror, ray_union
 from xmatcher.exceptions import CrossMatchError
+from xmatcher.healpix import healpix29
 from xmatcher.sources import CatalogueSource
 
 HAVE_RAY = importlib.util.find_spec("ray") is not None
@@ -1329,13 +1330,7 @@ def test_ray_union_output_is_a_strictly_valid_hats_catalogue(tmp_path: Path) -> 
     union = _read_output(out)
     assert rows == union.height
     assert union["_healpix_29"].null_count() == 0
-    expected_index = matchers._pixellate(
-        ray_union._cdshealpix(),
-        union["_union_ra"].to_numpy(),
-        union["_union_dec"].to_numpy(),
-        29,
-        label="expected union routing",
-    )
+    expected_index = healpix29(union["_union_ra"].to_numpy(), union["_union_dec"].to_numpy())
     np.testing.assert_array_equal(union["_healpix_29"].to_numpy(), expected_index)
     assert "hats_col_healpix=_healpix_29" in (out / "hats.properties").read_text()
     assert pds.parquet_dataset(str(out / "dataset" / "_metadata")).count_rows() == rows

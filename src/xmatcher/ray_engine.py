@@ -191,8 +191,6 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
     from .matchers import (
         _arcsec_to_chord,
         _cone_search_pixels,
-        _local_match,
-        _pixellate,
         _pos_covariance,
         _pos_sigma_arcsec,
         _radec_to_xyz,
@@ -251,19 +249,13 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
     if radius_deg <= 0 or chord_max <= 0:
         return empty
 
-    try:
-        import cdshealpix as hp
+    import cdshealpix as hp
 
-        DEPTH = 5  # nside = 2 ** DEPTH == 32
-        l_pix = _pixellate(hp, l_ra, l_dec, DEPTH, label=f"catalogue '{left_src.name}'")
-        r_pix = _pixellate(hp, r_ra, r_dec, DEPTH, label=f"catalogue '{right_src.name}'")
-    except ImportError as exc:
-        if spec.fallback_policy == "error":
-            raise CrossMatchError(
-                "engine='ray' requires optional cdshealpix under fallback_policy='error'"
-            ) from exc
-        logger.warning("cdshealpix unavailable; falling back to the in-memory fast engine.")
-        return _local_match(left, right, left_src, right_src, spec)
+    from .healpix import healpix
+
+    DEPTH = 5  # nside = 2 ** DEPTH == 32
+    l_pix = healpix(l_ra, l_dec, DEPTH, label=f"catalogue '{left_src.name}'")
+    r_pix = healpix(r_ra, r_dec, DEPTH, label=f"catalogue '{right_src.name}'")
 
     # Group left by pixel.
     l_sort_idx = np.argsort(l_pix, kind="stable")
