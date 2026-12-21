@@ -62,6 +62,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   checking every run against the true pairs or `fast`'s, plus wide tables and
   the CLI end to end; it writes JSON and compares against a baseline. CI keeps
   each `pixi run bench-smoke` result.
+- `qa_hats(column_kinds=...)` (`QAConfig.column_kinds`) names what a column
+  holds (`mag`, `flux`, `phot_error`, `phot_ivar`, `pos_error_mas`,
+  `pos_error_arcsec`, `pos_error_deg`, `pos_ivar_deg2`, `ignore`), and
+  `qa_hats(gaia_checks=GaiaChecks(...))` sets the Gaia proper-motion-sign and
+  colour-locus thresholds and apertures.
+- `convert(..., epoch=)` records `hats_coordinate_epoch` in a HATS output;
+  without it a HATS source's declared epoch is kept. A conflicting, non-finite
+  or JD epoch, or an epoch with a non-HATS output, is refused before writing.
+- `Storage.parquet_footers` and `Storage.parquet_row_count`: on `vos:` roots,
+  schemas and row counts read only the Parquet footer (HTTP range requests).
 
 ### Fixed
 
@@ -183,6 +193,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and `RAY_AUTH_TOKEN_PATH` is restored after connecting.
 - HATS-native Ray matching preflights its input trees and sends each pixel
   task only the shards of a local right catalogue within its margin.
+- `qa-hats` checks the access mode of every path of the tree, whatever
+  `--sample-parts` says, and reports the exact count (`acl.n_violations`).
+- The `qa-hats` Gaia colour locus moves Gaia to each row's epoch, keeps a star
+  with one missing proper-motion component static, and no longer cuts bands
+  or Gaia rows.
+- `project-hats` over HTTP(S) reads the source properties before writing its
+  resume state, and a resume refuses a remote tree whose partitions changed.
+- `epoch_candidates` counts the reference rows without proper motion (either
+  component null or NaN), keeps them static as documented, and warns once
+  with the total.
+- The release and PyPI jobs run only in `astroai/xmatcher`: a `v*` tag pushed
+  to a fork no longer publishes a GitHub release or tries PyPI.
 
 ### Changed
 
@@ -226,6 +248,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Union, anchor and HATS-native Ray tasks limit PyTorch to one thread, and
   the `ray` engine splits pixels with more than 200k left rows into several
   tasks.
+- **Breaking:** `qa_hats(err_cols=...)` (`--err-cols`) names photometric
+  error columns only; positional errors come from the RA/Dec error pairs or a
+  positional `column_kinds` entry.
+- **Breaking:** the staged repairs (`repair_string_photometry_tree`,
+  `deduplicate_hats_tree`) write only `hats.properties`, no legacy
+  `properties` copy.
+- One HATS metadata writer, `hats_properties.write_hats_metadata`, writes the
+  properties, partition info and Parquet metadata of every tree (`ray-union`,
+  `ray-anchor`, repair, `convert`, mirrors); it refuses duplicate or missing
+  partitions, footer row-count mismatches and mixed schemas.
 
 ### Removed
 
@@ -235,6 +267,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   KDE helpers (the $N$-way association is `nway_match`).
 - `astro_utils.sky_extent_from_frame`.
 - LightGBM from the `ml` extra.
+- The `vos` command-line backend of `vos:` roots: vostools installs no `vos`
+  command, so only the python `vos` client (`pip install vos`) was ever used.
 
 ## [0.7.3] — 2026-12-11
 
