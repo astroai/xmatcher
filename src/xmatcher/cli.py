@@ -1692,6 +1692,41 @@ def _build_qa_hats_subparser() -> argparse.ArgumentParser:
     return parser
 
 
+def _build_qa_match_subparser() -> argparse.ArgumentParser:
+    """Standalone parser for the ``qa-match`` subcommand."""
+    parser = argparse.ArgumentParser(
+        prog="xmatcher qa-match",
+        description=(
+            "Summarise and check a pairwise match result (any file with a sep_arcsec\n"
+            "column): separations, matched fraction and, for a match run with\n"
+            "--diagnostics, how ambiguous its pairs are.\n\n"
+            "Exit code is 0 for PASS/WARN and 1 if a check fails."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  xmatcher match a.parquet b.parquet -r 1.5 --diagnostics -o matches.parquet\n"
+            "  xmatcher qa-match matches.parquet --radius-arcsec 1.5\n"
+            "  xmatcher qa-match matches.parquet --json > summary.json\n"
+        ),
+    )
+    parser.add_argument("result", help="Match result file (.parquet, .csv, .fits).")
+    parser.add_argument(
+        "--radius-arcsec",
+        dest="radius_arcsec",
+        type=_bounded_float(0.0, math.inf, low_open=True),
+        help="Check that no separation exceeds the match radius.",
+    )
+    parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Print the summary as JSON on stdout.",
+    )
+    _add_global_options(parser, config=False)
+    return parser
+
+
 def _build_convert_subparser() -> argparse.ArgumentParser:
     """Standalone parser for the ``convert`` subcommand."""
     parser = argparse.ArgumentParser(
@@ -3293,6 +3328,32 @@ def _run_qa_hats(argv: Sequence[str]) -> int:
     return 0
 
 
+def _run_qa_match(argv: Sequence[str]) -> int:
+    parser = _build_qa_match_subparser()
+    args = parser.parse_args(list(argv))
+    setup_logging(args.verbose)
+    console = _make_console(no_color=bool(getattr(args, "no_color", False)))
+    from .match_qa import summarize_match  # noqa: PLC0415 - keeps --help light
+
+    try:
+        summary = summarize_match(args.result, radius_arcsec=args.radius_arcsec)
+    except CrossMatchError as exc:
+        console.error(f"Error: {exc}")
+        return 1
+    if args.as_json:
+        print(json.dumps(summary, indent=2))
+    else:
+        console.header(f"{args.result}: {summary['status']}")
+        for key, value in summary.items():
+            if key in ("checks", "status"):
+                continue
+            shown = f"{value:.4g}" if isinstance(value, float) else value
+            console.info(f"  {key}: {shown}")
+        for item in summary["checks"]:
+            console.info(f"  [{item['status']}] {item['check']}: {item['detail']}")
+    return 1 if summary["status"] == "FAIL" else 0
+
+
 def _run_convert(argv: Sequence[str]) -> int:
     parser = _build_convert_subparser()
     args = parser.parse_args(list(argv))
@@ -4026,6 +4087,12 @@ COMMANDS: dict[str, Command] = {
         "run 6-layer bounded-memory QA on a HATS catalogue",
         _build_qa_hats_subparser,
         _run_qa_hats,
+        "file",
+    ),
+    "qa-match": Command(
+        "summarise and check a pairwise match result",
+        _build_qa_match_subparser,
+        _run_qa_match,
         "file",
     ),
     "convert": Command(

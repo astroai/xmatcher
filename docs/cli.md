@@ -55,6 +55,7 @@ the usage line and exits with status 2.
 | [`project-hats`](#xmatcher-project-hats) | Write a narrower HATS tree retaining only specified columns. |
 | [`export-hats`](#xmatcher-export-hats) | Flatten a configured, synced or local HATS catalogue to one `.parquet` or `.fits` file. |
 | [`qa-hats`](#xmatcher-qa-hats) | Check a local HATS catalogue in bounded memory and write a PASS/WARN/FAIL report. |
+| [`qa-match`](#xmatcher-qa-match) | Summarise and check a pairwise match result (separations, matched fraction, ambiguity). |
 | [`convert`](#xmatcher-convert) | Convert a local catalogue between FITS, Parquet, HATS and CSV, in any direction. |
 | [`completion`](#xmatcher-completion) | Emit a shell completion script for `bash`, `zsh`, or `fish`. |
 | [`doctor`](#xmatcher-doctor) | Compare the active configuration with the bundled baseline and report drift. |
@@ -557,6 +558,39 @@ xmatcher qa-hats /arc/projects/hats/ps1/otmo --output-dir ./qa/ps1 \
 | `--expect-acl public\|private` | none | Require world read access (`public`: `o+rX`) or none (`private`: `o-rwx`). |
 | `--ps1-ndet-audit` | off | Tabulate Pan-STARRS `nDetections`/`nStackDetections` against finite photometry. |
 | `--ra-col COL`, `--dec-col COL` | `hats_col_ra`, `hats_col_dec` | Coordinate columns. |
+
+---
+
+## `xmatcher qa-match`
+
+```bash
+xmatcher match a.parquet b.parquet -r 1.5 --diagnostics -o matches.parquet
+xmatcher qa-match matches.parquet --radius-arcsec 1.5
+xmatcher qa-match matches.parquet --json > summary.json
+```
+
+Reads any result with a `sep_arcsec` column (`.parquet`, `.csv`, `.fits`) and
+reports `rows`, `pairs` (rows with a separation), `matched_fraction` (their
+ratio: 1 for an inner join, the fraction of kept sources with a counterpart
+for a left or outer join), and the median, 95th percentile and largest
+separation. For a match run with `--diagnostics` it adds `crowded_fraction`
+(pairs whose source had several candidates), `shared_counterpart_fraction`
+(pairs whose counterpart several sources admitted), `likely_chance_fraction`
+(`chance_match_prob` above 0.05) and the median `chance_match_prob`.
+
+| Check | FAIL or WARN when |
+|---|---|
+| `separations` | FAIL: a separation is negative or not finite. |
+| `radius` (with `--radius-arcsec`) | FAIL: a separation exceeds the radius. |
+| `diagnostics` | FAIL: a pair lacks its diagnostics or has one out of range. |
+| `crowding` | WARN: more than 10% of pairs had several candidates; position alone identifies counterparts poorly there (use `--matcher lr` or `--extra-distance-cols`). |
+
+The exit status is 0 for PASS or WARN, 1 for FAIL or an unreadable result.
+
+| Option | Default | Description |
+|---|---|---|
+| `--radius-arcsec R` | none | Check every separation against the match radius. |
+| `--json` | off | Print the summary as JSON on stdout. |
 
 ---
 

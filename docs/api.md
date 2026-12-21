@@ -490,7 +490,9 @@ separation). Scoring adds `p_match` (`probabilistic` or `prior_columns`),
 `log_lr` and `reliability` (`lr`), `ml_score` (`ml`), `xgb_score` (`xgb`),
 `auf_prob` (`auf`) or `macauff_prob` (`macauff`); `diagnostics=True` adds
 `n_within`, `second_sep_arcsec`, `shared_right_count` and
-`chance_match_prob`. Right-side columns that
+`chance_match_prob`, which `xmatcher.match_qa.summarize_match(result,
+radius_arcsec=None)` (CLI `xmatcher qa-match`) summarises and checks.
+Right-side columns that
 collide with left-side names get the suffix `_2`.
 
 ### `SideOverrides`
