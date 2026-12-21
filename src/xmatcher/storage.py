@@ -8,15 +8,12 @@ root or a worker's fast scratch copy.
 
 ``LocalStorage`` is a plain pathlib-backed dir whose writes are durable and
 atomic (same-directory temp file, ``fsync``, ``os.replace``).
-``VOSpaceStorage`` shells the ``vos`` CLI (``vls``/``vcp``/``vmv``/
-``vmkdir``/``vrm``), falls back to the python ``vos`` package when the binary
-is missing, and raises :class:`ConfigError` when neither is available. A
-missing node reads as absent; any other failure (authentication, network,
-timeout) raises :class:`OSError`. Uploads go to a temporary name beside the
-target and are renamed into place. Footer reads (row counts, schemas) use
-HTTP range requests through the python client. CLI flags remain unverified against a
-live endpoint, so their argv is kept in one place
-(:meth:`VOSpaceStorage._argv`).
+``VOSpaceStorage`` uses the python ``vos`` client (the ``vos`` package of
+vostools) and raises :class:`ConfigError` without it. A missing node reads
+as absent; any other failure (authentication, network, timeout) raises
+:class:`OSError`. Uploads go to a temporary name beside the target and are
+renamed into place. Footer reads (row counts, schemas) use HTTP range
+requests.
 """
 
 from __future__ import annotations
@@ -28,7 +25,6 @@ import logging
 import os
 import secrets
 import shutil
-import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -40,11 +36,6 @@ if TYPE_CHECKING:
 from .exceptions import ConfigError, ReadOnlyRootError
 
 logger = logging.getLogger(__name__)
-
-#: Seconds a ``vos`` metadata command (``vls``, ``vmkdir``, ``vmv``, ``vrm``) may take.
-VOS_TIMEOUT_S = 300
-#: Seconds one ``vcp`` transfer may take.
-VOS_TRANSFER_TIMEOUT_S = 3600
 
 
 class Storage:
@@ -372,21 +363,13 @@ class _RangedVOSFile(io.RawIOBase):
 
 
 class VOSpaceStorage(Storage):
-    """VOSpace :class:`Storage` via the ``vos`` CLI (or python binding).
+    """VOSpace :class:`Storage` through the python ``vos`` client.
 
-    ``root`` is a ``vos:`` URI prefix.  Commands are resolved once at init:
-    a ``vos`` binary on PATH wins, the python ``vos`` package is the
-    fallback, and :class:`ConfigError` is raised when neither exists.
-
-    Only a missing node reads as absent (``exists`` False, ``size`` -1,
-    ``list`` empty, ``rm`` a no-op): the ``vos`` commands exit with
-    ``errno.ENOENT`` for it, and the python client raises an error carrying
-    it. Every other failure raises :class:`OSError`, so a denied or
-    unreachable service never looks like missing data. CLI commands time out
-    after :data:`VOS_TIMEOUT_S` (:data:`VOS_TRANSFER_TIMEOUT_S` for ``vcp``).
-
-    CLI flags have not been verified against a live endpoint; argv is
-    centralized in :meth:`_argv`.
+    ``root`` is a ``vos:`` URI prefix. Only a missing node reads as absent
+    (``exists`` False, ``size`` -1, ``list`` empty, ``rm`` a no-op): the
+    client raises an error carrying ``errno.ENOENT`` for it. Every other
+    failure raises :class:`OSError`, so a denied or unreachable service never
+    looks like missing data.
     """
 
     def __init__(self, root: str) -> None:
@@ -395,69 +378,15 @@ class VOSpaceStorage(Storage):
         self.root = root.rstrip("/")
         #: Set when ``root`` lies under a configured read-only community root.
         self.read_only_root = _vos_read_only_root(self.root)
-        self._binary: str | None = shutil.which("vos")
-        self._client = None  # python-vos client when no binary
-        if self._binary is None:
-            try:
-                import vos  # type: ignore
-
-                self._client = vos.Client()
-            except Exception as exc:
-                raise ConfigError(
-                    "VOSpace cache root requires the 'vos' CLI on PATH or the python "
-                    f"'vos' package (neither available: {exc}). Install one to sync "
-                    "with vos: roots."
-                ) from exc
-        self._ensure_root()
-
-    # ------------------------------------------------------------------ CLI
-    def _argv(self, cmd: str, *args: str) -> builtins.list[str]:
-        """Build the ``vos`` CLI argv for ``cmd`` (centralised for adaptation)."""
-
-        def uri(rel: str) -> str:
-            return f"{self.root}/{_safe_rel(rel)}".replace("//", "/")
-
-        if cmd == "list":
-            return ["vos", "vls", uri(args[0] if args else "")]
-        if cmd == "list-top":
-            return ["vos", "vls", uri(args[0] if args else "")]
-        if cmd == "mkdir":
-            return ["vos", "vmkdir", "-p", uri(args[0] if args else "")]
-        if cmd == "put":
-            return ["vos", "vcp", args[0], uri(args[1])]
-        if cmd == "get":
-            return ["vos", "vcp", uri(args[0]), args[1]]
-        if cmd == "mv":
-            return ["vos", "vmv", uri(args[0]), uri(args[1])]
-        if cmd == "rm":
-            return ["vos", "vrm", uri(args[0] if args else "")]
-        raise ValueError(f"unknown vos command {cmd!r}")
-
-    def _run(self, argv: builtins.list[str]) -> subprocess.CompletedProcess[str]:
-        timeout = VOS_TRANSFER_TIMEOUT_S if argv[1:2] == ["vcp"] else VOS_TIMEOUT_S
         try:
-            return subprocess.run(
-                argv,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=timeout,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise OSError(f"{' '.join(argv[:2])} timed out after {timeout} s: {argv[-1]}") from exc
+            import vos  # type: ignore
 
-    @staticmethod
-    def _missing(proc: subprocess.CompletedProcess[str]) -> bool:
-        """True when a failed ``vos`` command reports a missing node (ENOENT).
-
-        An argparse usage error also exits 2; it is a failure, not absence.
-        """
-        return proc.returncode == errno.ENOENT and not proc.stderr.lstrip().startswith("usage:")
-
-    @staticmethod
-    def _failure(argv: builtins.list[str], proc: subprocess.CompletedProcess[str]) -> OSError:
-        detail = proc.stderr.strip() or f"exit status {proc.returncode}"
-        return OSError(f"{' '.join(argv[:2])} failed for {argv[-1]}: {detail}")
+            self._client = vos.Client()
+        except Exception as exc:
+            raise ConfigError(
+                f"A vos: root needs the python 'vos' package (pip install vos) ({exc})."
+            ) from exc
+        self._ensure_root()
 
     def _uri(self, rel: str) -> str:
         return f"{self.root}/{_safe_rel(rel)}"
@@ -470,73 +399,31 @@ class VOSpaceStorage(Storage):
             )
 
     def _ensure_root(self) -> None:
-        if self._binary is not None:
-            argv = ["vos", "vls", str(self.root)]
-            proc = self._run(argv)
-            if proc.returncode == 0:
-                return
-            if not self._missing(proc):
-                raise ConfigError(
-                    f"Cannot access VOSpace root {self.root}: {self._failure(argv, proc)}"
-                )
-            self._check_writable()
-            mk = self._run(["vos", "vmkdir", "-p", str(self.root)])
-            if mk.returncode != 0:
-                raise ConfigError(f"Cannot create VOSpace root {self.root}: {mk.stderr.strip()}")
-            return
-        try:  # python-vos fallback
-            self._client.get_node(self.root)  # type: ignore[union-attr]
+        try:
+            self._client.get_node(self.root)
             return
         except Exception as exc:
             if not _vos_missing(exc):
                 raise ConfigError(f"Cannot access VOSpace root {self.root}: {exc}") from exc
         self._check_writable()
         try:
-            self._client.mkdir(self.root)  # type: ignore[union-attr]
+            self._client.mkdir(self.root)
         except Exception as exc:
             raise ConfigError(f"Cannot create VOSpace root {self.root}: {exc}") from exc
 
     def _node(self, rel: str):
         """The python-vos node at ``rel``, or ``None`` when it does not exist."""
         try:
-            return self._client.get_node(self._uri(rel))  # type: ignore[union-attr]
+            return self._client.get_node(self._uri(rel))
         except Exception as exc:
             if _vos_missing(exc):
                 return None
             raise OSError(f"vos get_node failed for {self._uri(rel)}: {exc}") from exc
 
     def exists(self, rel: str) -> bool:
-        if self._binary is not None:
-            argv = self._argv("list-top", rel)
-            proc = self._run(argv)
-            if proc.returncode == 0:
-                return True
-            if self._missing(proc):
-                return False
-            raise self._failure(argv, proc)
         return self._node(rel) is not None
 
     def size(self, rel: str) -> int:
-        if self._binary is not None:
-            # vls -l long listing: "<perms> <owner> <group> <size> <date> <name>"
-            # (layout varies across clients, but the size column always follows
-            # at least three leading non-numeric fields).  Take the FIRST
-            # integer token at index >= 3 — the date token ("2024-01-01") is
-            # not all-digits so it never wins.  Unparsable or missing -> -1,
-            # and the mirror's manifest logic treats -1 as "unknown, always
-            # refetch"; a failed command raises.
-            argv = ["vos", "vls", "-l", self._uri(rel)]
-            proc = self._run(argv)
-            if proc.returncode != 0:
-                if self._missing(proc):
-                    return -1
-                raise self._failure(argv, proc)
-            for line in proc.stdout.splitlines():
-                parts = line.split()
-                for tok in parts[3:]:
-                    if tok.isdigit():
-                        return int(tok)
-            return -1
         node = self._node(rel)
         if node is None:
             return -1
@@ -547,21 +434,8 @@ class VOSpaceStorage(Storage):
 
     def list(self, rel: str) -> builtins.list[str]:
         """Entry names directly under ``rel`` (non-recursive; dirs w/o trailing slash)."""
-        if self._binary is not None:
-            argv = self._argv("list", rel)
-            proc = self._run(argv)
-            if proc.returncode != 0:
-                if self._missing(proc):
-                    return []
-                raise self._failure(argv, proc)
-            names = []
-            for line in proc.stdout.splitlines():
-                name = line.strip().rstrip("/").rsplit("/", 1)[-1]
-                if name and name not in names:
-                    names.append(name)
-            return sorted(names)
         try:
-            nodes = self._client.listdir(self._uri(rel))  # type: ignore[union-attr]
+            nodes = self._client.listdir(self._uri(rel))
         except Exception as exc:
             if _vos_missing(exc):
                 return []
@@ -577,8 +451,7 @@ class VOSpaceStorage(Storage):
     def read_parquet(self, rel: str, columns: builtins.list[str] | None = None) -> pl.DataFrame:
         """Stage the file (or ``Npix=N/`` directory) in and read ``columns`` of it.
 
-        VOSpace has no ranged reads through the ``vos`` CLI, so the whole
-        partition is transferred whatever ``columns`` selects.
+        The whole partition is transferred whatever ``columns`` selects.
         """
         import tempfile
 
@@ -599,27 +472,13 @@ class VOSpaceStorage(Storage):
     def parquet_footers(self, rel: str) -> builtins.list[pq.FileMetaData]:
         """Footers of the file or ``Npix=N/`` partition at ``rel``.
 
-        The python client reads only each footer, through HTTP range
-        requests. The ``vos`` CLI has no ranged read, so with it the whole
-        file or partition is staged in once.
+        Only each footer is read, through HTTP range requests.
         """
         import pyarrow.parquet as pq  # noqa: PLC0415
 
-        if self._binary is not None:
-            import tempfile  # noqa: PLC0415
-
-            tmpdir = tempfile.mkdtemp(prefix="xmatcher-vos-footer-")
-            local = Path(tmpdir) / "part.parquet"
-            try:
-                self.stage_in(rel, local)
-                if not local.exists():
-                    raise FileNotFoundError(rel)
-                return [pq.read_metadata(f) for f in _parquet_files(local)]
-            finally:
-                shutil.rmtree(tmpdir, ignore_errors=True)
         uri = self._uri(rel)
         try:
-            is_dir = self._client.isdir(uri)  # type: ignore[union-attr]
+            is_dir = self._client.isdir(uri)
         except Exception as exc:
             if _vos_missing(exc):
                 raise FileNotFoundError(uri) from exc
@@ -653,31 +512,19 @@ class VOSpaceStorage(Storage):
 
     def rename(self, src: str, dst: str) -> None:
         self._check_writable()
-        if self._binary is not None:
-            argv = self._argv("mv", src, dst)
-            proc = self._run(argv)
-            if proc.returncode != 0:
-                raise self._failure(argv, proc)
-            return
         try:
-            self._client.move(self._uri(src), self._uri(dst))  # type: ignore[union-attr]
+            self._client.move(self._uri(src), self._uri(dst))
         except Exception as exc:
             raise OSError(f"vos move failed: {exc}") from exc
 
     def mkdir(self, rel: str) -> None:
-        """Create the container ``rel`` and every missing ancestor (``vmkdir -p``)."""
+        """Create the container ``rel`` and every missing ancestor (like ``vmkdir -p``)."""
         self._check_writable()
-        if self._binary is not None:
-            argv = self._argv("mkdir", rel)
-            proc = self._run(argv)
-            if proc.returncode != 0:
-                raise self._failure(argv, proc)
-            return
         parts = [part for part in _safe_rel(rel).split("/") if part]
         for depth in range(1, len(parts) + 1):
-            self._python_mkdir_one("/".join(parts[:depth]))
+            self._mkdir_one("/".join(parts[:depth]))
 
-    def _python_mkdir_one(self, rel: str) -> None:
+    def _mkdir_one(self, rel: str) -> None:
         """Ensure one container level exists through the python client."""
         uri = self._uri(rel)
         node = self._node(rel)
@@ -686,46 +533,45 @@ class VOSpaceStorage(Storage):
                 return
             raise OSError(f"vos mkdir failed: {uri} exists and is not a container")
         try:
-            self._client.mkdir(uri)  # type: ignore[union-attr]
+            self._client.mkdir(uri)
         except Exception as exc:
-            # A concurrent creator may win between get_node and mkdir. Match
-            # the CLI's `vmkdir -p` behavior only if the resulting node is a
-            # container; an existing data node is still an error.
+            # A concurrent creator may win between get_node and mkdir: that
+            # is fine when the node is a container; an existing data node is
+            # still an error.
             try:
-                node = self._client.get_node(uri)  # type: ignore[union-attr]
+                node = self._client.get_node(uri)
             except Exception:
                 raise OSError(f"vos mkdir failed: {exc}") from exc
             if getattr(node, "type", None) == "vos:ContainerNode":
                 return
             raise OSError(f"vos mkdir failed: {exc}") from exc
 
-    def _python_put(self, local: Path, rel: str) -> None:
-        """Store a local file under ``rel`` via the python-vos fallback."""
-        # CI covers the protocol through a fake client.
+    def _put(self, local: Path, rel: str) -> None:
+        """Store a local file under ``rel``."""
         try:
-            self._client.copy(str(local), self._uri(rel))  # type: ignore[union-attr]
+            self._client.copy(str(local), self._uri(rel))
         except Exception as exc:
-            raise OSError(f"vos vcp failed: {exc}") from exc
+            raise OSError(f"vos copy failed: {exc}") from exc
 
     def _in_get(self, rel: str, local: Path) -> None:
         uri = self._uri(rel)
         try:
-            is_dir = self._client.isdir(uri)  # type: ignore[union-attr]
+            is_dir = self._client.isdir(uri)
         except Exception as exc:
             raise OSError(f"vos isdir failed for {uri}: {exc}") from exc
         if is_dir:
-            # `vcp` copies containers recursively; the client copies one file.
+            # The client copies one file; a container is copied file by file.
             local.mkdir(parents=True, exist_ok=True)
             for name in self.list(rel):
                 self._in_get(f"{rel.rstrip('/')}/{name}", local / name)
             return
         try:
-            self._client.copy(uri, str(local))  # type: ignore[union-attr]
+            self._client.copy(uri, str(local))
         except Exception as exc:
-            raise OSError(f"vos vcp failed: {exc}") from exc
+            raise OSError(f"vos copy failed: {exc}") from exc
 
     def _mkdir_parents(self, rel: str) -> None:
-        """Ensure every parent container of ``rel`` exists (vcp creates none)."""
+        """Ensure every parent container of ``rel`` exists (a copy creates none)."""
         parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
         self.mkdir(parent)
 
@@ -743,13 +589,7 @@ class VOSpaceStorage(Storage):
         tmp_name = f".{name}.{secrets.token_hex(8)}.part"
         tmp_rel = f"{parent}/{tmp_name}" if parent else tmp_name
         try:
-            if self._binary is not None:
-                argv = self._argv("put", str(local), tmp_rel)
-                proc = self._run(argv)
-                if proc.returncode != 0:
-                    raise self._failure(argv, proc)
-            else:
-                self._python_put(local, tmp_rel)
+            self._put(local, tmp_rel)
             self.rm(rel)
             self.rename(tmp_rel, rel)
         except BaseException:
@@ -760,25 +600,12 @@ class VOSpaceStorage(Storage):
             raise
 
     def stage_in(self, rel: str, local: Path) -> None:
-        if self._binary is not None:
-            # `vcp` is always recursive: a container arrives as a directory.
-            argv = self._argv("get", rel, str(local))
-            proc = self._run(argv)
-            if proc.returncode != 0:
-                raise self._failure(argv, proc)
-            return
         self._in_get(rel, local)
 
     def rm(self, rel: str) -> None:
         self._check_writable()
-        if self._binary is not None:
-            argv = self._argv("rm", rel)
-            proc = self._run(argv)
-            if proc.returncode != 0 and not self._missing(proc):
-                raise self._failure(argv, proc)
-            return
         try:
-            self._client.delete(self._uri(rel))  # type: ignore[union-attr]
+            self._client.delete(self._uri(rel))
         except Exception as exc:
             if not _vos_missing(exc):
                 raise OSError(f"vos delete failed for {self._uri(rel)}: {exc}") from exc
