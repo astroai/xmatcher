@@ -509,6 +509,10 @@ def match_columns(src: CatalogueSource, spec: MatchSpec, *, side: int) -> dict[s
         need(_error_columns(src), "positional error")
     if moves:
         need(_motion_columns(src), "epoch/motion")
+    elif spec.target_epoch is not None and src.epoch is None:
+        # Without a catalogue epoch each row's own dates it: the alignment
+        # reads it to report the rows away from the target that cannot move.
+        need([src.epoch_column], "epoch/motion")
     need(spec.prior_columns, "prior_columns")
     need(spec.extra_distance_cols, "extra_distance_cols")
     if spec.matcher in ("ml", "xgb"):

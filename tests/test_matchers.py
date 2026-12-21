@@ -3158,3 +3158,29 @@ def test_stilts_skyerr_best_keeps_the_in_radius_candidate():
         for engine in ("fast", "stilts")
     }
     assert out["stilts"] == out["fast"] == [(1, 2)]
+
+
+def test_column_projection_keeps_the_epoch_column_the_alignment_reads(tmp_path, caplog):
+    """A catalogue dated by an epoch column, without motion or a catalogue
+    epoch, is checked against target_epoch row by row: projecting its columns
+    keeps the epoch column (it used to fail with a missing-column error)."""
+    from xmatcher import CrossMatch
+
+    pl.DataFrame(
+        {"id": [1, 2], "ra": [10.0, 20.0], "dec": [0.0, 0.0], "obs": [2010.0, 2012.0], "x": [1, 2]}
+    ).write_parquet(tmp_path / "a.parquet")
+    pl.DataFrame({"id": [1, 2], "ra": [10.0, 20.0], "dec": [0.0, 0.0]}).write_parquet(
+        tmp_path / "b.parquet"
+    )
+    with caplog.at_level(logging.WARNING, logger="xmatcher"):
+        result = CrossMatch().crossmatch(
+            str(tmp_path / "a.parquet"),
+            str(tmp_path / "b.parquet"),
+            target_epoch=2016.0,
+            epoch_column_1="obs",
+            columns_1=["id", "x"],
+            radius_arcsec=1.0,
+        )
+    assert result.height == 2
+    assert "obs" in result.columns
+    assert any("2 of 2 rows" in r.getMessage() for r in caplog.records)

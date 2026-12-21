@@ -38,7 +38,6 @@ from .exceptions import CrossMatchError
 from .matchers import (
     _ONE_TO_ONE_FIND_MODES,
     MatchSpec,
-    _motion_columns,
     _require_declared_columns,
     _right_column_renames,
     align_to_epoch,
@@ -430,7 +429,7 @@ def _alignment_columns(
     names: Sequence[str], src: CatalogueSource, spec: MatchSpec, *, side: int
 ) -> list[str]:
     """The columns of ``names`` the epoch alignment of ``src`` reads."""
-    needed = {*match_columns(src, spec, side=side), *_motion_columns(src)}
+    needed = set(match_columns(src, spec, side=side))
     if spec.pm_prior and spec.pm_prior_magnitude_column:
         needed.add(spec.pm_prior_magnitude_column)
     return [name for name in names if name in needed]
