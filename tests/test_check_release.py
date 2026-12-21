@@ -206,3 +206,15 @@ def test_wheel_integrity_checks_still_run_under_python_optimized_mode(tmp_path):
     )
     assert result.returncode != 0
     assert "wheel package file differs" in result.stderr
+
+
+def test_package_files_include_every_module_of_every_subpackage() -> None:
+    """The wheel ships subpackages such as xmatcher.cli: the check must expect them."""
+    expected = {
+        path.relative_to(ROOT / "src").as_posix()
+        for path in (ROOT / "src/xmatcher").rglob("*.py")
+        if "__pycache__" not in path.parts
+    }
+    listed = {path.relative_to(ROOT / "src").as_posix() for path in package_files(ROOT)}
+    assert "xmatcher/cli/match.py" in expected
+    assert expected <= listed

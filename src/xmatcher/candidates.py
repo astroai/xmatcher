@@ -28,6 +28,16 @@ from .sources import CatalogueSource
 # v2: prefixed file checksums, no score semantics (pairs carry no score), and
 # verified namespace-order, epoch and survey-pair invariants.
 _SCHEMA = "xmatch.candidates.release.v2"
+# The source inventory columns that sources.parquet keeps (with candidate_count).
+_INVENTORY_COLUMNS = (
+    "source_id",
+    "release_namespace",
+    "native_id",
+    "native_id_type",
+    "ra_deg",
+    "dec_deg",
+    "epoch_jyear",
+)
 _PAIR_SCHEMA = {
     "source_id": pl.String,
     "candidate_id": pl.String,
@@ -109,17 +119,8 @@ def write_candidate_release(
         inventories = []
         for index, (namespace, source) in enumerate(ordered):
             inventory = source_inventory(source)
-            coords = inventory.select(
-                "source_id",
-                "release_namespace",
-                "native_id",
-                "native_id_type",
-                "ra_deg",
-                "dec_deg",
-                "epoch_jyear",
-            )
             invalid = (
-                coords.select(
+                inventory.select(
                     (
                         pl.col("ra_deg").is_null()
                         | ~pl.col("ra_deg").is_finite()
@@ -133,7 +134,6 @@ def write_candidate_release(
             )
             if invalid:
                 raise ValueError(f"{namespace} contains invalid coordinates")
-            inventories.append(coords)
             motion_fields = {
                 "pm_ra_column": source.pm_ra_column,
                 "pm_dec_column": source.pm_dec_column,
@@ -143,21 +143,28 @@ def write_candidate_release(
             motion_aliases = {
                 key: f"_candidate_{key}" for key, name in motion_fields.items() if name
             }
-            projected = inventory.select(
-                "source_id",
-                "release_namespace",
-                "ra_deg",
-                "dec_deg",
-                "epoch_jyear",
+            # Source IDs are hashed once per source, into this scratch
+            # inventory; the match input and sources.parquet both read it.
+            hashed = scratch / f"inventory-{index}.parquet"
+            inventory.select(
+                *_INVENTORY_COLUMNS,
                 *[
                     pl.col("native").struct.field(name).alias(motion_aliases[key])
                     for key, name in motion_fields.items()
                     if name
                 ],
-            )
+            ).sink_parquet(hashed, engine="streaming")
+            validate_source_inventory(hashed)
+            inventories.append(pl.scan_parquet(hashed).select(_INVENTORY_COLUMNS))
             path = scratch / f"input-{index}.parquet"
-            projected.sink_parquet(path, engine="streaming")
-            validate_source_inventory(path)
+            pl.scan_parquet(hashed).select(
+                "source_id",
+                "release_namespace",
+                "ra_deg",
+                "dec_deg",
+                "epoch_jyear",
+                *motion_aliases.values(),
+            ).sink_parquet(path, engine="streaming")
             normalized[namespace] = dataclasses.replace(
                 source,
                 path=path,

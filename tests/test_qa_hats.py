@@ -18,7 +18,8 @@ import pytest
 from astropy.coordinates import Latitude, Longitude
 
 from xmatcher import cli, hats_native, mirror
-from xmatcher.hats_qa import _propagate_unit_vec, qa_hats
+from xmatcher.astro_utils import propagate_proper_motion
+from xmatcher.hats_qa import qa_hats
 
 
 def _hp29(ra: np.ndarray, dec: np.ndarray) -> np.ndarray:
@@ -97,12 +98,13 @@ def _make_gaia_and_target(tmp_path: Path, *, flip_pm_sign: bool = False) -> tupl
         threshold=40,
     )
 
-    # Target observed at J2005.0 (dt = -12.5 yr from J2017.5); shift by +/- dt.
+    # Target observed at J2005.0 (dt = -12.5 yr from J2017.5), moved as a match
+    # moves Gaia; a flipped sign moves it the other way.
     dt = -12.5
     sign = -1.0 if flip_pm_sign else 1.0
-    vecs_t = _propagate_unit_vec(ra_g, dec_g, pmra, pmdec, sign * dt)
-    ra_t = (np.rad2deg(np.arctan2(vecs_t[:, 1], vecs_t[:, 0])) + 360.0) % 360.0
-    dec_t = np.rad2deg(np.arcsin(np.clip(vecs_t[:, 2], -1.0, 1.0)))
+    ra_t, dec_t = propagate_proper_motion(
+        ra_g, dec_g, pmra, pmdec, np.full(n, 2017.5), 2017.5 + sign * dt
+    )
     # Add tiny 20 mas astrometric noise.
     ra_t = (ra_t + rng.normal(0.0, 0.02 / 3600.0, size=n)) % 360.0
     dec_t = np.clip(dec_t + rng.normal(0.0, 0.02 / 3600.0, size=n), -90.0, 90.0)
@@ -480,10 +482,7 @@ def test_qa_hats_ra_zero_wrap_pm_sign_and_cross_partition_dup_ids(tmp_path: Path
     )
     gaia_dir = _write_hats_v1(tmp_path / "gaia_wrap", gaia_df, epoch="J2017.5", threshold=20)
 
-    dt = -10.0  # J2007.5
-    vecs_t = _propagate_unit_vec(ra_g, dec_g, pmra, pmdec, dt)
-    ra_t = (np.rad2deg(np.arctan2(vecs_t[:, 1], vecs_t[:, 0])) + 360.0) % 360.0
-    dec_t = np.rad2deg(np.arcsin(np.clip(vecs_t[:, 2], -1.0, 1.0)))
+    ra_t, dec_t = propagate_proper_motion(ra_g, dec_g, pmra, pmdec, np.full(n, 2017.5), 2007.5)
 
     # Duplicate ID across two well-separated sky partitions (order 0 pixels).
     ids = list(range(1, n + 1))
@@ -964,12 +963,12 @@ def test_colour_locus_moves_gaia_to_each_rows_epoch(tmp_path: Path) -> None:
     )
     gaia_dir = _write_hats_v1(tmp_path / "gaia", gaia, epoch="J2016.0", threshold=30)
     obs = np.where(np.arange(n) % 2 == 0, 2000.0, 2030.0)
-    vec = _propagate_unit_vec(ra_g, dec_g, pmra, pmdec, obs - 2016.0)
+    ra_t, dec_t = propagate_proper_motion(ra_g, dec_g, pmra, pmdec, np.full(n, 2016.0), obs)
     target = pl.DataFrame(
         {
             "objID": np.arange(n, dtype=np.int64),
-            "ra": (np.rad2deg(np.arctan2(vec[:, 1], vec[:, 0])) + 360.0) % 360.0,
-            "dec": np.rad2deg(np.arcsin(np.clip(vec[:, 2], -1.0, 1.0))),
+            "ra": ra_t,
+            "dec": dec_t,
             "obs_epoch": obs,
             "rmag": g_mag + 0.35,
         }

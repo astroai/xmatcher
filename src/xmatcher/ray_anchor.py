@@ -1121,7 +1121,9 @@ def _write_metadata(
     if plan.anchor_subset is not None:
         # A partial master (pilot): name the anchor partitions it covers.
         props["xmatcher_anchor_partitions"] = " ".join(f"{o}/{p}" for o, p in plan.anchor_subset)
-    return write_hats_metadata(out, info_rows, props)
+    return write_hats_metadata(
+        out, info_rows, props, file_keys=(_INVALID_META_KEY, _WRITER_META_KEY)
+    )
 
 
 # --------------------------------------------------------------------------- #

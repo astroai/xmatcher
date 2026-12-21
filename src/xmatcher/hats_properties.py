@@ -21,7 +21,7 @@ import math
 import os
 import re
 import secrets
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -312,14 +312,19 @@ def partition_info(root: Path, pixels: Sequence[tuple[int, int, Path]]) -> pl.Da
 
 
 def _write_footer_files(
-    base: Path, parts: Sequence[_Partition], schema: pa.Schema | None = None
+    base: Path,
+    parts: Sequence[_Partition],
+    schema: pa.Schema | None = None,
+    file_keys: Collection[str] = (),
 ) -> pa.Schema | None:
     """``_common_metadata`` and ``_metadata`` under ``base`` from the footers of ``parts``.
 
     Every file must have the first one's schema (Arrow and Parquet), or
     ``_metadata`` could not list its row groups: a file that differs raises,
-    naming both. ``schema`` is used when there are no files. Returns the
-    schema written (``None`` with neither).
+    naming both. ``schema`` is used when there are no files. ``file_keys``
+    are footer keys that describe one file (a Ray partition's bookkeeping):
+    the tree files leave them out. Returns the schema written (``None`` with
+    neither).
     """
     import pyarrow.parquet as pq  # noqa: PLC0415
 
@@ -343,9 +348,27 @@ def _write_footer_files(
             version = first[1].format_version
     if schema is None:
         return None
-    _replace(base / "_common_metadata", lambda t: pq.write_metadata(schema, t, version=version))
+    keys = {k.encode() for k in file_keys}
+    if keys & set(schema.metadata or {}):  # pyarrow copies footer keys into the Arrow schema
+        schema = schema.with_metadata(
+            {k: v for k, v in (schema.metadata or {}).items() if k not in keys}
+        )
+    tree_schema = schema
+    _replace(
+        base / "_common_metadata", lambda t: pq.write_metadata(tree_schema, t, version=version)
+    )
     if first is None:
         (base / "_metadata").unlink(missing_ok=True)
+        return schema
+    if keys & set(first[1].metadata or {}):
+        # A footer's key-value metadata cannot be edited: rebuilt from the
+        # Arrow schema, as xmatcher's own (polars) partitions round-trip.
+        _replace(
+            base / "_metadata",
+            lambda t: pq.write_metadata(
+                tree_schema, t, metadata_collector=footers, version=version
+            ),
+        )
         return schema
     # The files' own footers, combined: their Parquet schema is kept as
     # written (a schema converted back from Arrow may not match theirs). The
@@ -387,6 +410,7 @@ def write_hats_metadata(
     props: Mapping[str, str],
     *,
     schema: pa.Schema | None = None,
+    file_keys: Collection[str] = (),
 ) -> dict[str, int]:
     """Write the metadata of a new tree whose partition files are on disk.
 
@@ -395,7 +419,9 @@ def write_hats_metadata(
     ``props`` come from :func:`hats_properties`; the written properties add
     ``hats_nrows``, ``hats_max_depth``, ``hats_npix_suffix=.parquet`` and
     ``hats_version=v1.0``, and every column they name must be in the tree.
-    ``schema`` is the tree's schema when it has no partition.
+    ``schema`` is the tree's schema when it has no partition. ``file_keys``
+    are partition-footer keys that describe one file; ``_common_metadata``
+    and ``_metadata`` leave them out.
 
     Layout follows the HATS spec (and ``hats.io.validation`` strict mode):
     root ``hats.properties`` and ``partition_info.csv``; ``dataset/`` holds
@@ -428,7 +454,7 @@ def write_hats_metadata(
             # could not name the partition; pyarrow writes one empty row group.
             _rewrite_with_a_row_group(part.path)
             parts[i] = _read_partitions([(part.order, part.pix, part.path)])[0]
-    written = _write_footer_files(dataset, parts, schema)
+    written = _write_footer_files(dataset, parts, schema, file_keys)
     if written is not None:
         missing = [c for c in named_columns(props) if c not in written.names]
         if missing:

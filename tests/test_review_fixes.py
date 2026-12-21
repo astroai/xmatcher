@@ -97,10 +97,16 @@ def test_anchor_partition_footer_carries_dropped_row_counts(anchor_run) -> None:
 
 
 def test_anchor_tree_metadata_omits_partition_bookkeeping(anchor_run) -> None:
-    """R22: the footer key stays in the partition, not the tree's _metadata."""
+    """R22: the footer keys stay in the partition, not the tree's metadata files."""
     _, out = anchor_run
-    meta = pq.read_metadata(out / "dataset" / "_metadata").metadata or {}
-    assert ray_anchor._INVALID_META_KEY.encode() not in meta
+    keys = {ray_anchor._INVALID_META_KEY.encode(), ray_anchor._WRITER_META_KEY.encode()}
+    for name in ("_metadata", "_common_metadata"):
+        assert not keys & set(pq.read_metadata(out / "dataset" / name).metadata or {}), name
+    assert keys <= set(pq.read_metadata(_outputs(out)[0]).metadata or {})
+    # Every partition's row groups are still listed.
+    assert pq.read_metadata(out / "dataset" / "_metadata").num_rows == sum(
+        pq.read_metadata(f).num_rows for f in _outputs(out)
+    )
 
 
 def test_anchor_fingerprint_covers_the_motion_halo(tmp_path: Path) -> None:
