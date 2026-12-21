@@ -1767,15 +1767,19 @@ def _tap_count_query(fetch: CatalogueSource, window: tuple[Any, Any] | None = No
 
 
 def _file_sha256(cache: Storage, rel: str) -> str:
-    """SHA-256 of the parquet bytes stored at ``rel`` (manifest signature)."""
+    """SHA-256 of the parquet bytes stored at ``rel`` (manifest signature), streamed."""
+
+    def digest(path: Path) -> str:
+        with path.open("rb") as handle:
+            return hashlib.file_digest(handle, "sha256").hexdigest()
+
     if isinstance(cache, LocalStorage):
-        data = Path(cache.root / rel).read_bytes()
-        return hashlib.sha256(data).hexdigest()
+        return digest(Path(cache.root / rel))
     tmpdir = Path(tempfile.mkdtemp(prefix="xmatcher-hash-"))
     try:
         local = tmpdir / "page.parquet"
         cache.stage_in(rel, local)
-        return hashlib.sha256(local.read_bytes()).hexdigest()
+        return digest(local)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
