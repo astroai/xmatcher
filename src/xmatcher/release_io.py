@@ -26,7 +26,7 @@ import shutil
 from collections.abc import Iterator, Mapping
 from json.encoder import encode_basestring_ascii
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import polars as pl
 
@@ -100,7 +100,7 @@ class DistinctKeys:
         self._held_rows = 0
         self._spill: _Partitions | None = None
 
-    def __enter__(self) -> DistinctKeys:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc: object) -> None:

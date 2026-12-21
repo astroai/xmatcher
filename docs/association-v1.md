@@ -206,7 +206,23 @@ publication, and endpoint-aware delta verification. `additional_members`
 retains isolated sources and sources whose edges the decision policy excluded.
 `construct_association_components_from_edge_shards` applies the same
 component-ID rule to Parquet edge shards without reading or verifying an
-association release; every edge is included.
+association release; every edge is included. Shard ID columns must hold strings
+or integers; integers are spelled exactly, as `str(int)`.
+
+Both constructors hold edges, members, the parent memberships and the
+crosswalk as Polars columns. Endpoints are encoded as integers by a join and
+components come from `scipy.sparse.csgraph.connected_components`. Member lines,
+member digests, component IDs and parent overlaps are then computed a column
+at a time, so the per-component Python work is two SHA-256 calls and building
+the returned objects. Delta classification works the same way: one verified
+read of each component release and the crosswalk, then joins and group-bys.
+
+A member may belong to one component only, and an equivalence crosswalk must
+be one-to-one. The writers and verifiers check both at the end of the file with
+`release_io.DistinctKeys`. Up to 2 million keys are held in memory. Beyond that,
+keys are written to hash-partitioned Arrow spill files next to the release
+being written, or in the system temporary directory while verifying, so the
+check does not need all keys in memory.
 
 ```python
 from xmatcher.association import (
