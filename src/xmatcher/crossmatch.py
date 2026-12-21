@@ -351,6 +351,24 @@ def _merge_cones(
     return pl.concat(kept, how="vertical_relaxed")
 
 
+def _mark_member(lf: pl.LazyFrame, ra_column: str, k: int) -> pl.LazyFrame:
+    """Append catalogue ``k`` to ``_src_cats`` on the rows it contributed to.
+
+    Inputs have finite positions, so a row holds catalogue ``k`` exactly when
+    that catalogue's RA column is not null.
+    """
+    present = pl.col(ra_column).is_not_null()
+    tags = pl.col("_src_cats")
+    return lf.with_columns(
+        pl.when(present & tags.is_not_null())
+        .then(tags + f"+{k}")
+        .when(present)
+        .then(pl.lit(str(k)))
+        .otherwise(tags)
+        .alias("_src_cats")
+    )
+
+
 # Joins that keep rows without a catalogue-1 match, whose catalogue-1
 # position is therefore null.
 _FULL_OUTER_JOINS = frozenset({"1or2", "all"})
@@ -2415,20 +2433,9 @@ class CrossMatch:
         if prev_ra is not None and prev_dec is not None:
             union_positions.append((prev_ra, prev_dec))
         if union_match:
-            # Per-row detection: which catalogue(s) contributed?  Requires BOTH
-            # RA and Dec to be non-null on a side.
-            accum_lf = accum_lf.with_columns(
-                pl.when(
-                    pl.col(prev_ra).is_not_null()
-                    & pl.col(prev_dec).is_not_null()
-                    & pl.col(first_ra).is_not_null()
-                )
-                .then(pl.lit("1+2"))
-                .when(pl.col(prev_ra).is_not_null())
-                .then(pl.lit("2"))
-                .otherwise(pl.lit("1"))
-                .alias("_src_cats")
-            )
+            accum_lf = accum_lf.with_columns(pl.lit(None, dtype=pl.String).alias("_src_cats"))
+            accum_lf = _mark_member(accum_lf, first_ra, 1)
+            accum_lf = _mark_member(accum_lf, prev_ra, 2)
 
         # Remaining catalogues.
         for i in range(2, n_total):
@@ -2505,21 +2512,7 @@ class CrossMatch:
                 union_positions.append((rN_ra_in_result, rN_dec_in_result))
 
             if union_match:
-                # Per-row detection: did this accumulator row match the new
-                # catalogue?  Check the right side's coordinate columns only
-                # (they are null for an unmatched right row).
-                cat_tag = f"+{i + 1}"
-                cat_only = str(i + 1)
-                accum_lf = accum_lf.with_columns(
-                    pl.when(
-                        pl.col(rN_ra_in_result).is_not_null() & pl.col("_src_cats").is_not_null()
-                    )
-                    .then(pl.col("_src_cats") + pl.lit(cat_tag))
-                    .when(pl.col(rN_ra_in_result).is_not_null())
-                    .then(pl.lit(cat_only))
-                    .otherwise(pl.col("_src_cats"))
-                    .alias("_src_cats")
-                )
+                accum_lf = _mark_member(accum_lf, rN_ra_in_result, i + 1)
 
             prev_ra, prev_dec = rN_ra_in_result, rN_dec_in_result
 
