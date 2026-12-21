@@ -49,7 +49,6 @@ sources = [
 observations = write_observation_release(
     "releases/observations-1",
     sources,
-    release_id="example-observations-1",
     provenance={"software_version": "local-development", "acquisition": "pinned local inputs"},
 )
 candidates = write_candidate_release(
@@ -62,7 +61,8 @@ candidates = write_candidate_release(
 ```
 
 Both writers refuse to replace existing releases, stage in a sibling temporary
-directory, and publish Parquet files with checksum manifests. Candidate releases
+directory under an exclusive writer lock, and publish Parquet files with
+checksum manifests. Both release IDs are derived from the manifest content. Candidate releases
 require local, ICRS inputs with unique `release_namespace` values. A candidate
 release directory holds:
 
@@ -74,16 +74,21 @@ release directory holds:
   `sep_arcsec` and `evaluation_epoch_jyear`, sorted by (`source_id`,
   `candidate_id`); within each survey pair the source side is the
   lexicographically smaller namespace;
-- `manifest.json`: schema `xmatch.candidates.release.v1`, counts, file SHA-256
-  checksums, `input_release_ids`, the search parameters, `score_semantics:
-  "ranking_score"`, `association_state: "unevaluated_candidates"`, the supplied
-  provenance, execution statistics, and a `release_id` (the schema name plus the
-  SHA-256 of the manifest without its execution statistics).
+- `manifest.json`: schema `xmatch.candidates.release.v2`, counts, file
+  checksums (`sha256:<hex>`), the sorted `input_release_ids`, the search
+  parameters (`radius_arcsec`, `target_epoch`, sorted `survey_pairs`),
+  `association_state: "unevaluated_candidates"`, the supplied provenance,
+  execution statistics, and a `release_id` (the schema name plus the SHA-256 of
+  the manifest without its execution statistics). Pairs carry no score, so the
+  manifest declares no score semantics.
 
 Namespaced source IDs distinguish identical native IDs in different releases.
 `candidate_count` is graph degree, not confidence or the number of physical objects.
 `verify_candidate_release` rechecks checksums, counts, endpoint references and
-the release ID.
+the release ID, and the documented invariants: each pair's source side has the
+smaller namespace and belongs to a declared survey pair, `target_epoch` is null
+or a finite positive Julian year, and every row's `evaluation_epoch_jyear` is
+that target epoch.
 
 ## Candidate scope and association alternatives
 

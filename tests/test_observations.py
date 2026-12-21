@@ -104,11 +104,12 @@ def test_linear_calibration_and_inverse_variance_keep_signed_flux_and_sentinels(
         ],
     )
     table = normalize_photometry(source).collect()
-    assert table["flux_jy"].to_list() == [-2e-6, 2e-6, None]
+    # An inverse variance of 0 is no measurement: missing, not an invalid error.
+    assert table["flux_jy"].to_list() == [-2e-6, None, None]
     assert table["flux_error_jy"].to_list() == [5e-7, None, None]
-    assert table["status"].to_list() == ["measured", "measured", "missing"]
+    assert table["status"].to_list() == ["measured", "missing", "missing"]
     assert table["native_error"].to_list() == [0.5, None, 1.0]
-    assert "invalid_uncertainty" in table["flags"][1]
+    assert table["flags"].to_list() == [[], [], []]
 
 
 def test_band_specific_read_flag_keeps_two_mass_limit_out_of_measurements():
@@ -244,7 +245,6 @@ def test_immutable_release_accounts_for_sources_without_photometry(tmp_path):
     manifest = write_observation_release(
         destination,
         [source],
-        release_id="pilot:r1",
         provenance={"software_version": "test", "input_checksum": "explicit"},
     )
     assert manifest["sources"][0]["source_count"] == 2
@@ -252,7 +252,7 @@ def test_immutable_release_accounts_for_sources_without_photometry(tmp_path):
     assert json.loads((destination / "manifest.json").read_text()) == manifest
     assert pl.read_parquet(destination / manifest["sources"][0]["inventory_path"]).height == 2
     with pytest.raises(FileExistsError):
-        write_observation_release(destination, [source], release_id="pilot:r1", provenance={})
+        write_observation_release(destination, [source], provenance={})
 
 
 @pytest.mark.parametrize("ids", [[1, 1], [1, None]])
@@ -261,9 +261,7 @@ def test_invalid_native_identity_never_publishes_release(tmp_path, ids):
 
     destination = tmp_path / "release"
     with pytest.raises(ValueError, match="[Ii][Dd]|identity|identifier"):
-        write_observation_release(
-            destination, [_source({"id": ids})], release_id="pilot:r1", provenance={}
-        )
+        write_observation_release(destination, [_source({"id": ids})], provenance={})
     assert not destination.exists()
 
 
@@ -346,9 +344,7 @@ def test_release_verification_rejects_tampering_and_escaped_paths(tmp_path):
     from xmatcher.observations import verify_observation_release, write_observation_release
 
     path = tmp_path / "release"
-    manifest = write_observation_release(
-        path, [_source({"id": [1]})], release_id="pilot:r1", provenance={}
-    )
+    manifest = write_observation_release(path, [_source({"id": [1]})], provenance={})
     assert verify_observation_release(path) == manifest
     shard = path / manifest["sources"][0]["inventory_path"]
     with shard.open("ab") as stream:

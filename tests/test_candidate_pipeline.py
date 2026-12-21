@@ -1,5 +1,6 @@
 """Sparse candidate releases conserve sources and explicit alternatives."""
 
+import json
 import math
 
 import polars as pl
@@ -282,20 +283,117 @@ def test_hypotheses_allow_unobserved_empty_target_namespace():
     assert result["candidate_namespace"].unique().to_list() == ["empty-target/v1"]
 
 
-def test_candidate_release_cleans_lock_if_temporary_directory_setup_fails(tmp_path, monkeypatch):
+def test_candidate_release_leaves_no_lock_after_a_failed_build(tmp_path):
     output = tmp_path / "release"
     sources = [_source("one", [0.0], [0.0]), _source("two", [1.0], [1.0])]
-
-    def fail_mkdtemp(*args, **kwargs):
-        raise OSError("injected temporary-directory setup failure")
-
-    with monkeypatch.context() as patcher:
-        patcher.setattr("xmatcher.candidates.tempfile.mkdtemp", fail_mkdtemp)
-        with pytest.raises(OSError, match="injected temporary-directory setup failure"):
-            write_candidate_release(output, sources)
-
-    assert not (tmp_path / ".release.lock").exists()
+    with pytest.raises(ValueError, match="coordinate"):
+        write_candidate_release(output, [_source("bad", [0.0], [91.0]), sources[1]])
+    assert not list(tmp_path.glob(".release*"))
     assert write_candidate_release(output, sources)["source_count"] == 2
+    assert not list(tmp_path.glob(".release*"))
+
+
+def _reseal(directory, manifest):
+    """Re-record file hashes and the content identity after an edit."""
+    from xmatcher.candidates import _SCHEMA, _identity
+    from xmatcher.release_io import content_id, file_sha256
+
+    for name, metadata in manifest["files"].items():
+        metadata["sha256"] = file_sha256(directory / name)
+        metadata["rows"] = pl.read_parquet(directory / name).height
+    manifest["candidate_count"] = manifest["files"]["candidates.parquet"]["rows"]
+    manifest["release_id"] = content_id(_SCHEMA, _identity(manifest))
+    (directory / "manifest.json").write_text(json.dumps(manifest))
+
+
+@pytest.fixture
+def three_survey_release(tmp_path):
+    sources = [
+        _source("a", [10.0, 50.0], [0.0, 0.0], epoch=2016.0),
+        _source("b", [10.00001, 50.00001], [0.0, 0.0], epoch=2016.0),
+        _source("c", [10.00002], [0.0], epoch=2016.0),
+    ]
+    directory = tmp_path / "candidates"
+    manifest = write_candidate_release(
+        directory,
+        sources,
+        target_epoch=2016.0,
+        survey_pairs=[("pilot/b/v1", "pilot/a/v1")],
+    )
+    assert manifest["parameters"]["survey_pairs"] == [["pilot/a/v1", "pilot/b/v1"]]
+    assert "score_semantics" not in manifest
+    assert manifest["files"]["sources.parquet"]["sha256"].startswith("sha256:")
+    return directory, json.loads((directory / "manifest.json").read_text())
+
+
+def test_candidate_release_rejects_reversed_namespace_order(three_survey_release):
+    directory, manifest = three_survey_release
+    pairs = pl.read_parquet(directory / "candidates.parquet")
+    pairs.select(
+        pl.col("candidate_id").alias("source_id"),
+        pl.col("source_id").alias("candidate_id"),
+        pl.col("candidate_namespace").alias("source_namespace"),
+        pl.col("source_namespace").alias("candidate_namespace"),
+        "sep_arcsec",
+        "evaluation_epoch_jyear",
+    ).write_parquet(directory / "candidates.parquet")
+    _reseal(directory, manifest)
+    with pytest.raises(ValueError, match="sort before"):
+        verify_candidate_release(directory)
+
+
+def test_candidate_release_rejects_pairs_outside_declared_survey_pairs(three_survey_release):
+    directory, manifest = three_survey_release
+    manifest["parameters"]["survey_pairs"] = [["pilot/a/v1", "pilot/c/v1"]]
+    _reseal(directory, manifest)
+    with pytest.raises(ValueError, match="survey_pairs"):
+        verify_candidate_release(directory)
+
+
+@pytest.mark.parametrize(
+    "pairs",
+    [
+        [["pilot/b/v1", "pilot/a/v1"]],
+        [["pilot/a/v1", "pilot/a/v1"]],
+        [["pilot/a/v1", "pilot/z/v1"]],
+        [["pilot/a/v1", "pilot/b/v1"], ["pilot/a/v1", "pilot/b/v1"]],
+        [["pilot/a/v1"]],
+    ],
+)
+def test_candidate_release_rejects_malformed_survey_pairs(three_survey_release, pairs):
+    directory, manifest = three_survey_release
+    manifest["parameters"]["survey_pairs"] = pairs
+    _reseal(directory, manifest)
+    with pytest.raises(ValueError, match="survey_pairs"):
+        verify_candidate_release(directory)
+
+
+@pytest.mark.parametrize("epoch", [-1.0, 0, True, "2016"])
+def test_candidate_release_rejects_a_non_positive_target_epoch(three_survey_release, epoch):
+    directory, manifest = three_survey_release
+    manifest["parameters"]["target_epoch"] = epoch
+    _reseal(directory, manifest)
+    with pytest.raises(ValueError, match="target_epoch"):
+        verify_candidate_release(directory)
+
+
+def test_candidate_release_rejects_a_row_epoch_other_than_the_target(three_survey_release):
+    directory, manifest = three_survey_release
+    pairs = pl.read_parquet(directory / "candidates.parquet")
+    pairs.with_columns(pl.lit(2000.0).alias("evaluation_epoch_jyear")).write_parquet(
+        directory / "candidates.parquet"
+    )
+    _reseal(directory, manifest)
+    with pytest.raises(ValueError, match="evaluation_epoch_jyear"):
+        verify_candidate_release(directory)
+
+
+def test_candidate_release_rejects_score_semantics_without_a_score(three_survey_release):
+    directory, manifest = three_survey_release
+    manifest["score_semantics"] = "ranking_score"
+    _reseal(directory, manifest)
+    with pytest.raises(ValueError, match="fields"):
+        verify_candidate_release(directory)
 
 
 def test_frame_overrides_reach_typed_and_params_matching():

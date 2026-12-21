@@ -9,7 +9,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import shutil
 import sqlite3
 import tempfile
 from collections.abc import Callable, Iterable, Mapping
@@ -20,10 +19,12 @@ from typing import Any
 import polars as pl
 
 from .astro_utils import epoch_jyear_expr
+from .release_io import canonical_json, content_id, file_sha256, publish_directory, write_durable
 from .sources import CatalogueSource
 
 # Persisted v1 wire names stay fixed across the package rename to preserve IDs.
-OBSERVATION_RELEASE_SCHEMA_VERSION = "xmatch.observations.release.v1"
+# v2 releases are content-addressed (v1 took a caller-chosen release_id).
+OBSERVATION_RELEASE_SCHEMA_VERSION = "xmatch.observations.release.v2"
 SOURCE_ID_SCHEMA_VERSION = "xmatch.source.v1"
 _FLUX_FACTORS = {"Jy": 1.0, "mJy": 1e-3, "uJy": 1e-6, "nJy": 1e-9, "nanomaggy": 3.631e-6}
 _STATUSES = {
@@ -352,6 +353,11 @@ def normalize_photometry(source: CatalogueSource) -> pl.LazyFrame:
             raise ValueError("variance and inverse_variance require an error_column")
         raw_error_valid = raw_error.is_not_null() & raw_error.is_finite()
         raw_error_valid &= raw_error > 0 if error_kind == "inverse_variance" else raw_error >= 0
+        # An inverse variance of 0 is the usual "no measurement" (SDSS, DESI,
+        # Legacy Surveys): the row is missing, not an invalid uncertainty.
+        no_measurement = (
+            (raw_error == 0).fill_null(False) if error_kind == "inverse_variance" else pl.lit(False)
+        )
         if error_kind == "inverse_variance":
             error = pl.when(raw_error_valid).then(1.0 / raw_error.sqrt()).otherwise(None)
         elif error_kind == "variance":
@@ -399,6 +405,11 @@ def normalize_photometry(source: CatalogueSource) -> pl.LazyFrame:
             .then(pl.lit("invalid"))
             .otherwise(status)
         )
+        status = (
+            pl.when(no_measurement & (status == "measured"))
+            .then(pl.lit("missing"))
+            .otherwise(status)
+        )
         unit = mapping["unit"]
         factor = _FLUX_FACTORS.get(unit)
         scale = mapping.get("flux_scale_jy")
@@ -438,7 +449,7 @@ def normalize_photometry(source: CatalogueSource) -> pl.LazyFrame:
         status = pl.when(invalid_upper_limit).then(pl.lit("invalid")).otherwise(status)
         measured = status == "measured"
         flags = pl.concat_list(
-            pl.when(raw_error.is_not_null() & ~valid_error)
+            pl.when(raw_error.is_not_null() & ~valid_error & ~no_measurement)
             .then(pl.lit("invalid_uncertainty"))
             .otherwise(pl.lit(None, dtype=pl.String)),
             pl.when(valid_value & (factor is None) & (not magnitude))
@@ -588,14 +599,6 @@ def normalize_property_evidence(source: CatalogueSource) -> pl.LazyFrame:
     return pl.concat(rows) if rows else pl.DataFrame(schema=_EVIDENCE_SCHEMA).lazy()
 
 
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return f"sha256:{digest.hexdigest()}"
-
-
 def validate_source_inventory(path: str | Path) -> None:
     """Disk-backed uniqueness check with a bounded Arrow batch/cache size."""
     import pyarrow.parquet as pq
@@ -620,28 +623,22 @@ def write_observation_release(
     path: str | Path,
     sources: Iterable[CatalogueSource],
     *,
-    release_id: str,
     provenance: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Stream per-namespace Parquet shards and atomically publish a manifest.
 
+    The ``release_id`` is derived from the manifest content (schema version,
+    provenance, per-source metadata and every shard's path, checksum, row
+    count and Parquet schema), so a changed shard or manifest cannot keep it.
     Never replace a release. Duplicate namespaces/native IDs fail publication.
     Provenance must supply real acquisition/checksum/software facts; this
     function records it without claiming independent verification of upstreams.
     """
-    _text(release_id, "release_id")
-    target = Path(path)
-    if target.exists() or target.is_symlink():
-        raise FileExistsError(target)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    lock = target.parent / f".{target.name}.lock"
-    lock.mkdir()  # exclusive among writers; no partial directory is published
-    temporary = None
-    try:
-        temporary = Path(tempfile.mkdtemp(prefix=f".{target.name}.tmp-", dir=target.parent))
+    if not isinstance(provenance, Mapping):
+        raise ValueError("provenance must be a mapping")
+    with publish_directory(path, what="observation release") as temporary:
         manifest: dict[str, Any] = {
             "schema_version": OBSERVATION_RELEASE_SCHEMA_VERSION,
-            "release_id": release_id,
             "provenance": dict(provenance),
             "sources": [],
         }
@@ -698,7 +695,7 @@ def write_observation_release(
                 count = pl.scan_parquet(destination).select(pl.len()).collect().item()
                 entry[f"{kind}_path"] = str(destination.relative_to(temporary))
                 entry[f"{kind}_count"] = count
-                entry[f"{kind}_sha256"] = _file_sha256(destination)
+                entry[f"{kind}_sha256"] = file_sha256(destination)
                 entry[f"{kind}_schema"] = {
                     name: str(dtype)
                     for name, dtype in pl.scan_parquet(destination).collect_schema().items()
@@ -707,33 +704,43 @@ def write_observation_release(
             manifest["sources"].append(entry)
         if not manifest["sources"]:
             raise ValueError("sources must contain at least one explicit catalogue")
-        (temporary / "manifest.json").write_text(
-            json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8"
+        # Round-trip through JSON so the identity hashes what verification reads.
+        manifest = json.loads(canonical_json(manifest))
+        manifest["release_id"] = content_id(OBSERVATION_RELEASE_SCHEMA_VERSION, manifest)
+        write_durable(
+            temporary / "manifest.json",
+            (json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n").encode(),
         )
-        if target.exists() or target.is_symlink():
-            raise FileExistsError(target)
-        temporary.rename(target)
-        return manifest
-    finally:
-        if temporary is not None:
-            shutil.rmtree(temporary, ignore_errors=True)
-        lock.rmdir()
+    return manifest
+
+
+_MANIFEST_KEYS = {"schema_version", "release_id", "provenance", "sources"}
 
 
 def verify_observation_release(path: str | Path) -> dict[str, Any]:
-    """Verify local shard checksums, row counts and recorded Parquet schemas."""
+    """Verify shard checksums, row counts, Parquet schemas and the release identity.
+
+    The ``release_id`` must equal the content identity recomputed from the
+    manifest, so an edited manifest (for example re-recorded shard
+    checksums) is refused even when its shards match it.
+    """
     root = Path(path).resolve()
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-    if manifest.get("schema_version") != OBSERVATION_RELEASE_SCHEMA_VERSION:
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != (
+        OBSERVATION_RELEASE_SCHEMA_VERSION
+    ):
         raise ValueError("unsupported observation release schema")
-    _text(manifest.get("release_id"), "release_id")
+    if set(manifest) != _MANIFEST_KEYS:
+        raise ValueError(f"observation release manifest fields must be {sorted(_MANIFEST_KEYS)}")
+    if not isinstance(manifest["sources"], list) or not manifest["sources"]:
+        raise ValueError("observation release lists no sources")
     for source in manifest["sources"]:
         for kind in ("inventory", "photometry", "evidence"):
             relative = Path(source[f"{kind}_path"])
             candidate = (root / relative).resolve()
             if relative.is_absolute() or not candidate.is_relative_to(root):
                 raise ValueError("observation shard path escapes release directory")
-            if _file_sha256(candidate) != source[f"{kind}_sha256"]:
+            if file_sha256(candidate) != source[f"{kind}_sha256"]:
                 raise ValueError(f"checksum mismatch for {relative}")
             frame = pl.scan_parquet(candidate)
             schema = {name: str(dtype) for name, dtype in frame.collect_schema().items()}
@@ -742,4 +749,9 @@ def verify_observation_release(path: str | Path) -> dict[str, Any]:
                 or frame.select(pl.len()).collect().item() != source[f"{kind}_count"]
             ):
                 raise ValueError(f"schema/count mismatch for {relative}")
+        if source["source_count"] != source["inventory_count"]:
+            raise ValueError("observation release source_count mismatch")
+    identity = {key: value for key, value in manifest.items() if key != "release_id"}
+    if manifest["release_id"] != content_id(OBSERVATION_RELEASE_SCHEMA_VERSION, identity):
+        raise ValueError("observation release identity mismatch")
     return manifest

@@ -110,7 +110,7 @@ def test_release_verification_detects_shard_tampering(tmp_path) -> None:
         photometry=[{"passband": "s:g", "value_column": "g", "unit": "Jy"}],
     )
     target = tmp_path / "release"
-    manifest = write_observation_release(target, [source], release_id="r:1", provenance={})
+    manifest = write_observation_release(target, [source], provenance={})
     shard = target / manifest["sources"][0]["photometry_path"]
     original = shard.read_bytes()
 

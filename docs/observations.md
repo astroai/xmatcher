@@ -66,7 +66,6 @@ evidence = normalize_property_evidence(source)  # LazyFrame
 manifest = write_observation_release(
     "pilot-release",
     [source],
-    release_id="pilot:1",
     provenance={
         "software_version": "record the actual version",
         "upstream_checksum": "record the actual acquired-input checksum",
@@ -144,7 +143,9 @@ conversions (`conversion_nonfinite`) are flagged in `flags`, and invalid
 normalized values remain null.
 The ledger's `native_error` stores the standard deviation in native units.
 Variance and positive inverse variance are transformed before applying the
-flux conversion. Zero inverse variance gives a null error.
+flux conversion. An inverse variance of 0 is the usual "no measurement" (SDSS,
+DESI, Legacy Surveys): the row's status is `missing`, with a null error and no
+`invalid_uncertainty` flag. A negative inverse variance is invalid.
 Magnitude interval endpoints are converted directly with the zero point in
 logarithmic form to avoid intermediate overflow. A finite native uncertainty
 whose converted bound is unrepresentable is flagged
@@ -197,25 +198,31 @@ Parquet files for each namespace, which preserves heterogeneous native schemas:
 
 ```text
 <release>/
-  manifest.json                # schema_version "xmatch.observations.release.v1"
+  manifest.json                # schema_version "xmatch.observations.release.v2"
   source-0000/inventory.parquet
   source-0000/photometry.parquet
   source-0000/evidence.parquet
   source-0001/...              # one directory per input source, in input order
 ```
 
-The manifest records `release_id`, the supplied provenance and, per source,
-paths, row counts, Parquet schemas, SHA-256 checksums, registry mappings,
-`release_metadata` and frame/motion/error metadata.
+The manifest records the supplied provenance and, per source, paths, row
+counts, Parquet schemas, SHA-256 checksums, registry mappings,
+`release_metadata` and frame/motion/error metadata. Its `release_id` is derived
+from that content: the schema version followed by the SHA-256 of the canonical
+JSON of the rest of the manifest. Identical inputs and provenance give the same
+ID; any change to a shard, its recorded checksum or the provenance gives
+another.
 
-Publication uses a sibling temporary directory and exclusive writer lock,
-followed by a directory rename. Existing releases are never overwritten.
-Duplicate namespaces, native IDs or identical measurement mappings fail before
-publication. After an interrupted process, inspect and remove a stale sibling
-lock only after confirming no writer is active.
+Publication builds the release in a sibling temporary directory under an
+exclusive `flock` on `.<name>.lock`, then renames it into place. Existing
+releases are never overwritten, and a second local writer of the same path is
+refused. Duplicate namespaces, native IDs or identical measurement mappings
+fail before publication. The kernel releases the lock if a writer dies, so a
+crashed writer blocks nothing; the next writer removes its temporary directory.
 
-`verify_observation_release` checks the manifest schema version and release ID,
+`verify_observation_release` checks the manifest schema version and fields,
 then each shard's checksum, row count and recorded schema, rejecting paths
-outside the release directory. These checks establish
+outside the release directory, and finally recomputes the release ID from the
+manifest. These checks establish
 consistency with the local manifest; they do not authenticate the upstream
 archive, validate survey calibration, or establish scientific association truth.
