@@ -8,7 +8,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from xmatcher import CrossMatch, MatchRequest, MatchSpec, SideOverrides
+from xmatcher import CatalogueSource, CrossMatch, MatchRequest, MatchSpec, SideOverrides
 from xmatcher.cli.match import parse_args
 from xmatcher.exceptions import CrossMatchError
 
@@ -526,3 +526,138 @@ def test_spill_does_not_resume_work_for_a_changed_input(tmp_path, monkeypatch):
     assert cm.last_spill_stats is not None
     assert cm.last_spill_stats["partitions_resumed"] == 0
     assert len(list(scratch.iterdir())) == 1  # only the abandoned spill remains
+
+
+def _dense_field(tmp_path: Path, n: int = 400) -> tuple[Path, Path]:
+    """Two catalogues of ``n`` rows within one 2"x2" box (every pair within
+    3"), padded so that they spill under a 64 KiB budget."""
+    import numpy as np
+
+    paths = []
+    for name, seed in (("left", 1), ("right", 2)):
+        rng = np.random.default_rng(seed)
+        frame = pl.DataFrame(
+            {
+                "id": range(n),
+                "ra": 150.0 + rng.uniform(0.0, 2.0, n) / 3600,
+                "dec": 2.0 + rng.uniform(0.0, 2.0, n) / 3600,
+                "pad": [rng.bytes(100).hex() for _ in range(n)],
+            }
+        )
+        path = tmp_path / f"{name}.parquet"
+        frame.write_parquet(path)
+        paths.append(path)
+    return paths[0], paths[1]
+
+
+def _dense_request(tmp_path: Path, **spec) -> MatchRequest:
+    p1, p2 = _dense_field(tmp_path)
+    return MatchRequest(
+        p1,
+        p2,
+        spec=MatchSpec(radius_arcsec=3.0, find="all", **spec),
+        engine="fast",
+        memory_budget_bytes=64 * 1024,
+        output_file=tmp_path / "matches.parquet",
+    )
+
+
+def test_dense_field_spill_refuses_candidates_beyond_the_budget(tmp_path, monkeypatch):
+    """Every one of the 160,000 pairs is a candidate: under
+    fallback_policy='error' the estimate refuses the match before any zone
+    is matched."""
+    from xmatcher import out_of_core
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("a zone was matched")
+
+    monkeypatch.setattr(out_of_core, "_match_partition_pair", unexpected)
+    req = _dense_request(tmp_path, fallback_policy="error")
+    with pytest.raises(CrossMatchError, match="candidate pairs .* more than the memory budget"):
+        CrossMatch().crossmatch_request(req)
+    assert not (tmp_path / "matches.parquet").exists()
+
+
+def test_dense_field_spill_warns_of_candidates_beyond_the_budget(tmp_path, monkeypatch, caplog):
+    import logging
+
+    from xmatcher import out_of_core
+
+    # Skip the 160,000-pair match itself: the estimate comes first.
+    monkeypatch.setattr(out_of_core, "_match_partition_pair", lambda *a, **k: a[3])
+    cm = CrossMatch()
+    with caplog.at_level(logging.WARNING, logger="xmatcher.out_of_core"):
+        cm.crossmatch_request(_dense_request(tmp_path))
+    assert any("more than the memory budget" in r.getMessage() for r in caplog.records)
+    stats = cm.last_spill_stats
+    assert stats is not None
+    # The fine grid sees the field's density: tens of thousands of pairs.
+    assert stats["estimated_candidate_rows"] > 40_000
+    assert stats["estimated_candidate_bytes"] > 64 * 1024
+
+
+def test_spill_refuses_candidates_beyond_the_free_disk(tmp_path, monkeypatch):
+    """No fallback writes candidates that do not fit on the disk."""
+    import shutil
+    from collections import namedtuple
+
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage(10**6, 10**6 - 4096, 4096))
+    with pytest.raises(CrossMatchError, match="free"):
+        CrossMatch().crossmatch_request(_dense_request(tmp_path))
+
+
+@pytest.mark.parametrize("join_type", ["1and2", "1or2"])
+def test_spill_writes_a_hats_tree(tmp_path, join_type):
+    """A bounded-memory match writes .hats through the streaming converter:
+    the tree holds the rows of the in-memory match, and an outer join's
+    catalogue-2-only rows are placed by catalogue 2's position."""
+    from xmatcher.hats_export import scan_hats
+
+    n = 40
+    left = pl.DataFrame(
+        {
+            "id": range(n),
+            "ra": [15.0 + i * 0.5 for i in range(n)],
+            "dec": [0.0] * n,
+            "payload": [hashlib.sha256(str(i).encode()).hexdigest() * 3 for i in range(n)],
+        }
+    )
+    # Half the right rows have a counterpart; the others lie 1 deg away.
+    right = pl.DataFrame(
+        {
+            "id": range(n),
+            "ra": [15.0 + i * 0.5 + 0.00001 for i in range(n)],
+            "dec": [0.0 if i % 2 else 1.0 for i in range(n)],
+        }
+    )
+    p1, p2 = tmp_path / "left.parquet", tmp_path / "right.parquet"
+    left.write_parquet(p1)
+    right.write_parquet(p2)
+    cm = CrossMatch()
+    expected = cm.crossmatch(p1, p2, radius_arcsec=0.5, engine="fast", join_type=join_type)
+    out = tmp_path / "matches.hats"
+    cm.crossmatch(
+        p1,
+        p2,
+        output_file=out,
+        radius_arcsec=0.5,
+        engine="fast",
+        join_type=join_type,
+        memory_budget_bytes=4096,
+        partition_order=2,
+        hats_threshold=10,
+    )
+    assert cm.last_spill_stats is not None
+    got = scan_hats(
+        CatalogueSource(name="out", is_local=True, path=out, access_method="hats")
+    ).collect()
+    got = got.drop([c for c in got.columns if c.startswith(("_healpix", "_union"))])
+    assert sorted(got.columns) == sorted(expected.columns)
+    from polars.testing import assert_frame_equal
+
+    assert_frame_equal(
+        got.select(expected.columns), expected, check_row_order=False, check_dtypes=False
+    )
+    if join_type == "1or2":
+        assert expected.filter(pl.col("id").is_null()).height > 0

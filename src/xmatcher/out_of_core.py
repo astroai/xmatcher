@@ -44,7 +44,7 @@ _RIGHT_SIGMA = f"{_INTERNAL_PREFIX}right_sigma"
 _RANK = f"{_INTERNAL_PREFIX}rank"
 _RESULT_GROUP = f"{_INTERNAL_PREFIX}result_group"
 _SUPPORTED_INPUT_SUFFIXES = {".csv", ".parquet"}
-_SUPPORTED_OUTPUT_SUFFIXES = {".csv", ".parquet"}
+_SUPPORTED_OUTPUT_SUFFIXES = {".csv", ".parquet", ".hats"}
 _MIN_BUDGET = 1024
 
 
@@ -151,6 +151,7 @@ def match_to_output(
     *,
     right_suffix: str = "_2",
     source_tags: bool = False,
+    hats_threshold: int = 100_000,
     progress_cb: Callable[[str], None] | None = None,
 ) -> dict[str, int]:
     """Partition, batch-match, canonicalize, and atomically stream one result.
@@ -160,6 +161,12 @@ def match_to_output(
     matched zone are checkpointed, so rerunning an interrupted match resumes
     it. The directory is removed once the output is written. Without
     ``scratch_dir`` the work goes to a temporary directory.
+
+    A ``.hats`` output is the Parquet result converted by the streaming HATS
+    writer of :func:`xmatcher.convert.convert`, with batches sized from the
+    budget and partitions of at most ``hats_threshold`` rows.  Rows of an
+    outer join without a catalogue-1 position are placed by catalogue 2's
+    (``_union_ra``/``_union_dec``, as the in-memory writer does).
     """
     if req.output_file is None:
         raise CrossMatchError(
@@ -171,7 +178,7 @@ def match_to_output(
     out = Path(req.output_file)
     if out.suffix.lower() not in _SUPPORTED_OUTPUT_SUFFIXES:
         raise CrossMatchError(
-            f"Bounded-memory output currently supports .parquet and .csv only; got '{out.suffix}'."
+            f"Bounded-memory output supports .parquet, .csv and .hats only; got '{out.suffix}'."
         )
     _validate_semantics(req, src1, src2)
 
@@ -190,8 +197,12 @@ def match_to_output(
         key = _spill_key(req, src1, src2, order, right_suffix, source_tags)
         resume_root = scratch_parent / f"xmatcher-spill-{key}"
     out.parent.mkdir(parents=True, exist_ok=True)
+    hats_out = out.suffix.lower() == ".hats"
+    # A HATS output is converted from a Parquet result staged beside it.
     fd, temp_name = tempfile.mkstemp(
-        prefix=f".{out.stem}.xmatcher-", suffix=out.suffix, dir=out.parent
+        prefix=f".{out.stem}.xmatcher-",
+        suffix=".parquet" if hats_out else out.suffix,
+        dir=out.parent,
     )
     os.close(fd)
     temp_out = Path(temp_name)
@@ -207,6 +218,8 @@ def match_to_output(
         "observed_batch_bytes": 0,
         "minimum_batch_proxy_bytes": 0,
         "partitions_resumed": 0,
+        "estimated_candidate_rows": 0,
+        "estimated_candidate_bytes": 0,
     }
 
     def report(message: str) -> None:
@@ -249,6 +262,16 @@ def match_to_output(
         if left_count and right_count:
             left_zones = _zone_paths(left_dir)
             right_zones = _zone_paths(right_dir)
+            rows = _estimate_candidates(
+                left_zones, right_zones, src1, src2, effective_spec, n_ra, max_halo_arcsec, budget
+            )
+            pair_bytes = _row_bytes(left_lf) + _row_bytes(right_lf) + 24
+            size = rows * pair_bytes
+            stats["estimated_candidate_rows"], stats["estimated_candidate_bytes"] = rows, size
+            # One pair is the least any batch holds, whatever the budget.
+            _check_candidate_room(
+                rows, size, max(budget, pair_bytes), root, out, effective_spec, hats=hats_out
+            )
             halo_bands = math.ceil((max_halo_arcsec / 3600.0) / (180.0 / n_dec))
             for k, (left_zone, left_path) in enumerate(left_zones.items(), start=1):
                 report(f"Bounded-memory match: zone {k}/{len(left_zones)}")
@@ -322,8 +345,22 @@ def match_to_output(
             )
         else:
             result_lf = _public_result(canonical)
-        io_utils.write_frame(result_lf, temp_out)
-        os.replace(temp_out, out)
+        if hats_out:
+            _write_hats(
+                result_lf,
+                temp_out,
+                out,
+                left_lf,
+                right_lf,
+                src1,
+                src2,
+                req,
+                right_suffix,
+                hats_threshold,
+            )
+        else:
+            io_utils.write_frame(result_lf, temp_out)
+            os.replace(temp_out, out)
         finished = True
     finally:
         temp_out.unlink(missing_ok=True)
@@ -547,9 +584,145 @@ def _bytes_per_row(path: Path, rows: int) -> int:
     return max(32, math.ceil(size / max(1, rows)))
 
 
+def _row_bytes(lf: pl.LazyFrame) -> int:
+    """In-memory bytes per row of ``lf``, from its first rows."""
+    sample = lf.head(1024).collect(engine="streaming")
+    return max(8, math.ceil(sample.estimated_size() / max(1, sample.height)))
+
+
 def _slices(rows: int, batch_rows: int) -> Iterable[tuple[int, int]]:
     for offset in range(0, rows, batch_rows):
         yield offset, min(batch_rows, rows - offset)
+
+
+def _candidate_find(spec: MatchSpec) -> str:
+    """The candidates a zone pair keeps: every pair, or each batch's best."""
+    return "all" if spec.find == "all" or spec.matcher == "skyerr" else "best"
+
+
+def _estimate_candidates(
+    left_zones: dict[int, Path],
+    right_zones: dict[int, Path],
+    src1: CatalogueSource,
+    src2: CatalogueSource,
+    spec: MatchSpec,
+    n_ra: int,
+    search_arcsec: float,
+    budget: int,
+) -> int:
+    """Estimated candidate rows of the zone matches.
+
+    Each zone's rows are counted on a grid of cells twice the search radius
+    ``h`` on a side (coarser where the counts would not fit the budget); a
+    cell holding ``n1`` and ``n2`` rows of the two
+    catalogues gives ``n1 * n2 * pi h**2 / area`` pairs, as for locally
+    uniform densities, so a dense field shows as many pairs.  A zone's best
+    candidates are at most its left rows.
+    """
+    h_deg = search_arcsec / 3600.0
+    cap = math.pi * h_deg * h_deg
+    n_dec = n_ra // 2
+    band = 180.0 / n_dec
+    ra_width = 360.0 / n_ra
+    best = _candidate_find(spec) == "best"
+    rows = 0.0
+    for zone, left_path in left_zones.items():
+        right_path = right_zones.get(zone)
+        if right_path is None:
+            continue
+        low = math.radians(-90.0 + (zone // n_ra) * band)
+        high = math.radians(-90.0 + (zone // n_ra + 1) * band)
+        area = ra_width * (math.sin(high) - math.sin(low)) * (180.0 / math.pi)
+        # A zone's counts (two keys and a count, 24 bytes a cell) fit the
+        # budget: its rows bound the cells it occupies, and a coarser grid
+        # bounds them where they do not.
+        side = 2.0 * h_deg
+        if (_row_count(left_path) + _row_count(right_path)) * 24 > budget:
+            side = max(side, math.sqrt(area * 24.0 / max(1, budget)))
+        cell_area = min(side * side, area)
+
+        joined = (
+            _cell_counts(left_path, src1, side, "n1")
+            .join(_cell_counts(right_path, src2, side, "n2"), on=["y", "x"])
+            .select((pl.col("n1") * pl.col("n2")).sum().alias("pairs"), pl.col("n1").sum())
+            .collect(engine="streaming")
+        )
+        pairs = float(joined["pairs"][0] or 0.0) * min(1.0, cap / cell_area)
+        rows += min(pairs, float(joined["n1"][0] or 0.0)) if best else pairs
+    return math.ceil(rows)
+
+
+def _cell_counts(path: Path, src: CatalogueSource, side: float, name: str) -> pl.LazyFrame:
+    """A staged zone's rows per grid cell of ``side`` degrees, in column ``name``."""
+    assert src.ra_column and src.dec_column
+    dec = pl.col(src.dec_column).cast(pl.Float64)
+    ra = pl.col(src.ra_column).cast(pl.Float64)
+    return (
+        _scan_partition(path)
+        .select(
+            ((dec + 90.0) / side).floor().cast(pl.Int64).alias("y"),
+            (ra * (dec * (math.pi / 180.0)).cos() / side).floor().cast(pl.Int64).alias("x"),
+        )
+        .group_by("y", "x")
+        .agg(pl.len().cast(pl.Float64).alias(name))
+    )
+
+
+def _check_candidate_room(
+    rows: int,
+    size: int,
+    limit: int,
+    root: Path,
+    out: Path,
+    spec: MatchSpec,
+    *,
+    hats: bool = False,
+) -> None:
+    """Refuse a match whose estimated candidates do not fit the free disk,
+    and report those beyond the memory budget before any zone is matched.
+
+    The candidates are written to the scratch directory, then ordered into
+    the output (through a canonical copy for the outer joins): a dense field
+    or a wide radius can need more disk than is free, which is an error (a
+    ``hats`` output is staged as Parquet beside it, then converted).
+    Ordering them holds them in memory: beyond ``limit`` (the memory budget,
+    or one pair's bytes when a pair alone exceeds it) that is an error under
+    ``fallback_policy="error"`` and a warning otherwise.
+    """
+    copies = 2 if spec.join_type in {"1or2", "all"} else 1
+    needs = {root: size * copies, out.parent: size * (2 if hats else 1)}
+    devices: dict[int, tuple[Path, int]] = {}
+    for path, need in needs.items():
+        device = path.stat().st_dev
+        first, total = devices.get(device, (path, 0))
+        devices[device] = (first, total + need)
+    for path, need in devices.values():
+        free = shutil.disk_usage(path).free
+        if need > free:
+            raise CrossMatchError(
+                f"The bounded-memory match would write about {rows:,} candidate pairs "
+                f"(~{_human_bytes(need)}) to {path}, which has {_human_bytes(free)} free. "
+                "Narrow radius_arcsec, match with find='best', or set scratch_dir and "
+                "output_file on a larger disk."
+            )
+    if size > limit:
+        message = (
+            f"The bounded-memory match estimates about {rows:,} candidate pairs "
+            f"(~{_human_bytes(size)}), more than the memory budget ({limit:,} bytes): ordering "
+            "them into the output may hold them in memory. Narrow radius_arcsec or match "
+            "with find='best' to keep within the budget."
+        )
+        if spec.fallback_policy == "error":
+            raise CrossMatchError(message)
+        logger.warning(message)
+
+
+def _human_bytes(n: float) -> str:
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TiB"  # pragma: no cover - the loop returns
 
 
 def _match_partition_pair(
@@ -574,16 +747,15 @@ def _match_partition_pair(
     right_bpr = _bytes_per_row(right_path, right_rows)
     result_bpr = left_bpr + right_bpr + 24
 
-    if spec.find == "all" or spec.matcher == "skyerr":
+    candidate_find = _candidate_find(spec)
+    if candidate_find == "all":
         max_pairs = max(1, budget // max(1, 2 * result_bpr))
         side = max(1, math.isqrt(max_pairs))
         left_batch_rows = min(left_rows, side)
         right_batch_rows = min(right_rows, side)
-        candidate_find = "all"
     else:
         left_batch_rows = min(left_rows, max(1, budget // max(1, 4 * left_bpr)))
         right_batch_rows = min(right_rows, max(1, budget // max(1, 4 * right_bpr)))
-        candidate_find = "best"
 
     def planned_bytes(left_count: int, right_count: int) -> int:
         result_count = left_count * right_count if candidate_find == "all" else left_count
@@ -695,6 +867,60 @@ def _write_empty_candidate(
     empty.with_columns(pl.lit(None, dtype=pl.Float64).alias(_RANK)).write_parquet(output)
 
 
+def _right_renames(
+    left_lf: pl.LazyFrame, right_lf: pl.LazyFrame, right_suffix: str
+) -> dict[str, str]:
+    """The names of the right columns in the result, where they collide with the left's."""
+    left_columns = set(left_lf.collect_schema().names()) | {_LEFT_ROW, _ZONE}
+    right_columns = set(right_lf.collect_schema().names()) | {_RIGHT_ROW, _ZONE}
+    return _right_column_renames(left_columns, right_columns, right_suffix)
+
+
+def _write_hats(
+    result_lf: pl.LazyFrame,
+    staged: Path,
+    out: Path,
+    left_lf: pl.LazyFrame,
+    right_lf: pl.LazyFrame,
+    src1: CatalogueSource,
+    src2: CatalogueSource,
+    req: MatchRequest,
+    right_suffix: str,
+    hats_threshold: int,
+) -> None:
+    """Write the result as a HATS tree: staged as Parquet, then converted in batches."""
+    from .convert import convert  # noqa: PLC0415 - convert imports the matchers
+
+    assert src1.ra_column and src1.dec_column and src2.ra_column and src2.dec_column
+    ra, dec = src1.ra_column, src1.dec_column
+    if req.spec.join_type in {"1or2", "all"}:
+        rename = _right_renames(left_lf, right_lf, right_suffix)
+        fallback = [
+            (
+                rename.get(src2.ra_column, src2.ra_column),
+                rename.get(src2.dec_column, src2.dec_column),
+            )
+        ]
+        placed, ra, dec = io_utils._with_union_position(result_lf, ra, dec, fallback)
+        result_lf = io_utils.to_lazy(placed)
+    io_utils.write_frame(result_lf, staged)
+    budget = int(req.memory_budget_bytes or 0)
+    row = max(1, _row_bytes(pl.scan_parquet(staged)))
+    batch_rows = max(1, budget // (4 * row))
+    convert(
+        staged,
+        out,
+        ra_column=ra,
+        dec_column=dec,
+        hats_max_rows=hats_threshold,
+        batch_rows=batch_rows,
+        spill_rows=max(batch_rows, budget // (2 * row)),
+        overwrite=True,
+        # Positions moved to a target epoch are at that epoch.
+        epoch=req.spec.target_epoch,
+    )
+
+
 def _canonical_pairs(lf: pl.LazyFrame, spec: MatchSpec) -> pl.LazyFrame:
     pair_order = [_LEFT_ROW, _RIGHT_ROW, _RANK, "sep_arcsec"]
     lf = lf.sort(pair_order).unique(subset=[_LEFT_ROW, _RIGHT_ROW], keep="first")
@@ -734,9 +960,7 @@ def _outer_result(
     right_only_dir.mkdir()
     _write_unmatched(left_dir, left_ids_dir, left_only_dir, _LEFT_ROW)
 
-    left_columns = set(left_lf.collect_schema().names()) | {_LEFT_ROW, _ZONE}
-    right_columns = set(right_lf.collect_schema().names()) | {_RIGHT_ROW, _ZONE}
-    right_rename = _right_column_renames(left_columns, right_columns, right_suffix)
+    right_rename = _right_renames(left_lf, right_lf, right_suffix)
     _write_unmatched(
         right_dir,
         right_ids_dir,
