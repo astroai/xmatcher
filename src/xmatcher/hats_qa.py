@@ -609,6 +609,33 @@ def _propagate_unit_vec(
     return r1 / np.where(norms > 0.0, norms, 1.0)
 
 
+def _unit_vec_to_radec(vec: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    ra = np.degrees(np.arctan2(vec[:, 1], vec[:, 0])) % 360.0
+    dec = np.degrees(np.arcsin(np.clip(vec[:, 2], -1.0, 1.0)))
+    return np.where(ra >= 360.0, 0.0, ra), dec
+
+
+class _NearestTarget:
+    """Nearest target row of each query direction (exact torchsky sky search).
+
+    ``query`` returns, like ``cKDTree.query``, the separation (arcsec, ``inf``
+    beyond the radius) and the target row (``-1`` beyond it).
+    """
+
+    def __init__(self, t_vec: np.ndarray) -> None:
+        from .matchers import _SkySearch  # noqa: PLC0415
+
+        self._search = _SkySearch(*_unit_vec_to_radec(t_vec))
+
+    def query(self, vec: np.ndarray, radius_arcsec: float) -> tuple[np.ndarray, np.ndarray]:
+        found, idx, sep = self._search.nearest(*_unit_vec_to_radec(vec), radius_arcsec)
+        dist = np.full(len(vec), np.inf)
+        dist[found] = sep
+        rows = np.full(len(vec), -1, dtype=np.int64)
+        rows[found] = idx
+        return dist, rows
+
+
 def _angsep_arcsec_vecs(v1: np.ndarray, v2: np.ndarray) -> np.ndarray:
     chord = np.linalg.norm(v1 - v2, axis=1)
     return 2.0 * np.arcsin(np.clip(0.5 * chord, 0.0, 1.0)) * _RAD_TO_ARCSEC
@@ -1358,8 +1385,6 @@ def _run_gaia_pm_check(
     gaia_root: Path,
 ) -> dict[str, Any]:
     """Verify proper-motion propagation sign on high-PM Gaia stars (mu > 50 mas/yr)."""
-    from scipy.spatial import cKDTree  # noqa: PLC0415
-
     gaia_props = read_properties(gaia_root) or {}
     gaia_ra_col = gaia_props.get("hats_col_ra") or "ra"
     gaia_dec_col = gaia_props.get("hats_col_dec") or "dec"
@@ -1393,8 +1418,7 @@ def _run_gaia_pm_check(
     )
     max_matches = 50_000
     n_collected = 0
-    aperture_rad = math.radians(1.5 / 3600.0)
-    aperture_chord = 2.0 * math.sin(0.5 * aperture_rad)
+    aperture_arcsec = 1.5
 
     for order, pix, ppath in target_parts:
         if n_collected >= max_matches:
@@ -1481,14 +1505,13 @@ def _run_gaia_pm_check(
         t_ra = np.concatenate(t_ra_list)
         t_dec = np.concatenate(t_dec_list)
         t_vec = _radec_to_unit_vec(t_ra, t_dec)
-        tree = cKDTree(t_vec)
+        tree = _NearestTarget(t_vec)
 
         unknown_epoch = target_static_epoch is None and target_epoch_col is None
         if unknown_epoch:
             v_unprop = _radec_to_unit_vec(g_ra, g_dec)
-            unprop_chord = 2.0 * math.sin(0.5 * math.radians(5.0 / 3600.0))
-            d_u, i_u = tree.query(v_unprop, distance_upper_bound=unprop_chord)
-            matched_u = np.isfinite(d_u) & (d_u <= unprop_chord)
+            d_u, i_u = tree.query(v_unprop, 5.0)
+            matched_u = np.isfinite(d_u)
             if not np.any(matched_u):
                 continue
             m_idx = np.where(matched_u)[0]
@@ -1517,12 +1540,12 @@ def _run_gaia_pm_check(
         v_rev = _propagate_unit_vec(g_ra, g_dec, g_pmra, g_pmdec, -dt_approx)
 
         # Symmetric three-hypothesis nearest-neighbour association (unbiased wrt PM sign!).
-        d_p, i_p = tree.query(v_prop, distance_upper_bound=aperture_chord)
-        d_u, i_u = tree.query(v_unprop, distance_upper_bound=aperture_chord)
-        d_r, i_r = tree.query(v_rev, distance_upper_bound=aperture_chord)
+        d_p, i_p = tree.query(v_prop, aperture_arcsec)
+        d_u, i_u = tree.query(v_unprop, aperture_arcsec)
+        d_r, i_r = tree.query(v_rev, aperture_arcsec)
 
         best_d = np.minimum(np.minimum(d_p, d_u), d_r)
-        matched = np.isfinite(best_d) & (best_d <= aperture_chord)
+        matched = np.isfinite(best_d)
         if not np.any(matched):
             continue
         m_idx = np.where(matched)[0]
@@ -1946,8 +1969,6 @@ def _run_gaia_colour_locus(
     gaia_root: Path,
 ) -> dict[str, Any]:
     """Bright-star (15 < G < 18) colour-locus median/MAD sanity check vs Gaia G."""
-    from scipy.spatial import cKDTree  # noqa: PLC0415
-
     if not phot_cols:
         return {"status": "skipped", "reason": "no numeric photometric columns"}
 
@@ -1989,7 +2010,7 @@ def _run_gaia_colour_locus(
         if target_static_epoch is not None and gaia_epoch is not None
         else 0.0
     )
-    aperture_chord = 2.0 * math.sin(0.5 * math.radians(1.0 / 3600.0))
+    aperture_arcsec = 1.0
 
     for order, pix, ppath in target_parts:
         if n_matched_total >= max_matches:
@@ -2046,9 +2067,8 @@ def _run_gaia_colour_locus(
                 if not np.any(ok):
                     continue
                 t_vec = _radec_to_unit_vec(tra[ok], tdec[ok])
-                tree = cKDTree(t_vec)
-                dists, idx = tree.query(g_vec, distance_upper_bound=aperture_chord)
-                hit = np.isfinite(dists) & (dists <= aperture_chord)
+                dists, idx = _NearestTarget(t_vec).query(g_vec, aperture_arcsec)
+                hit = np.isfinite(dists)
                 if not np.any(hit):
                     continue
                 g_hit = np.where(hit)[0]

@@ -53,8 +53,6 @@ from .hats_registry import resolve_hats_short_name
 from .matchers import (
     _RIGHT_SUFFIX,
     PMATCH_COLUMN,
-    _arcsec_to_chord,
-    _radec_to_xyz,
     _validate_coordinate_frames,
     id_join,
     match_columns,
@@ -1521,7 +1519,6 @@ class CrossMatch:
         # Node IDs: [0..N0) for cat0, [N0..N0+N1) for cat1, etc.
         from scipy.sparse import coo_matrix
         from scipy.sparse.csgraph import connected_components
-        from scipy.spatial import cKDTree
 
         offsets = [0]
         for f in frames:
@@ -1531,13 +1528,14 @@ class CrossMatch:
         # All cross-catalogue edges are needed for genuine transitive closure.
         p_ra_col = sources[0].ra_column or "ra"
         p_dec_col = sources[0].dec_column or "dec"
-        chord_max = _arcsec_to_chord(radius_arcsec)
 
         engine_choice = (req.engine or "auto").lower()
         edge_from: list[np.ndarray] = []
         edge_to: list[np.ndarray] = []
         for i in range(n_total - 1):
             for j in range(i + 1, n_total):
+                if frames[i].height == 0 or frames[j].height == 0:
+                    continue
                 if engine_choice == "ray":
                     from .ray_engine import ray_zone_match
 
@@ -1548,7 +1546,7 @@ class CrossMatch:
                         sources[j],
                         replace(req.spec, find="all"),
                     )
-                elif req.spec.matcher != "sky":
+                else:
                     from . import matchers as _matchers
 
                     l_idx, r_idx, _ = _matchers._local_match(
@@ -1557,25 +1555,6 @@ class CrossMatch:
                         sources[i],
                         sources[j],
                         replace(req.spec, find="all"),
-                    )
-                else:
-                    if frames[i].height == 0 or frames[j].height == 0:
-                        continue
-                    p_xyz = _radec_to_xyz(
-                        frames[i][sources[i].ra_column or "ra"].to_numpy().astype(float),
-                        frames[i][sources[i].dec_column or "dec"].to_numpy().astype(float),
-                    )
-                    s_xyz = _radec_to_xyz(
-                        frames[j][sources[j].ra_column or "ra"].to_numpy().astype(float),
-                        frames[j][sources[j].dec_column or "dec"].to_numpy().astype(float),
-                    )
-                    idx_lists = cKDTree(s_xyz).query_ball_point(p_xyz, r=chord_max, workers=-1)
-                    counts = np.fromiter((len(x) for x in idx_lists), dtype=np.int64)
-                    l_idx = np.repeat(np.arange(len(idx_lists), dtype=np.int64), counts)
-                    r_idx = np.fromiter(
-                        (nb for nbs in idx_lists for nb in nbs),
-                        dtype=np.int64,
-                        count=int(counts.sum()),
                     )
                 edge_from.append(offsets[i] + np.asarray(l_idx, dtype=np.int64))
                 edge_to.append(offsets[j] + np.asarray(r_idx, dtype=np.int64))
