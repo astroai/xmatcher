@@ -19,7 +19,7 @@ from astropy.coordinates import Latitude, Longitude
 
 from xmatcher import hats_native, mirror
 from xmatcher.exceptions import CrossMatchError
-from xmatcher.qa_hats import qa_hats
+from xmatcher.hats_qa import qa_hats
 from xmatcher.repair_hats import (
     deduplicate_hats_tree,
     fix_acl_public,

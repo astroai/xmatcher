@@ -16,8 +16,8 @@ from astropy.coordinates import Latitude, Longitude
 from xmatcher import mirror
 from xmatcher.convert import convert
 from xmatcher.exceptions import CrossMatchError
+from xmatcher.hats_qa import qa_hats
 from xmatcher.healpix import HEALPIX29, healpix, healpix29
-from xmatcher.qa_hats import qa_hats
 from xmatcher.repair_hats import repair_partitions_surgical
 
 # Cell vertices and edges: torchsky.catalogs.healpix29 (0.6) puts these in a

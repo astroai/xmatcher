@@ -28,7 +28,7 @@ Supports safe, stage-and-verify repairs for upstream HATS catalogues:
   within one partition (across its files), leaving untouched TB partitions
   unmodified. Duplicates across partitions need :func:`deduplicate_hats_tree`.
 * **Atomic stage-verify-swap** (:func:`verify_and_swap_staged_tree`): runs
-  :func:`xmatcher.qa_hats.qa_hats` on the staged directory and only performs a
+  :func:`xmatcher.hats_qa.qa_hats` on the staged directory and only performs a
   same-filesystem atomic swap (with rollback backup) if QA passes.
 """
 
@@ -55,14 +55,14 @@ from .community import read_properties
 from .exceptions import CrossMatchError
 from .hats_native import list_hats_pixels
 from .hats_properties import format_epoch
-from .healpix import HEALPIX29, ORDER29, healpix
-from .qa_hats import (
+from .hats_qa import (
     _TEXT_TOKENS,
     _is_arrow_string_or_binary,
     _is_string_photometry,
     _name_tokens,
     qa_hats,
 )
+from .healpix import HEALPIX29, ORDER29, healpix
 from .storage import assert_writable
 
 logger = logging.getLogger(__name__)

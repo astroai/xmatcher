@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,7 @@ import pyarrow.parquet as pq
 from astropy.coordinates import Latitude, Longitude
 
 from xmatcher import cli, hats_native, mirror
-from xmatcher.qa_hats import _propagate_unit_vec, qa_hats
+from xmatcher.hats_qa import _propagate_unit_vec, qa_hats
 
 
 def _hp29(ra: np.ndarray, dec: np.ndarray) -> np.ndarray:
@@ -683,7 +684,7 @@ def test_reference_columns_are_not_taken_for_magnitudes():
     # start with a band letter and m are not magnitudes; 2MASS, Gaia and VizieR names are
     import pyarrow as pa
 
-    from xmatcher.qa_hats import QAConfig, _select_phot_and_err_cols
+    from xmatcher.hats_qa import QAConfig, _select_phot_and_err_cols
 
     numeric = ["j_m", "j_m_ext", "Gmag", "Vmag1", "phot_g_mean_mag", "r_Mass"]
     text = ["r_Mg1", "r_Mn1", "r_Mo1", "h_merge", "Hmag"]
@@ -780,7 +781,7 @@ def test_duplicate_check_warns_when_it_samples(tmp_path: Path, monkeypatch) -> N
 
 
 def test_ivar_is_a_word_of_the_column_name() -> None:
-    from xmatcher.qa_hats import _is_ivar
+    from xmatcher.hats_qa import _is_ivar
 
     assert _is_ivar("FLUX_IVAR_G") and _is_ivar("psfFluxIvar") and _is_ivar("ivar_r")
     assert not _is_ivar("RIVAR_FLAG") and not _is_ivar("DIVARIANT_ERR")
@@ -809,3 +810,17 @@ def test_acl_check_covers_every_sampled_file(tmp_path: Path) -> None:
     assert n_files > 25
     acl = qa_hats(tree, tmp_path / "qa", expect_acl="public")["layers"]["layer6_usability_acl"]
     assert acl["acl"]["paths_checked"] >= n_files
+
+
+def test_the_package_name_is_the_function_whatever_is_imported_first() -> None:
+    """PR #234 follow-up: the module is ``hats_qa``, so importing it (as repair_hats and the
+    CLI do) never replaces the package's ``qa_hats`` function with a module."""
+    code = (
+        "from xmatcher.hats_qa import QAConfig\n"
+        "import xmatcher.repair_hats\n"
+        "from xmatcher import qa_hats\n"
+        "assert callable(qa_hats), qa_hats\n"
+        "import xmatcher\n"
+        "assert xmatcher.qa_hats is qa_hats, xmatcher.qa_hats\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
