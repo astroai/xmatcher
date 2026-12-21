@@ -664,8 +664,10 @@ Every reference source that comes within `radius` of each measurement during
 its epoch window, the measurement's epoch or the interval it was taken in
 (in `epoch_unit`; epochs that are no plausible Julian year, such as a JD read
 as `jyear`, are an error). The reference positions are at `reference_epoch` with proper
-motions in the `pm` columns (mas/yr, the first including $\cos\delta$; a null
-motion is zero). Only the partitions within reach are read, each once
+motions in the `pm` columns (mas/yr, the first including $\cos\delta$). A
+row whose motion is missing (either component null or NaN) has no motion and
+stays at its reference-epoch position; how many of the rows read have none is
+logged once, as a warning. Only the partitions within reach are read, each once
 ([algorithms, 5D](algorithms.md#d-epoch-windows-against-a-hats-reference-epoch_candidates)).
 
 One row per candidate, sorted by `row` and `rank`:
