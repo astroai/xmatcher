@@ -59,6 +59,8 @@ from . import _torchsky, matchers, ray_cluster
 from .exceptions import CrossMatchError
 from .hats_properties import hats_properties
 from .ray_union import (
+    _GIB,
+    _TASK_BASE_BYTES,
     CataloguePlan,
     PartitionPlan,
     _atomic_write_parquet,
@@ -75,13 +77,14 @@ from .ray_union import (
     _list_partitions,
     _local_input_roots,
     _moves,
-    _node_memory_cap,
     _output_lock,
     _partition_index,
     _plan_source,
+    _pool_row_bytes,
     _prefetch_est_rows,
     _read_hats_properties,
     _ring_to_nested,
+    _row_bytes,
     _sweep_temporaries,
     _validate_partition_inventory,
     _write_hats_tree,
@@ -96,15 +99,10 @@ DEFAULT_CHUNK_MEMORY_GB = 8.0
 #: Candidate halo added to each anchor cone when coordinates are propagated
 #: to a target epoch: the anchor and survey motions may each use half of it.
 DEFAULT_MOTION_HALO_ARCSEC = 600.0
-_BYTES_PER_ROW = 96.0
 #: Partition files read concurrently within one task (I/O latency bound).
 DEFAULT_READ_THREADS = 8
-#: Task memory model (see :func:`_task_memory_bytes`): process baseline, the
-#: per-row cost of a survey's sky index and match arrays, and the per-row cost
-#: of propagating a survey that moves.  Calibrated on the Gaia-master pilots.
-_TASK_BASE_BYTES = 2 * 1024**3
-_INDEX_BYTES_PER_ROW = 40
-_MOTION_BYTES_PER_ROW = 56
+#: Per-row bytes of one survey's output metadata columns (see
+#: :func:`_task_memory_bytes`).
 _META_BYTES_PER_ROW = 40
 _STATE_NAME = "resume.state"
 
@@ -149,30 +147,6 @@ class AnchorPlan:
     read_threads: int = DEFAULT_READ_THREADS
 
 
-_DTYPE_BYTES = {
-    pl.Boolean: 1,
-    pl.Int8: 1,
-    pl.UInt8: 1,
-    pl.Int16: 2,
-    pl.UInt16: 2,
-    pl.Int32: 4,
-    pl.UInt32: 4,
-    pl.Float32: 4,
-    pl.Int64: 8,
-    pl.UInt64: 8,
-    pl.Float64: 8,
-}
-
-
-def _row_bytes(dtypes: dict[str, Any]) -> int:
-    """In-memory bytes per row of a projection (strings as 16-byte views)."""
-    total = 0
-    for dtype in dtypes.values():
-        base = dtype.base_type() if hasattr(dtype, "base_type") else dtype
-        total += _DTYPE_BYTES.get(base, 16)
-    return total
-
-
 def _task_memory_bytes(
     anchor: CataloguePlan,
     anchor_rows: int,
@@ -194,12 +168,13 @@ def _task_memory_bytes(
     out_width = _row_bytes(anchor.dtypes) + sum(
         _row_bytes(s.dtypes) + _META_BYTES_PER_ROW for s in surveys
     )
-    largest = 0
-    for survey, rows in zip(surveys, survey_rows, strict=True):
-        per_row = 2 * _row_bytes(survey.dtypes) + _INDEX_BYTES_PER_ROW
-        if _moves(survey, target_epoch):
-            per_row += _MOTION_BYTES_PER_ROW
-        largest = max(largest, int(rows) * per_row)
+    largest = max(
+        (
+            int(rows) * _pool_row_bytes(survey, target_epoch)
+            for survey, rows in zip(surveys, survey_rows, strict=True)
+        ),
+        default=0,
+    )
     return int(_TASK_BASE_BYTES + anchor_rows * out_width + largest)
 
 
@@ -614,28 +589,30 @@ def build_anchor_plan(
     candidates: list[dict[str, list[int]]] = []
     task_memory: list[int] = []
     for part, cand in zip(anchor_plan.partitions, selected, strict=True):
-        est = 0
-        survey_rows: list[int] = []
-        for survey, tag, storage in zip(survey_plans, tags, storages[1:], strict=True):
-            idxs = cand[tag]
-            rows = sum(_est_rows(survey.partitions[i], storage, hats_threshold) for i in idxs)
-            survey_rows.append(rows)
-            est += rows
+        survey_rows = [
+            sum(_est_rows(survey.partitions[i], storage, hats_threshold) for i in cand[tag])
+            for survey, tag, storage in zip(survey_plans, tags, storages[1:], strict=True)
+        ]
         anchor_rows = _est_rows(part, storages[0], hats_threshold)
-        est += anchor_rows
-        task_memory.append(
-            _task_memory_bytes(anchor_plan, anchor_rows, survey_plans, survey_rows, target_epoch)
+        memory = _task_memory_bytes(
+            anchor_plan, anchor_rows, survey_plans, survey_rows, target_epoch
         )
-        if est > task_rows:
+        task_memory.append(memory)
+        # Surveys are read and matched one at a time: a task holds the anchor
+        # rows and one survey's candidates, never every survey at once.
+        held = anchor_rows + max(survey_rows, default=0)
+        if held > task_rows:
             raise CrossMatchError(
-                f"anchor partition {part.rel} needs ~{est} rows of candidate data, above "
-                f"--task-rows={task_rows}; raise --task-rows or lower --hats-threshold"
+                f"anchor partition {part.rel} holds ~{held} rows at once ({anchor_rows} anchor "
+                f"rows and the largest survey's candidates), above --task-rows={task_rows}; "
+                "raise --task-rows or lower --hats-threshold"
             )
-        if est * _BYTES_PER_ROW / 1024**3 > chunk_memory_gb:
+        data = memory - _TASK_BASE_BYTES
+        if data > chunk_memory_gb * _GIB:
             raise CrossMatchError(
-                f"anchor partition {part.rel} needs ~{est} candidate rows "
-                f"(~{est * _BYTES_PER_ROW / 1024**3:,.2f} GiB), above "
-                f"--chunk-memory-gb={chunk_memory_gb}; raise it or lower --hats-threshold"
+                f"anchor partition {part.rel} needs ~{data / _GIB:,.2f} GiB for its rows "
+                f"(anchor output plus the largest survey, from the column types), above "
+                f"--chunk-memory-gb={chunk_memory_gb:g}; raise it or lower --hats-threshold"
             )
         candidates.append(cand)
 
@@ -973,11 +950,16 @@ def run_anchor_partition(plan: AnchorPlan, index: int) -> dict[str, Any]:
     )
 
 
-def _task_reservation(plan: AnchorPlan, index: int, scale: float, cap: int) -> int:
-    """Ray ``memory`` to reserve for one task (0: no reservation)."""
-    if scale <= 0 or cap <= 0 or not plan.task_memory:
+def _task_reservation(plan: AnchorPlan, index: int, scale: float) -> int:
+    """Ray ``memory`` to reserve for one task (0 with ``scale`` 0: no reservation).
+
+    Never clamped to what a worker offers: :func:`ray_cluster.require_memory_fit`
+    stops the run instead, so a task never runs with less memory than its
+    estimate.
+    """
+    if scale <= 0 or not plan.task_memory:
         return 0
-    return int(min(plan.task_memory[index] * scale, cap))
+    return int(plan.task_memory[index] * scale)
 
 
 def _anchor_task_factory() -> Any:
@@ -1386,16 +1368,21 @@ def _run_anchor(
             ray, plan, session=session, engine="ray-anchor", what="anchor plan"
         )
         task = _anchor_task_factory()
-        cap = _node_memory_cap(ray)
-        if progress_cb and scale > 0 and cap:
-            need = max(plan.task_memory[i] for i in todo) * scale
+        reservations = {i: _task_reservation(plan, i, scale) for i in todo}
+        ray_cluster.require_memory_fit(
+            ray,
+            session.target,
+            {plan.anchor.partitions[i].rel: reservations[i] for i in todo},
+            engine="ray-anchor",
+        )
+        if progress_cb and any(reservations.values()):
             progress_cb(
-                f"anchor: reserving task memory (largest {need / 1024**3:.1f} GiB, "
-                f"node cap {cap / 1024**3:.1f} GiB)"
+                "anchor: reserving task memory "
+                f"(largest {max(reservations.values()) / _GIB:.1f} GiB)"
             )
 
         def submit(index: int) -> Any:
-            memory = _task_reservation(plan, index, scale, cap)
+            memory = reservations[index]
             fn = task.options(memory=memory) if memory else task
             return fn.remote(plan_ref, index, session.expected)
 
@@ -1420,10 +1407,7 @@ def _run_anchor(
             finished,
             settings=session.settings,
             label="ray-anchor",
-            request_of=lambda index: {
-                "CPU": 1.0,
-                "memory": float(_task_reservation(plan, index, scale, cap)),
-            },
+            request_of=lambda index: {"CPU": 1.0, "memory": float(reservations[index])},
             target=session.target,
         )
 

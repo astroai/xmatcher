@@ -191,8 +191,9 @@ def test_output_lock_is_exclusive_and_survives_the_sweep(tmp_path: Path) -> None
     assert (out / ".xmatcher-run.lock").exists()
 
 
-def test_memory_cap_ignores_nodes_without_cpus() -> None:
-    """R6: a 0-CPU head must not set a cap no worker can meet."""
+def test_memory_fit_ignores_nodes_without_cpus() -> None:
+    """R6: a 0-CPU head (or a dead node) does not count as a worker that can
+    hold a task's reservation."""
     fake = SimpleNamespace(
         nodes=lambda: [
             {"Alive": True, "Resources": {"CPU": 0.0, "memory": 100.0 * 1024**3}},
@@ -200,7 +201,7 @@ def test_memory_cap_ignores_nodes_without_cpus() -> None:
             {"Alive": False, "Resources": {"CPU": 8.0, "memory": 50.0 * 1024**3}},
         ]
     )
-    assert ray_union._node_memory_cap(fake) == int(0.9 * 10 * 1024**3)
+    assert ray_cluster.largest_worker_memory(fake, None) == 10 * 1024**3
 
 
 def _failing_ray(calls: list[str]) -> SimpleNamespace:

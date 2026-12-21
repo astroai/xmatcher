@@ -602,17 +602,67 @@ def test_task_memory_estimate_tracks_the_largest_survey(mixed_order_trees: Path)
     assert moved > big
 
 
-def test_task_reservation_caps_and_disables() -> None:
+def test_task_reservation_scales_and_is_never_clamped() -> None:
+    """A reservation lowered to fit a node lets the task run out of memory:
+    it is reserved in full, and require_memory_fit refuses the run instead."""
     from xmatcher.ray_anchor import AnchorPlan, _task_reservation
 
     plan = AnchorPlan.__new__(AnchorPlan)
     plan.task_memory = [10 * 1024**3, 200 * 1024**3]
-    cap = 100 * 1024**3
-    assert _task_reservation(plan, 0, 1.0, cap) == 10 * 1024**3
-    assert _task_reservation(plan, 0, 1.5, cap) == 15 * 1024**3
-    assert _task_reservation(plan, 1, 1.0, cap) == cap
-    assert _task_reservation(plan, 0, 0.0, cap) == 0
-    assert _task_reservation(plan, 0, 1.0, 0) == 0
+    assert _task_reservation(plan, 0, 1.0) == 10 * 1024**3
+    assert _task_reservation(plan, 0, 1.5) == 15 * 1024**3
+    assert _task_reservation(plan, 1, 1.0) == 200 * 1024**3
+    assert _task_reservation(plan, 0, 0.0) == 0
+
+
+def _many_surveys(root: Path, n: int) -> tuple[CatalogueSource, list[CatalogueSource]]:
+    frame = pl.DataFrame({"ra": [10.0, 10.0001], "dec": [5.0, 5.0], "sid": [1, 2]})
+    _write_cat(root / "anchor", frame.rename({"sid": "id"}))
+    surveys = []
+    for i in range(n):
+        _write_cat(root / f"s{i}", frame)
+        surveys.append(_source(f"s{i}", root / f"s{i}", id_column="sid"))
+    return _source("anchor", root / "anchor"), surveys
+
+
+def test_anchor_row_guard_counts_one_survey_at_a_time(tmp_path: Path) -> None:
+    """Surveys are read one at a time, so ten 2-row surveys hold 2 + 2 rows at
+    once, not 2 + 20: a many-survey master is not refused at --task-rows."""
+    anchor, surveys = _many_surveys(tmp_path, 10)
+    plan = build_anchor_plan(
+        anchor, surveys, sep_arcsec=1.0, out_dir=str(tmp_path / "out"), task_rows=4
+    )
+    assert len(plan.candidates) == 1
+    with pytest.raises(CrossMatchError, match="holds ~4 rows at once"):
+        build_anchor_plan(
+            anchor, surveys, sep_arcsec=1.0, out_dir=str(tmp_path / "out"), task_rows=3
+        )
+
+
+def test_anchor_memory_guard_reads_the_column_types(tmp_path: Path) -> None:
+    """A wide schema needs far more than a fixed 96 bytes per row: the guard
+    compares the dtype estimate (without the process baseline) in GiB."""
+    from xmatcher.ray_anchor import _TASK_BASE_BYTES
+
+    wide = pl.DataFrame(
+        {"ra": [10.0], "dec": [5.0], "sid": [1]} | {f"c{i}": [float(i)] for i in range(500)}
+    )
+    _write_cat(tmp_path / "anchor", wide.rename({"sid": "id"}))
+    _write_cat(tmp_path / "s", wide)
+    args = (_source("anchor", tmp_path / "anchor"), [_source("s", tmp_path / "s", id_column="sid")])
+    plan = build_anchor_plan(*args, sep_arcsec=1.0, out_dir=str(tmp_path / "out"))
+    data = plan.task_memory[0] - _TASK_BASE_BYTES
+    assert data > 2 * 96 * 50  # far above 96 B/row for the rows held
+    build_anchor_plan(
+        *args, sep_arcsec=1.0, out_dir=str(tmp_path / "out"), chunk_memory_gb=data / 1024**3
+    )
+    with pytest.raises(CrossMatchError, match="from the column types"):
+        build_anchor_plan(
+            *args,
+            sep_arcsec=1.0,
+            out_dir=str(tmp_path / "out"),
+            chunk_memory_gb=0.999 * data / 1024**3,
+        )
 
 
 def test_concurrent_reads_match_serial_reads(mixed_order_trees: Path) -> None:

@@ -85,9 +85,21 @@ logger = logging.getLogger(__name__)
 DEFAULT_TASK_ROWS = 2_000_000
 DEFAULT_CHUNK_MEMORY_GB = 8.0
 DEFAULT_MAX_TUPLES = 10_000
-# Planning estimate for the pool guard; _output_row_bytes sizes the emitted rows.
-_BYTES_PER_ROW = 64.0
 _HUB_BLOCK = 50_000  # centre rows per distance batch
+#: Output rows one centre row is expected to emit, for the output-block
+#: allowance of a task's memory estimate (see :func:`_block_rows`).  A denser
+#: block is split, never refused, so this sizes memory, not correctness.
+_BLOCK_ROWS_PER_CENTRE = 4
+#: Task memory model shared by the Ray engines: the worker process baseline,
+#: the per-row cost of a sky index and match arrays, and the per-row cost of
+#: propagating a catalogue that moves.  Calibrated on the Gaia-master pilots
+#: of ray-anchor.
+_TASK_BASE_BYTES = 2 * 1024**3
+_INDEX_BYTES_PER_ROW = 40
+_MOTION_BYTES_PER_ROW = 56
+#: Fixed union output columns: sep_arcsec, _src_cats, _union_ra/_union_dec, _healpix_29.
+_FIXED_OUTPUT_BYTES = 8 + 16 + 16 + 8
+_GIB = 1024**3
 _STATE_NAME = "resume.state"
 _FIXED_COLS = {"sep_arcsec", "_src_cats", "_union_ra", "_union_dec", HEALPIX29}
 
@@ -151,7 +163,9 @@ class ChunkPlan:
     center: int  # catalogue index of the centre
     center_idx: int  # partition index inside the centre catalogue
     cand_idx: dict[int, list[int]] = field(default_factory=dict)
-    est_rows: int = 0  # pool estimate (rows) for the memory guard
+    est_rows: int = 0  # rows read: the centre partition and every candidate pool
+    #: Estimated bytes of the task's data (see :func:`_chunk_memory_bytes`).
+    memory_bytes: int = 0
 
 
 @dataclass
@@ -161,6 +175,8 @@ class RestPlan:
     cand_idx: dict[int, list[int]] = field(default_factory=dict)
     # partner catalogues k > cat whose partitions intersect the cone around
     # this partition's pixel: the only places a rest row can have a mate.
+    #: Estimated bytes of the task's data (see :func:`_rest_memory_bytes`).
+    memory_bytes: int = 0
 
     @property
     def key(self) -> str:
@@ -267,6 +283,47 @@ def _cone_ranges(order: int, pix: int, radius_deg: float, depth: int) -> list[tu
 # --------------------------------------------------------------------------- #
 # plan builder
 # --------------------------------------------------------------------------- #
+_DTYPE_BYTES = {
+    pl.Boolean: 1,
+    pl.Int8: 1,
+    pl.UInt8: 1,
+    pl.Int16: 2,
+    pl.UInt16: 2,
+    pl.Int32: 4,
+    pl.UInt32: 4,
+    pl.Float32: 4,
+    pl.Int64: 8,
+    pl.UInt64: 8,
+    pl.Float64: 8,
+}
+
+
+def _row_bytes(dtypes: dict[str, Any]) -> int:
+    """In-memory bytes per row of a projection (strings as 16-byte views)."""
+    total = 0
+    for dtype in dtypes.values():
+        base = dtype.base_type() if hasattr(dtype, "base_type") else dtype
+        total += _DTYPE_BYTES.get(base, 16)
+    return total
+
+
+def _pool_row_bytes(
+    cat: CataloguePlan, target_epoch: float | None, columns: Sequence[str] | None = None
+) -> int:
+    """Bytes per row a task holds for a catalogue it reads and matches.
+
+    The projected rows counted twice (the per-file frames and their
+    concatenation coexist), the sky index and, when the catalogue moves to
+    ``target_epoch``, the propagation arrays.  ``columns`` limits the
+    projection (a pool read only for its positions).
+    """
+    dtypes = cat.dtypes if columns is None else {c: cat.dtypes[c] for c in columns}
+    per_row = 2 * _row_bytes(dtypes) + _INDEX_BYTES_PER_ROW
+    if _moves(cat, target_epoch):
+        per_row += _MOTION_BYTES_PER_ROW
+    return per_row
+
+
 def _footer_row_count(storage: Storage, rel: str) -> int | None:
     """Parquet footer row count (None when unavailable, e.g. remote).
 
@@ -794,33 +851,41 @@ def build_union_plan(
     storages = [open_storage(cat.root) for cat in catalogues]
     pix_index = [_motion_index(cat, depths[j]) for j, cat in enumerate(catalogues)]
 
+    out_row_bytes = _output_row_bytes(catalogues)
+
+    def rows_of(j: int, idxs: Iterable[int]) -> int:
+        return sum(
+            _est_rows(catalogues[j].partitions[i], storages[j], hats_threshold) for i in idxs
+        )
+
+    def check_memory(what: str, data: int) -> None:
+        if data > chunk_memory_gb * _GIB:
+            raise CrossMatchError(
+                f"{what} needs ~{data / _GIB:,.2f} GiB for its rows (input pools and one "
+                f"output block, from the column types), above --chunk-memory-gb="
+                f"{chunk_memory_gb:g}; raise it or shrink --hats-threshold."
+            )
+
     for ci, cat in enumerate(catalogues):
-        cat_storage = storages[ci]
         for pi, part in enumerate(cat.partitions):
-            extra = _est_rows(part, cat_storage, hats_threshold)
             cand = _cone_candidate_idx(
                 part, catalogues, depths, base_radius(part), centre=ci, pix_index=pix_index
             )
+            rows = {ci: rows_of(ci, [pi])} | {j: rows_of(j, seen) for j, seen in cand.items()}
             for j, seen in cand.items():
-                extra += sum(
-                    _est_rows(catalogues[j].partitions[i], storages[j], hats_threshold)
-                    for i in seen
-                )
                 if j > ci:
                     # only higher catalogues can be *covered* (rest-tracked)
                     covered[j].extend(seen)
-
+            extra = sum(rows.values())
             if extra > task_rows:
                 raise CrossMatchError(
                     f"Catalogue '{cat.name}' partition {part.rel} drives a pool of ~{extra} rows "
                     f"— exceeds --task-rows={task_rows}; raise --task-rows or shrink --hats-threshold."
                 )
-            mem = extra * _BYTES_PER_ROW / 1024**3
-            if mem > chunk_memory_gb:
-                raise CrossMatchError(
-                    f"pool of ~{extra} rows (~{mem:,.2f} GiB at {_BYTES_PER_ROW:g} B/row) "
-                    f"exceeds --chunk-memory-gb={chunk_memory_gb:g}; raise it or shrink --hats-threshold."
-                )
+            memory = _chunk_memory_bytes(
+                catalogues, ci, rows, out_row_bytes, max_tuples, target_epoch
+            )
+            check_memory(f"Catalogue '{cat.name}' partition {part.rel}", memory)
             chunks.append(
                 ChunkPlan(
                     key=f"c{ci}-{pi:05d}",
@@ -828,6 +893,7 @@ def build_union_plan(
                     center_idx=pi,
                     cand_idx=cand,
                     est_rows=extra,
+                    memory_bytes=memory,
                 )
             )
 
@@ -842,11 +908,17 @@ def build_union_plan(
                 )
                 # lower-indexed mates are provably absent (the coverage proof);
                 # only higher catalogues can hold a mate of a rest row.
-                rest.append(
-                    RestPlan(
-                        cat=ci, part_idx=pi, cand_idx={k: v for k, v in cand.items() if k > ci}
-                    )
+                higher = {k: v for k, v in cand.items() if k > ci}
+                memory = _rest_memory_bytes(
+                    catalogues,
+                    ci,
+                    {ci: rows_of(ci, [pi])} | {k: rows_of(k, v) for k, v in higher.items()},
+                    out_row_bytes,
+                    target_epoch,
+                    pm_prior_magnitude_column,
                 )
+                check_memory(f"Catalogue '{catalogues[ci].name}' partition {part.rel}", memory)
+                rest.append(RestPlan(cat=ci, part_idx=pi, cand_idx=higher, memory_bytes=memory))
 
     return UnionPlan(
         catalogues=catalogues,
@@ -1010,8 +1082,9 @@ def _moves(cat: CataloguePlan, target_epoch: float | None) -> bool:
     )
 
 
-def _alignment_columns(cat: CataloguePlan, plan: UnionPlan) -> list[str]:
-    """The final columns :func:`_align` reads for ``cat``."""
+def _alignment_columns(cat: CataloguePlan, magnitude_column: str | None) -> list[str]:
+    """The final columns :func:`_align` and the matchers read for ``cat``
+    (``magnitude_column``: the plan's ``pm_prior_magnitude_column``)."""
     used = {
         cat.ra,
         cat.dec,
@@ -1023,7 +1096,7 @@ def _alignment_columns(cat: CataloguePlan, plan: UnionPlan) -> list[str]:
         cat.ra_err_column,
         cat.dec_err_column,
         cat.corr_column,
-        plan.pm_prior_magnitude_column,
+        magnitude_column,
         *(cat.astrometric_covariance_columns or {}).values(),
     }
     return [col for col in cat.final_cols if col in used]
@@ -1036,7 +1109,7 @@ def _partition_motion_deg(plan: UnionPlan, ci: int, pi: int) -> float:
     :func:`_align`, exactly as a chunk task will.
     """
     cat = plan.catalogues[ci]
-    frame = _read_cat(cat, [pi], _alignment_columns(cat, plan))
+    frame = _read_cat(cat, [pi], _alignment_columns(cat, plan.pm_prior_magnitude_column))
     if not frame.height:
         return 0.0
     moved = _align(frame, cat, plan)
@@ -1246,30 +1319,71 @@ def _gather_rows(frame: pl.DataFrame, idx: np.ndarray) -> pl.DataFrame:
 
 
 def _output_row_bytes(catalogues: Sequence[CataloguePlan]) -> int:
-    """Estimated in-memory bytes per output row (payload + two fixed columns).
-
-    Used only as a budget denominator: a dense field can expand a block into
-    far more rows than the candidate pool, and the pool guard in
-    :func:`build_union_plan` never sees that.  Strings and nested types get a
-    pointer-sized placeholder; the number does not need to be exact, only
-    stable enough to stop an OOM before it happens.
-    """
-    dtypes: dict[str, pl.DataType] = {}
+    """Estimated in-memory bytes per output row: every catalogue's columns
+    (strings as 16-byte views) and the fixed union columns."""
+    dtypes: dict[str, Any] = {}
     for cat in catalogues:
         dtypes.update(cat.dtypes)
-    payload = 0
-    for dtype in dtypes.values():
-        if dtype in (pl.Float64, pl.Int64, pl.UInt64):
-            payload += 8
-        elif dtype in (pl.Float32, pl.Int32, pl.UInt32):
-            payload += 4
-        elif dtype in (pl.Int16, pl.UInt16):
-            payload += 2
-        elif dtype in (pl.Int8, pl.UInt8, pl.Boolean):
-            payload += 1
-        else:
-            payload += 24
-    return max(32, payload + 32)  # sep_arcsec + _src_cats + row overhead
+    return _row_bytes(dtypes) + _FIXED_OUTPUT_BYTES
+
+
+def _block_rows(centre_rows: int, max_tuples: int) -> int:
+    """Output rows one block of a task may hold before it is split.
+
+    Sized for ``_BLOCK_ROWS_PER_CENTRE`` row sets per centre row, plus room
+    for one centre row's ``max_tuples`` sets so a single row always fits.
+    """
+    return min(int(centre_rows), _HUB_BLOCK) * _BLOCK_ROWS_PER_CENTRE + int(max_tuples)
+
+
+def _chunk_memory_bytes(
+    catalogues: Sequence[CataloguePlan],
+    centre: int,
+    rows: dict[int, int],
+    out_row_bytes: int,
+    max_tuples: int,
+    target_epoch: float | None,
+) -> int:
+    """Estimated bytes of one chunk task's data (the process baseline excluded).
+
+    The centre partition and every candidate pool are held with all their
+    columns (:func:`_pool_row_bytes`); one output block is held while it is
+    gathered and converted to Arrow (twice the output width).
+    """
+    pools = sum(n * _pool_row_bytes(catalogues[k], target_epoch) for k, n in rows.items())
+    return int(pools + 2 * out_row_bytes * _block_rows(rows[centre], max_tuples))
+
+
+def _rest_memory_bytes(
+    catalogues: Sequence[CataloguePlan],
+    centre: int,
+    rows: dict[int, int],
+    out_row_bytes: int,
+    target_epoch: float | None,
+    magnitude_column: str | None,
+) -> int:
+    """Estimated bytes of one rest task's data (the process baseline excluded).
+
+    The rest partition is held with all its columns; partner pools only with
+    the columns their positions need (:func:`_alignment_columns`); the output
+    is at most one row per rest row.
+    """
+    total = rows[centre] * (_pool_row_bytes(catalogues[centre], target_epoch) + 2 * out_row_bytes)
+    for k, n in rows.items():
+        if k != centre:
+            cat = catalogues[k]
+            used = _alignment_columns(cat, magnitude_column)
+            total += n * _pool_row_bytes(cat, target_epoch, used)
+    return int(total)
+
+
+def _task_reservation(memory_bytes: int) -> int:
+    """Ray ``memory`` reserved for a task: the worker baseline plus its data."""
+    return int(_TASK_BASE_BYTES + memory_bytes)
+
+
+class BlockOverflow(CrossMatchError):
+    """A block of centre rows would emit more rows than its budget allows."""
 
 
 def _block_combos(
@@ -1405,12 +1519,9 @@ def _block_combos(
         # hold in memory before it is assembled and written.
         planned += min(total, max_tuples)
         if max_block_rows is not None and planned > max_block_rows:
-            raise CrossMatchError(
+            raise BlockOverflow(
                 f"{block_label or 'block'}: {len(centre_ra)} centre row(s) expand to "
-                f"~{planned:,} output rows, above the --chunk-memory-gb budget "
-                f"({max_block_rows:,} rows at the estimated output width). Narrow "
-                "--radius, lower --max-tuples, split the input catalogue, or raise "
-                "--chunk-memory-gb."
+                f"~{planned:,} output rows, above the block budget of {max_block_rows:,} rows"
             )
 
         def sep_of(
@@ -1600,53 +1711,66 @@ def _run_chunk(plan: UnionPlan, chunk: ChunkPlan) -> dict[str, Any]:
     sep_chord = _effective_pair_chord(plan, centre_err, pool_errs)
     pool_leads = _lower_position_rows(plan, chunk.center, partner_globals, pools, pool_errs)
     drop_singles = (chunk.center, chunk.center_idx) in plan.rest_keys
-    # The candidate-pool guard in build_union_plan caps inputs; a dense field
-    # can still expand the OUTPUT far past memory (every hub row times
-    # thousands of mates).  This is the same --chunk-memory-gb knob applied to
-    # the rows a block will actually emit, checked before they are built.
-    block_row_budget = max(
-        1, int(plan.chunk_memory_gb * 1024**3 / _output_row_bytes(plan.catalogues))
-    )
+    # A dense field can expand a block's OUTPUT far past its inputs (every
+    # centre row times thousands of mates).  The rows a block will emit are
+    # counted before they are built; a block over the budget the task's
+    # memory estimate allows is split in two, down to one centre row (whose
+    # max_tuples sets always fit), so the task stays within its reservation.
+    block_budget = _block_rows(n, plan.max_tuples)
+
+    def match_block(b0: int, b1: int) -> pl.DataFrame | None:
+        block_centre_err: Any = None
+        if centre_err is not None:
+            if plan.matcher == "skyerr":
+                block_centre_err = centre_err[b0:b1]
+            elif plan.matcher == "skyellipse":
+                block_centre_err = (
+                    centre_err[0][b0:b1],
+                    centre_err[1][b0:b1],
+                    centre_err[2][b0:b1],
+                )
+        cat_sel, seps, srcs, centre_ids = _block_combos(
+            centre_ra[b0:b1],
+            centre_dec[b0:b1],
+            np.arange(b0, b1, dtype=np.int64),
+            pools,
+            sep_chord,
+            plan.max_tuples,
+            centre_label=chunk.center + 1,
+            cat_labels=labels,
+            centre_cat=chunk.center,
+            drop_singles=drop_singles,
+            matcher=plan.matcher,
+            max_error=plan.max_error,
+            centre_err=block_centre_err,
+            pool_errs=pool_errs,
+            max_block_rows=block_budget,
+            block_label=f"chunk {chunk.key} rows {b0}-{b1}",
+            pool_leads=pool_leads,
+            require_source_coverage=True,
+        )
+        if not len(seps):
+            return None
+        sel_global = {partner_globals[kk]: cat_sel[kk] for kk in range(len(partner_globals))}
+        return _assemble_block(
+            plan, chunk.center, centre_frame, cat_frames, sel_global, seps, srcs, centre_ids
+        )
 
     def match_blocks() -> Iterable[pl.DataFrame]:
-        for b0 in range(0, n, _HUB_BLOCK):
-            b1 = min(b0 + _HUB_BLOCK, n)
-            block_centre_err: Any = None
-            if centre_err is not None:
-                if plan.matcher == "skyerr":
-                    block_centre_err = centre_err[b0:b1]
-                elif plan.matcher == "skyellipse":
-                    block_centre_err = (
-                        centre_err[0][b0:b1],
-                        centre_err[1][b0:b1],
-                        centre_err[2][b0:b1],
-                    )
-            cat_sel, seps, srcs, centre_ids = _block_combos(
-                centre_ra[b0:b1],
-                centre_dec[b0:b1],
-                np.arange(b0, b1, dtype=np.int64),
-                pools,
-                sep_chord,
-                plan.max_tuples,
-                centre_label=chunk.center + 1,
-                cat_labels=labels,
-                centre_cat=chunk.center,
-                drop_singles=drop_singles,
-                matcher=plan.matcher,
-                max_error=plan.max_error,
-                centre_err=block_centre_err,
-                pool_errs=pool_errs,
-                max_block_rows=block_row_budget,
-                block_label=f"chunk {chunk.key} rows {b0}-{b1}",
-                pool_leads=pool_leads,
-                require_source_coverage=True,
-            )
-            if not len(seps):
+        # Ranges are taken in order, so the output keeps the centre row order.
+        ranges = [(b0, min(b0 + _HUB_BLOCK, n)) for b0 in range(0, n, _HUB_BLOCK)][::-1]
+        while ranges:
+            b0, b1 = ranges.pop()
+            try:
+                out = match_block(b0, b1)
+            except BlockOverflow:
+                if b1 - b0 == 1:
+                    raise
+                mid = (b0 + b1) // 2
+                ranges += [(mid, b1), (b0, mid)]
                 continue
-            sel_global = {partner_globals[kk]: cat_sel[kk] for kk in range(len(partner_globals))}
-            yield _assemble_block(
-                plan, chunk.center, centre_frame, cat_frames, sel_global, seps, srcs, centre_ids
-            )
+            if out is not None:
+                yield out
 
     import pyarrow.parquet as pq  # noqa: PLC0415
 
@@ -1727,7 +1851,9 @@ def _run_rest(plan: UnionPlan, rest: RestPlan) -> dict[str, Any]:
     pool_errs: list[Any] = []
     for k in partner_globals:
         other = plan.catalogues[k]
-        pf = _cat_frame(other, rest.cand_idx[k], plan)
+        # Only positions (and their errors) of a partner are needed here.
+        used = _alignment_columns(other, plan.pm_prior_magnitude_column)
+        pf = _align(_read_cat(other, rest.cand_idx[k], used), other, plan)
         pool_errs.append(_extract_matcher_err(pf, other, plan.matcher))
         pools.append(
             (
@@ -1834,26 +1960,6 @@ def _hub_router(
 # --------------------------------------------------------------------------- #
 # Ray factories (lazy import; repo pattern)
 # --------------------------------------------------------------------------- #
-def _node_memory_cap(ray: Any) -> int:
-    """90% of the largest alive worker node's schedulable Ray memory (0 if unknown).
-
-    Nodes without CPUs are skipped: a head started with ``--num-cpus=0``
-    advertises memory but runs no task, and a cap taken from it can exceed
-    every worker, leaving each reservation unschedulable.  A reservation
-    clamped to this cap gives a task a worker node to itself.
-    """
-    try:
-        sizes = [
-            float((node.get("Resources") or {}).get("memory", 0.0))
-            for node in ray.nodes()
-            if node.get("Alive", node.get("alive", True))
-            and float((node.get("Resources") or {}).get("CPU", 0.0)) > 0
-        ]
-    except Exception:  # noqa: BLE001 - scheduling hint only
-        return 0
-    return int(0.9 * max(sizes, default=0.0))
-
-
 def _timed(run: Callable[[], dict[str, Any]]) -> dict[str, Any]:
     """Run one task body and add its wall time and peak memory to ``stats``."""
     started = time.perf_counter()
@@ -2638,13 +2744,9 @@ def _run_union(
     plan_ref = ray_cluster.put(ray, plan, session=session, engine="ray-union", what="union plan")
     chunk_fn = _chunk_task_factory()
     rest_fn = _rest_task_factory()
-    # Chunks are planned to fit chunk_memory_gb; reserve it so Ray does
-    # not pack more of them onto a node than its memory holds.
-    cap = _node_memory_cap(ray)
-    memory = int(min(plan.chunk_memory_gb * 1024**3, cap)) if cap else 0
-    if memory:
-        chunk_fn = chunk_fn.options(memory=memory)
-        rest_fn = rest_fn.options(memory=memory)
+    # Each task reserves its own estimate (the worker baseline plus its data),
+    # so Ray packs small tasks densely and never more large ones onto a node
+    # than its memory holds; a task no worker can hold stops the run here.
     todo: list[tuple[Any, ChunkPlan | RestPlan]] = [
         (chunk_fn, chunk)
         for chunk in plan.chunks
@@ -2655,6 +2757,12 @@ def _run_union(
         for rest in plan.rest
         if not _finished_parquet(out / "chunks" / f"{rest.key}.parquet")
     ]
+    ray_cluster.require_memory_fit(
+        ray,
+        session.target,
+        {task.key: _task_reservation(task.memory_bytes) for _, task in todo},
+        engine="ray-union",
+    )
     total = len(todo)
     if progress_cb:
         progress_cb(f"ray-union: {total} task(s) to run")
@@ -2694,11 +2802,18 @@ def _run_union(
         ray,
         todo,
         # Ray retries a task whose worker dies; a task's error propagates.
-        lambda item: item[0].remote(plan_ref, item[1], session.expected),
+        lambda item: (
+            item[0]
+            .options(memory=_task_reservation(item[1].memory_bytes))
+            .remote(plan_ref, item[1], session.expected)
+        ),
         finished,
         settings=session.settings,
         label="ray-union",
-        request_of=lambda _item: {"CPU": 1.0, "memory": float(memory)},
+        request_of=lambda item: {
+            "CPU": 1.0,
+            "memory": float(_task_reservation(item[1].memory_bytes)),
+        },
         target=session.target,
     )
     assembled = _assemble(plan)

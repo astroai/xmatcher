@@ -61,56 +61,72 @@ def test_union_ellipse_handles_ra_wrap():
 
 
 def _plan(sources, out, **kwargs):
-    return ray_union.build_union_plan(
-        sources,
-        sep_arcsec=1.0,
-        hats_threshold=1000,
-        task_rows=10000,
-        chunk_memory_gb=1.0,
-        max_tuples=1000,
-        out_dir=str(out),
-        **kwargs,
-    )
+    options = {
+        "sep_arcsec": 1.0,
+        "hats_threshold": 1000,
+        "task_rows": 10000,
+        "chunk_memory_gb": 1.0,
+        "max_tuples": 1000,
+        "out_dir": str(out),
+    }
+    return ray_union.build_union_plan(sources, **(options | kwargs))
 
 
-def test_union_memory_guard_uses_binary_gibibytes(tmp_path, monkeypatch):
-    from xmatcher.exceptions import CrossMatchError
-
-    sources = [
+def _wide_pair(tmp_path, columns):
+    extra = {f"c{i}": [float(i)] for i in range(columns)}
+    return [
         _pixeled_catalogue(
-            tmp_path / str(i),
-            str(i),
-            pl.DataFrame({"ra": [10.0], "dec": [0.0]}),
+            tmp_path / f"{columns}-{i}",
+            f"w{i}",
+            pl.DataFrame({"ra": [10.0], "dec": [0.0]} | extra),
             6,
         )
         for i in range(2)
     ]
-    # Two matching one-row partitions form a 2-row pool. 1e9 bytes is below
-    # 0.95 GiB, while the exact 1 GiB estimate must fit a 1 GiB budget.
-    for bytes_per_row, budget_gib in ((500_000_000, 0.95), (512 * 1024**2, 1.0)):
-        monkeypatch.setattr(ray_union, "_BYTES_PER_ROW", bytes_per_row)
-        plan = ray_union.build_union_plan(
-            sources,
-            sep_arcsec=1.0,
-            hats_threshold=1000,
-            task_rows=10000,
-            chunk_memory_gb=budget_gib,
-            max_tuples=1000,
-            out_dir=str(tmp_path / "out"),
-        )
-        assert plan.chunks[0].est_rows == 2
 
-    # A row count below task_rows must still respect the independent memory budget.
-    with pytest.raises(CrossMatchError, match="chunk-memory-gb"):
-        ray_union.build_union_plan(
-            sources,
-            sep_arcsec=1.0,
-            hats_threshold=1000,
-            task_rows=10000,
-            chunk_memory_gb=0.99,
-            max_tuples=1000,
-            out_dir=str(tmp_path / "out"),
+
+def test_union_memory_estimates_read_the_column_types(tmp_path):
+    """Each task's estimate comes from its own rows and column types, not a
+    fixed 64 bytes per row: a wide schema costs more, and the guard compares
+    the estimate with --chunk-memory-gb in GiB."""
+    from xmatcher.exceptions import CrossMatchError
+
+    narrow = _plan(_wide_pair(tmp_path, 0), tmp_path / "out")
+    wide = _plan(_wide_pair(tmp_path, 400), tmp_path / "out")
+    chunk = wide.chunks[0]
+    assert chunk.est_rows == 2
+    # two 1-row pools of 402 float columns, held twice, and one output block
+    assert chunk.memory_bytes > 2 * 2 * 402 * 8
+    assert chunk.memory_bytes > 10 * narrow.chunks[0].memory_bytes
+    largest = max(t.memory_bytes for t in [*wide.chunks, *wide.rest])
+    _plan(_wide_pair(tmp_path, 400), tmp_path / "out", chunk_memory_gb=largest / 1024**3)
+    with pytest.raises(CrossMatchError, match="from the column types"):
+        _plan(
+            _wide_pair(tmp_path, 400),
+            tmp_path / "out",
+            chunk_memory_gb=0.999 * largest / 1024**3,
         )
+
+
+def test_union_rest_estimate_counts_only_the_partner_positions(tmp_path):
+    """A rest task reads its partners' positions only, so a wide partner
+    adds little to its estimate (and the task reads only those columns)."""
+    narrow = _pixeled_catalogue(tmp_path / "n", "n", pl.DataFrame({"ra": [10.0], "dec": [0.0]}), 6)
+    wide = _pixeled_catalogue(
+        tmp_path / "w",
+        "w",
+        pl.DataFrame(
+            {"ra": [10.0, 50.0], "dec": [0.0, 0.0]} | {f"c{i}": [1.0, 2.0] for i in range(400)}
+        ),
+        6,
+    )
+    third = _pixeled_catalogue(tmp_path / "t", "t", pl.DataFrame({"ra": [50.0], "dec": [0.0]}), 6)
+    plan = _plan([narrow, third, wide], tmp_path / "out")
+    rest = next(r for r in plan.rest if r.cat == 1)
+    assert rest.cand_idx == {2: [1]}
+    chunk = next(c for c in plan.chunks if c.key == f"c1-{rest.part_idx:05d}")
+    assert rest.memory_bytes < chunk.memory_bytes / 10
+    assert ray_union._run_rest(plan, rest)["rows"] == 0  # its one row pairs with w
 
 
 def test_assemble_block_does_not_allocate_unused_null_frame(monkeypatch):

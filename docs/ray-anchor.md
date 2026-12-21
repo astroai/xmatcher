@@ -208,14 +208,18 @@ records under `task_stats` in `resume.state`, keyed by output partition. Under
 Ray each task runs in a fresh worker process (`max_calls=1`), so the peak is
 per task; on the serial path it is the running maximum of the process.
 
-Each task also reserves Ray `memory` equal to its estimated peak
-(`--task-memory-scale`, default 1.0; capped at 90% of the largest node's
-schedulable memory; `0` schedules by CPU only), so the few partitions with a
-large candidate survey are not packed onto one node. The estimate is the
-output frame (anchor rows × the full output width) plus the largest single
+Each task also reserves Ray `memory` equal to its estimated peak times
+`--task-memory-scale` (default 1.0; `0` schedules by CPU only), so the few
+partitions with a large candidate survey are not packed onto one node. A
+reservation is never lowered to fit a node: when no worker of the cluster
+can hold the largest one, the run stops before it submits a task (see
+[Running on a Ray cluster](ray-cluster.md#pacing)). The estimate is a 2 GiB
+worker baseline, the
+output frame (anchor rows × the full output width) and the largest single
 survey (its projected rows counted twice, since the per-file frames and their
 concatenation can coexist, plus its sky index, and propagation arrays when it
-moves); surveys are read and matched one at a time. On the Gaia-master pilots
+moves); surveys are read and matched one at a time. Widths come from the
+column types (strings count 16 bytes). On the Gaia-master pilots
 it was ~1.1× the measured peak of the largest task (59.5 GiB: 289M Euclid DR1
 candidate rows) and ~1.4× that of a many-survey HSC partition (19.6 GiB), so
 reservations are conservative; `memory_estimate_gib` sits next to
@@ -224,9 +228,9 @@ are read concurrently and concatenated in partition order. A survey without
 proper-motion metadata is not propagated (it cannot move), so
 `--target-epoch` costs nothing for it.
 
-The driver joins the cluster named by `RAY_ADDRESS`, or else the active
-CANFAR cluster, and otherwise starts a private local cluster; a cluster it
-cannot join stops the run. It reuses a Ray session already initialised in
+Before it plans, the driver joins the cluster named by `RAY_ADDRESS`, or else
+the active CANFAR cluster, and otherwise starts a private local cluster; a
+cluster it cannot join stops the run. It reuses a Ray session already initialised in
 the same process. If Ray is not installed (it is in the `ray` and `hats-ray`
 extras), the same partition loop runs serially. The cache and output must be
 visible to every worker, and a preflight checks that, and the workers'
@@ -288,6 +292,9 @@ including why SDSS DR16 is the photometry source, are in
   (`--cone-ra-deg`/`--cone-dec-deg`/`--cone-radius-deg`).
 - The output is a local HATS directory; a `vos:` output is refused (stage it
   with `xmatcher sync` afterwards).
-- A single anchor partition whose survey candidate pool exceeds
-  `--task-rows` or `--chunk-memory-gb` aborts with an actionable error; raise
-  the limits or lower `--hats-split-rows` where row counts are estimated.
+- Planning stops with an actionable error when one anchor partition would
+  hold more than `--task-rows` rows at once (its anchor rows plus the largest
+  survey's candidates, since surveys are matched one at a time) or when its
+  memory estimate without the worker baseline exceeds `--chunk-memory-gb`;
+  raise the limits or lower `--hats-split-rows` where row counts are
+  estimated.

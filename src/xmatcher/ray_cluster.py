@@ -1093,9 +1093,10 @@ def require_memory_fit(
     where = target.describe() if target is not None else "the Ray cluster"
     raise CrossMatchError(
         f"engine='{engine}': task {name} reserves {need / _GIB:.1f} GiB of memory, more than "
-        f"any worker of {where} offers ({cap / _GIB:.1f} GiB). Lower its estimate "
-        "(--hats-threshold for smaller partitions, --chunk-memory-gb, --task-memory-scale) "
-        "or give the cluster bigger workers."
+        f"any worker of {where} offers ({cap / _GIB:.1f} GiB). Give the cluster bigger "
+        "workers, or make the task smaller: narrow wide inputs with `xmatcher project-hats` "
+        "or split them into smaller HATS partitions (ray-anchor: --task-memory-scale scales "
+        "its reservations)."
     )
 
 
