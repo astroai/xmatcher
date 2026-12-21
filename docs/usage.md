@@ -21,7 +21,7 @@ flowchart LR
     subgraph Inputs
         A1[".parquet"]
         A2[".csv / .tsv"]
-        A3[".fits / .fit"]
+        A3[".fits / .fit / .fts"]
         A4["HATS Directory"]
         A5["TAP / ADQL"]
     end
@@ -34,7 +34,7 @@ flowchart LR
     subgraph Outputs
         C1[".parquet (Streaming Sink)"]
         C2[".csv / .tsv (Streaming Sink)"]
-        C3[".fits (Eager Astropy)"]
+        C3[".fits (Streaming binary table)"]
         C4[".hats (Partitioned Tree)"]
         C5["vos: VOSpace Upload"]
     end
@@ -49,9 +49,9 @@ flowchart LR
 | **Parquet** | `.parquet` | `pl.scan_parquet` | Polars streaming sink | Scan and output can stream; matching materializes coordinates and pairs |
 | **CSV** | `.csv` | `pl.scan_csv` | Polars streaming sink | As Parquet |
 | **TSV / Tab** | `.tsv`, `.tab` | `pl.scan_csv(separator="\t")` | Polars sink | As Parquet |
-| **FITS** | `.fits`, `.fit` | torchfits, with an Astropy fallback for masked or unsupported tables | `polars_to_astropy().write()` | Eager |
+| **FITS** | `.fits`, `.fit`, `.fts` | torchfits, with an Astropy fallback for Astropy-serialized masks or unsupported tables; NaN floats and blank strings read as nulls | Streaming binary table (the `convert` writer) | Read eager; write staged through Parquet, bounded |
 | **HATS** | directory | Native HATS pixel reader | `write_hats()` / `ray_union` | Partitioned input; matching memory depends on engine and path |
-| **VOSpace** | `vos:*` | Staged locally (`storage.py`) | Written locally, then uploaded to the VOSpace node | As the local format |
+| **VOSpace** | `vos:*` | Staged locally (`storage.py`); a missing node reads as absent, while a denied, failed or timed-out `vos` command is an error | Written locally, uploaded to a temporary node and renamed over the target | As the local format |
 | **S3 (HATS)** | `s3://bucket/prefix` | Anonymous HTTPS listing/GET (`s3.py`) into the local mirror | Not a write target | Streamed transfer |
 | **Hugging Face (HATS)** | `hf://datasets/owner/name` | Hub tree API listing + `/resolve` download (`hf.py`) into the local mirror | Not a write target | Streamed transfer |
 
@@ -97,6 +97,12 @@ filtered = (
 Every positional result carries a great-circle `sep_arcsec` column. Columns of
 the second catalogue that collide with the first take a `_2` suffix.
 
+A single-file output (`.parquet`, `.csv`, `.tsv`, FITS) is written to a
+temporary file beside it and renamed into place, so an interrupted write
+leaves the previous file, never a truncated one. FITS output is a standard
+binary table: integer nulls use `TNULL`, float nulls NaN, and a null string
+is written blank, so it reads back as null like an empty string.
+
 ### Converting and flattening catalogues
 
 `xmatcher convert <source> <output>` converts between FITS, Parquet, HATS and
@@ -105,7 +111,9 @@ batches (`--batch-rows`, default 262,144), so memory stays bounded. FITS is
 written by a streaming binary-table writer rather than Astropy; a HATS output
 takes three passes over the input (count, tile, write), with the tiling set by
 `--hats-split-rows` and `--hats-max-order`. Reading a HATS tree drops its
-`_healpix_29` index column unless `--keep-healpix29` is given.
+`_healpix_29` index column unless `--keep-healpix29` is given. With
+`--overwrite`, an existing output is replaced only after the new one is
+complete.
 
 ```bash
 xmatcher convert gaia_field.fits gaia_field.hats
@@ -119,8 +127,10 @@ To hand a HATS tree to tools that read only ordinary tables, flatten it with
 `xmatcher.export_hats`, or `xmatcher.scan_hats` for a lazy Polars scan).
 Parquet export scans the Npix partitions lazily; FITS export goes through the
 `convert` writer in one bounded-memory pass. `_healpix_29` is dropped unless
-`--keep-healpix29` is given. A flat file of a survey-scale tree is still
-large; keep the HATS layout when a single file is not required.
+`--keep-healpix29` is given. The source must be a HATS tree, and an existing
+output is refused unless `--overwrite` (`overwrite=True`) is given. A flat
+file of a survey-scale tree is still large; keep the HATS layout when a single
+file is not required.
 
 ---
 

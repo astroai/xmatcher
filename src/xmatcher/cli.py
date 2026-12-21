@@ -1531,15 +1531,16 @@ def _build_export_hats_subparser() -> argparse.ArgumentParser:
             "Flatten a local or synced HATS catalogue into a single Parquet or FITS file.\n\n"
             "Parquet uses a Polars scan over Npix partitions and a streaming sink; FITS is\n"
             "written in one bounded-memory pass, as by `xmatcher convert`. The _healpix_29\n"
-            "index column is dropped unless --keep-healpix29 is given. Keep survey-scale\n"
-            "catalogues partitioned (HATS) when a single file is not required."
+            "index column is dropped unless --keep-healpix29 is given. An existing output\n"
+            "is refused unless --overwrite is given. Keep survey-scale catalogues\n"
+            "partitioned (HATS) when a single file is not required."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
             "  xmatcher export-hats ./gaia_core.hats gaia_core.parquet\n"
             "  xmatcher export-hats ./gaia_core.hats gaia_core.fits "
-            "--columns Source,RA_ICRS,DE_ICRS\n"
+            "--columns Source,RA_ICRS,DE_ICRS --overwrite\n"
         ),
     )
     parser.add_argument(
@@ -1560,6 +1561,7 @@ def _build_export_hats_subparser() -> argparse.ArgumentParser:
         action="store_true",
         help="Keep the HATS _healpix_29 index column.",
     )
+    parser.add_argument("--overwrite", action="store_true", help="Replace an existing output.")
     _add_global_options(parser)
     return parser
 
@@ -3197,6 +3199,7 @@ def _run_export_hats(argv: Sequence[str]) -> int:
                 args.output,
                 columns=columns,
                 keep_healpix29=bool(args.keep_healpix29),
+                overwrite=bool(args.overwrite),
             )
         console.info(
             f"Wrote {stats['rows']} rows x {len(stats['columns'])} columns to {args.output} "

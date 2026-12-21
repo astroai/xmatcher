@@ -595,8 +595,8 @@ from xmatcher import (
 | Name | Signature | Description |
 |---|---|---|
 | `FrameLike` | type alias | `pl.DataFrame \| pl.LazyFrame`. |
-| `scan_frame` | `(path: str \| Path) -> pl.LazyFrame` | Lazy scan of `.parquet`, `.csv`, `.tsv` and `.tab`. `.fits`/`.fit` files are read eagerly with torchfits (Astropy is used when torchfits fails or masked values may have been lost) and returned as a lazy frame. Other suffixes, including HATS directories, raise `InputError`; use `scan_hats` for HATS. |
-| `write_frame` | `(frame: FrameLike, output_file: str \| Path, *, ra_column: str = "ra", dec_column: str = "dec", hats_threshold: int = 100_000, fallback_positions: Sequence[tuple[str, str]] = ()) -> None` | Format by suffix. `.parquet` and `.csv` use Polars streaming sinks; `.tsv`/`.tab` are tab-separated; `.fits`/`.fit` are collected and written through Astropy; `.hats` writes a HATS tree partitioned on `ra_column`/`dec_column` with at most `hats_threshold` rows per pixel (needs cdshealpix). With `fallback_positions` (other catalogues' `(ra, dec)` columns), a `.hats` output adds `_union_ra`/`_union_dec`, the first non-null position per row, and partitions on them. A `vos:` output is staged locally and uploaded. |
+| `scan_frame` | `(path: str \| Path) -> pl.LazyFrame` | Lazy scan of `.parquet`, `.csv`, `.tsv` and `.tab`. `.fits`/`.fit`/`.fts` files are read eagerly through `xmatcher.io_utils.read_fits_batches` (torchfits; Astropy for Astropy-serialized masks or a table torchfits rejects), with NaN floats and blank strings read as nulls as Astropy does, and returned as a lazy frame. Other suffixes, including HATS directories, raise `InputError`; use `scan_hats` for HATS. |
+| `write_frame` | `(frame: FrameLike, output_file: str \| Path, *, ra_column: str = "ra", dec_column: str = "dec", hats_threshold: int = 100_000, fallback_positions: Sequence[tuple[str, str]] = ()) -> None` | Format by suffix. `.parquet` and `.csv` use Polars streaming sinks; `.tsv`/`.tab` are tab-separated; `.fits`/`.fit`/`.fts` are standard binary tables streamed by the `convert` writer (`TNULL` integer nulls, NaN float nulls, blank string nulls) from a staged Parquet copy. A single-file output goes to a temporary file beside it and is renamed into place, so an interrupted write leaves the previous file. `.hats` writes a HATS tree partitioned on `ra_column`/`dec_column` with at most `hats_threshold` rows per pixel (needs cdshealpix). With `fallback_positions` (other catalogues' `(ra, dec)` columns), a `.hats` output adds `_union_ra`/`_union_dec`, the first non-null position per row, and partitions on them. A `vos:` output is staged locally and uploaded. |
 | `is_hats_dir` | `(path: str \| Path) -> bool` | `True` when `path` is a directory containing a `properties` (or `hats.properties`) file. A bare `_metadata` file does not count. |
 | `astropy_table_to_polars` | `(table) -> pl.DataFrame` | Converts through Arrow/NumPy buffers. Multidimensional columns are dropped, byte-string columns decoded as UTF-8, masked values become nulls. |
 | `polars_to_astropy` | `(frame: FrameLike) -> astropy.table.Table` | Collects a lazy frame; nullable columns become `MaskedColumn`. |
@@ -723,9 +723,16 @@ def convert(
   `.parquet` (a file, or as input a directory of Parquet files); `.csv`,
   `.tsv`, `.tab`; `.hats`, or as input any HATS directory. Every pair works
   in both directions, with memory bounded by `batch_rows`.
-- FITS is read with torchfits (nulls become Arrow nulls) and written as one
-  binary-table HDU in a single pass; string widths need one extra pass over
-  string columns when the source is not FITS.
+- FITS is read by `xmatcher.io_utils.read_fits_batches`: torchfits streams
+  it (`TNULL` integers become nulls), and Astropy reads it whole when Astropy
+  serialized its masks or torchfits rejects it. It is written as one
+  binary-table HDU in a single pass; `TNULL` is written only for an integer
+  column with nulls, as a value the column does not use (a column with nulls
+  that uses both extremes of its type raises `InputError`). String widths
+  and integer null values take one extra pass over those columns.
+- A HATS input is read from `Npix=N.parquet` files or `Npix=N/` directories.
+  A CSV input takes its columns from the header, so a header-only file keeps
+  them.
 - A HATS output is written in three passes: count rows per HEALPix cell at
   `hats_max_order`, choose an adaptive tiling that splits cells holding more
   than `hats_max_rows` rows (spilling at most `spill_rows` buffered rows), and
@@ -738,8 +745,10 @@ def convert(
   writing one adds it. Row order follows the source, except that HATS output
   is ordered spatially.
 - The output is written to a temporary path and renamed on success. An
-  existing output raises `InputError` unless `overwrite=True`, and
-  overwriting the input itself is refused. A missing input or an unknown
+  existing output raises `InputError` unless `overwrite=True`; it is then
+  replaced only after the source has been read and the new output written,
+  so a failed conversion leaves it in place. Overwriting the input itself is
+  refused. A missing input or an unknown
   format also raises `InputError`.
 
 `ConvertReport` is a dataclass with `src_format`, `dst_format` (each
@@ -796,14 +805,19 @@ def export_hats(
     *,
     columns: Sequence[str] | None = None,
     keep_healpix29: bool = False,
+    overwrite: bool = False,
 ) -> dict[str, Any]
 ```
 
+- The source must be a HATS tree (a `properties` file); anything else raises
+  `CrossMatchError`. A tree without data partitions is an empty catalogue
+  only when it declares `hats_nrows=0`.
 - `scan_hats` pushes `columns` into the Parquet scan. Collecting the result
   may still need memory proportional to the selected data.
 - `export_hats` writes Parquet through `write_frame`'s streaming sink and
   FITS through `xmatcher.convert.convert`. Other output suffixes raise
-  `InputError`.
+  `InputError`. An existing output raises `InputError` unless
+  `overwrite=True`; it is replaced only once the new file is complete.
 - Without `columns`, `_healpix_29` is dropped unless `keep_healpix29=True`;
   with `columns`, the list decides.
 - Returns a dict with `rows`, `columns`, `partitions` and `output`.
@@ -922,7 +936,9 @@ from xmatcher.storage import open_storage
 - **Rate limiting.** `TokenBucket(rps, burst=10)` is a thread-safe per-host
   token bucket (`rps=0` disables it). Mirror HTTP requests retry 429, 502,
   503 and 504 responses, truncated bodies and transient network errors,
-  waiting `Retry-After` (or 1 s) plus exponential backoff.
+  waiting `Retry-After` (or 1 s) plus exponential backoff, capped at 60 s
+  (a longer `Retry-After` is cut to the cap) and stretched by up to 10% at
+  random so parallel workers do not retry together.
 
 ---
 

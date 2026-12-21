@@ -390,15 +390,22 @@ def test_vospace_list_parses_basenames_and_sizes(monkeypatch, tmp_path) -> None:
 
 
 def test_vospace_stage_out_mkdirs_parents(monkeypatch, tmp_path) -> None:
-    """vcp does not create intermediate containers; stage_out must mkdir first."""
+    """vcp does not create intermediate containers; stage_out must mkdir first.
+
+    The upload goes to a temporary node that is renamed over the target.
+    """
     runs = _fake_vos_binary(monkeypatch, tmp_path)
     store = VOSpaceStorage("vos:probe/root")
     local = tmp_path / "put.parquet"
     local.write_bytes(b"x")
     store.stage_out(local, "name/v1/dataset/Npix=3.parquet")
+    final = "vos:probe/root/name/v1/dataset/Npix=3.parquet"
     mkdir = runs.index(["vos", "vmkdir", "-p", "vos:probe/root/name/v1/dataset"])
-    put = runs.index(["vos", "vcp", str(local), "vos:probe/root/name/v1/dataset/Npix=3.parquet"])
-    assert mkdir < put
+    [put] = [i for i, r in enumerate(runs) if r[:3] == ["vos", "vcp", str(local)]]
+    tmp = runs[put][3]
+    assert tmp.startswith("vos:probe/root/name/v1/dataset/.Npix=3.parquet.")
+    assert tmp.endswith(".part")
+    assert mkdir < put < runs.index(["vos", "vrm", final]) < runs.index(["vos", "vmv", tmp, final])
 
 
 def test_vospace_python_stage_out_reuses_existing_parent(tmp_path: Path) -> None:
@@ -429,6 +436,16 @@ def test_vospace_python_stage_out_reuses_existing_parent(tmp_path: Path) -> None
             self.copied[destination] = Path(source).read_bytes()
             self.nodes[destination] = Node("vos:DataNode")
 
+        def delete(self, uri: str) -> None:
+            if uri not in self.nodes:
+                raise FileNotFoundError(uri)
+            del self.nodes[uri]
+            self.copied.pop(uri, None)
+
+        def move(self, src: str, dst: str) -> None:
+            self.nodes[dst] = self.nodes.pop(src)
+            self.copied[dst] = self.copied.pop(src)
+
     store = VOSpaceStorage.__new__(VOSpaceStorage)
     store.root = "vos:probe/root"
     store._binary = None
@@ -440,12 +457,21 @@ def test_vospace_python_stage_out_reuses_existing_parent(tmp_path: Path) -> None
 
     store.stage_out(first, "dataset/first.parquet")
     store.stage_out(second, "dataset/second.parquet")
+    store.stage_out(second, "dataset/first.parquet")  # replaces the existing node
 
     assert store._client.copied == {
-        "vos:probe/root/dataset/first.parquet": b"first",
+        "vos:probe/root/dataset/first.parquet": b"second",
         "vos:probe/root/dataset/second.parquet": b"second",
     }
     assert store._client.mkdir_calls == ["vos:probe/root/dataset"]
+    # Every ancestor of a deep target is created, one level at a time.
+    store.stage_out(first, "a/b/c/deep.parquet")
+    assert store._client.mkdir_calls[1:] == [
+        "vos:probe/root/a",
+        "vos:probe/root/a/b",
+        "vos:probe/root/a/b/c",
+    ]
+    assert store._client.copied["vos:probe/root/a/b/c/deep.parquet"] == b"first"
 
     store._client.nodes["vos:probe/root/not-a-container"] = Node("vos:DataNode")
     with pytest.raises(OSError, match="exists and is not a container"):
@@ -469,6 +495,176 @@ def test_vospace_python_list_normalizes_names() -> None:
     store._client = Client()
 
     assert store.list("catalogue") == ["dataset", "properties"]
+
+
+def _scripted_vos(monkeypatch, tmp_path: Path, handler):
+    """Install a fake ``vos`` binary whose result comes from ``handler(argv)``.
+
+    ``handler`` returns ``(returncode, stdout, stderr)``; the calls and their
+    ``timeout`` keyword are recorded.
+    """
+    fake = tmp_path / "bin" / "vos"
+    fake.parent.mkdir(parents=True, exist_ok=True)
+    fake.write_text("#!/bin/sh\ncat", encoding="utf-8")
+    fake.chmod(0o755)
+    runs: list[tuple[list[str], float | None]] = []
+
+    def fake_run(argv, **kw):
+        runs.append((argv, kw.get("timeout")))
+        code, out, err = handler(argv)
+        return subprocess.CompletedProcess(argv, code, stdout=out, stderr=err)
+
+    monkeypatch.setattr("shutil.which", lambda name, **kw: str(fake) if name == "vos" else None)
+    monkeypatch.setattr("xmatcher.storage.subprocess.run", fake_run)
+    return runs
+
+
+def test_vospace_cli_missing_is_absent_but_failures_raise(monkeypatch, tmp_path) -> None:
+    """Exit ENOENT means missing; an auth or network failure must not read as absent."""
+    import errno
+
+    status = {"code": 0, "err": ""}
+
+    def handler(argv):
+        if argv[-1] == "vos:probe/root":
+            return 0, "", ""
+        return status["code"], "", status["err"]
+
+    _scripted_vos(monkeypatch, tmp_path, handler)
+    store = VOSpaceStorage("vos:probe/root")
+    status.update(code=errno.ENOENT, err="ERROR:: NodeNotFound: vos:probe/root/x")
+    assert store.exists("x") is False
+    assert store.size("x") == -1
+    assert store.list("x") == []
+    store.rm("x")  # a missing node is a no-op
+    status.update(code=errno.EACCES, err="ERROR:: permission denied (certificate expired)")
+    for call in (store.exists, store.size, store.list, store.rm):
+        with pytest.raises(OSError, match="certificate expired"):
+            call("x")
+    # A usage error also exits 2, but is a failure, not a missing node.
+    status.update(code=errno.ENOENT, err="usage: vls [-h] node\nvls: error: bad flag")
+    with pytest.raises(OSError, match="usage"):
+        store.exists("x")
+
+
+def test_vospace_cli_root_access_failure_is_not_a_mkdir(monkeypatch, tmp_path) -> None:
+    import errno
+
+    runs = _scripted_vos(monkeypatch, tmp_path, lambda argv: (errno.EACCES, "", "denied"))
+    with pytest.raises(ConfigError, match="Cannot access VOSpace root"):
+        VOSpaceStorage("vos:probe/root")
+    assert not any(argv[1] == "vmkdir" for argv, _ in runs)
+
+
+def test_vospace_cli_commands_time_out(monkeypatch, tmp_path) -> None:
+    from xmatcher import storage
+
+    runs = _scripted_vos(monkeypatch, tmp_path, lambda argv: (0, "", ""))
+    store = VOSpaceStorage("vos:probe/root")
+    store.stage_in("a.parquet", tmp_path / "a.parquet")
+    timeouts = {argv[1]: timeout for argv, timeout in runs}
+    assert timeouts == {"vls": storage.VOS_TIMEOUT_S, "vcp": storage.VOS_TRANSFER_TIMEOUT_S}
+
+    def hang(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, kw["timeout"])
+
+    monkeypatch.setattr("xmatcher.storage.subprocess.run", hang)
+    with pytest.raises(OSError, match="timed out"):
+        store.exists("a.parquet")
+
+
+def test_vospace_failed_upload_leaves_no_partial_node(monkeypatch, tmp_path) -> None:
+    def handler(argv):
+        if argv[1] == "vcp":
+            return 1, "", "ERROR:: connection reset"
+        return 0, "", ""
+
+    runs = _scripted_vos(monkeypatch, tmp_path, handler)
+    store = VOSpaceStorage("vos:probe/root")
+    local = tmp_path / "put.parquet"
+    local.write_bytes(b"x")
+    with pytest.raises(OSError, match="connection reset"):
+        store.stage_out(local, "dataset/Npix=3.parquet")
+    calls = [argv for argv, _ in runs]
+    [put] = [argv for argv in calls if argv[1] == "vcp"]
+    assert put[-1] != "vos:probe/root/dataset/Npix=3.parquet"
+    assert ["vos", "vrm", put[-1]] in calls  # the partial upload is removed
+    assert not any(argv[1] == "vmv" for argv in calls)
+    assert ["vos", "vrm", "vos:probe/root/dataset/Npix=3.parquet"] not in calls
+
+
+def test_vospace_reads_directory_partitions(monkeypatch, tmp_path) -> None:
+    """A HATS ``Npix=N/`` partition is staged as a directory and read whole."""
+    parts = [pl.DataFrame({"id": [1, 2]}), pl.DataFrame({"id": [3]})]
+
+    def handler(argv):
+        if argv[1] == "vcp":  # `vcp` copies a container recursively
+            local = Path(argv[-1])
+            local.mkdir()
+            for i, frame in enumerate(parts):
+                frame.write_parquet(local / f"part{i}.parquet")
+        return 0, "", ""
+
+    _scripted_vos(monkeypatch, tmp_path, handler)
+    store = VOSpaceStorage("vos:probe/root")
+    assert store.read_parquet("dataset/Norder=0/Dir=0/Npix=3")["id"].to_list() == [1, 2, 3]
+    assert store.parquet_schema("dataset/Norder=0/Dir=0/Npix=3") == {"id": pl.Int64}
+
+
+def test_vospace_python_client_failures_and_directories(tmp_path: Path) -> None:
+    class Node:
+        def __init__(self, node_type: str) -> None:
+            self.type = node_type
+            self.props = {"length": "3"}
+
+    class Denied(Exception):
+        errno = 13
+
+    class Client:
+        def __init__(self) -> None:
+            self.files = {
+                "vos:probe/root/Npix=3/part0.parquet": tmp_path / "src0.parquet",
+                "vos:probe/root/Npix=3/part1.parquet": tmp_path / "src1.parquet",
+            }
+            self.denied = False
+
+        def get_node(self, uri: str) -> Node:
+            if self.denied:
+                raise Denied("forbidden")
+            if uri in self.files:
+                return Node("vos:DataNode")
+            if uri in ("vos:probe/root", "vos:probe/root/Npix=3"):
+                return Node("vos:ContainerNode")
+            raise FileNotFoundError(uri)
+
+        def isdir(self, uri: str) -> bool:
+            return self.get_node(uri).type == "vos:ContainerNode"
+
+        def listdir(self, uri: str) -> list[str]:
+            self.get_node(uri)
+            prefix = uri.rstrip("/") + "/"
+            return sorted(
+                {u[len(prefix) :].split("/")[0] for u in self.files if u.startswith(prefix)}
+            )
+
+        def copy(self, source: str, destination: str) -> None:
+            Path(destination).write_bytes(self.files[source].read_bytes())
+
+    pl.DataFrame({"id": [1]}).write_parquet(tmp_path / "src0.parquet")
+    pl.DataFrame({"id": [2]}).write_parquet(tmp_path / "src1.parquet")
+    store = VOSpaceStorage.__new__(VOSpaceStorage)
+    store.root = "vos:probe/root"
+    store._binary = None
+    store._client = Client()
+
+    assert store.exists("missing") is False
+    assert store.size("missing") == -1
+    assert store.list("missing") == []
+    assert store.read_parquet("Npix=3")["id"].to_list() == [1, 2]
+    store._client.denied = True
+    for call in (store.exists, store.size, store.list):
+        with pytest.raises(OSError, match="forbidden"):
+            call("Npix=3")
 
 
 def test_open_storage_routing(tmp_path: Path) -> None:

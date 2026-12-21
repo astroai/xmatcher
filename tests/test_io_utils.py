@@ -1,5 +1,3 @@
-import sys
-from types import SimpleNamespace
 from unittest import mock
 
 import polars as pl
@@ -43,22 +41,27 @@ def test_roundtrip_fits(tmp_path, sample):
     assert back.height == 2
 
 
-def test_fits_read_prefers_torchfits_polars(tmp_path, sample, monkeypatch):
-    """The optional Torchfits backend feeds its Polars frame through unchanged."""
+def test_fits_read_streams_with_torchfits(tmp_path, sample, monkeypatch):
+    """A standard table is read by Torchfits' streaming scan, without Astropy."""
+    import astropy.table
+    from torchfits import table as fits_table
+
     path = tmp_path / "x.fits"
     io_utils.write_frame(sample, path)
-    fake_table = mock.Mock()
-    fake_table.read_polars.return_value = SimpleNamespace(frame=sample)
-    monkeypatch.setitem(sys.modules, "torchfits", SimpleNamespace(table=fake_table))
 
-    back = io_utils.scan_frame(path).collect()
+    def no_astropy(*args, **kwargs):
+        raise AssertionError("Astropy must not read a standard table")
 
-    fake_table.read_polars.assert_called_once_with(str(path), hdu=1)
-    assert back.equals(sample)
+    monkeypatch.setattr(astropy.table.Table, "read", no_astropy)
+    with mock.patch.object(fits_table, "scan", wraps=fits_table.scan) as scan:
+        back = io_utils.scan_frame(path).collect()
+
+    scan.assert_called_once()
+    assert back.sort("id").equals(sample.sort("id"))
 
 
-def test_fits_read_preserves_nulls_when_torchfits_loses_masks(tmp_path, monkeypatch):
-    """A lossy Torchfits result must fall back to the FITS null masks."""
+def test_roundtrip_nullable_fits(tmp_path):
+    """FITS keeps integer and float nulls; a null and a blank string read back as null."""
     source = pl.DataFrame(
         {
             "id": [1, 2, 3],
@@ -70,47 +73,20 @@ def test_fits_read_preserves_nulls_when_torchfits_loses_masks(tmp_path, monkeypa
     path = tmp_path / "nullable.fits"
     io_utils.write_frame(source, path)
 
-    # Emulate Torchfits exposing masked values as ordinary data and omitting mask metadata.
-    lossy = pl.DataFrame(
-        {
-            "id": [1, 2, 3],
-            "name": ["ok", "", ""],
-            "mag": [12.3, 12.4, float("nan")],
-            "count": [7, 8, 9],
-        }
-    )
-    fake_table = mock.Mock()
-    fake_table.read_polars.return_value = SimpleNamespace(frame=lossy)
-    monkeypatch.setitem(sys.modules, "torchfits", SimpleNamespace(table=fake_table))
-
     back = io_utils.scan_frame(path).collect()
 
-    assert back["name"].to_list() == ["ok", "", None]
+    # A standard binary table has no string null: both are written blank.
+    assert back["name"].to_list() == ["ok", None, None]
     assert back["mag"].to_list() == [12.3, 12.4, None]
     assert back["count"].to_list() == [7, 8, None]
+    # One FITS column per data column: no Astropy ``<name>.mask`` companions.
+    from astropy.io import fits
 
-
-def test_roundtrip_nullable_fits(tmp_path):
-    """The default FITS writer and reader preserve masks and unmasked empty strings."""
-    source = pl.DataFrame(
-        {
-            "count": [7, None],
-            "name": ["", None],
-            "mag": [12.3, None],
-        }
-    )
-    path = tmp_path / "nullable.fits"
-    io_utils.write_frame(source, path)
-
-    back = io_utils.scan_frame(path).collect()
-
-    assert back["count"].to_list() == [7, None]
-    assert back["name"].to_list() == ["", None]
-    assert back["mag"].to_list() == [12.3, None]
+    assert fits.getheader(path, 1)["TFIELDS"] == 4
 
 
 def test_roundtrip_integer_only_nullable_fits(tmp_path):
-    """Serialized mask metadata preserves integer nulls without sentinel columns."""
+    """A TNULL value outside the data preserves integer nulls."""
     source = pl.DataFrame({"count": [7, None]})
     path = tmp_path / "integer-nullable.fits"
     io_utils.write_frame(source, path)
@@ -120,75 +96,110 @@ def test_roundtrip_integer_only_nullable_fits(tmp_path):
     assert back["count"].to_list() == [7, None]
 
 
-def test_fits_read_preserves_external_tnull_without_other_null_markers(tmp_path, monkeypatch):
-    """An external FITS TNULL column still triggers the Astropy fallback."""
-    from astropy.io import fits
+def test_fits_read_applies_external_tnull(tmp_path):
+    """A FITS TNULL written by another tool becomes a null."""
     from astropy.table import MaskedColumn, Table
 
     source = Table({"count": MaskedColumn([7, 8, 9], mask=[False, True, False])})
     path = tmp_path / "external-tnull.fits"
     source.write(path, format="fits", overwrite=True)
-    with fits.open(path) as hdus:
-        null_count = hdus[1].header["TNULL1"]
-
-    fake_table = mock.Mock()
-    fake_table.read_polars.return_value = SimpleNamespace(
-        frame=pl.DataFrame({"count": [7, null_count, 9]})
-    )
-    monkeypatch.setitem(sys.modules, "torchfits", SimpleNamespace(table=fake_table))
 
     back = io_utils.scan_frame(path).collect()
 
     assert back["count"].to_list() == [7, None, 9]
 
 
-def test_roundtrip_fits_with_torchfits_when_installed(tmp_path, sample):
-    """Exercise the real optional backend in environments that provide it."""
-    torchfits = pytest.importorskip("torchfits")
-    path = tmp_path / "x.fits"
-    io_utils.write_frame(sample, path)
-    with mock.patch.object(
-        torchfits.table, "read_polars", wraps=torchfits.table.read_polars
-    ) as read:
-        back = io_utils.scan_frame(path).collect()
+def test_fits_read_rebuilds_astropy_serialized_masks(tmp_path, caplog):
+    """Astropy's ``data_mask`` mask columns are read back as nulls, by Astropy."""
+    from astropy.table import MaskedColumn, Table
 
-    read.assert_called_once_with(str(path), hdu=1)
-    assert back.sort("id").equals(sample.sort("id"))
-
-
-def test_roundtrip_nullable_fits_with_torchfits_when_installed(tmp_path):
-    """The real optional reader must preserve masked FITS cells end to end."""
-    pytest.importorskip("torchfits")
-    source = pl.DataFrame(
+    source = Table(
         {
-            "id": [1, 2, 3],
-            "name": ["ok", "", None],
-            "mag": [12.3, 12.4, None],
-            "count": [7, 8, None],
+            "name": MaskedColumn(["ok", "", "x"], mask=[False, False, True]),
+            "count": MaskedColumn([7, 8, 9], mask=[False, True, False]),
         }
     )
-    path = tmp_path / "nullable.fits"
-    io_utils.write_frame(source, path)
+    path = tmp_path / "data-mask.fits"
+    source.write(path, format="fits", overwrite=True, serialize_method="data_mask")
 
-    back = io_utils.scan_frame(path).collect()
+    with caplog.at_level("WARNING", logger="xmatcher.io_utils"):
+        back = io_utils.scan_frame(path).collect()
 
+    assert back.columns == ["name", "count"]
     assert back["name"].to_list() == ["ok", "", None]
-    assert back["mag"].to_list() == [12.3, 12.4, None]
-    assert back["count"].to_list() == [7, 8, None]
+    assert back["count"].to_list() == [7, None, 9]
+    assert "Astropy-serialized columns" in caplog.text
 
 
 def test_fits_read_falls_back_to_astropy_when_torchfits_rejects(tmp_path, sample, monkeypatch):
-    """Unsupported Torchfits input retains the established Astropy path."""
+    """A table Torchfits cannot read is read by Astropy."""
+    from torchfits import table as fits_table
+
     path = tmp_path / "x.fits"
     io_utils.write_frame(sample, path)
-    fake_table = mock.Mock()
-    fake_table.read_polars.side_effect = RuntimeError("unsupported FITS variant")
-    monkeypatch.setitem(sys.modules, "torchfits", SimpleNamespace(table=fake_table))
+
+    def reject(*args, **kwargs):
+        raise RuntimeError("unsupported FITS variant")
+
+    monkeypatch.setattr(fits_table, "read_arrow", reject)
 
     back = io_utils.scan_frame(path).collect()
 
-    assert fake_table.read_polars.call_count == 2
     assert back.sort("id").equals(sample.sort("id"))
+
+
+def test_fits_read_rejects_a_non_table_hdu(tmp_path):
+    path = tmp_path / "image.fits"
+    from astropy.io import fits
+
+    fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU([[1, 2]])]).writeto(path)
+    with pytest.raises(InputError, match="Could not read a table"):
+        io_utils.scan_frame(path)
+
+
+def test_read_fits_batches_projects_and_validates_columns(tmp_path, sample):
+    path = tmp_path / "x.fits"
+    io_utils.write_frame(sample, path)
+
+    schema, batches = io_utils.read_fits_batches(path, columns=["dec", "id"], batch_rows=1)
+    assert schema.names == ["dec", "id"]
+    assert [b.num_rows for b in batches()] == [1, 1]
+    assert [b.schema.names for b in batches(["id"])] == [["id"], ["id"]]
+    with pytest.raises(InputError, match=r"\['nope'\]"):
+        io_utils.read_fits_batches(path, columns=["id", "nope"])
+
+
+@pytest.mark.parametrize("suffix", [".fts", ".fit"])
+def test_fits_suffixes_are_read_and_written(tmp_path, sample, suffix):
+    path = tmp_path / f"x{suffix}"
+    io_utils.write_frame(sample, path)
+    assert suffix in io_utils.SUPPORTED_SUFFIXES
+    assert io_utils.scan_frame(path).collect().sort("id").equals(sample.sort("id"))
+
+
+@pytest.mark.parametrize("suffix", [".parquet", ".csv", ".tsv", ".fits"])
+def test_write_frame_replaces_atomically(tmp_path, sample, suffix):
+    """A failed write leaves the previous file and no temporary beside it."""
+    path = tmp_path / f"x{suffix}"
+    io_utils.write_frame(sample, path)
+    before = path.read_bytes()
+
+    def interrupted(series: pl.Series) -> pl.Series:
+        raise RuntimeError("interrupted write")
+
+    failing = sample.lazy().with_columns(
+        pl.col("id").map_batches(interrupted, return_dtype=pl.Int64)
+    )
+
+    with pytest.raises(Exception, match="interrupted write"):  # noqa: B017, PT011 - polars wraps it
+        io_utils.write_frame(failing, path)
+
+    assert path.read_bytes() == before
+    assert [p.name for p in tmp_path.iterdir()] == [path.name]
+    # A successful write replaces the file.
+    io_utils.write_frame(sample.head(1), path)
+    assert io_utils.scan_frame(path).collect().height == 1
+    assert [p.name for p in tmp_path.iterdir()] == [path.name]
 
 
 def test_frame_columns_lazy_no_collect(tmp_path, sample):

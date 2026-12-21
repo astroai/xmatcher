@@ -21,17 +21,21 @@ import logging
 import os
 import shutil
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 import numpy as np
 import polars as pl
+import pyarrow as pa
 
 from .exceptions import InputError
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_SUFFIXES = {".parquet", ".csv", ".tsv", ".tab", ".fits", ".fit", ".hats"}
+FITS_SUFFIXES = (".fits", ".fit", ".fts")
+SUPPORTED_SUFFIXES = {".parquet", ".csv", ".tsv", ".tab", *FITS_SUFFIXES, ".hats"}
+#: Rows per Arrow batch read from a FITS table.
+FITS_BATCH_ROWS = 262_144
 
 # A HATS catalogue root carries a ``properties`` file (``hats.properties`` is
 # accepted too, as by the mirror and the HATS readers).
@@ -81,8 +85,20 @@ def astropy_table_to_polars(table) -> pl.DataFrame:
     Multi-D columns are dropped (no polars equivalent) and ``bytes`` string
     columns are decoded to UTF-8. Masked values become nulls.
     """
-    import pyarrow as pa
+    arrow = _astropy_table_to_arrow(table)
+    if arrow.num_columns == 0:
+        return pl.DataFrame()
+    df = pl.DataFrame(arrow)
+    logger.debug(
+        "Loaded astropy table via Arrow: %d rows, %d columns.",
+        df.height,
+        df.width,
+    )
+    return df
 
+
+def _astropy_table_to_arrow(table) -> pa.Table:
+    """Arrow table of an astropy ``Table``'s one-dimensional columns (see above)."""
     keep = [name for name in table.colnames if getattr(table[name], "ndim", 1) == 1]
     dropped = set(table.colnames) - set(keep)
     if dropped:
@@ -92,7 +108,7 @@ def astropy_table_to_polars(table) -> pl.DataFrame:
             sorted(dropped),
         )
     if not keep:
-        return pl.DataFrame()
+        return pa.table({})
 
     pa_cols = {}
     for name in keep:
@@ -121,14 +137,7 @@ def astropy_table_to_polars(table) -> pl.DataFrame:
                     dtype=object,
                 )
         pa_cols[name] = pa.array(arr, mask=mask)
-
-    df = pl.DataFrame(pa.table(pa_cols))
-    logger.debug(
-        "Loaded astropy table via Arrow: %d rows, %d columns.",
-        df.height,
-        df.width,
-    )
-    return df
+    return pa.table(pa_cols)
 
 
 def polars_to_astropy(frame: FrameLike):
@@ -168,80 +177,144 @@ def polars_to_astropy(frame: FrameLike):
     return Table(cols)
 
 
-def _read_fits(path: Path) -> pl.DataFrame:
-    """Read a local FITS table with Torchfits, falling back to Astropy.
+_ASTROPY_SERIALIZED = "--BEGIN-ASTROPY-SERIALIZED-COLUMNS--"
 
-    Torchfits keeps the local catalogue path Arrow/Polars-native. Astropy
-    serves as the fallback for FITS variants Torchfits does not support.
+FitsBatches = Callable[..., Iterator[pa.RecordBatch]]
+
+
+def _astropy_serialized(path: Path, hdu: int | str) -> bool:
+    """True when Astropy wrote the table HDU with serialized columns.
+
+    ``serialize_method="data_mask"`` stores each mask as a ``<name>.mask``
+    column described in ``COMMENT`` YAML; only Astropy rebuilds the masks.
+    An HDU that is missing or not a table is an :class:`InputError`.
     """
-    last_err = None
+    from astropy.io import fits
+
     try:
-        from torchfits import table as torchfits_table
-    except ImportError:
-        # Local installs with typed torchfits stubs infer Module; CI without the
-        # package treats the import as Any. Keep None assignment explicit either way.
-        torchfits_table = None  # type: ignore[assignment]
+        with fits.open(path, memmap=True) as hdus:
+            header = hdus[hdu].header
+    except (OSError, IndexError, KeyError) as exc:
+        raise InputError(
+            f"Could not read a table from FITS file {path} (HDU {hdu}): {exc}"
+        ) from exc
+    if header.get("XTENSION") not in ("BINTABLE", "TABLE"):
+        raise InputError(
+            f"Could not read a table from FITS file {path}: HDU {hdu} is not a table "
+            "(pass the table HDU)."
+        )
+    return any(
+        card.keyword == "COMMENT" and str(card.value).strip() == _ASTROPY_SERIALIZED
+        for card in header.cards
+    )
 
-    if torchfits_table is not None:
-        for hdu in (1, 0):
-            try:
-                frame = torchfits_table.read_polars(str(path), hdu=hdu).frame
-                last_err = None
-                # FITS uses sentinels for some masked cells. Torchfits can
-                # expose masked strings as "" and masked floats as NaN, so
-                # consult Astropy when either value could be a lost mask.
-                from astropy.io import fits
 
-                with fits.open(path, memmap=True) as hdus:
-                    header = hdus[hdu].header
-                    integer_nulls = any(key.startswith("TNULL") or key == "BLANK" for key in header)
-                    # ponytail: fall back for any Astropy-serialized table instead
-                    # of parsing its COMMENT YAML; narrow this if that fallback is
-                    # costly, by detecting only serialized mask mappings.
-                    serialized_columns = any(
-                        card.keyword == "COMMENT"
-                        and card.value.strip() == "--BEGIN-ASTROPY-SERIALIZED-COLUMNS--"
-                        for card in header.cards
-                    )
-                possible_nulls = (
-                    any(
-                        (dtype == pl.String and (frame[name] == "").any())
-                        or (dtype.is_float() and frame[name].is_nan().any())
-                        for name, dtype in frame.schema.items()
-                    )
-                    or integer_nulls
-                    or serialized_columns
-                )
-                if not possible_nulls:
-                    return frame
-                logger.debug(
-                    "Torchfits may have lost FITS masks for %s; falling back to Astropy.", path
-                )
-                break
-            except Exception as exc:  # try next HDU, then Astropy fallback
-                last_err = exc
-        if last_err is not None:
-            logger.debug(
-                "Torchfits could not read %s (%s); falling back to Astropy.", path, last_err
-            )
+def _mask_invalid(batch: pa.RecordBatch) -> pa.RecordBatch:
+    """NaN floats and empty strings become nulls, as Astropy's ``mask_invalid``."""
+    import pyarrow.compute as pc
+
+    arrays = []
+    for field, column in zip(batch.schema, batch.columns, strict=True):
+        if pa.types.is_floating(field.type):
+            column = pc.if_else(pc.is_nan(column), pa.scalar(None, field.type), column)
+        elif pa.types.is_string(field.type) or pa.types.is_large_string(field.type):
+            column = pc.if_else(pc.equal(column, ""), pa.scalar(None, field.type), column)
+        arrays.append(column)
+    return pa.RecordBatch.from_arrays(arrays, schema=batch.schema)
+
+
+def read_fits_batches(
+    path: str | Path,
+    *,
+    hdu: int | str = 1,
+    columns: Sequence[str] | None = None,
+    batch_rows: int = FITS_BATCH_ROWS,
+    mask_invalid: bool = False,
+) -> tuple[pa.Schema, FitsBatches]:
+    """Arrow schema and a re-iterable batch reader for one FITS table HDU.
+
+    The returned ``batches(names=None)`` restarts from the first row on every
+    call, reading only ``names`` when given. Torchfits streams the table
+    (``TNULL`` integers become nulls). Astropy reads it instead, whole, when
+    Astropy serialized its columns (``<name>.mask`` mask columns, which only
+    Astropy turns back into nulls) or when Torchfits rejects the file.
+    ``mask_invalid`` also turns NaN floats and empty strings into nulls, as
+    Astropy's reader does by default; otherwise they are returned as stored.
+    """
+    path = Path(path)
+    cols = list(columns) if columns else None
+    if _astropy_serialized(path, hdu):
+        reason = "it has Astropy-serialized columns"
+    else:
+        from torchfits import table as fits_table
+
+        try:
+            full = fits_table.read_arrow(
+                str(path), hdu=hdu, row_slice=(0, 0), include_fits_metadata=True
+            ).schema
+        except Exception as exc:  # noqa: BLE001 - Torchfits rejects the file or HDU
+            reason = f"Torchfits cannot read it: {exc}"
+        else:
+            schema = _select_fields(full, cols, path)
+
+            def scan(names: Sequence[str] | None = None) -> Iterator[pa.RecordBatch]:
+                for batch in fits_table.scan(
+                    str(path),
+                    hdu=hdu,
+                    columns=list(names or schema.names),
+                    batch_size=batch_rows,
+                    include_fits_metadata=True,
+                ):
+                    yield _mask_invalid(batch) if mask_invalid else batch
+
+            return schema, scan
 
     from astropy.table import Table
 
-    for hdu in (1, 0):
-        try:
-            table = Table.read(path, hdu=hdu)
-            return astropy_table_to_polars(table)
-        except Exception as exc:  # try next HDU
-            last_err = exc
-    raise InputError(f"Could not read a table from FITS file {path}: {last_err}")
+    try:
+        loaded = Table.read(path, hdu=hdu, mask_invalid=mask_invalid)
+    except Exception as exc:  # noqa: BLE001 - Astropy raises a wide variety
+        raise InputError(
+            f"Could not read a table from FITS file {path} (HDU {hdu}): {exc}"
+        ) from exc
+    dropped = [name for name in loaded.colnames if getattr(loaded[name], "ndim", 1) > 1]
+    logger.warning(
+        "Reading %s with Astropy because %s; the table is loaded into memory%s.",
+        path,
+        reason,
+        f" and its multi-dimensional columns {dropped} are dropped" if dropped else "",
+    )
+    table = _astropy_table_to_arrow(loaded)
+    table = table.select(_select_fields(table.schema, cols, path).names)
+
+    def from_memory(names: Sequence[str] | None = None) -> Iterator[pa.RecordBatch]:
+        yield from (table.select(list(names)) if names else table).to_batches(batch_rows)
+
+    return table.schema, from_memory
+
+
+def _select_fields(schema: pa.Schema, columns: list[str] | None, path: Path) -> pa.Schema:
+    if columns is None:
+        return schema
+    missing = [name for name in columns if name not in schema.names]
+    if missing:
+        raise InputError(f"Columns {missing} are not in the FITS table {path}.")
+    return pa.schema([schema.field(name) for name in columns])
+
+
+def _read_fits(path: Path) -> pl.DataFrame:
+    """Read a local FITS table with :func:`read_fits_batches`, nulls as Astropy reads them."""
+    schema, batches = read_fits_batches(path, mask_invalid=True)
+    table = pa.Table.from_batches(list(batches()), schema=schema)
+    return pl.DataFrame(table) if table.num_columns else pl.DataFrame()
 
 
 def scan_frame(path: str | Path) -> pl.LazyFrame:
     """Return a ``LazyFrame`` for a local catalogue file.
 
     Parquet and CSV are scanned lazily (projection/predicate push-down). FITS
-    reads are eager and then exposed as a lazy frame; they use optional
-    Torchfits first and Astropy as a fallback.
+    reads are eager and then exposed as a lazy frame (:func:`read_fits_batches`,
+    with NaN floats and empty strings read as nulls).
     """
     p = Path(path)
     suffix = p.suffix.lower()
@@ -251,7 +324,7 @@ def scan_frame(path: str | Path) -> pl.LazyFrame:
         return pl.scan_csv(p)
     if suffix in (".tsv", ".tab"):
         return pl.scan_csv(p, separator="\t")
-    if suffix in (".fits", ".fit"):
+    if suffix in FITS_SUFFIXES:
         return _read_fits(p).lazy()
     raise InputError(f"Unsupported file format '{suffix}'. Supported: {sorted(SUPPORTED_SUFFIXES)}")
 
@@ -447,21 +520,48 @@ def _write_frame_vospace(
     staging = Path(tempfile.mkdtemp(prefix="xmatcher-out-vos-"))
     try:
         local = staging / Path(rel).name
-        lf = to_lazy(frame)
-        if suffix == ".parquet":
-            lf.sink_parquet(local, engine="streaming")
-        elif suffix == ".csv":
-            lf.sink_csv(local, engine="streaming")
-        elif suffix in (".tsv", ".tab"):
-            lf.sink_csv(local, separator="\t")
-        elif suffix in (".fits", ".fit"):
-            polars_to_astropy(lf).write(local, overwrite=True)
-        else:
-            raise InputError(f"Unsupported output format '{suffix}'.")
+        _write_file(to_lazy(frame), local)
         storage.stage_out(local, rel)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     logger.info("Wrote results to %s", output_file)
+
+
+def _write_file(lf: pl.LazyFrame, out: Path) -> None:
+    """Write one ``.parquet``/``.csv``/``.tsv``/FITS file, atomically.
+
+    The data goes to a temporary file beside ``out`` that is flushed and then
+    renamed over it, so a crash or a full disk leaves the previous file (or
+    none), never a truncated one. FITS is streamed through
+    :func:`xmatcher.convert.convert`'s binary-table writer from a staged
+    Parquet copy, so memory stays bounded.
+    """
+    from .storage import _tmp_path, durable_replace
+
+    suffix = out.suffix.lower()
+    if suffix in FITS_SUFFIXES:
+        from .convert import convert
+
+        with tempfile.TemporaryDirectory(prefix=f".{out.name}.", dir=out.parent) as stage:
+            staged, written = Path(stage) / "frame.parquet", Path(stage) / f"frame{suffix}"
+            lf.sink_parquet(staged, engine="streaming")
+            convert(staged, written)
+            durable_replace(written, out)
+        return
+    if suffix not in (".parquet", ".csv", ".tsv", ".tab"):
+        raise InputError(f"Unsupported output format '{suffix}'.")
+    tmp = _tmp_path(out)
+    try:
+        if suffix == ".parquet":
+            lf.sink_parquet(tmp, engine="streaming")
+        elif suffix == ".csv":
+            lf.sink_csv(tmp, engine="streaming")
+        else:
+            lf.sink_csv(tmp, separator="\t")
+        durable_replace(tmp, out)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def write_frame(
@@ -476,7 +576,11 @@ def write_frame(
     """Write a frame to ``.parquet`` / ``.csv`` / ``.fits`` / ``.hats`` based on the suffix.
 
     Parquet and CSV are streamed via ``sink_*`` with the polars streaming engine
-    so large results never need to be fully materialised in memory.
+    so large results never need to be fully materialised in memory. FITS is a
+    standard binary table from the streaming writer of
+    :func:`xmatcher.convert.convert` (``TNULL`` integer nulls, NaN float nulls;
+    a null string is written blank). A single-file output replaces an existing
+    file atomically: an interrupted write leaves the previous file in place.
 
     When the suffix is ``.hats`` the result is written as a HATS catalogue
     directory (requires ``cdshealpix``).  ``ra_column`` and ``dec_column`` identify
@@ -504,26 +608,14 @@ def write_frame(
         )
         return
     out = Path(output_file)
-    suffix = out.suffix.lower()
-    lf = to_lazy(frame)
-
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
-        if suffix == ".parquet":
-            lf.sink_parquet(out, engine="streaming")
-        elif suffix == ".csv":
-            lf.sink_csv(out, engine="streaming")
-        elif suffix in (".tsv", ".tab"):
-            lf.sink_csv(out, separator="\t")
-        elif suffix in (".fits", ".fit"):
-            polars_to_astropy(lf).write(out, overwrite=True, serialize_method="data_mask")
-        elif suffix == ".hats":
+        if out.suffix.lower() == ".hats":
             write_hats(
                 frame, out, ra_column=ra_column, dec_column=dec_column, threshold=hats_threshold
             )
             return
-        else:
-            raise InputError(f"Unsupported output format '{suffix}'.")
+        _write_file(to_lazy(frame), out)
     except OSError as exc:
         raise InputError(f"Could not write '{out}': {exc}") from exc
     logger.info("Wrote results to %s", out)

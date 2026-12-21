@@ -14,6 +14,7 @@ import functools
 import json
 import threading
 import urllib.parse
+import urllib.request
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -70,11 +71,14 @@ class _HubHandler(BaseHTTPRequestHandler):
         files: dict[str, bytes] | None = None,
         denied: tuple[str, ...] = (),
         page_size: int = 100,
+        link_host: str | None = None,
         **kwargs,
     ) -> None:
         self.files = dict(files or {})
         self.denied = set(denied)
         self.page_size = page_size
+        # Host named by the next-page Link (default: the server itself).
+        self.link_host = link_host
         super().__init__(*args, **kwargs)
 
     def log_message(self, *args) -> None:  # keep pytest output clean
@@ -171,7 +175,7 @@ class _HubHandler(BaseHTTPRequestHandler):
         if start + self.page_size < len(entries):
             cursor = start + self.page_size
             headers["Link"] = (
-                f"<http://{self.headers['Host']}{self.path.split('?')[0]}"
+                f"<http://{self.link_host or self.headers['Host']}{self.path.split('?')[0]}"
                 f'?recursive={"true" if recursive else "false"}&cursor={cursor}>; rel="next"'
             )
         self._send(200, body, headers)
@@ -183,9 +187,12 @@ def fake_hub(
     *,
     denied: tuple[str, ...] = (),
     page_size: int = 100,
+    link_host: str | None = None,
 ) -> Iterator[str]:
     """Serve ``files`` as a Hub-compatible endpoint; yield its base URL."""
-    handler = functools.partial(_HubHandler, files=files, denied=denied, page_size=page_size)
+    handler = functools.partial(
+        _HubHandler, files=files, denied=denied, page_size=page_size, link_host=link_host
+    )
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -438,3 +445,101 @@ def test_hats_over_hf_mirrors_directory_partitions_and_reads_back(
         assert again.failed == 0
         assert again.files_downloaded == 0
         assert again.files_skipped == stats.files_downloaded
+
+
+# --------------------------------------------------------------------------- #
+# audit 2026-12-21 (I13)
+# --------------------------------------------------------------------------- #
+def _redirect_as_python_312(self, req, fp, code, msg, headers, newurl):
+    """The stdlib redirect of Python 3.12, which re-sends every request as a GET."""
+    return urllib.request.Request(
+        newurl,
+        headers=dict(req.headers),
+        origin_req_host=req.origin_req_host,
+        unverifiable=True,
+    )
+
+
+@pytest.mark.parametrize("stdlib", ["current", "python-3.12"])
+def test_hf_probes_stay_head_through_the_cdn_redirect(monkeypatch, stdlib: str) -> None:
+    """``exists``/``size`` must not download the file behind the Hub's redirect."""
+    if stdlib == "python-3.12":
+        monkeypatch.setattr(
+            urllib.request.HTTPRedirectHandler, "redirect_request", _redirect_as_python_312
+        )
+    seen: list[tuple[str, str]] = []
+
+    class Redirecting(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args) -> None:
+            return
+
+        def _reply(self) -> None:
+            seen.append((self.command, self.path.split("/")[1]))
+            if self.path.startswith("/datasets/"):
+                self.send_response(302)
+                self.send_header("Location", "/cdn/blob")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", "1234")
+            self.end_headers()
+            if self.command == "GET":
+                self.wfile.write(b"x" * 1234)
+
+        do_HEAD = _reply
+        do_GET = _reply
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Redirecting)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        remote = HFRemote(
+            f"hf://datasets/{REPO}", endpoint=f"http://127.0.0.1:{server.server_port}"
+        )
+        assert remote.exists("blob")
+        assert remote.size("blob") == 1234
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert seen == [("HEAD", "datasets"), ("HEAD", "cdn")] * 2
+
+
+def test_hf_display_names_quoted_repositories() -> None:
+    remote = HFRemote("hf://datasets/owner/a bcat", endpoint="https://hub.example.test")
+    assert remote.display(remote.resolve_url("part 1.parquet")) == (
+        "hf://datasets/owner/a bcat/part 1.parquet"
+    )
+    assert remote.display(remote._tree_url("dir x", recursive=True)) == (
+        "hf://datasets/owner/a bcat/dir x"
+    )
+
+
+def test_hf_pagination_must_stay_on_the_endpoint(monkeypatch) -> None:
+    from xmatcher import http_retry
+
+    monkeypatch.setattr(http_retry.time, "sleep", lambda _s: None)
+    files = {f"{REPO}/cat/a": b"1", f"{REPO}/cat/b": b"2", f"{REPO}/cat/c": b"3"}
+    # Port 9 (discard) on loopback: nothing is fetched there once refused.
+    with fake_hub(files, page_size=1, link_host="127.0.0.1:9") as endpoint:
+        remote = HFRemote(f"hf://datasets/{REPO}/cat", endpoint=endpoint)
+        with pytest.raises(OSError, match="off the endpoint"):
+            remote.list()
+        with pytest.raises(OSError, match="off the endpoint"):
+            remote.index()
+
+
+def test_hf_partial_downloads_do_not_share_a_name(tmp_path: Path) -> None:
+    """Another download's partial file beside the target is left alone."""
+    files = {f"{REPO}/cat/properties": b"hats_nrows=2\n"}
+    other = tmp_path / ".props.hfpart"
+    other.write_bytes(b"another download in progress")
+    with fake_hub(files) as endpoint:
+        HFRemote(f"hf://datasets/{REPO}/cat", endpoint=endpoint).stage_in(
+            "properties", tmp_path / "props"
+        )
+    assert (tmp_path / "props").read_bytes() == b"hats_nrows=2\n"
+    assert other.read_bytes() == b"another download in progress"
