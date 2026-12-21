@@ -983,8 +983,9 @@ union to a HATS directory. It supports `sky`, `skyerr`, and `skyellipse`; it
 rejects region-limited requests and unsupported filters, ID joins, scoring
 options, and extra columns. Compressed interval planning handles mixed HATS
 orders and RING ordering, and distributed tasks apply measured per-source
-uncertainty or epoch-motion halos. Planning may scan additional partitions and
-can add substantial I/O. `target_epoch`
+uncertainty or epoch-motion halos. With `target_epoch`, planning reads each
+moving partition's propagation columns (as Ray tasks) to bound its largest
+move, which widens only that partition's reach. `target_epoch`
 requires valid epoch and motion metadata for rows needing propagation. Missing
 motion without declared finite errors requires an explicit `pm_prior` model.
 Valid zero-row HATS inputs retain their advertised schema. The first nonempty
@@ -1015,9 +1016,13 @@ xmatcher match gaia allwise twomass \
 
 Tuning options: `--task-rows` (target rows per Ray chunk, default 2,000,000),
 `--max-combinations-per-source` (counterpart combinations per source, default 10,000),
-`--chunk-memory-gb` (per-chunk candidate-pool guard, default 8.0),
+`--chunk-memory-gb` (largest estimated task memory, from the column types, default 8.0),
 `--retries` (driver-level reruns after a failure; finished chunks are skipped),
-and `--no-sync` (require existing mirrors instead of syncing).
+and `--no-sync` (require existing mirrors instead of syncing). Each task
+reserves its estimate plus a 2 GiB worker baseline as Ray `memory`; a run
+whose largest reservation no worker can hold stops before any task starts.
+`resume.state` records per-task wall time and peak memory (`task_stats`) and a
+final summary (`qa`: rows by `_src_cats`, matched rows, ambiguous centre rows).
 
 Resume state records the matching options and input partitions. A rerun with
 the same fingerprint reuses completed chunks, including empty ones. Use a

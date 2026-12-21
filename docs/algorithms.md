@@ -80,9 +80,9 @@ The radius passed to the search depends on the matcher:
 
 For `matcher="lr"` torchsky's `associate` runs its own gated search and no engine search runs; `engine="astropy"` or `"ray"` warns (or raises under `fallback_policy="error"`).
 
-### Unit-vector chord search (scipy cKDTree paths)
+### Unit-vector chord search
 
-`fof_match` with `matcher="sky"` and the `ray-union` neighbourhood search use a scipy `cKDTree` on 3-D unit vectors (the same chord relation gives the zone index's prefilter):
+The zone index's prefilter, and the radius counts of the `ml`/`xgb` density feature and `diagnostics`, compare chords of 3-D unit vectors:
 
 $$
 \mathbf{r} = (\cos\delta\cos\alpha,\; \cos\delta\sin\alpha,\; \sin\delta)
@@ -506,7 +506,7 @@ graph TD
 
 ### Procedure
 
-1. **Edges**: for every pair of catalogues, all matches with `find="all"`: a scipy `cKDTree` chord search for `matcher="sky"`, the `fast` engine with the matcher's filter otherwise, or the `ray` engine with `engine="ray"`. Edges join sources of different catalogues only.
+1. **Edges**: for every pair of catalogues, all matches with `find="all"`: the `fast` engine with the matcher's filter, or the `ray` engine with `engine="ray"`. Edges join sources of different catalogues only.
 2. **Components**: `scipy.sparse.csgraph.connected_components`, $O(|V| + |E|)$. Components are numbered in order of their lowest node, so a bundle's id is fixed by its first primary row.
 3. **Bundles**: components with at least one primary source are kept, one row each. The first primary row's columns are kept unchanged. For each other catalogue, float columns are NaN-ignoring means, RA/Dec are averaged as unit vectors, and every other column takes the first member's value with its dtype (so int64 IDs are never cast to float).
 

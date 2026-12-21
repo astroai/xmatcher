@@ -156,6 +156,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - The HATS registry snapshot survives read-only community roots and
   discards malformed snapshots.
 - `from xmatcher import qa_hats` always returns the function.
+- `ray-union` no longer reads every partition on the driver for
+  `skyerr`/`skyellipse` (the radius caps every pair). With `target_epoch`
+  it measures each partition's largest move as Ray tasks and widens only that
+  partition's candidate cone, so one fast or corrupt row cannot widen every
+  chunk.
+- `ray-union` and `ray-anchor` size each task from its row counts and column
+  types instead of a fixed 64/96 bytes per row. Each task reserves a 2 GiB
+  worker baseline plus its estimate, never clamped to a node, and a run whose
+  largest task no worker or canfar-lab pool can hold stops before any task is
+  submitted. A dense `ray-union` output block is split instead of failing.
+- `ray-anchor` counts the anchor rows plus the largest survey against
+  `--task-rows`, and its `--chunk-memory-gb` guard uses the column types.
+- `ray-union` and `ray-anchor` check coordinates after epoch propagation: a
+  non-finite anchor position stops the run; a survey row is dropped and
+  counted.
+- `ray-anchor` allocates output column names from one namespace, so an anchor
+  column named like a survey column or a `<survey>_…` metadata column no
+  longer duplicates it (the later one gets `_x`); a null or repeated anchor id
+  stops the task.
+- `ray-union` and `ray-anchor` check the cluster (Ray installed, cluster
+  alive, token present) before mirroring, and join it and run the preflight
+  before planning. `ray-union` without Ray names the `ray` extra.
+- Ray drivers cancel their pending tasks when they fail. A malformed
+  canfar-lab `cluster.json` or a failing stall diagnosis no longer ends a run,
+  and `RAY_AUTH_TOKEN_PATH` is restored after connecting.
+- HATS-native Ray matching preflights its input trees and sends each pixel
+  task only the shards of a local right catalogue within its margin.
 
 ### Changed
 
@@ -189,6 +216,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and `all` extras); `engine="ray"` no longer falls back without it.
 - A bounded-memory match interrupted with `scratch_dir` keeps its work there
   for a resume instead of deleting it.
+- `ray-union` tasks search with torchsky's sky index instead of SciPy
+  `cKDTree`, run one per worker process (`max_calls=1`), and record wall
+  time, peak memory and pool sizes under `task_stats` in `resume.state`; the
+  run's summary (rows by `_src_cats`, matched rows, ambiguous centre rows) is
+  under `qa`. Its resume plan version is 7, so older union runs restart.
+- `ray-union` and `ray-anchor` planning reads Parquet footers concurrently and
+  computes cell geometry once per order.
+- Union, anchor and HATS-native Ray tasks limit PyTorch to one thread, and
+  the `ray` engine splits pixels with more than 200k left rows into several
+  tasks.
 
 ### Removed
 

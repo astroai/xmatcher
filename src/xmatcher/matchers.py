@@ -786,7 +786,7 @@ def _skyellipse_search_chord_max(
     """Maximum chord distance for skyellipse spatial pre-filter.
 
     The largest eigenvalue of any combined covariance bounds the search radius.
-    We use the maximum across all rows as a conservative cKDTree bound, capped
+    We use the maximum across all rows as a conservative search bound, capped
     at ``radius_arcsec`` (the hard separation ceiling) when one is given.
     """
     sra2_l, sde2_l, rho_l = cov_l

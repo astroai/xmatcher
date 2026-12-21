@@ -17,6 +17,7 @@ Top-level operations:
 """
 
 import difflib
+import importlib.util
 import logging
 import math
 import os
@@ -1839,8 +1840,11 @@ class CrossMatch:
                 f"got join_type='{join_type}'."
             )
 
-        from . import ray_union
+        from . import ray_cluster, ray_union
         from .mirror import ensure_mirrored, locate_mirrored
+
+        # A stopped cluster or a missing token is reported before mirroring.
+        ray_cluster.check_target("ray-union")
         from .storage import all_cache_roots, assert_headroom, assert_writable, community_roots
 
         cache_cfg = self._cache_cfg()
@@ -2110,8 +2114,13 @@ class CrossMatch:
                 "stage it to VOSpace with `xmatcher sync` afterwards."
             )
 
-        from . import ray_anchor
+        from . import ray_anchor, ray_cluster
         from .mirror import _mirrored_source, ensure_mirrored, locate_mirrored
+
+        # Without Ray the partitions run serially here; with it, a stopped
+        # cluster or a missing token is reported before mirroring.
+        if importlib.util.find_spec("ray") is not None:
+            ray_cluster.check_target("ray-anchor")
         from .storage import all_cache_roots, assert_headroom, assert_writable, community_roots
 
         cache_cfg = self._cache_cfg()

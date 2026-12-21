@@ -1197,7 +1197,8 @@ def _build_match_subparser() -> argparse.ArgumentParser:
         "--chunk-memory-gb",
         dest="chunk_memory_gb",
         type=float,
-        help="Per-chunk candidate-pool memory guard in GiB (default 8.0).",
+        help="Largest estimated task memory in GiB: input pools and one output block, "
+        "from the column types (default 8.0).",
     )
     g_ray.add_argument(
         "--anchor-id-name",

@@ -407,9 +407,8 @@ def fof_match(
 
 Friends-of-friends grouping: finds the cross-catalogue edges for every pair
 of catalogues (`find="all"`), then takes connected components of the edge
-graph (`scipy.sparse.csgraph.connected_components`). With `matcher="sky"`,
-edges come from a SciPy `cKDTree` ball query on unit vectors; other matchers
-use the `fast` engine; `engine="ray"` distributes edge discovery, but input
+graph (`scipy.sparse.csgraph.connected_components`). Edges come from the
+`fast` engine with the matcher's filter; `engine="ray"` distributes edge discovery, but input
 frames and components are still assembled on the coordinator.
 
 Only components containing a source from the first catalogue are emitted;
@@ -551,7 +550,7 @@ counterparts.
 | `astropy` | Astropy `match_to_catalog_sky` (`sky`, `find="best"`) or `search_around_sky` | In process | `sky`, `skyerr`, `skyellipse`, and candidates for the scoring matchers; `extra_distance_cols` ranking as `fast`. |
 | `stilts` | STILTS `tmatch2` | Java subprocess; needs a working `stilts` command | Explicit reference engine. `sky` and `skyerr`. Other matchers, target-epoch `skyerr`, `extra_distance_cols`, `prior_columns`, probabilistic scoring and `filter_expr` fall back to `fast` (or raise under `fallback_policy="error"`); so does a failed STILTS run. |
 | `ray` | Depth-5 HEALPix pixel batches (cdshealpix); each Ray task queries a torchsky `SkyIndex` over its pixel's neighbours | Ray tasks; inputs materialized and results collected on the coordinator | All pairwise matchers and `extra_distance_cols`. Falls back to `fast` when Ray is missing or a private local Ray cluster fails to start (raises under `fallback_policy="error"`). A remote cluster that cannot be joined always raises; see [Running on a Ray cluster](ray-cluster.md). |
-| `ray-union` | Mirrored HATS partitions; per-chunk neighbourhoods with SciPy `cKDTree` | Ray tasks; HATS output | `sky`, `skyerr`, `skyellipse`; full-outer joins only; handles mixed-order and RING inputs and uncertainty/epoch halos. |
+| `ray-union` | Mirrored HATS partitions; per-chunk neighbourhoods with torchsky's sky index | Ray tasks; HATS output | `sky`, `skyerr`, `skyellipse`; full-outer joins only; handles mixed-order and RING inputs and uncertainty/epoch halos. |
 | `ray-anchor` | Mirrored HATS partitions; per anchor partition a torchsky `SkyIndex` (`match_nearest` with `k=2`, `count_within`) | One Ray task per anchor partition; resumable; HATS output | `sky` only; best counterpart per survey plus `sep_second`, `n_within`, `crowded`, `pm_warn`, `quality`. |
 
 `engine="auto"` resolves as follows:
@@ -571,10 +570,8 @@ Paths outside the `engine` switch:
 
 - `nway_match` and `crossmatch_multi(matcher="lr")` with $N \ge 3$ run
   torchsky `associate_many` in process.
-- `fof_match` with `matcher="sky"` finds edges with a SciPy `cKDTree` (see
-  [`fof_match`](#fof_match)).
-- `ml` and `xgb` compute a local-density feature with a SciPy `cKDTree` on
-  the primary catalogue, after the engine's candidate search.
+- `ml` and `xgb` compute a local-density feature with torchsky's sky index
+  on the secondary catalogue, after the engine's candidate search.
 
 ---
 

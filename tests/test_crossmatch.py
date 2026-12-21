@@ -1157,6 +1157,28 @@ def test_ray_union_driver_retries_exhausted_reraise(monkeypatch, tmp_path):
         )
 
 
+@pytest.mark.parametrize("engine", ["ray-union", "ray-anchor"])
+def test_ray_cluster_is_checked_before_mirroring(monkeypatch, tmp_path, engine):
+    """A stopped cluster or a missing token stops the run before any mirroring."""
+    pytest.importorskip("ray")
+    import xmatcher.mirror as mirror
+    import xmatcher.ray_cluster as rc
+
+    def unreachable(name):
+        raise CrossMatchError(f"{name}: no cluster")
+
+    monkeypatch.setattr(rc, "check_target", unreachable)
+    for name in ("ensure_mirrored", "locate_mirrored"):
+        monkeypatch.setattr(mirror, name, lambda *a, **k: pytest.fail("mirrored first"))
+    with pytest.raises(CrossMatchError, match=f"{engine}: no cluster"):
+        CrossMatch().union_match(
+            [str(_tiny_hats(tmp_path, "a", 0.0, 0.0)), str(_tiny_hats(tmp_path, "b", 0.0, 0.0))],
+            output_file=tmp_path / "out.hats",
+            engine=engine,
+            radius_arcsec=1.5,
+        )
+
+
 def test_ray_union_no_sync_reads_surviving_replica(tmp_path):
     """--no-sync + remote catalogue: the union reads the first surviving
     copy across cache roots (primary -> replicas), not just the primary.
