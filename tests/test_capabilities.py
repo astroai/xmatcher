@@ -132,3 +132,73 @@ def test_multi_catalogue_memory_budget_is_refused_by_the_matrix():
         CrossMatchError, match="sequential multi-catalogue matching cannot honor memory_budget"
     ):
         CrossMatch().crossmatch_multi(["a.csv", "b.csv"], memory_budget_bytes=4096)
+
+
+def _option_error_cases(tmp_path):
+    cm = CrossMatch()
+    hats = str(tmp_path / "out.hats")
+    return {
+        "capability gate": lambda: capabilities.require("spill", {"find": "unique"}),
+        "fallback under error": lambda: capabilities.fall_back(
+            "stilts", {"matcher": "skyellipse"}, "error"
+        ),
+        "check_match_params": lambda: cm.crossmatch_multi(["a.csv", "b.csv"], pairwise_epochs=True),
+        "union join_type": lambda: cm.union_match(["a.csv", "b.csv"], join_type="1and2"),
+        "nway filter_expr": lambda: cm.nway_match(["a.csv", "b.csv"], filter_expr="sep_arcsec < 1"),
+        "ray-anchor output": lambda: cm.anchor_match(["a.csv", "b.csv"]),
+        "ray-anchor lazy": lambda: cm.anchor_match(["a.csv", "b.csv"], hats, lazy=True),
+        "ray-anchor vos output": lambda: cm.anchor_match(["a.csv", "b.csv"], "vos:x/out.hats"),
+        "anchor_partitions": lambda: cm.union_match(["a.csv", "b.csv"], anchor_partitions=[1]),
+        "ray-union output": lambda: cm.union_match(["a.csv", "b.csv"], engine="ray-union"),
+        "ray-union find": lambda: cm.union_match(
+            ["a.csv", "b.csv"], hats, engine="ray-union", find="best"
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "capability gate",
+        "fallback under error",
+        "check_match_params",
+        "union join_type",
+        "nway filter_expr",
+        "ray-anchor output",
+        "ray-anchor lazy",
+        "ray-anchor vos output",
+        "anchor_partitions",
+        "ray-union output",
+        "ray-union find",
+    ],
+)
+def test_option_combinations_are_option_errors(tmp_path, case):
+    """An option combination no path runs is a usage error (CLI exit status 2)."""
+    from xmatcher.exceptions import OptionError
+
+    with pytest.raises(OptionError):
+        _option_error_cases(tmp_path)[case]()
+
+
+def test_union_auto_route_is_one_decision(monkeypatch):
+    """union_match and the CLI plan ask the same function whether a union of
+    remote surveys runs as ray-union."""
+    from xmatcher.cli import plan
+    from xmatcher.sources import CatalogueSource
+
+    remote = CatalogueSource(
+        name="r", is_local=False, access_method="tap", tap_url="https://x", access_identifier="t"
+    )
+    local = CatalogueSource(name="l", is_local=True, ra_column="ra", dec_column="dec")
+    assert capabilities.remote_union([remote, remote], {})
+    assert not capabilities.remote_union([remote, local], {})
+    assert not capabilities.remote_union([remote, remote], {"engine": "fast"})
+    assert not capabilities.remote_union(
+        [remote, remote], {"ra": 1.0, "dec": 0.0, "radius_deg": 0.1}
+    )
+
+    monkeypatch.setattr(capabilities, "remote_union", lambda sources, params: True)
+    route = plan._route(CrossMatch(), "union_match", {}, None, ["a", "b"], [local, local], None)
+    assert route == "ray-union"
+    with pytest.raises(CrossMatchError, match="Full-sky unions of remote surveys"):
+        CrossMatch().union_match(["a.csv", "b.csv"])

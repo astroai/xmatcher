@@ -134,24 +134,29 @@ def _route(
     op: str,
     params: dict[str, Any],
     req: Any,
+    catalogues: Sequence[str],
     sources: Sequence[CatalogueSource],
+    output_file: str | None,
 ) -> str:
-    from ..sources import is_remote_hats_uri  # noqa: PLC0415
+    """The path ``op`` takes: the same decisions the match methods make."""
+    from .. import capabilities  # noqa: PLC0415
+    from ..crossmatch import _ray_union_takes  # noqa: PLC0415
 
     engine = str(params.get("engine") or "auto").lower()
     if engine in ("ray-union", "ray-anchor"):
         return engine
     if op == "crossmatch":
         return cm.match_route(req, sources[0], sources[1])
-    region = any(params.get(key) is not None for key in ("ra", "dec", "radius_deg"))
-    remote = all(
-        not src.is_local
-        and not (src.access_method == "hats" and not is_remote_hats_uri(src.access_identifier))
-        for src in sources
-    )
-    if op == "union_match" and engine == "auto" and not region and remote:
-        # union_match sends a full-sky union of remote surveys to ray-union.
+    if op == "union_match" and capabilities.remote_union(sources, params):
         return "ray-union"
+    if (
+        engine == "ray"
+        and op in ("union_match", "crossmatch_multi")
+        and _ray_union_takes(list(catalogues), output_file, params, union_match=op == "union_match")
+    ):
+        return "ray-union"
+    if op == "crossmatch_multi" and req.spec.matcher == "lr" and len(catalogues) > 2:
+        return "nway"  # likelihood ratios of three or more catalogues: one N-way association
     return {"fof_match": "fof", "nway_match": "nway"}.get(op, "sequential")
 
 
@@ -186,7 +191,7 @@ def build_plan(
     sources = [
         cm.resolve_source(cat, _side_overrides(params, i)) for i, cat in enumerate(catalogues, 1)
     ]
-    route = _route(cm, op, params, req, sources)
+    route = _route(cm, op, params, req, catalogues, sources, output_file)
 
     inputs = []
     for i, (cat, src) in enumerate(zip(catalogues, sources, strict=True), start=1):

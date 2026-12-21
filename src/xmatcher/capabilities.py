@@ -28,15 +28,16 @@ What a gap does depends on the path (:attr:`Path.on_gap`):
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-from .exceptions import CrossMatchError
+from .exceptions import OptionError
 
 if TYPE_CHECKING:
     from .matchers import MatchSpec
     from .request import MatchRequest
+    from .sources import CatalogueSource
 
 logger = logging.getLogger(__name__)
 
@@ -390,9 +391,13 @@ def first_gap(path: str, features: Mapping[str, Any]) -> Gap | None:
 
 
 def require(
-    path: str, features: Mapping[str, Any], *, error: type[Exception] = CrossMatchError
+    path: str, features: Mapping[str, Any], *, error: type[Exception] = OptionError
 ) -> None:
-    """Raise ``error`` when ``path`` cannot honour one of ``features``."""
+    """Raise ``error`` when ``path`` cannot honour one of ``features``.
+
+    A gap is an option combination the path does not run: an
+    :class:`~xmatcher.OptionError` (a usage error, CLI exit status 2).
+    """
     gap = first_gap(path, features)
     if gap is not None:
         raise error(gap.message())
@@ -410,7 +415,7 @@ def fall_back(path: str, features: Mapping[str, Any], fallback_policy: str) -> b
         return False
     entry = gap.path
     if entry.on_gap == "raise" or (entry.on_gap == "fallback" and fallback_policy == "error"):
-        raise CrossMatchError(gap.message())
+        raise OptionError(gap.message())
     if entry.on_gap == "fallback":
         logger.warning("%s; running %s instead.", gap.message(), entry.instead)
     else:
@@ -430,3 +435,25 @@ def method_path(method: str, engine: str | None) -> str:
         "crossmatch_multi": "sequential",
         "union_match": "sequential",
     }.get(method, "fast")
+
+
+def remote_union(sources: Iterable[CatalogueSource], params: Mapping[str, Any]) -> bool:
+    """Whether ``union_match`` runs a full-sky union of remote surveys as ``ray-union``.
+
+    With no region the sequential path has no local footprint to download
+    around, so a union of remote surveys only (TAP or CDS tables, remote HATS
+    URIs) with ``engine='auto'`` mirrors the full tables and joins them with
+    ``ray-union``.  An explicit engine or a region keeps the sequential path.
+    ``sources`` is consumed lazily: the first local source decides.
+    """
+    from .sources import is_remote_hats_uri  # noqa: PLC0415 - sources imports this module's users
+
+    if str(params.get("engine") or "auto").lower() != "auto" or any(
+        params.get(key) is not None for key in ("ra", "dec", "radius_deg")
+    ):
+        return False
+    return all(
+        not src.is_local
+        and not (src.access_method == "hats" and not is_remote_hats_uri(src.access_identifier))
+        for src in sources
+    )

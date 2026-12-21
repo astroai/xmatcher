@@ -50,7 +50,7 @@ from .discovery import (
     looks_like_table_id,
     resolve_tap_endpoint,
 )
-from .exceptions import ConfigError, CrossMatchError, InputError
+from .exceptions import ConfigError, CrossMatchError, InputError, OptionError
 from .hats_registry import resolve_hats_short_name
 from .matchers import (
     _RIGHT_SUFFIX,
@@ -1285,7 +1285,7 @@ class CrossMatch:
         check_match_params(params, method="crossmatch", n_catalogues=2)
         engine_choice = (params.get("engine") or "auto").lower()
         if params.get("anchor_partitions") and engine_choice != "ray-anchor":
-            raise CrossMatchError("anchor_partitions applies only to engine='ray-anchor'.")
+            raise OptionError("anchor_partitions applies only to engine='ray-anchor'.")
         if engine_choice == "ray-union":
             # the distributed N-way join *is* the union engine: two inputs go
             # through the same full-outer-join pipeline as any N
@@ -1410,7 +1410,7 @@ class CrossMatch:
         union_params = dict(params)
         join_type = params.get("join_type")
         if join_type is not None and join_type not in capabilities.FULL_OUTER_JOINS:
-            raise CrossMatchError("union_match supports full-outer join types '1or2'/'all' only.")
+            raise OptionError("union_match supports full-outer join types '1or2'/'all' only.")
         union_params["join_type"] = join_type or "1or2"
 
         # Full-sky unions of N remote surveys: with no region the sequential
@@ -1418,19 +1418,15 @@ class CrossMatch:
         # union requests to the distributed engine — it mirrors full tables
         # and needs no position. An explicit engine or any region keeps the
         # sequential in-process path.
-        engine_choice = str(params.get("engine") or "auto").lower()
-        region_given = any(params.get(key) is not None for key in ("ra", "dec", "radius_deg"))
-        if engine_choice == "auto" and len(catalogues) >= 2 and not region_given:
+        if len(catalogues) >= 2:
             try:
-                all_remote = True
-                for i, cat in enumerate(catalogues, start=1):
-                    source = self.resolve_source(cat, _side_overrides(params, i))
-                    if source.is_local or (
-                        source.access_method == "hats"
-                        and not is_remote_hats_uri(source.access_identifier)
-                    ):
-                        all_remote = False
-                        break
+                all_remote = capabilities.remote_union(
+                    (
+                        self.resolve_source(cat, _side_overrides(params, i))
+                        for i, cat in enumerate(catalogues, start=1)
+                    ),
+                    params,
+                )
             except CrossMatchError:
                 all_remote = False
             if all_remote:
@@ -1476,9 +1472,7 @@ class CrossMatch:
         """
         check_match_params(params, method="anchor_match", n_catalogues=len(catalogues))
         if lazy:
-            raise CrossMatchError(
-                "engine='ray-anchor' writes a HATS tree; lazy output is unsupported."
-            )
+            raise OptionError("engine='ray-anchor' writes a HATS tree; lazy output is unsupported.")
         self._multi_match_impl(
             catalogues,
             output_file,
@@ -1816,7 +1810,7 @@ class CrossMatch:
         uploaded on success.
         """
         if output_file is None:
-            raise CrossMatchError("engine='ray-union' requires an output file (-o/--output .hats).")
+            raise OptionError("engine='ray-union' requires an output file (-o/--output .hats).")
         features = _multi_features(catalogues, params, find="all", join_type="1or2")
         capabilities.require("ray-union", features)
         matcher = features["matcher"]
@@ -2053,16 +2047,16 @@ class CrossMatch:
     ) -> None:
         """Distributed one-row-per-anchor join via :mod:`xmatcher.ray_anchor`."""
         if output_file is None:
-            raise CrossMatchError(
+            raise OptionError(
                 "engine='ray-anchor' requires an output HATS path (-o/--output <out>.hats)."
             )
         if len(catalogues) < 2:
-            raise CrossMatchError("engine='ray-anchor' needs an anchor and at least one survey.")
+            raise OptionError("engine='ray-anchor' needs an anchor and at least one survey.")
         features = _multi_features(catalogues, params, find="best", join_type="all1")
         capabilities.require("ray-anchor", features)
         matcher = features["matcher"]
         if str(output_file).startswith("vos:"):
-            raise CrossMatchError(
+            raise OptionError(
                 "engine='ray-anchor' currently writes a local HATS directory; "
                 "stage it to VOSpace with `xmatcher sync` afterwards."
             )
@@ -2178,7 +2172,7 @@ class CrossMatch:
 
         engine_choice = (params.get("engine") or "auto").lower()
         if params.get("anchor_partitions") and not (engine_choice == "ray-anchor" or anchor_match):
-            raise CrossMatchError("anchor_partitions applies only to engine='ray-anchor'.")
+            raise OptionError("anchor_partitions applies only to engine='ray-anchor'.")
         if engine_choice == "ray-anchor" or anchor_match:
             self._ray_anchor_multi(
                 catalogues,
@@ -2505,7 +2499,7 @@ class CrossMatch:
         check_match_params(params, method="nway_match", n_catalogues=len(catalogues))
         unhonoured = _unhonoured_params(params, _NWAY_PARAMS)
         if unhonoured:
-            raise CrossMatchError(
+            raise OptionError(
                 f"nway_match does not use {', '.join(sorted(unhonoured))}: N-way association "
                 "keeps every counterpart hypothesis and scores it with positions, "
                 "prior_columns and the lr_* magnitude terms"
