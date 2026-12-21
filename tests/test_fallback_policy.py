@@ -191,8 +191,8 @@ def test_torchsky_skyerr_nan_sigma_is_not_accepted(
     ],
 )
 def test_torchsky_strict_policy_rejects_unsupported_semantics(spec: MatchSpec) -> None:
-    left = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
-    right = pl.DataFrame({"ra": [10.00005], "dec": [5.00005]})
+    left = pl.DataFrame({"ra": [10.0], "dec": [5.0], "mag": [15.0]})
+    right = pl.DataFrame({"ra": [10.00005], "dec": [5.00005], "mag": [15.1]})
 
     with pytest.raises(CrossMatchError, match="currently supports only"):
         sky_match(

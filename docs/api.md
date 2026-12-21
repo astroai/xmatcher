@@ -642,14 +642,16 @@ epoch_candidates(
     dec="dec",
     columns=None,                # reference columns to return
     pm=("pmra", "pmdec"),        # None: a static reference
-    reference_epoch=None,        # default: hats_coordinate_epoch
+    reference_epoch=None,        # default: hats_coordinate_epoch or hats_epoch
+    epoch_unit="jyear",          # or "jd", "mjd"
     workers=1,
 )  # -> pl.DataFrame
 ```
 
 Every reference source that comes within `radius` of each measurement during
 its epoch window, the measurement's epoch or the interval it was taken in
-(Julian years). The reference positions are at `reference_epoch` with proper
+(in `epoch_unit`; epochs that are no plausible Julian year, such as a JD read
+as `jyear`, are an error). The reference positions are at `reference_epoch` with proper
 motions in the `pm` columns (mas/yr, the first including $\cos\delta$; a null
 motion is zero). Only the partitions within reach are read, each once
 ([algorithms, 5D](algorithms.md#d-epoch-windows-against-a-hats-reference-epoch_candidates)).
@@ -668,7 +670,8 @@ The `columns` follow (default: the reference's `hats_cols_survey_id`). A
 measurement without candidates, or without a finite position, has no row.
 `max_pm_mas_yr` is required with `pm` and must hold for the whole reference
 (Barnard's star moves 10393 mas/yr). `InputError` for a positioned row without a finite
-window ($t_0 \le t_1$) or positive radius, a reference partition with a faster
+window ($t_0 \le t_1$) or positive radius, a measurement or reference row with
+a non-finite position or $|\delta| > 90°$, a reference partition with a faster
 source, a reference without the requested columns or a coordinate epoch, or
 `columns` that would shadow an output column. `workers` > 1 reads partitions
 in that many processes.

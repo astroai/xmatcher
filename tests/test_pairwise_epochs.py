@@ -360,7 +360,7 @@ def test_pairwise_epochs_validation():
             spec,
             engine="fast",
         ).collect()
-    with pytest.raises(CrossMatchError, match="epoch column 'jdate'"):
+    with pytest.raises(CrossMatchError, match="twomass': jdate"):
         _match(gaia, twomass.drop("jdate"), spec)
     with pytest.raises(CrossMatchError, match="declare epoch or epoch_column"):
         _match(gaia, twomass, spec, epoch=None, epoch_column=None)
@@ -740,3 +740,69 @@ def test_cli_builds_pairwise_epoch_parameters():
         "jd",
         "earth",
     )
+
+
+def test_pairwise_epochs_date_undated_mover_rows_at_the_catalogue_epoch(caplog):
+    # A mover row without an epoch is dated by the catalogue epoch, as on the
+    # fixed side; a NaN epoch used to leave it at its reference position.
+    when = 2000.0
+    ra, dec, pmra = 150.0, 20.0, 1000.0
+    obs_ra, obs_dec = propagate_proper_motion(
+        np.array([ra]),
+        np.array([dec]),
+        np.array([pmra]),
+        np.array([0.0]),
+        np.array([2016.0]),
+        [when],
+    )
+    gaia = pl.DataFrame(
+        {
+            "source_id": [0],
+            "ra": [ra],
+            "dec": [dec],
+            "pmra": [pmra],
+            "pmdec": [0.0],
+            "parallax": [0.0],
+            "ep": pl.Series([None], dtype=pl.Float64),
+        }
+    )
+    twomass = pl.DataFrame(
+        {"designation": [0], "RAJ2000": obs_ra, "DEJ2000": obs_dec, "jdate": _jd([when])}
+    )
+    spec = MatchSpec(radius_arcsec=0.5, pairwise_epochs=True)
+    with caplog.at_level(logging.INFO, logger="xmatcher.matchers"):
+        out = sky_match(
+            _mover(epoch_column="ep"),
+            _fixed(observer="barycentric"),
+            gaia.lazy(),
+            twomass.lazy(),
+            spec,
+        ).collect()
+    assert "1 of 1 rows of 'gaia' have no epoch" in caplog.text
+    assert out.height == 1
+    assert out[SEP_COLUMN][0] < 1e-3
+
+
+def test_pairwise_epochs_reject_undated_mover_rows_without_a_catalogue_epoch():
+    gaia = pl.DataFrame(
+        {
+            "source_id": [0],
+            "ra": [150.0],
+            "dec": [20.0],
+            "pmra": [1000.0],
+            "pmdec": [0.0],
+            "parallax": [0.0],
+            "ep": pl.Series([None], dtype=pl.Float64),
+        }
+    )
+    twomass = pl.DataFrame(
+        {"designation": [0], "RAJ2000": [150.0], "DEJ2000": [20.0], "jdate": _jd([2000.0])}
+    )
+    with pytest.raises(CrossMatchError, match="missing epoch"):
+        sky_match(
+            _mover(epoch_column="ep", epoch=None),
+            _fixed(observer="barycentric"),
+            gaia.lazy(),
+            twomass.lazy(),
+            MatchSpec(radius_arcsec=0.5, pairwise_epochs=True),
+        ).collect()

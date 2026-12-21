@@ -12,7 +12,7 @@ import torch
 
 from xmatcher import epoch_candidates
 from xmatcher.epoch_window import closest_approach
-from xmatcher.exceptions import InputError
+from xmatcher.exceptions import CrossMatchError, InputError
 
 torchsky_catalogs = pytest.importorskip("torchsky.catalogs")
 torchsky_wcs = pytest.importorskip("torchsky.wcs")
@@ -297,3 +297,49 @@ def test_no_positioned_rows_and_no_candidates(sky):
     far = epoch_candidates(meas.with_columns(pl.lit(-60.0).alias("dec")), root, radius="r", epoch=("t0", "t1"),
                            max_pm_mas_yr=20000)  # fmt: skip
     assert far.is_empty() and far.columns == none.columns
+
+
+def test_closest_approach_largest_separation_beyond_90_degrees():
+    # The source is 180 deg from the measurement at the reference epoch and
+    # moves away from it on both sides: the largest separation is interior.
+    s_min, s_max, t_min = closest_approach(
+        [0.0], [0.0], [180.0], [0.0], [0.0], [1e8], [-1.0], [1.0]
+    )
+    assert s_max[0] == pytest.approx(180.0 * 3600.0, rel=1e-9)
+    assert s_min[0] < s_max[0]
+    assert t_min[0] in (-1.0, 1.0)
+    # sampled along the track
+    tt = np.linspace(-1.0, 1.0, 2001)
+    m_ra, m_dec = _moved(
+        np.full(tt.size, 180.0), np.zeros(tt.size), np.zeros(tt.size), np.full(tt.size, 1e8), T + tt
+    )
+    seps = _sep_arcsec(0.0, 0.0, m_ra, m_dec)
+    assert s_min[0] == pytest.approx(seps.min(), rel=1e-9)
+
+
+def test_epoch_units_and_both_epoch_keys(sky, tmp_path):
+    ref, root, meas = sky
+    kw = dict(radius="r", max_pm_mas_yr=20000)
+    jyear = epoch_candidates(meas, root, epoch=("t0", "t1"), **kw)
+    jd = meas.with_columns(
+        (2451545.0 + (pl.col(c) - 2000.0) * 365.25).alias(c) for c in ("t0", "t1")
+    )
+    as_jd = epoch_candidates(jd, root, epoch=("t0", "t1"), epoch_unit="jd", **kw)
+    assert sorted(zip(as_jd["row"], as_jd["source_id"], strict=True)) == sorted(
+        zip(jyear["row"], jyear["source_id"], strict=True)
+    )
+    # a JD column read as Julian years is an error, not an empty result
+    with pytest.raises(CrossMatchError, match="epoch_unit"):
+        epoch_candidates(jd, root, epoch=("t0", "t1"), **kw)
+    # Ray writers record the epoch as hats_epoch
+    tree = _write_tree(tmp_path / "hats_epoch", ref.head(200), split=-1, epoch=None)
+    props = tree / "hats.properties"
+    props.write_text(props.read_text() + "hats_epoch=J2017.5\n")
+    epoch_candidates(meas, tree, epoch=("t0", "t1"), **kw)
+
+
+def test_invalid_positions_are_errors(sky):
+    _, root, meas = sky
+    kw = dict(radius="r", epoch=("t0", "t1"), max_pm_mas_yr=20000)
+    with pytest.raises(InputError, match="dec"):
+        epoch_candidates(meas.with_columns(pl.lit(95.0).alias("dec")), root, **kw)

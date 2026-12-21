@@ -3,7 +3,7 @@ import polars as pl
 import pytest
 
 from xmatcher import stilts
-from xmatcher.exceptions import CrossMatchError
+from xmatcher.exceptions import CrossMatchError, InputError
 from xmatcher.matchers import (
     MatchSpec,
     _engineer_ml_features_and_labels,
@@ -1535,7 +1535,7 @@ def test_ray_engine_graceful_fallback_zone_to_fast(monkeypatch):
 
     import sys
 
-    # Remove cdshealpix from sys.modules so the import inside _zone_match
+    # Remove cdshealpix from sys.modules so a cdshealpix import in the chain
     # actually triggers the __import__ patch below (avoids cache hit).
     monkeypatch.delitem(sys.modules, "cdshealpix", raising=False)
 
@@ -2316,8 +2316,8 @@ def test_pm_prior_magnitude_column_scales_dispersion():
     )
 
 
-def test_pm_prior_magnitude_column_absent_skips_gracefully():
-    """pm_prior_magnitude_column pointing to a missing column should not crash."""
+def test_pm_prior_magnitude_column_absent_is_an_error():
+    """A pm_prior_magnitude_column in neither catalogue is an input error."""
     left = pl.DataFrame(
         {
             "ra": [10.0],
@@ -2343,9 +2343,8 @@ def test_pm_prior_magnitude_column_absent_skips_gracefully():
         pm_prior=True,
         pm_prior_magnitude_column="nonexistent",
     )
-    out = sky_match(src_a, src_b, left.lazy(), right.lazy(), spec, engine="fast").collect()
-    assert out.height >= 1
-    assert "sep_arcsec" in out.columns
+    with pytest.raises(InputError, match="nonexistent"):
+        sky_match(src_a, src_b, left.lazy(), right.lazy(), spec, engine="fast")
 
 
 def test_pm_prior_per_row_drift_added_to_astrometric_errors():

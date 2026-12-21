@@ -13,8 +13,8 @@ position ``q_i`` of measurement ``i`` during its epoch window
     The closest approach over the window (for a known epoch, ``t0 == t1``,
     the separation at that epoch).
 ``sep_max_arcsec``
-    The largest separation over the window (at one of its ends). A source
-    with ``sep_max_arcsec <= r`` is within the radius at every epoch of the
+    The largest separation over the window. A source with
+    ``sep_max_arcsec <= r`` is within the radius at every epoch of the
     window.
 ``epoch_closest``
     The Julian year of the closest approach.
@@ -28,10 +28,11 @@ no row. The adoption rule (nearest, unique, a likelihood) is the caller's.
 ``SkyCoord.apply_space_motion`` without distance and torchsky's
 ``propagate_proper_motion``: ``u(t) = (p + t v) / |p + t v|`` with ``p`` the
 unit vector at ``T`` and ``v`` the proper motion as a tangent vector. With
-``a = p.q``, ``b = v.q`` and ``e = v.v``, ``u(t).q`` is largest at
-``t* = b / (a e)``, so the closest approach over the window is at ``t*``
-clipped to it, and the largest separation is at one of its ends. A source
-without a proper motion stays at its position at ``T``.
+``a = p.q``, ``b = v.q`` and ``e = v.v``, ``u(t).q`` has one extremum, at
+``t* = b / (a e)``: the closest approach when ``a > 0`` (the source is within
+90 degrees of the measurement), the largest separation when ``a < 0``. The
+other extreme over the window is at one of its ends. A source without a
+proper motion stays at its position at ``T``.
 
 **Search.** The reference is read one HATS partition at a time, each once,
 and only the partitions within ``r_i + mu_max * dt_i`` of some measurement
@@ -60,6 +61,7 @@ import numpy as np
 import polars as pl
 
 from . import _torchsky
+from .astro_utils import check_jyear_epochs, epoch_to_jyear
 from .exceptions import InputError
 
 logger = logging.getLogger(__name__)
@@ -109,9 +111,6 @@ def closest_approach(
     a = np.einsum("ij,ij->i", p, q)
     b = np.einsum("ij,ij->i", v, q)
     e = np.einsum("ij,ij->i", v, v)
-    moving = (e > 0) & (a > 0)
-    t = np.where(moving, b / np.where(moving, a * e, 1.0), 0.0)
-    t = np.clip(t, dt0, dt1)
 
     def sep(dt: np.ndarray) -> np.ndarray:
         m = p + dt[:, None] * v
@@ -120,8 +119,24 @@ def closest_approach(
             * _ARCSEC
         )
 
+    # u(t).q = (a + t b) / sqrt(1 + e t^2) has one interior extremum, at
+    # t* = b / (a e): its maximum (the closest approach) when a > 0, its
+    # minimum (the largest separation) when a < 0. Otherwise the separation
+    # is monotonic over the window and both extremes are at its ends.
     s0, s1 = sep(dt0), sep(dt1)
-    return np.minimum(sep(t), np.minimum(s0, s1)), np.maximum(s0, s1), t
+    turns = (e > 0) & (a != 0)
+    t_star = np.where(turns, b / np.where(turns, a * e, 1.0), 0.0)
+    inside = turns & (t_star > dt0) & (t_star < dt1)
+    s_star = sep(np.clip(t_star, dt0, dt1))
+    closest = inside & (a > 0)
+    farthest = inside & (a < 0)
+    sep_min = np.where(closest, np.minimum(s_star, np.minimum(s0, s1)), np.minimum(s0, s1))
+    sep_max = np.where(farthest, np.maximum(s_star, np.maximum(s0, s1)), np.maximum(s0, s1))
+    nearer_end = np.where(s1 < s0, dt1, dt0)
+    # A static source is equally far at every epoch: report the reference
+    # epoch, clipped to the window.
+    t_min = np.where(closest, t_star, np.where(e > 0, nearer_end, np.clip(0.0, dt0, dt1)))
+    return sep_min, sep_max, t_min
 
 
 def _column(frame: pl.DataFrame, value: str | float, name: str) -> np.ndarray:
@@ -134,14 +149,29 @@ def _column(frame: pl.DataFrame, value: str | float, name: str) -> np.ndarray:
 
 def _reference_epoch(props: dict[str, str], given: float | None) -> float:
     if given is not None:
-        return float(given)
-    text = props.get("hats_coordinate_epoch", "")
-    found = re.fullmatch(r"J?(\d+(?:\.\d*)?)", text.strip())
-    if not found:
+        epoch = float(given)
+    else:
+        text = props.get("hats_coordinate_epoch") or props.get("hats_epoch") or ""
+        found = re.fullmatch(r"J?(\d+(?:\.\d*)?)", text.strip())
+        if not found:
+            raise InputError(
+                "the reference names no hats_coordinate_epoch or hats_epoch; pass "
+                "reference_epoch (Julian year)"
+            )
+        epoch = float(found.group(1))
+    check_jyear_epochs([epoch], name="reference", unit="jyear")
+    return epoch
+
+
+def _require_sky(ra: np.ndarray, dec: np.ndarray, what: str) -> None:
+    """Raise when finite-or-not positions are not valid sky coordinates."""
+    bad = ~(np.isfinite(ra) & np.isfinite(dec)) | (np.abs(dec) > 90.0)
+    if bad.any():
+        k = int(np.flatnonzero(bad)[0])
         raise InputError(
-            "the reference names no hats_coordinate_epoch; pass reference_epoch (Julian year)"
+            f"{what}: {int(bad.sum())} rows have a non-finite position or |dec| > 90 "
+            f"(first: row {k}, ra {ra[k]}, dec {dec[k]})"
         )
-    return float(found.group(1))
 
 
 def _partition_candidates(task: tuple[Any, ...]) -> pl.DataFrame | None:
@@ -150,9 +180,18 @@ def _partition_candidates(task: tuple[Any, ...]) -> pl.DataFrame | None:
     catalogs = _torchsky.require("catalogs", "epoch candidates")
     read = list(dict.fromkeys([ra_col, dec_col, *pm, *columns]))
     ref = pl.read_parquet(files, columns=read)
-    ref = ref.filter(pl.col(ra_col).is_not_null() & pl.col(dec_col).is_not_null())
+    placed = ref.filter(pl.col(ra_col).is_not_null() & pl.col(dec_col).is_not_null())
+    if placed.height < ref.height:
+        logger.info(
+            "epoch candidates: %s: %d of %d reference rows have no position and are skipped",
+            files[0].parent,
+            ref.height - placed.height,
+            ref.height,
+        )
+    ref = placed
     ra = ref[ra_col].cast(pl.Float64).to_numpy()
     dec = ref[dec_col].cast(pl.Float64).to_numpy()
+    _require_sky(ra, dec, f"reference partition {files[0].parent}")
     if pm:
         pmra = ref[pm[0]].cast(pl.Float64).fill_null(float("nan")).to_numpy()
         pmdec = ref[pm[1]].cast(pl.Float64).fill_null(float("nan")).to_numpy()
@@ -219,18 +258,21 @@ def epoch_candidates(
     columns: Sequence[str] | None = None,
     pm: tuple[str, str] | None = ("pmra", "pmdec"),
     reference_epoch: float | None = None,
+    epoch_unit: str = "jyear",
     workers: int = 1,
 ) -> pl.DataFrame:
     """Every reference source within ``radius`` of each measurement during its epoch window.
 
     ``measurements``: one row per measurement, ICRS ``ra``/``dec`` in degrees.
     ``epoch``: the column of a known epoch, or ``(start, end)`` columns of the
-    window when it is only bounded (Julian years). ``radius``: arcsec, a
+    window when it is only bounded, in ``epoch_unit`` (``"jyear"``, ``"jd"`` or
+    ``"mjd"``; implausible Julian years are an error). ``radius``: arcsec, a
     column or one value. Rows without a finite position have no candidates;
     a positioned row needs a finite window and a positive radius.
 
     ``reference``: a local HATS tree whose positions are at
-    ``reference_epoch`` (default: its ``hats_coordinate_epoch``), with proper
+    ``reference_epoch`` (default: its ``hats_coordinate_epoch``, or
+    ``hats_epoch``), with proper
     motions in the ``pm`` columns (mas/yr, the first including cos dec; ``None``
     for a static catalogue). ``max_pm_mas_yr`` bounds them over the whole
     reference (Barnard's star moves 10393 mas/yr); a faster source in a
@@ -251,7 +293,10 @@ def epoch_candidates(
     root = Path(reference).expanduser()
     props = _read_properties(root)
     if not props:
-        raise InputError(f"{root} is not a HATS catalogue (no hats.properties)", source=str(root))
+        raise InputError(
+            f"{root} is not a HATS catalogue (no hats.properties or properties file)",
+            source=str(root),
+        )
     t_ref = _reference_epoch(props, reference_epoch)
     if pm is None:
         max_pm = 0.0
@@ -271,9 +316,12 @@ def epoch_candidates(
 
     q_ra, q_dec = _column(measurements, ra, "ra"), _column(measurements, dec, "dec")
     start, end = (epoch, epoch) if isinstance(epoch, str) else epoch
-    t0, t1 = _column(measurements, start, "epoch"), _column(measurements, end, "epoch")
+    t0 = epoch_to_jyear(_column(measurements, start, "epoch"), epoch_unit)
+    t1 = epoch_to_jyear(_column(measurements, end, "epoch"), epoch_unit)
+    check_jyear_epochs(np.concatenate([t0, t1]), name="measurements", unit=epoch_unit)
     r = _column(measurements, radius, "radius")
     placed = np.isfinite(q_ra) & np.isfinite(q_dec)
+    _require_sky(q_ra[placed], q_dec[placed], "measurements")
     bad = placed & ~(np.isfinite(t0) & np.isfinite(t1) & (t0 <= t1) & np.isfinite(r) & (r > 0))
     if bad.any():
         k = int(np.flatnonzero(bad)[0])

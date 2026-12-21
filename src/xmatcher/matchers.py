@@ -54,7 +54,7 @@ from .astro_utils import (
     validate_epoch_unit,
     validate_observer,
 )
-from .exceptions import CrossMatchError
+from .exceptions import CrossMatchError, InputError
 from .sources import (
     ASTROMETRIC_COVARIANCE_KEYS,
     CatalogueSource,
@@ -421,6 +421,90 @@ def _has_error_info(src: CatalogueSource) -> bool:
     )
 
 
+def _error_columns(src: CatalogueSource) -> list[str]:
+    """The positional-error columns ``src`` declares."""
+    names = [src.ra_err_column, src.dec_err_column, src.corr_column]
+    names.extend((src.astrometric_covariance_columns or {}).values())
+    return [name for name in names if name]
+
+
+def _motion_columns(src: CatalogueSource) -> list[str]:
+    """The epoch and motion columns ``src`` declares."""
+    names = [
+        src.epoch_column,
+        src.pm_ra_column,
+        src.pm_dec_column,
+        src.parallax_column,
+        src.radial_velocity_column,
+    ]
+    return [name for name in names if name]
+
+
+def _require_declared_columns(
+    left_columns: Iterable[str],
+    right_columns: Iterable[str],
+    left_src: CatalogueSource,
+    right_src: CatalogueSource,
+    spec: MatchSpec,
+) -> None:
+    """Raise when a column the request uses is missing from the data.
+
+    A declared error, epoch or motion column, or a requested scoring column,
+    that is absent from the frame used to degrade silently (no matches, a
+    positional-only score, or a skipped term).  Every column the request will
+    read must be present.
+    """
+    available = (set(left_columns), set(right_columns))
+    sources = (left_src, right_src)
+    needed: tuple[dict[str, str], dict[str, str]] = ({}, {})
+
+    def need(side: int, names: Iterable[str | None], role: str) -> None:
+        for name in names:
+            if name:
+                needed[side].setdefault(name, role)
+
+    uses_errors = (
+        spec.matcher in ("skyerr", "skyellipse", "lr")
+        or spec.probabilistic
+        or bool(spec.prior_columns)
+        or (spec.target_epoch is not None and spec.matcher != "sky")
+    )
+    moves = spec.target_epoch is not None or spec.pairwise_epochs
+    for side, src in enumerate(sources):
+        need(side, [src.ra_column, src.dec_column], "coordinate")
+        if uses_errors:
+            need(side, _error_columns(src), "positional error")
+        if moves:
+            need(side, _motion_columns(src), "epoch/motion")
+        need(side, spec.prior_columns, "prior_columns")
+        need(side, spec.extra_distance_cols, "extra_distance_cols")
+        if spec.matcher in ("ml", "xgb"):
+            need(side, spec.ml_color_columns, "ml_color_columns")
+        if spec.matcher == "macauff":
+            need(side, spec.macauff_flux_columns, "macauff_flux_columns")
+    if spec.matcher == "lr":
+        need(1, [spec.lr_magnitude_column], "lr_magnitude_column")
+        need(0, [spec.lr_color_column], "lr_color_column")
+    if spec.pm_prior_magnitude_column and not any(
+        spec.pm_prior_magnitude_column in names for names in available
+    ):
+        raise InputError(
+            f"pm_prior_magnitude_column '{spec.pm_prior_magnitude_column}' is in neither "
+            f"'{left_src.name}' nor '{right_src.name}'."
+        )
+    problems = []
+    for side, src in enumerate(sources):
+        missing = [
+            f"{name} ({role})" for name, role in needed[side].items() if name not in available[side]
+        ]
+        if missing:
+            problems.append(f"'{src.name}': {', '.join(missing)}")
+    if problems:
+        raise InputError(
+            "Columns the match needs are missing from the data: " + "; ".join(problems)
+        )
+
+
 def _positional_error_arrays(
     df: pl.DataFrame, src: CatalogueSource
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -471,7 +555,24 @@ def _pm_drift_uncertainty(df: pl.DataFrame, src: CatalogueSource) -> np.ndarray 
 
 
 def _pos_sigma_arcsec(df: pl.DataFrame, src: CatalogueSource) -> np.ndarray | None:
-    """Per-row radial RMS: evaluated epoch covariance or reference errors."""
+    """Per-row radial RMS: evaluated epoch covariance or reference errors.
+
+    Raises when any row's sigma is non-finite or negative, so callers never
+    derive a NaN search radius from it.
+    """
+    sigma = _pos_sigma_values(df, src)
+    if sigma is not None:
+        bad = ~np.isfinite(sigma) | (sigma < 0.0)
+        if bad.any():
+            raise CrossMatchError(
+                f"Catalogue '{src.name}' has {int(bad.sum())} of {sigma.size} rows with a "
+                f"non-finite or negative positional uncertainty (first at row "
+                f"{int(np.flatnonzero(bad)[0])})."
+            )
+    return sigma
+
+
+def _pos_sigma_values(df: pl.DataFrame, src: CatalogueSource) -> np.ndarray | None:
     default_error = _default_pos_error(src)
     floor = default_error * np.sqrt(2) if default_error is not None else None
     # Per-row PM drift: used in quadrature regardless of error-column path.
@@ -1929,22 +2030,20 @@ def _local_match(
         cov_l = _pos_covariance(left, left_src)
         cov_r = _pos_covariance(right, right_src)
         if cov_l is None or cov_r is None:
-            logger.warning(
-                "Matcher '%s' needs positional errors on both sides; none found, no matches.",
-                spec.matcher,
+            raise CrossMatchError(
+                f"matcher={spec.matcher!r} needs positional errors on both catalogues"
             )
-            return empty
         chord_max = _skyellipse_search_chord_max(cov_l, cov_r, spec.max_error, spec.radius_arcsec)
     else:
         lsig = _pos_sigma_arcsec(left, left_src)
         rsig = _pos_sigma_arcsec(right, right_src)
         if lsig is None or rsig is None:
-            logger.warning(
-                "Matcher '%s' needs positional errors present in the data; none found, no matches.",
-                spec.matcher,
+            raise CrossMatchError(
+                f"matcher={spec.matcher!r} needs positional errors on both catalogues"
             )
-            return empty
-        search_radius = spec.max_error * (float(np.nanmax(lsig)) + float(np.nanmax(rsig)))
+        search_radius = spec.max_error * (
+            float(lsig.max(initial=0.0)) + float(rsig.max(initial=0.0))
+        )
         if spec.radius_arcsec is not None:
             # The N-sigma criterion may only narrow the requested radius.
             search_radius = min(search_radius, float(spec.radius_arcsec))
@@ -3486,9 +3585,7 @@ def _torchsky_match(
             raise CrossMatchError(
                 "engine='torchsky' matcher='skyerr' requires positional errors on both sides"
             )
-        radius = spec.max_error * (
-            np.nan_to_num(lsig, nan=1e-12) + float(np.nanmax(np.nan_to_num(rsig, nan=0.0)))
-        )
+        radius = spec.max_error * (lsig + float(rsig.max(initial=0.0)))
         radius = np.maximum(radius, 1e-12)
         # Pre-query clamp: N-sigma may only narrow the hard radius ceiling.
         # Without this, a corrupt σ can OOM the torchsky neighbour search.
@@ -3631,12 +3728,10 @@ def _astropy_match(
         cov_l = _pos_covariance(left, left_src)
         cov_r = _pos_covariance(right, right_src)
         if cov_l is None or cov_r is None:
-            logger.warning(
-                "Matcher '%s' needs positional errors on both sides; none found.",
-                spec.matcher,
+            raise CrossMatchError(
+                f"matcher={spec.matcher!r} needs positional errors on both catalogues"
             )
-            return empty
-        # Same conservative chord bound as ``fast``/``zone``/``torchsky``.
+        # Same conservative chord bound as ``fast``/``torchsky``.
         # Taking ``max(sigma_ra^2, sigma_dec^2)`` per side under-estimates the
         # worst-case Mahalanobis radius whenever the ellipses are elongated
         # and/or correlated, so astropy silently dropped pairs the other
@@ -3670,12 +3765,10 @@ def _astropy_match(
     lsig = _pos_sigma_arcsec(left, left_src)
     rsig = _pos_sigma_arcsec(right, right_src)
     if lsig is None or rsig is None:
-        logger.warning(
-            "Matcher '%s' needs positional errors present in the data; none found, no matches.",
-            spec.matcher,
+        raise CrossMatchError(
+            f"matcher={spec.matcher!r} needs positional errors on both catalogues"
         )
-        return empty
-    search_radius = spec.max_error * (float(np.nanmax(lsig)) + float(np.nanmax(rsig)))
+    search_radius = spec.max_error * (float(lsig.max(initial=0.0)) + float(rsig.max(initial=0.0)))
     if spec.radius_arcsec is not None:
         # The N-sigma criterion may only narrow the requested radius.
         search_radius = min(search_radius, float(spec.radius_arcsec))
@@ -3868,8 +3961,11 @@ def _can_move(df: pl.DataFrame, src: CatalogueSource) -> bool:
 
 
 def _motion_state(df: pl.DataFrame, src: CatalogueSource, *, fallback_policy: str) -> _MotionState:
-    epoch = _row_epochs_jyear(df, src)
-    assert epoch is not None and src.pm_ra_column and src.pm_dec_column
+    # An undated row of the moving catalogue is dated by the catalogue epoch,
+    # as on the fixed side: a NaN epoch would mean "no time difference" for
+    # every pair, so the row would silently never move.
+    epoch = _fixed_epochs(df, src)
+    assert src.pm_ra_column and src.pm_dec_column
     ra = df[src.ra_column].cast(pl.Float64).to_numpy()
     dec = df[src.dec_column].cast(pl.Float64).to_numpy()
     pmra = df[src.pm_ra_column].cast(pl.Float64).to_numpy()
@@ -3894,7 +3990,11 @@ def _motion_state(df: pl.DataFrame, src: CatalogueSource, *, fallback_policy: st
 
 
 def _fixed_epochs(df: pl.DataFrame, src: CatalogueSource) -> np.ndarray:
-    """The epoch of each row of the catalogue matched in place, validated."""
+    """The epoch of each row of a pairwise-epoch catalogue, validated.
+
+    Rows without an epoch take the catalogue ``epoch`` (logged); without one
+    they are an error.  Used for both the fixed and the moving catalogue.
+    """
     if src.epoch_column and src.epoch_column not in df.columns:
         raise CrossMatchError(
             f"pairwise_epochs needs the epoch column '{src.epoch_column}' of '{src.name}'."
@@ -4116,6 +4216,13 @@ def sky_match(
         raise CrossMatchError(f"RA/Dec columns unknown for '{left_src.name}'.")
     if not right_src.ra_column or not right_src.dec_column:
         raise CrossMatchError(f"RA/Dec columns unknown for '{right_src.name}'.")
+    _require_declared_columns(
+        left_lf.collect_schema().names(),
+        right_lf.collect_schema().names(),
+        left_src,
+        right_src,
+        spec,
+    )
 
     if spec.matcher == "lr":
         if not spec.lr_magnitude_column:

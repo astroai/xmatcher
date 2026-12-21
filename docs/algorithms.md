@@ -326,7 +326,7 @@ $$
 \hat{\mathbf u}(t)\cdot\hat{\mathbf q} = \frac{a + t\,b}{\sqrt{1 + t^2 e}}
 $$
 
-has one stationary point, a maximum at $t^* = b/(a e)$ when $a > 0$. The smallest separation over the window is therefore at $t^*$ clipped to the window, and the largest at one of its ends. Both are returned, as `sep_arcsec` and `sep_max_arcsec`, with the time of the closest approach (`epoch_closest`). For a known epoch ($t_0 = t_1$) they are the separation at that epoch. `sep_max_arcsec` $\le R$ means the source is within the radius at every epoch of the window, so the match does not depend on when the measurement was taken.
+has one stationary point, at $t^* = b/(a e)$: a maximum (the closest approach) when $a > 0$, a minimum (the largest separation) when $a < 0$, that is when the source is more than 90° from the measurement. One extreme over the window is therefore at $t^*$ when it falls inside the window, and the other at one of its ends. Both are returned, as `sep_arcsec` and `sep_max_arcsec`, with the time of the closest approach (`epoch_closest`). For a known epoch ($t_0 = t_1$) they are the separation at that epoch. `sep_max_arcsec` $\le R$ means the source is within the radius at every epoch of the window, so the match does not depend on when the measurement was taken.
 
 **Search.** Over the window the source is never further than $\mu_j \Delta t_i$ from $\hat{\mathbf p}_j$, where $\Delta t_i = \max(|t_{0,i} - T|, |t_{1,i} - T|)$, since $\tan\theta(\hat{\mathbf u}_j(t), \hat{\mathbf p}_j) = \lVert t\,\mathbf v_j\rVert$. Given a bound $\mu_{\max}$ on the proper motions, a partition of radius $\rho$ about its centre $\hat{\mathbf c}$ can hold a candidate of $i$ only when
 
