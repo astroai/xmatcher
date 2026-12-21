@@ -28,7 +28,7 @@ def release_notes_path(root: Path, version: str) -> Path:
 def package_files(root: Path) -> list[Path]:
     return sorted(
         path
-        for pattern in ("*.py", "*.yaml", "fixtures/*.json")
+        for pattern in ("**/*.py", "*.yaml", "fixtures/*.json")
         for path in (root / "src/xmatcher").glob(pattern)
     )
 
