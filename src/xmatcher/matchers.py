@@ -4084,7 +4084,7 @@ def sky_match(
     # --- classifier scoring (post-engine) ---------------------------------
     ml_score_arr: np.ndarray | None = None
     xgb_score_arr: np.ndarray | None = None
-    if spec.matcher in ("ml", "xgb") and l_idx.size > 0:
+    if spec.matcher in ("ml", "xgb"):
         l_idx, r_idx, seps, classifier_score = _ml_score(
             left, right, left_src, right_src, l_idx, r_idx, seps, engine_spec
         )
@@ -4095,7 +4095,7 @@ def sky_match(
 
     # --- AUF match probability scoring (post-engine) ----------------------
     auf_prob_arr: np.ndarray | None = None
-    if spec.matcher == "auf" and l_idx.size > 0:
+    if spec.matcher == "auf":
         l_idx, r_idx, seps, auf_prob_arr = _auf_score(
             left,
             right,
@@ -4109,7 +4109,7 @@ def sky_match(
 
     # --- macauff scoring (post-engine) -----------------------------------
     macauff_prob_arr: np.ndarray | None = None
-    if spec.matcher == "macauff" and l_idx.size > 0:
+    if spec.matcher == "macauff":
         l_idx, r_idx, seps, macauff_prob_arr = _macauff_score(
             left,
             right,

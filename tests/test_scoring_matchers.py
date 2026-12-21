@@ -268,3 +268,21 @@ def test_ml_foreign_pickle_is_rejected(tmp_path):
             ml_color_columns=["mag"],
             ml_model_path=str(path),
         )
+
+
+@pytest.mark.parametrize(
+    ("matcher", "column", "extra"),
+    [
+        ("auf", "auf_prob", {}),
+        ("macauff", "macauff_prob", {"macauff_flux_columns": ["mag"]}),
+        ("ml", "ml_score", {"ml_color_columns": ["mag"]}),
+        ("xgb", "xgb_score", {"ml_color_columns": ["mag"]}),
+    ],
+)
+def test_scoring_matcher_without_pairs_keeps_its_score_column(matcher, column, extra):
+    # No pair within the radius: the result is empty but keeps the schema a
+    # match with pairs has, so a planned schema and a chunked write agree.
+    left, right = _field(5, 0.05, 30.0)
+    out = _match(left, right, radius_arcsec=1.0, matcher=matcher, **extra)
+    assert out.height == 0
+    assert out.schema[column] == pl.Float64
