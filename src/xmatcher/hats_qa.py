@@ -64,6 +64,7 @@ import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from .astro_utils import epoch_to_jyear, propagate_proper_motion
 from .community import PROPERTIES_NAMES, read_properties
 from .exceptions import CrossMatchError
 from .hats_export import scan_hats
@@ -81,7 +82,6 @@ _RESERVOIR_SIZE = 100_000
 _MAX_CROSS_PART_HASHES = 4_000_000
 #: Detail entries kept in a report list; the counts are always exact.
 _MAX_LISTED = 20
-_MAS_TO_RAD = math.pi / (180.0 * 3600.0 * 1000.0)
 _RAD_TO_ARCSEC = 180.0 * 3600.0 / math.pi
 
 _SENTINEL_VALUES = (-9999.0, -999.0, -99.0, 99.0, 99.9, 999.0, 999.9, 9999.0)
@@ -638,11 +638,9 @@ def _epoch_to_jyear(
                 fmt = "mjd"
             else:
                 fmt = "jyear"
-    if fmt == "mjd":
-        return 2000.0 + (values - 51544.5) / 365.25, "mjd"
-    if fmt == "jd":
-        return 2000.0 + (values - 2451545.0) / 365.25, "jd"
-    return values.astype(np.float64, copy=False), fmt
+    if fmt is None:
+        return values.astype(np.float64, copy=False), None
+    return epoch_to_jyear(values, fmt), fmt
 
 
 _NO_GAIA_EPOCH = (
@@ -673,23 +671,16 @@ def _propagate_unit_vec(
     pmdec_mas_yr: np.ndarray,
     dt_yr: np.ndarray | float,
 ) -> np.ndarray:
-    """Propagate ICRS positions along tangent-plane PM vectors on the unit sphere."""
-    ra = np.deg2rad(ra_deg)
-    dec = np.deg2rad(dec_deg)
-    cos_ra, sin_ra = np.cos(ra), np.sin(ra)
-    cos_dec, sin_dec = np.cos(dec), np.sin(dec)
-    r0 = np.column_stack((cos_dec * cos_ra, cos_dec * sin_ra, sin_dec))
-    e_ra = np.column_stack((-sin_ra, cos_ra, np.zeros_like(ra)))
-    e_dec = np.column_stack((-sin_dec * cos_ra, -sin_dec * sin_ra, cos_dec))
-    dt = np.asarray(dt_yr, dtype=np.float64)
-    if dt.ndim == 0:
-        dt = np.full(ra.shape, float(dt), dtype=np.float64)
-    disp = (dt * pmra_mas_yr * _MAS_TO_RAD)[:, None] * e_ra + (dt * pmdec_mas_yr * _MAS_TO_RAD)[
-        :, None
-    ] * e_dec
-    r1 = r0 + disp
-    norms = np.linalg.norm(r1, axis=1, keepdims=True)
-    return r1 / np.where(norms > 0.0, norms, 1.0)
+    """Unit vectors of ICRS positions moved by ``dt_yr`` years of proper motion.
+
+    The matcher's propagation (:func:`~xmatcher.astro_utils.propagate_proper_motion`),
+    so QA checks the positions a match uses.
+    """
+    start = np.full(np.shape(ra_deg), 2000.0)
+    ra, dec = propagate_proper_motion(
+        ra_deg, dec_deg, pmra_mas_yr, pmdec_mas_yr, start, start + np.asarray(dt_yr, dtype=float)
+    )
+    return _radec_to_unit_vec(ra, dec)
 
 
 def _unit_vec_to_radec(vec: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
