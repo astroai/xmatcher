@@ -565,17 +565,14 @@ def _write_hats(
             total += table.num_rows
     finally:
         shutil.rmtree(spill, ignore_errors=True)
-    props = {
-        "obs_collection": name,
-        "dataproduct_type": "object",
-        "hats_col_ra": ra,
-        "hats_col_dec": dec,
-        "hats_ordering": "NESTED",
-        "hats_max_rows": str(max_rows),
-        "hats_order": str(max((o for o, _ in leaves), default=0)),
-    }
+    from .hats_properties import hats_properties
     from .ray_union import _write_hats_tree
 
+    # The input carries no coordinate epoch, so none is recorded.
+    props = hats_properties(
+        name=name, ra_column=ra, dec_column=dec, epoch=None, healpix_column=HEALPIX29
+    )
+    props["hats_max_rows"] = str(max_rows)
     _write_hats_tree(out, info, props)
     if not info:
         pq.write_metadata(out_schema, dataset / "_common_metadata")

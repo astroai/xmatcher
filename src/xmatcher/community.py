@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any
 
 from .exceptions import CrossMatchError
+from .hats_properties import properties_epoch
 from .sources import CatalogueSource, is_remote_hats_uri
 
 logger = logging.getLogger(__name__)
@@ -573,14 +574,15 @@ def draft_hats_entry(
         entry["id_column"] = ident
     else:
         notes.append("id_column: no survey id declared or recognised")
-    epoch = props.get("hats_coordinate_epoch") or props.get("hats_epoch")
-    if epoch:
-        try:
-            entry["epoch"] = float(epoch.lstrip("JjBb"))
-        except ValueError:
-            notes.append(f"epoch: cannot parse {epoch!r}")
+    try:
+        epoch = properties_epoch(props)
+    except ValueError as exc:
+        notes.append(f"epoch: {exc}; set the catalogue epoch (Julian year) by hand")
     else:
-        notes.append("epoch: not declared in properties; set the catalogue epoch by hand")
+        if epoch is None:
+            notes.append("epoch: not declared in properties; set the catalogue epoch by hand")
+        else:
+            entry["epoch"] = epoch
     epoch_col = pick(*_EPOCH_COLUMN_CANDIDATES)
     if epoch_col:
         entry["epoch_column"] = epoch_col

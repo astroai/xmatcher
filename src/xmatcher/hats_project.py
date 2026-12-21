@@ -26,6 +26,8 @@ from typing import Any, cast
 import polars as pl
 
 from .exceptions import CrossMatchError
+from .hats_properties import EPOCH_KEYS, hats_properties, properties_epoch
+from .healpix import HEALPIX29, ORDER29
 from .ray_union import (
     _atomic_write_parquet,
     _atomic_write_text,
@@ -110,26 +112,35 @@ def _projected_props(
 ) -> dict[str, str]:
     """Source properties made true for a projection of ``selected`` columns.
 
-    A copied ``properties`` file can name a coordinate column the projection
-    dropped (``hats_col_ra``/``hats_col_dec``); keeping it would advertise a
-    column the narrow tree does not have.  ``hats_nrows`` is recomputed by
-    :func:`_write_hats_tree`.
+    The projection keeps the source's name, epoch and description. A column
+    key survives only when its column does: a copied ``hats_col_ra`` or
+    ``hats_cols_survey_id`` naming a dropped column would advertise a column
+    the narrow tree does not have (a composite survey id needs every part).
+    Counts and other statistics are recomputed by :func:`_write_hats_tree`.
     """
-    out = dict(props)
-    out.setdefault("obs_collection", source.name)
-    out.setdefault("dataproduct_type", "object")
-    for key in ("hats_col_ra", "hats_col_dec"):
-        if key in out and out[key] not in selected:
-            del out[key]
-    if out.get("hats_col_healpix") not in selected:
-        out.pop("hats_col_healpix", None)
-        out.pop("hats_col_healpix_order", None)
-    out["hats_cols_default"] = " ".join(selected)
-    if source.ra_column and source.ra_column in selected:
-        out["hats_col_ra"] = source.ra_column
-    if source.dec_column and source.dec_column in selected:
-        out["hats_col_dec"] = source.dec_column
-    return out
+
+    def kept(column: str | None) -> str | None:
+        return column if column and column in selected else None
+
+    survey_id = (props.get("hats_cols_survey_id") or "").split()
+    try:
+        epoch = properties_epoch(props)
+        foreign_epoch: dict[str, str] = {}
+    except ValueError:  # not a Julian year (B1950): copied as the source wrote it
+        epoch = None
+        foreign_epoch = {k: props[k] for k in EPOCH_KEYS if props.get(k)}
+    out = hats_properties(
+        name=props.get("obs_collection") or source.name,
+        ra_column=kept(source.ra_column) or kept(props.get("hats_col_ra")),
+        dec_column=kept(source.dec_column) or kept(props.get("hats_col_dec")),
+        epoch=epoch if epoch is not None or foreign_epoch else source.epoch,
+        healpix_column=kept(props.get("hats_col_healpix") or HEALPIX29),
+        healpix_order=int(props.get("hats_col_healpix_order") or ORDER29),
+        survey_id=survey_id if survey_id and all(c in selected for c in survey_id) else (),
+        default_columns=selected,
+        inherited=props,
+    )
+    return {**out, **foreign_epoch}
 
 
 def _project_remote_http(

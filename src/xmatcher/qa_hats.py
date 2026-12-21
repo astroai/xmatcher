@@ -59,6 +59,7 @@ from .community import PROPERTIES_NAMES, read_properties
 from .exceptions import CrossMatchError
 from .hats_export import scan_hats
 from .hats_native import list_hats_pixels
+from .hats_properties import properties_epoch
 from .healpix import HEALPIX29, ORDER29, healpix29
 from .io_utils import is_hats_dir
 from .storage import assert_writable
@@ -469,11 +470,9 @@ def _epoch_to_jyear(
 
 
 def _parse_static_epoch(props: dict[str, str]) -> float | None:
-    raw = props.get("hats_coordinate_epoch") or props.get("hats_epoch")
-    if not raw:
-        return None
+    """The declared coordinate epoch, or ``None`` when absent or not a Julian year."""
     try:
-        return float(raw.strip().lstrip("JjBb"))
+        return properties_epoch(props)
     except ValueError:
         return None
 

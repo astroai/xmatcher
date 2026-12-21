@@ -59,6 +59,7 @@ import polars as pl
 
 from . import _torchsky, matchers, ray_cluster
 from .exceptions import CrossMatchError
+from .hats_properties import hats_properties
 from .ray_union import (
     CataloguePlan,
     PartitionPlan,
@@ -1133,19 +1134,17 @@ def _write_metadata(
                 "count": int(count),
             }
         )
-    max_order = max((p.order for p in plan.anchor.partitions), default=0)
+    # The positions written are the anchor's, moved to the target epoch when
+    # one is given; an anchor with no declared epoch records none.
     epoch = plan.target_epoch if plan.target_epoch is not None else plan.anchor_epoch
-    props = {
-        "obs_collection": out.name or "xmatcher-anchor",
-        "dataproduct_type": "object",
-        "hats_col_ra": plan.anchor.ra,
-        "hats_col_dec": plan.anchor.dec,
-        "hats_epoch": f"J{float(epoch):.3f}" if epoch is not None else "J2000",
-        "hats_ordering": "NESTED",
-        "hats_max_depth": str(max_order),
-        "hats_cols_default": " ".join(plan.out_columns),
-        "hats_npix_suffix": ".parquet",
-    }
+    props = hats_properties(
+        name=out.name,
+        ra_column=plan.anchor.ra,
+        dec_column=plan.anchor.dec,
+        epoch=epoch,
+        survey_id=[plan.anchor_id],
+        default_columns=plan.out_columns,
+    )
     totals = _invalid_totals(invalid or {})
     # Survey rows with non-finite coordinates or |dec| > 90 were dropped
     # before matching; record how many per survey (0 when none).

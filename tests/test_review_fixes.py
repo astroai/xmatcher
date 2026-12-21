@@ -147,14 +147,17 @@ def test_pm_warn_uses_the_epochs_after_propagation() -> None:
 # --------------------------------------------------------------------------- #
 def test_union_tree_records_the_target_epoch(tmp_path: Path) -> None:
     """C1: positions moved to the target epoch must not advertise the hub's."""
-    (tmp_path / "properties").write_text("hats_epoch=J2016.0\nobs_collection=legacy\n")
-    (tmp_path / "hats.properties").write_text("hats_epoch=J2016.0\nobs_collection=gaia\n")
+    (tmp_path / "properties").write_text("hats_epoch=J2016.0\nobs_title=legacy\n")
+    (tmp_path / "hats.properties").write_text("hats_epoch=J2016.0\nobs_title=Gaia DR3\n")
     hub = SimpleNamespace(root=str(tmp_path), rel="", name="gaia")
-    props = ray_union._read_hub_props(SimpleNamespace(catalogues=[hub], target_epoch=2020.0))  # type: ignore[arg-type]
-    assert props["hats_epoch"] == "J2020.000"
-    assert props["obs_collection"] == "gaia"  # hats.properties wins over properties
-    props = ray_union._read_hub_props(SimpleNamespace(catalogues=[hub], target_epoch=None))  # type: ignore[arg-type]
-    assert props["hats_epoch"] == "J2016.0"
+    out = tmp_path / "union"
+    props = ray_union._union_props(SimpleNamespace(catalogues=[hub], target_epoch=2020.0), out)  # type: ignore[arg-type]
+    assert props["hats_coordinate_epoch"] == "J2020.0"
+    assert "hats_epoch" not in props
+    assert props["obs_title"] == "Gaia DR3"  # hats.properties wins over properties
+    assert props["obs_collection"] == "union"
+    props = ray_union._union_props(SimpleNamespace(catalogues=[hub], target_epoch=None), out)  # type: ignore[arg-type]
+    assert props["hats_coordinate_epoch"] == "J2016.0"
 
 
 def test_finished_parquet_reads_the_footer_and_never_deletes(tmp_path: Path) -> None:

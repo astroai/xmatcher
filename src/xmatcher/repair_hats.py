@@ -54,6 +54,7 @@ import pyarrow.parquet as pq
 from .community import read_properties
 from .exceptions import CrossMatchError
 from .hats_native import list_hats_pixels
+from .hats_properties import format_epoch
 from .healpix import HEALPIX29, ORDER29, healpix
 from .qa_hats import (
     _TEXT_TOKENS,
@@ -129,19 +130,6 @@ def _atomic_write_parquet(
 
 def _pixel_parquet_files(path: Path) -> list[Path]:
     return [path] if path.is_file() else sorted(path.glob("*.parquet"))
-
-
-def _format_epoch_jyear(epoch: float | str) -> str:
-    if isinstance(epoch, str):
-        cleaned = epoch.strip()
-        if cleaned.upper().startswith("J"):
-            return (
-                f"J{float(cleaned[1:]):.1f}"
-                if cleaned[1:].replace(".", "", 1).isdigit()
-                else cleaned
-            )
-        return f"J{float(cleaned):.1f}"
-    return f"J{float(epoch):.1f}"
 
 
 def _parse_properties_lines(path: Path) -> list[tuple[str | None, str]]:
@@ -725,7 +713,7 @@ def repair_string_photometry_tree(
         "hats_version": "v1.0",
     }
     if epoch is not None:
-        updates["hats_coordinate_epoch"] = _format_epoch_jyear(epoch)
+        updates["hats_coordinate_epoch"] = format_epoch(epoch)
     if survey_id:
         updates["hats_cols_survey_id"] = " ".join(survey_id)
     props_text = _render_properties(base_lines, updates)
@@ -943,7 +931,7 @@ def deduplicate_hats_tree(
         "hats_cols_survey_id": " ".join(id_list),
     }
     if epoch is not None:
-        updates["hats_coordinate_epoch"] = _format_epoch_jyear(epoch)
+        updates["hats_coordinate_epoch"] = format_epoch(epoch)
     props_text = _render_properties(base_lines, updates)
     _atomic_write_text(dst / "hats.properties", props_text)
     if (src / "properties").is_file():
@@ -1082,7 +1070,7 @@ def upgrade_hats_metadata_additive(
         if "hats_ordering" not in existing_map:
             updates["hats_ordering"] = "NESTED"
         if epoch is not None and not existing_map.get("hats_coordinate_epoch"):
-            updates["hats_coordinate_epoch"] = _format_epoch_jyear(epoch)
+            updates["hats_coordinate_epoch"] = format_epoch(epoch)
         if survey_id and not existing_map.get("hats_cols_survey_id"):
             updates["hats_cols_survey_id"] = " ".join(c.strip() for c in survey_id if c.strip())
 
@@ -1391,7 +1379,7 @@ def repair_partitions_surgical(
         base_lines = _parse_properties_lines(src_props_path) if src_props_path.is_file() else []
         updates: dict[str, str] = {"hats_nrows": str(new_nrows), "hats_version": "v1.0"}
         if epoch is not None:
-            updates["hats_coordinate_epoch"] = _format_epoch_jyear(epoch)
+            updates["hats_coordinate_epoch"] = format_epoch(epoch)
         props_text = _render_properties(base_lines, updates)
         _atomic_write_text(root / "hats.properties", props_text)
         if (root / "properties").is_file():

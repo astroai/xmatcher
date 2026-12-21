@@ -56,7 +56,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -2034,8 +2034,15 @@ def _write_hats_native(
     dec_column: str,
     threshold: int = 100_000,
     max_order: int = 10,
+    name: str | None = None,
+    epoch: float | None = None,
+    survey_id: Sequence[str] = (),
 ) -> None:
     """Convert ``frame`` into a valid HATS catalogue at ``out_dir``.
+
+    ``name`` is the catalogue name (default: the directory name), ``epoch``
+    the Julian year of its positions (``None``: no single epoch, none is
+    recorded) and ``survey_id`` its identifier columns.
 
     Adaptive NESTED tiling: any cell holding more than ``threshold`` rows is
     split until ``max_order``.  The pixel files are written as
@@ -2046,7 +2053,7 @@ def _write_hats_native(
     Every row's order-29 index is computed once (:func:`xmatcher.healpix.healpix29`,
     the cdshealpix rule HATS uses); its cell at each order is a shift of it.
     """
-    from .healpix import ORDER29, healpix29  # noqa: PLC0415
+    from .healpix import HEALPIX29, ORDER29, healpix29  # noqa: PLC0415
 
     out_dir = Path(out_dir)
     dataset = out_dir / "dataset"
@@ -2109,15 +2116,16 @@ def _write_hats_native(
             }
         )
 
-    props = {
-        "obs_collection": out_dir.name or "xmatcher",
-        "dataproduct_type": "object",
-        "hats_col_ra": ra_column,
-        "hats_col_dec": dec_column,
-        "hats_epoch": "J2000",
-        "hats_ordering": "NESTED",
-        "hats_max_depth": str(max(segments, default=(0, 0, None))[0]),
-    }
+    from .hats_properties import hats_properties  # noqa: PLC0415
+
+    props = hats_properties(
+        name=name or out_dir.name,
+        ra_column=ra_column,
+        dec_column=dec_column,
+        epoch=epoch,
+        healpix_column=HEALPIX29 if HEALPIX29 in frame.columns else None,
+        survey_id=survey_id,
+    )
     # One writer for every tree xmatcher produces, so `.hats` output and TAP
     # mirrors pass `hats` strict validation like ray-anchor/project-hats trees.
     from .ray_union import _write_hats_tree  # noqa: PLC0415 - ray_union imports Ray lazily
@@ -2128,6 +2136,15 @@ def _write_hats_native(
         import pyarrow.parquet as pq  # noqa: PLC0415
 
         pq.write_metadata(frame.to_arrow().schema, dataset / "_common_metadata")
+
+
+def _mirror_identity(src: CatalogueSource) -> dict[str, Any]:
+    """The catalogue name, coordinate epoch and id column a mirrored tree records."""
+    return {
+        "name": src.name,
+        "epoch": src.epoch,
+        "survey_id": [src.id_column] if src.id_column else [],
+    }
 
 
 def _rebuild_tap_hats(
@@ -2165,6 +2182,7 @@ def _rebuild_tap_hats(
             ra_column=src.ra_column or "ra",
             dec_column=src.dec_column or "dec",
             threshold=hats_threshold,
+            **_mirror_identity(src),
         )
         _copy_tree_up(cache, tmpdir / "cat", prefix)
         stats.converted = True
@@ -2701,10 +2719,12 @@ def ensure_mirrored(
             raise CrossMatchError(
                 f"ray-union needs file-backed local inputs; '{src.name}' is an in-memory frame."
             )
-        # "local3-": layout 3 of _write_hats_native (layout 1 put small
+        # "local4-": layout 4 of _write_hats_native (layout 1 put small
         # frames entirely into pixel 0; layout 2 wrote only the legacy
-        # ``properties``, which hats 0.12 cannot open). Neither is reused.
-        rel = f"{_safe_name(src.name)}/local3-{_sha1_str(str(src.path), 8)}"
+        # ``properties``, which hats 0.12 cannot open; layout 3 recorded the
+        # temporary directory name and J2000 whatever the catalogue's name
+        # and epoch). None is reused.
+        rel = f"{_safe_name(src.name)}/local4-{_sha1_str(str(src.path), 8)}"
         cache = open_storage(root)
         if force or not _has_hats_properties(cache, rel):
             frame = io_utils.scan_frame(src.path).collect()
@@ -2716,6 +2736,7 @@ def ensure_mirrored(
                     ra_column=src.ra_column or "ra",
                     dec_column=src.dec_column or "dec",
                     threshold=hats_threshold,
+                    **_mirror_identity(src),
                 )
                 _copy_tree_up(cache, tmpdir / "cat", rel)
             finally:
