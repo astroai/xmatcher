@@ -4018,8 +4018,12 @@ def sky_match(
         # Coordinate errors are input errors, not engine-fallback conditions.
         left = _collect_side(left_lf, left_src, "left")
         right = _collect_side(right_lf, right_src, "right")
+        # STILTS ranks skyerr candidates by its own error-scaled criterion
+        # before the radius cut, so its best can be out of radius while an
+        # in-radius candidate exists: reduce its admitted pairs here instead.
+        reduce_here = one_to_one or (spec.matcher == "skyerr" and spec.find == "best")
         try:
-            if not one_to_one:
+            if not reduce_here:
                 return stilts.stilts_sky_match(
                     left_src,
                     right_src,
@@ -4031,9 +4035,8 @@ def sky_match(
                     tmpdir=tmpdir,
                     right_suffix=right_suffix,
                 ).lazy()
-            # find="unique"/"mutual": STILTS supplies the admitted pairs and
-            # the reduction below runs as for every other engine, with the
-            # same ranks and tie-breaks.
+            # STILTS supplies the admitted pairs and the reduction below runs
+            # as for every other engine, with the same ranks and tie-breaks.
             stilts_pairs = _stilts_candidate_pairs(
                 left,
                 right,
@@ -4067,6 +4070,9 @@ def sky_match(
     elif stilts_pairs is not None:
         l_idx, r_idx, seps = stilts_pairs
         logger.info("STILTS sky match: %d admitted pairs.", len(l_idx))
+        if spec.find == "best":
+            rank = _unique_rank(left, right, left_src, right_src, l_idx, r_idx, seps, spec, None)
+            l_idx, r_idx, seps, _ = _pick_best_per_primary(l_idx, r_idx, seps, -rank)
     elif chosen not in _ENGINE_LABELS:
         raise CrossMatchError(f"Unknown engine '{chosen}'.")
     else:

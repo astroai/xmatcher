@@ -3207,3 +3207,37 @@ def test_post_filter_preserves_user_row_index_column():
         engine="fast",
     ).collect()
     assert result.select("id", "id_2", "_row_id").rows() == [(1, 2, 77)]
+
+
+@pytest.mark.skipif(not stilts.stilts_available(), reason="STILTS not available")
+def test_stilts_skyerr_best_keeps_the_in_radius_candidate():
+    # B (1.2") is beyond the 1" radius but, with its large error, has the
+    # smaller error-scaled separation (1.2 / 2.0 against A's 0.95 / 1.1):
+    # STILTS's best1 picked it, the radius cut then dropped it, and the
+    # primary lost its in-radius candidate A.
+    left = pl.DataFrame({"id": [1], "ra": [10.0], "dec": [0.0], "err": [1.0]})
+    right = pl.DataFrame(
+        {
+            "id": [2, 3],
+            "ra": [10.0, 10.0],
+            "dec": [0.95 / 3600.0, -1.2 / 3600.0],
+            "err": [0.0236, 1.0],
+        }
+    )
+    errors = {"ra_err_column": "err", "dec_err_column": "err", "pos_err_units": "arcsec"}
+    spec = MatchSpec(radius_arcsec=1.0, matcher="skyerr", max_error=3.0, find="best")
+    out = {
+        engine: sky_match(
+            _src("left", **errors),
+            _src("right", **errors),
+            left.lazy(),
+            right.lazy(),
+            spec,
+            engine=engine,
+        )
+        .collect()
+        .select("id", "id_2")
+        .rows()
+        for engine in ("fast", "stilts")
+    }
+    assert out["stilts"] == out["fast"] == [(1, 2)]
