@@ -119,8 +119,10 @@ To hand a HATS tree to tools that read only ordinary tables, flatten it with
 `xmatcher.export_hats`, or `xmatcher.scan_hats` for a lazy Polars scan).
 Parquet export scans the Npix partitions lazily; FITS export goes through the
 `convert` writer in one bounded-memory pass. `_healpix_29` is dropped unless
-`--keep-healpix29` is given. A flat file of a survey-scale tree is still
-large; keep the HATS layout when a single file is not required.
+`--keep-healpix29` is given. The source must be a HATS tree, and an existing
+output is refused unless `--overwrite` (`overwrite=True`) is given. A flat
+file of a survey-scale tree is still large; keep the HATS layout when a single
+file is not required.
 
 ---
 

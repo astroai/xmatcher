@@ -145,9 +145,90 @@ def test_export_hats_fits_is_standard_table_with_nulls(tmp_path: Path) -> None:
     assert back["flux"][0] == 1.5 and back["flux"][2] == 3.5
 
 
-def test_export_hats_overwrites_existing_fits(tiny_hats: Path, tmp_path: Path) -> None:
-    out = tmp_path / "again.fits"
+@pytest.mark.parametrize("suffix", [".fits", ".parquet"])
+def test_export_hats_refuses_an_existing_output_unless_overwrite(
+    tiny_hats: Path, tmp_path: Path, suffix: str
+) -> None:
+    out = tmp_path / f"again{suffix}"
     export_hats(_source(tiny_hats), out)
-    stats = export_hats(_source(tiny_hats), out, columns=["id", "ra"])
+    before = out.read_bytes()
+    with pytest.raises(InputError, match="exists"):
+        export_hats(_source(tiny_hats), out, columns=["id", "ra"])
+    assert out.read_bytes() == before
+    stats = export_hats(_source(tiny_hats), out, columns=["id", "ra"], overwrite=True)
     assert stats["columns"] == ["id", "ra"]
     assert scan_frame(out).collect_schema().names() == ["id", "ra"]
+
+
+def test_cli_export_hats_overwrite(tiny_hats: Path, tmp_path: Path, capsys) -> None:
+    out = tmp_path / "cli.fits"
+    assert main(["export-hats", str(tiny_hats), str(out)]) == 0
+    assert main(["export-hats", str(tiny_hats), str(out)]) == 1
+    assert "--overwrite" in capsys.readouterr().err
+    assert main(["export-hats", str(tiny_hats), str(out), "--overwrite", "--columns", "id"]) == 0
+    assert scan_frame(out).collect_schema().names() == ["id"]
+
+
+def test_export_hats_rejects_a_non_hats_input(tmp_path: Path, capsys) -> None:
+    flat = tmp_path / "a.parquet"
+    pl.DataFrame({"id": [1], "ra": [10.0], "dec": [0.0]}).write_parquet(flat)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    for path in (flat, plain):
+        with pytest.raises(CrossMatchError, match="not a HATS catalogue"):
+            export_hats(path, tmp_path / "x.parquet")
+        with pytest.raises(CrossMatchError, match="not a HATS catalogue"):
+            scan_hats(path)
+    assert main(["export-hats", str(flat), str(tmp_path / "x.parquet")]) == 1
+    assert "not a HATS catalogue" in capsys.readouterr().err
+    assert not (tmp_path / "x.parquet").exists()
+
+
+def _empty_tree(tmp_path: Path) -> Path:
+    tree = tmp_path / "empty"
+    _write_hats_native(
+        pl.DataFrame(schema={"id": pl.Int64, "ra": pl.Float64, "dec": pl.Float64}),
+        tree,
+        ra_column="ra",
+        dec_column="dec",
+    )
+    return tree
+
+
+@pytest.mark.parametrize("suffix", [".parquet", ".fits"])
+def test_export_hats_of_an_empty_catalogue_keeps_its_schema(tmp_path: Path, suffix: str) -> None:
+    tree = _empty_tree(tmp_path)
+    stats = export_hats(tree, tmp_path / f"empty{suffix}")
+    assert (stats["rows"], stats["columns"]) == (0, ["id", "ra", "dec"])
+    assert scan_frame(tmp_path / f"empty{suffix}").collect_schema().names() == ["id", "ra", "dec"]
+
+
+@pytest.mark.parametrize("nrows", ["5", None])
+def test_export_hats_refuses_a_tree_without_its_partitions(
+    tmp_path: Path, nrows: str | None
+) -> None:
+    tree = _empty_tree(tmp_path)
+    props = (tree / "properties").read_text().replace("hats_nrows=0\n", "")
+    (tree / "properties").write_text(props + (f"hats_nrows={nrows}\n" if nrows else ""))
+    with pytest.raises(CrossMatchError, match="missing its HATS data partitions"):
+        export_hats(tree, tmp_path / "x.parquet")
+    with pytest.raises(CrossMatchError, match="missing its HATS data partitions"):
+        scan_hats(tree)
+
+
+def test_unmirrored_remote_hint_fits_the_command(tmp_path: Path, monkeypatch) -> None:
+    from xmatcher.hats_native import _hats_root
+
+    monkeypatch.setenv("XMATCHER_CACHE_ROOT", str(tmp_path / "cache"))
+    remote = CatalogueSource(
+        name="far",
+        is_local=False,
+        access_method="hats",
+        access_identifier="https://example.invalid/far",
+    )
+    with pytest.raises(CrossMatchError, match="ray-union"):
+        _hats_root(remote)
+    with pytest.raises(CrossMatchError) as exc:
+        export_hats(remote, tmp_path / "x.parquet")
+    assert "xmatcher sync hats:https://example.invalid/far" in str(exc.value)
+    assert "ray-union" not in str(exc.value)

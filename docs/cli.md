@@ -420,27 +420,33 @@ xmatcher project-hats <source> <output> --columns <col1,col2,...> [options]
 Flattens one HATS catalogue into a single Parquet or FITS file. Use it for a
 catalogue known to the configuration or the cache:
 
-- a local HATS directory;
+- a local HATS directory (with a `properties` file; a plain Parquet file or
+  directory is refused);
 - a configured HATS name or alias, or a `hats:` identifier. A remote tree must
   already be mirrored by `xmatcher sync` under the default cache root
   (`$XMATCHER_CACHE_ROOT` or its fallback); `export-hats` does not download
   and has no `--cache-root` option.
 
+A tree with no data partitions exports as an empty file with its schema only
+when its properties declare `hats_nrows=0`; otherwise its data is missing and
+the command fails.
+
 Parquet output is a Polars scan over the Npix partitions written by a
-streaming sink. FITS output (`.fits` or `.fit`) is written in one
+streaming sink. FITS output (`.fits`, `.fit` or `.fts`) is written in one
 bounded-memory pass by the same writer as [`xmatcher convert`](#xmatcher-convert).
 The `_healpix_29` index column is dropped unless `--keep-healpix29` is given
-(with `--columns`, it is kept only if listed). An existing output file is
-replaced. Keep survey-scale catalogues partitioned (HATS) when a single file
+(with `--columns`, it is kept only if listed). An existing output is refused
+unless `--overwrite` is given; it is then replaced only once the new file is
+complete. Keep survey-scale catalogues partitioned (HATS) when a single file
 is not required.
 
 ```bash
-xmatcher export-hats <source> <output.parquet|output.fits> [--columns col1,col2,...] [--keep-healpix29]
+xmatcher export-hats <source> <output.parquet|output.fits> [--columns col1,col2,...] [--keep-healpix29] [--overwrite]
 ```
 
 ```bash
 xmatcher export-hats ./gaia_core.hats gaia_core.parquet
-xmatcher export-hats ./gaia_core.hats gaia_core.fits --columns Source,RA_ICRS,DE_ICRS
+xmatcher export-hats ./gaia_core.hats gaia_core.fits --columns Source,RA_ICRS,DE_ICRS --overwrite
 ```
 
 ### Options
@@ -449,6 +455,7 @@ xmatcher export-hats ./gaia_core.hats gaia_core.fits --columns Source,RA_ICRS,DE
 |---|---|---|
 | `--columns COLS` | all | Comma-separated columns to retain. |
 | `--keep-healpix29` | off | Keep the HATS `_healpix_29` index column. |
+| `--overwrite` | off | Replace an existing output. |
 
 ---
 

@@ -730,14 +730,19 @@ def export_hats(
     *,
     columns: Sequence[str] | None = None,
     keep_healpix29: bool = False,
+    overwrite: bool = False,
 ) -> dict[str, Any]
 ```
 
+- The source must be a HATS tree (a `properties` file); anything else raises
+  `CrossMatchError`. A tree without data partitions is an empty catalogue
+  only when it declares `hats_nrows=0`.
 - `scan_hats` pushes `columns` into the Parquet scan. Collecting the result
   may still need memory proportional to the selected data.
 - `export_hats` writes Parquet through `write_frame`'s streaming sink and
   FITS through `xmatcher.convert.convert`. Other output suffixes raise
-  `InputError`.
+  `InputError`. An existing output raises `InputError` unless
+  `overwrite=True`; it is replaced only once the new file is complete.
 - Without `columns`, `_healpix_29` is dropped unless `keep_healpix29=True`;
   with `columns`, the list decides.
 - Returns a dict with `rows`, `columns`, `partitions` and `output`.

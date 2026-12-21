@@ -35,10 +35,17 @@ _RANK = "__xm_unique_rank"
 _UNIQUE_COLUMNS = (_LPIX, _LROW, _RPIX, _RROW, _RANK)
 
 
-def _hats_root(src: CatalogueSource) -> Path:
+def _hats_root(src: CatalogueSource, *, task: str = "match") -> Path:
+    """Local root of a HATS source: its directory, or the mirror of a remote tree.
+
+    A local path must be a HATS catalogue (a ``properties`` file). ``task``
+    names what needs the tree in error messages; only ``"match"`` can point
+    at ``engine='ray-union'``, which mirrors remote trees on demand.
+    """
     path = src.access_identifier or (str(src.path) if src.path else None)
     if not path:
         raise CrossMatchError(f"No HATS path for '{src.name}'.")
+    on_demand = task == "match"
     if is_remote_hats_uri(path):
         # A completed `xmatcher sync` mirror stands in for the remote tree.
         from .mirror import locate_mirrored  # noqa: PLC0415 - mirror imports this module
@@ -47,20 +54,34 @@ def _hats_root(src: CatalogueSource) -> Path:
         try:
             cache_root, rel = locate_mirrored(src, cache_root=default_cache_root())
         except CrossMatchError as exc:
+            alternative = (
+                ", or use engine='ray-union', which mirrors on demand" if on_demand else ""
+            )
             raise CrossMatchError(
                 f"Remote HATS catalogue '{src.name}' ({path}) must be mirrored before a "
-                f"local match: run `xmatcher sync hats:{path}`, or use "
-                f"engine='ray-union', which mirrors on demand. ({exc})"
+                f"local {task}: run `xmatcher sync hats:{path}`{alternative}. ({exc})"
             ) from exc
         if str(cache_root).startswith("vos:"):
+            alternative = (
+                " (or engine='ray-union', which stages vos: trees)"
+                if on_demand
+                else "; run `xmatcher sync` with a local XMATCHER_CACHE_ROOT"
+            )
             raise CrossMatchError(
-                f"The mirror of '{src.name}' is on {cache_root}; a local match needs a "
-                "local cache root (or engine='ray-union', which stages vos: trees)."
+                f"The mirror of '{src.name}' is on {cache_root}; a local {task} needs a "
+                f"local cache root{alternative}."
             )
         return Path(cache_root) / rel
     root = Path(path).expanduser()
     if not root.exists():
         raise CrossMatchError(f"HATS path does not exist: {root}")
+    from .io_utils import is_hats_dir  # noqa: PLC0415
+
+    if not is_hats_dir(root):
+        raise CrossMatchError(
+            f"'{root}' is not a HATS catalogue: a HATS tree is a directory with a "
+            "properties file and dataset/Norder=*/Dir=*/Npix=* partitions."
+        )
     from .community import assert_sync_complete  # noqa: PLC0415
 
     assert_sync_complete(root)
@@ -127,16 +148,31 @@ def _pixel_parquet_files(path: Path) -> list[Path]:
     return [path] if path.is_file() else sorted(path.glob("*.parquet"))
 
 
-def _empty_hats_frame(root: Path) -> pl.DataFrame:
-    """Read a zero-partition catalogue's schema and reject missing data."""
-    advertised_rows = _read_properties(root).get("hats_nrows")
-    if advertised_rows is not None and int(advertised_rows) > 0:
-        raise CrossMatchError(f"Catalogue '{root}' is missing its HATS data partitions.")
+def _empty_hats_metadata(root: Path) -> Path:
+    """The ``_common_metadata`` holding a zero-partition catalogue's schema.
+
+    A tree without data partitions is an empty catalogue only when its
+    properties say so (``hats_nrows=0``); otherwise its data is missing.
+    """
+    advertised_rows = _read_properties(root).get("hats_nrows", "").strip()
+    if advertised_rows != "0":
+        stated = f"hats_nrows={advertised_rows}" if advertised_rows else "no hats_nrows"
+        raise CrossMatchError(
+            f"Catalogue '{root}' is missing its HATS data partitions: it has none and "
+            f"declares {stated} (an empty catalogue declares hats_nrows=0)."
+        )
     for base in (root / "dataset", root):
         metadata = base / "_common_metadata"
         if metadata.is_file():
-            return pl.DataFrame(schema=pl.read_parquet_schema(metadata))
-    return pl.DataFrame()
+            return metadata
+    raise CrossMatchError(
+        f"Catalogue '{root}' has no data partitions and no _common_metadata giving its schema."
+    )
+
+
+def _empty_hats_frame(root: Path) -> pl.DataFrame:
+    """A zero-partition catalogue's schema as an empty frame (see above)."""
+    return pl.DataFrame(schema=pl.read_parquet_schema(_empty_hats_metadata(root)))
 
 
 def _pixel_schema(root: Path, pixels: Sequence[tuple[int, int, Path]]) -> pl.Schema:
