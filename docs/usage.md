@@ -167,6 +167,16 @@ post-filter, N-D feature, column projection, target epoch or
 probabilistic/photometric scoring. Other requests download a region and match
 locally.
 
+The same-endpoint join returns each table's `default_columns`, or every column
+its `TAP_SCHEMA` lists when it has none, like a local match. Every TAP and
+VizieR request carries a timeout (30 s to connect, 300 s per read) and is
+retried on HTTP 429, 502, 503 and 504 and on dropped connections, waiting
+`Retry-After` (or 1 s) plus exponential backoff; one TAP query (submission,
+job wait and download) is abandoned after 6 hours. A TAP result the service
+truncated at its row limit (`MAXREC` overflow) is an error rather than a
+silently short table: narrow the region, or mirror the table with
+`xmatcher sync`, which pages through it.
+
 Explicit `ra`, `dec` and `radius_deg` (`--cone-ra-deg`, `--cone-dec-deg`,
 `--cone-radius-deg`) are
 required when:

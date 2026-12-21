@@ -55,3 +55,114 @@ def test_tap_callback_failure_or_cancel_deletes_its_job(error):
         assert server.jobs == {}
     finally:
         server.shutdown()
+
+
+@pytest.mark.filterwarnings("ignore:Results truncated")
+def test_tap_overflow_raises_instead_of_returning_truncated_rows():
+    server = FakeTAPServer(make_rows(3))
+    server.status = "OVERFLOW"
+    try:
+        service = pyvo.dal.TAPService(server.url)
+        with pytest.raises(TapError, match="truncated by the service at 3 rows"):
+            tap.execute_tap_query(service, "SELECT id FROM t")
+        # Exactly the cap the caller asked for is not a truncation.
+        result = tap.execute_tap_query(service, "SELECT id FROM t ORDER BY id LIMIT 3", maxrec=3)
+        assert len(result) == 3
+        assert server.jobs == {}
+    finally:
+        server.shutdown()
+
+
+def test_tap_job_past_its_timeout_raises_and_is_deleted():
+    server = FakeTAPServer(make_rows(3))
+    try:
+        service = pyvo.dal.TAPService(server.url)
+        with (
+            patch.object(tap_fake, "_JOB_XML", tap_fake._JOB_XML.replace("COMPLETED", "EXECUTING")),
+            pytest.raises(TapError, match="still EXECUTING"),
+        ):
+            tap.execute_tap_query(service, "SELECT id FROM t", timeout_s=0.3)
+        assert server.jobs == {}
+    finally:
+        server.shutdown()
+
+
+class _FakeResponse:
+    def __init__(self, status: int, headers: dict | None = None) -> None:
+        self.status_code = status
+        self.headers = headers or {}
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_retrying_adapter_retries_rate_limits_with_a_timeout(monkeypatch):
+    import requests
+    from requests.adapters import HTTPAdapter
+
+    answers = [_FakeResponse(503, {"Retry-After": "0"}), _FakeResponse(429), _FakeResponse(200)]
+    seen = []
+
+    def fake_send(self, request, **kwargs):
+        seen.append(kwargs["timeout"])
+        return answers.pop(0)
+
+    sleeps = []
+    monkeypatch.setattr(HTTPAdapter, "send", fake_send)
+    monkeypatch.setattr(tap, "backoff_sleep", lambda delay, attempt: sleeps.append(delay))
+    adapter = tap._adapter_class()()
+    request = requests.Request("GET", "https://tap.example.org/tap/tables").prepare()
+    assert adapter.send(request).status_code == 200
+    assert seen == [(tap.CONNECT_TIMEOUT_S, tap.READ_TIMEOUT_S)] * 3
+    assert sleeps == [0.0, 1.0]
+
+    # The query deadline caps each request timeout and stops a retry it cannot wait for.
+    answers[:] = [_FakeResponse(503, {"Retry-After": "120"}), _FakeResponse(200)]
+    seen.clear()
+    with tap.deadline(5.0), pytest.raises(requests.Timeout):
+        adapter.send(request)
+    assert len(seen) == 1 and all(t <= 5.0 for t in seen[0])
+
+
+def test_call_with_retry_retries_transient_http_errors_only(monkeypatch):
+    import requests
+
+    monkeypatch.setattr(tap, "backoff_sleep", lambda delay, attempt: None)
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) < 3:
+            response = requests.Response()
+            response.status_code = 502
+            raise requests.HTTPError(response=response)
+        return "ok"
+
+    assert tap.call_with_retry(flaky) == "ok"
+    assert len(calls) == 3
+
+    def forbidden():
+        response = requests.Response()
+        response.status_code = 403
+        raise requests.HTTPError(response=response)
+
+    with pytest.raises(requests.HTTPError):
+        tap.call_with_retry(forbidden)
+
+
+def test_service_cache_is_bounded_and_keyed_by_session(monkeypatch):
+    import requests
+
+    monkeypatch.setattr(tap, "_service_cache", type(tap._service_cache)())
+    monkeypatch.setattr(tap, "SERVICE_CACHE_SIZE", 2)
+    first, second = requests.Session(), requests.Session()
+    a = tap.get_tap_service("https://one.example.org/tap", auth_session=first)
+    assert tap.get_tap_service("https://one.example.org/tap", auth_session=first) is a
+    assert tap.get_tap_service("https://one.example.org/tap", auth_session=second) is not a
+    assert isinstance(first.get_adapter("https://"), tap._adapter_class())
+    tap.get_tap_service("https://two.example.org/tap")
+    assert len(tap._service_cache) == 2
+    assert ("https://one.example.org/tap", first) not in tap._service_cache
+    with pytest.raises(TypeError, match="requests.Session"):
+        tap.get_tap_service("https://three.example.org/tap", auth_session=object())

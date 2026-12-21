@@ -163,6 +163,23 @@ def download_from_tap(
     return astropy_table_to_polars(table)
 
 
+def _join_columns(src: CatalogueSource, auth_session: Any | None) -> list[str]:
+    """``default_columns``, else every column ``TAP_SCHEMA`` lists, as local engines keep."""
+    if src.default_columns:
+        return list(src.default_columns)
+    from .discovery import get_table_schema
+
+    columns = get_table_schema(src.tap_url, src.access_identifier, auth_session=auth_session)[
+        "columns_list"
+    ]
+    if not columns:
+        raise CrossMatchError(
+            f"TAP_SCHEMA lists no columns for '{src.access_identifier}'; set default_columns "
+            f"for '{src.name}' to choose the columns of the self-join."
+        )
+    return list(columns)
+
+
 def tap_self_join(
     src1: CatalogueSource,
     src2: CatalogueSource,
@@ -171,7 +188,11 @@ def tap_self_join(
     auth_session: Any | None = None,
     maxrec: int | None = None,
 ) -> pl.DataFrame:
-    """Spatial crossmatch of two tables on the *same* TAP service via ADQL."""
+    """Spatial crossmatch of two tables on the *same* TAP service via ADQL.
+
+    Each side returns its ``default_columns``, or every column its
+    ``TAP_SCHEMA`` lists when it has none, like the local engines.
+    """
     if not src1.tap_url or not src2.tap_url:
         raise CrossMatchError("tap_self_join requires both catalogues to declare a TAP URL.")
     if src1.tap_url != src2.tap_url:
@@ -203,8 +224,8 @@ def tap_self_join(
         raise CrossMatchError("tap_self_join cannot honor " + ", ".join(unsupported))
 
     radius_deg = spec.radius_arcsec / 3600.0
-    list1 = src1.default_columns or [c for c in (src1.ra_column, src1.dec_column) if c]
-    list2 = src2.default_columns or [c for c in (src2.ra_column, src2.dec_column) if c]
+    list1 = _join_columns(src1, auth_session)
+    list2 = _join_columns(src2, auth_session)
     a_ra_q = _quote_id(src1.ra_column)
     a_dec_q = _quote_id(src1.dec_column)
     b_ra_q = _quote_id(src2.ra_column)

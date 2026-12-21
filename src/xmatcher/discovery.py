@@ -15,7 +15,12 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
+from collections import OrderedDict
+from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 from .exceptions import InputError
 from .tap import execute_tap_query, get_tap_service
@@ -79,6 +84,118 @@ def get_public_endpoints() -> dict[str, dict[str, Any]]:
     return dict(_PUBLIC_TAP_ENDPOINTS)
 
 
+@dataclass(frozen=True)
+class TapEndpoint:
+    """A TAP service resolved from a short name, a configured archive, or a URL.
+
+    ``archive`` names the configured archive the service belongs to (used for
+    authentication and for ``adopt``); it is ``None`` for a URL or public
+    endpoint that no configured archive serves.
+    """
+
+    name: str
+    url: str
+    archive: str | None
+    service_id: str
+    description: str = ""
+
+
+def _same_url(a: str, b: str) -> bool:
+    return a.rstrip("/").lower() == b.rstrip("/").lower()
+
+
+def _configured_tap_services(
+    archives_config: Mapping[str, Any],
+) -> list[tuple[str, str, str, str]]:
+    """``(archive, service_id, url, description)`` for each configured TAP service."""
+    services = []
+    for archive_key, archive in sorted(archives_config.items()):
+        if not isinstance(archive, Mapping):
+            continue
+        for service_id, service in archive.items():
+            if (
+                isinstance(service, Mapping)
+                and service.get("access_method", "tap") == "tap"
+                and isinstance(service.get("access_url"), str)
+            ):
+                services.append(
+                    (
+                        archive_key,
+                        service_id,
+                        service["access_url"],
+                        str(archive.get("description", "")),
+                    )
+                )
+    return services
+
+
+def resolve_tap_endpoint(name: str, archives_config: Mapping[str, Any]) -> TapEndpoint:
+    """Resolve ``name`` to a TAP service.
+
+    Accepts a public short name (``vizier``, ``gaia``, ``noirlab``, ``cadc``),
+    a configured archive key (``noao_datalab``) or ``archive/service``, or a
+    full ``http(s)://`` TAP URL.  A URL or public endpoint served by a
+    configured archive carries that archive, so its credentials apply.
+    Raises :class:`InputError` for anything else.
+    """
+    text = name.strip()
+    key = text.lower()
+    configured = _configured_tap_services(archives_config)
+    public = _PUBLIC_TAP_ENDPOINTS.get(key)
+    if public is not None:
+        archive = public.get("archive")
+        if archive is None:
+            archive = next(
+                (a for a, _, url, _ in configured if _same_url(url, public["url"])), None
+            )
+        return TapEndpoint(
+            key,
+            public["url"],
+            archive,
+            public.get("service_id", "tap_service"),
+            public["description"],
+        )
+    for archive_key, service_id, url, description in configured:
+        if key in (archive_key.lower(), f"{archive_key}/{service_id}".lower()):
+            return TapEndpoint(archive_key, url, archive_key, service_id, description)
+    if key.startswith(("http://", "https://")) and urlparse(text).netloc:
+        for archive_key, service_id, url, description in configured:
+            if _same_url(url, text):
+                return TapEndpoint(text, text, archive_key, service_id, description)
+        for info in _PUBLIC_TAP_ENDPOINTS.values():
+            if _same_url(info["url"], text):
+                return TapEndpoint(
+                    text,
+                    text,
+                    info.get("archive"),
+                    info.get("service_id", "tap_service"),
+                    info["description"],
+                )
+        return TapEndpoint(text, text, None, "tap_service")
+    known = sorted({*_PUBLIC_TAP_ENDPOINTS, *(a for a, _, _, _ in configured)})
+    raise InputError(
+        f"Unknown TAP endpoint '{name}'; use a full TAP URL or one of: {', '.join(known)}.",
+        source=name,
+    )
+
+
+def tap_endpoints(archives_config: Mapping[str, Any]) -> list[TapEndpoint]:
+    """Every known TAP service, public endpoints first, one entry per URL."""
+    endpoints: list[TapEndpoint] = []
+    for name in sorted(_PUBLIC_TAP_ENDPOINTS):
+        endpoints.append(resolve_tap_endpoint(name, archives_config))
+    for archive_key, service_id, url, description in _configured_tap_services(archives_config):
+        if not any(_same_url(url, known.url) for known in endpoints):
+            endpoints.append(TapEndpoint(archive_key, url, archive_key, service_id, description))
+    return endpoints
+
+
+def archive_name_for_url(url: str) -> str:
+    """A YAML-safe archive key derived from a TAP URL's host (``tap_<host>``)."""
+    host = urlparse(url).netloc.split("@")[-1].split(":")[0].lower()
+    return "tap_" + (re.sub(r"[^a-z0-9]+", "_", host).strip("_") or "service")
+
+
 def discover_tables(
     tap_url: str,
     *,
@@ -100,7 +217,7 @@ def discover_tables(
     auth_session:
         Authenticated requests session (for private TAP services).
     timeout_seconds:
-        How long to wait for the TAP query.
+        Budget of the whole TAP query (every HTTP request and the job wait).
 
     Returns
     -------
@@ -120,7 +237,7 @@ def discover_tables(
     query += " ORDER BY schema_name, table_name"
 
     service = get_tap_service(tap_url, auth_session=auth_session)
-    table = execute_tap_query(service, query)
+    table = execute_tap_query(service, query, timeout_s=timeout_seconds)
     from .io_utils import astropy_table_to_polars
 
     return astropy_table_to_polars(table)
@@ -284,6 +401,18 @@ def detect_radec_columns(cols_df: pl.DataFrame) -> tuple[str | None, str | None]
     return ra_col, dec_col
 
 
+#: Table schemas kept per process (``get_table_schema`` answers).
+SCHEMA_CACHE_SIZE = 128
+_schema_cache: OrderedDict[tuple[str, str, Any], dict[str, Any]] = OrderedDict()
+_schema_lock = threading.Lock()
+
+
+def clear_schema_cache() -> None:
+    """Forget every cached :func:`get_table_schema` answer."""
+    with _schema_lock:
+        _schema_cache.clear()
+
+
 def get_table_schema(
     tap_url: str,
     table_name: str,
@@ -293,8 +422,25 @@ def get_table_schema(
 
     Returns a dict with ``columns`` (DataFrame), ``columns_count`` (int),
     ``ra_column``, ``dec_column`` (guessed), ``columns_list``, and
-    ``access_identifier`` (canonical FROM string).
+    ``access_identifier`` (canonical FROM string).  Answers are cached per
+    process (:data:`SCHEMA_CACHE_SIZE` entries, keyed by URL, table and
+    session), so resolving one table twice queries ``TAP_SCHEMA`` once.
     """
+    key = (tap_url, table_name.strip(), auth_session)
+    with _schema_lock:
+        cached = _schema_cache.get(key)
+        if cached is not None:
+            _schema_cache.move_to_end(key)
+            return dict(cached)
+    schema = _query_table_schema(tap_url, table_name, auth_session)
+    with _schema_lock:
+        _schema_cache[key] = schema
+        while len(_schema_cache) > SCHEMA_CACHE_SIZE:
+            _schema_cache.popitem(last=False)
+    return dict(schema)
+
+
+def _query_table_schema(tap_url: str, table_name: str, auth_session: Any | None) -> dict[str, Any]:
     schema_name, bare_table = split_table_id(table_name)
     cols = discover_columns(tap_url, bare_table, schema_name=schema_name, auth_session=auth_session)
     # VizieR TAP_SCHEMA often stores the bare id; if empty, retry without schema.
