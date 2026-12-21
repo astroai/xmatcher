@@ -39,6 +39,7 @@ __all__ = [
     "EPOCH_KEYS",
     "TREE_METADATA",
     "dataset_dir",
+    "declared_epoch",
     "format_epoch",
     "hats_dir",
     "hats_properties",
@@ -117,6 +118,19 @@ def properties_epoch(props: Mapping[str, str]) -> float | None:
             raise ValueError(f"{key}={raw!r} is not a Julian-year epoch")
         return float(found.group(1))
     return None
+
+
+def declared_epoch(props: Mapping[str, str]) -> tuple[float | None, dict[str, str]]:
+    """The coordinate epoch a source tree declares, for a tree written from it.
+
+    Returns ``(epoch, foreign)``: the Julian-year epoch for
+    :func:`hats_properties`, or, for one that is not a Julian year
+    (``B1950``), ``None`` and its keys as the source wrote them, to be copied.
+    """
+    try:
+        return properties_epoch(props), {}
+    except ValueError:
+        return None, {k: props[k] for k in EPOCH_KEYS if props.get(k)}
 
 
 def hats_properties(

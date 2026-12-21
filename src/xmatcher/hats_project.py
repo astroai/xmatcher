@@ -27,10 +27,9 @@ import polars as pl
 
 from .exceptions import CrossMatchError, InputError
 from .hats_properties import (
-    EPOCH_KEYS,
+    declared_epoch,
     hats_properties,
     partition_rel,
-    properties_epoch,
     write_hats_metadata,
     write_text_atomic,
 )
@@ -142,12 +141,8 @@ def _projected_props(
         return column if column and column in selected else None
 
     survey_id = (props.get("hats_cols_survey_id") or "").split()
-    try:
-        epoch = properties_epoch(props)
-        foreign_epoch: dict[str, str] = {}
-    except ValueError:  # not a Julian year (B1950): copied as the source wrote it
-        epoch = None
-        foreign_epoch = {k: props[k] for k in EPOCH_KEYS if props.get(k)}
+    # An epoch that is not a Julian year (B1950) is copied as the source wrote it.
+    epoch, foreign_epoch = declared_epoch(props)
     out = hats_properties(
         name=props.get("obs_collection") or source.name,
         ra_column=kept(source.ra_column) or kept(props.get("hats_col_ra")),

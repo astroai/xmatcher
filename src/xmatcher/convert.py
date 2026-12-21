@@ -27,19 +27,22 @@ directions, and memory stays bounded by the batch size:
 - **CSV** (``.csv``, ``.tsv``) is a convenience in both directions.
 
 Reading a HATS tree drops its ``_healpix_29`` index column unless
-``keep_healpix29=True``; writing one adds it. Row order follows the source,
+``keep_healpix29=True``; writing one adds it, and records the coordinate
+epoch of its positions (``hats_coordinate_epoch``): ``epoch``, or the one a
+HATS source declares. Row order follows the source,
 except that a HATS output is ordered spatially. An existing output is replaced
 only once the new one is complete.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import math
 import os
 import shutil
 import tempfile
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -49,8 +52,9 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+from .astro_utils import check_jyear_epochs
 from .exceptions import InputError
-from .hats_properties import hats_properties, partition_rel, write_hats_metadata
+from .hats_properties import declared_epoch, hats_properties, partition_rel, write_hats_metadata
 from .healpix import HEALPIX29, healpix29
 from .io_utils import FITS_SUFFIXES
 
@@ -127,8 +131,8 @@ class _Source:
     fmt: str
     schema: pa.Schema
     batches: Callable[..., Iterator[pa.RecordBatch]]
-    hats_ra: str | None = None
-    hats_dec: str | None = None
+    #: The properties of a HATS source (empty for the other formats).
+    props: Mapping[str, str] = dataclasses.field(default_factory=dict)
 
 
 def _hats_partition_files(root: Path) -> list[Path]:
@@ -197,9 +201,7 @@ def _open_source(
                     batch_size=batch_rows, columns=list(subset or names)
                 )
 
-        return _Source(
-            "hats", schema, hats_batches, props.get("hats_col_ra"), props.get("hats_col_dec")
-        )
+        return _Source("hats", schema, hats_batches, props)
     if fmt == "csv":
         import pyarrow.csv as pacsv
 
@@ -480,7 +482,13 @@ def _write_hats(
     max_order: int,
     spill_rows: int,
     name: str,
+    epoch: float | None,
 ) -> tuple[int, int]:
+    """Write ``source`` as a HATS tree at ``out``; ``epoch`` is its positions' Julian year.
+
+    Without ``epoch``, a HATS source's declared epoch is kept (one that is
+    not a Julian year is copied as written); other sources record none.
+    """
     import pyarrow.ipc as ipc
 
     if not 0 <= max_order <= 29:
@@ -493,7 +501,10 @@ def _write_hats(
                 yield x.drop_columns([HEALPIX29])
 
         source = _Source(
-            source.fmt, pa.schema([f for f in source.schema if f.name != HEALPIX29]), without_index
+            source.fmt,
+            pa.schema([f for f in source.schema if f.name != HEALPIX29]),
+            without_index,
+            source.props,
         )
     shift29 = 2 * (29 - max_order)
     # Pass 1: rows per cell at max_order.
@@ -564,10 +575,16 @@ def _write_hats(
             total += table.num_rows
     finally:
         shutil.rmtree(spill, ignore_errors=True)
-    # The input carries no coordinate epoch, so none is recorded.
+    inherited, foreign = declared_epoch(source.props)
     props = hats_properties(
-        name=name, ra_column=ra, dec_column=dec, epoch=None, healpix_column=HEALPIX29
+        name=name,
+        ra_column=ra,
+        dec_column=dec,
+        epoch=epoch if epoch is not None else inherited,
+        healpix_column=HEALPIX29,
     )
+    if epoch is None:
+        props.update(foreign)
     props["hats_max_rows"] = str(max_rows)
     write_hats_metadata(out, info, props, schema=out_schema)
     return total, len(info)
@@ -693,12 +710,18 @@ def convert(
     batch_rows: int = 262_144,
     spill_rows: int = 4_000_000,
     overwrite: bool = False,
+    epoch: float | None = None,
 ) -> ConvertReport:
     """Convert a catalogue between FITS, Parquet, HATS and CSV (see module docs).
 
     ``columns`` selects (and orders) the columns; ``hdu`` names the FITS
     table HDU (default 1). For a HATS output, ``ra_column``/``dec_column``
-    default to the source's HATS columns or the one obvious name.
+    default to the source's HATS columns or the one obvious name, and
+    ``epoch`` (a Julian year) is the coordinate epoch of the positions,
+    recorded as ``hats_coordinate_epoch``; without it a HATS source's
+    declared epoch is kept and other sources record none. A HATS source that
+    declares another epoch, or an ``epoch`` with another output format, is
+    an error.
     ``hats_max_rows`` is the partition size at which a HEALPix cell is split,
     down to ``hats_max_order``. ``batch_rows`` bounds the rows in memory per
     batch; ``spill_rows`` bounds the rows buffered before a HATS spill.
@@ -715,11 +738,22 @@ def convert(
             raise InputError(f"{name} must be an integer >= {low}; got {value!r}.")
     if hats_max_order > 29:
         raise InputError(f"hats_max_order must be at most 29; got {hats_max_order}.")
+    if epoch is not None:
+        if isinstance(epoch, bool) or not isinstance(epoch, int | float):
+            raise InputError(f"epoch must be a Julian year; got {epoch!r}.")
+        if not math.isfinite(epoch):
+            raise InputError(f"epoch must be finite; got {epoch!r}.")
+        check_jyear_epochs([float(epoch)], name="convert epoch", unit="jyear")
     src_p, dst_p = Path(src), Path(dst)
     if not src_p.exists():
         raise InputError(f"Input '{src}' does not exist.")
     src_fmt = detect_format(src_p)
     dst_fmt = detect_format(dst_p, output=True)
+    if epoch is not None and dst_fmt != "hats":
+        raise InputError(
+            f"epoch is recorded only in a HATS output; '{dst}' is {dst_fmt}. Keep the epoch "
+            "in a column, or write a .hats output."
+        )
     if dst_p.exists() or dst_p.is_symlink():
         if not overwrite:
             raise InputError(f"Output '{dst}' exists; pass overwrite=True to replace it.")
@@ -735,6 +769,14 @@ def convert(
         keep_healpix29=keep_healpix29,
     )
     names = list(source.schema.names)
+    if epoch is not None:
+        declared, foreign = declared_epoch(source.props)
+        if foreign or (declared is not None and declared != float(epoch)):
+            stated = declared if declared is not None else ", ".join(foreign.values())
+            raise InputError(
+                f"epoch={epoch!r} differs from the epoch the HATS source declares ({stated}); "
+                "convert does not move positions. Omit epoch to keep the source's."
+            )
     dst_p.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst_p.with_name(f".{dst_p.name}.{os.getpid()}.tmp")
     if tmp.exists():
@@ -743,8 +785,10 @@ def convert(
     partitions = 0
     try:
         if dst_fmt == "hats":
-            ra = _pick(source.schema, ra_column, source.hats_ra, _RA_NAMES, "RA")
-            dec = _pick(source.schema, dec_column, source.hats_dec, _DEC_NAMES, "Dec")
+            ra = _pick(source.schema, ra_column, source.props.get("hats_col_ra"), _RA_NAMES, "RA")
+            dec = _pick(
+                source.schema, dec_column, source.props.get("hats_col_dec"), _DEC_NAMES, "Dec"
+            )
             tmp.mkdir(parents=True)
             rows, partitions = _write_hats(
                 source,
@@ -755,6 +799,7 @@ def convert(
                 max_order=hats_max_order,
                 spill_rows=spill_rows,
                 name=dst_p.stem,
+                epoch=None if epoch is None else float(epoch),
             )
         elif dst_fmt == "parquet":
             with pq.ParquetWriter(tmp, source.schema, compression="zstd") as w:

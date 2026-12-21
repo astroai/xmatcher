@@ -12,7 +12,7 @@ import pytest
 from xmatcher import mirror, ray_union
 from xmatcher.community import read_properties
 from xmatcher.convert import convert
-from xmatcher.exceptions import CrossMatchError
+from xmatcher.exceptions import CrossMatchError, InputError
 from xmatcher.hats_project import _projected_props
 from xmatcher.hats_properties import (
     TREE_METADATA,
@@ -153,6 +153,47 @@ def test_mirrored_local_catalogue_records_its_name_and_epoch(tmp_path: Path) -> 
     assert props["obs_collection"] == "mycat"
     assert props["hats_coordinate_epoch"] == "J2015.5"
     assert props["hats_cols_survey_id"] == "id"
+
+
+def test_converted_tree_records_the_epoch_given_or_its_sources(tmp_path: Path) -> None:
+    """convert records hats_coordinate_epoch, and the readers and qa-hats use it."""
+    from xmatcher.epoch_window import _reference_epoch
+    from xmatcher.hats_qa import qa_hats
+
+    _frame().write_parquet(tmp_path / "in.parquet")
+    convert(tmp_path / "in.parquet", tmp_path / "cat.hats", hats_max_rows=10, epoch=2016.0)
+    props = read_properties(tmp_path / "cat.hats")
+    assert props is not None and props["hats_coordinate_epoch"] == "J2016.0"
+    assert properties_epoch(props) == 2016.0
+    assert _reference_epoch(props, None) == 2016.0  # epoch_candidates' reference epoch
+    report = qa_hats(tmp_path / "cat.hats", tmp_path / "qa")
+    assert report["layers"]["layer4_astrometry"]["epoch"]["static_epoch_jyear"] == 2016.0
+    # A HATS source's epoch is kept, and the same epoch may be given again.
+    convert(tmp_path / "cat.hats", tmp_path / "again.hats")
+    convert(tmp_path / "cat.hats", tmp_path / "same.hats", epoch=2016.0)
+    for name in ("again.hats", "same.hats"):
+        assert read_properties(tmp_path / name)["hats_coordinate_epoch"] == "J2016.0"  # type: ignore[index]
+
+
+def test_convert_refuses_an_epoch_it_cannot_record_truthfully(tmp_path: Path) -> None:
+    _frame().write_parquet(tmp_path / "in.parquet")
+    convert(tmp_path / "in.parquet", tmp_path / "cat.hats", epoch=2016.0)
+    with pytest.raises(InputError, match="differs from the epoch the HATS source declares"):
+        convert(tmp_path / "cat.hats", tmp_path / "other.hats", epoch=2000.0)
+    with pytest.raises(InputError, match="only in a HATS output"):
+        convert(tmp_path / "in.parquet", tmp_path / "out.parquet", epoch=2016.0)
+    with pytest.raises(CrossMatchError, match="epoch_unit"):
+        convert(tmp_path / "in.parquet", tmp_path / "jd.hats", epoch=2457389.0)
+    with pytest.raises(InputError, match="finite"):
+        convert(tmp_path / "in.parquet", tmp_path / "nan.hats", epoch=float("nan"))
+    assert not (tmp_path / "other.hats").exists() and not (tmp_path / "out.parquet").exists()
+    # A source epoch that is not a Julian year is copied as written, never replaced.
+    props = tmp_path / "cat.hats" / "hats.properties"
+    props.write_text(props.read_text().replace("hats_coordinate_epoch=J2016.0", "hats_epoch=B1950"))
+    convert(tmp_path / "cat.hats", tmp_path / "b1950.hats")
+    assert read_properties(tmp_path / "b1950.hats")["hats_epoch"] == "B1950"  # type: ignore[index]
+    with pytest.raises(InputError, match="B1950"):
+        convert(tmp_path / "cat.hats", tmp_path / "j.hats", epoch=1950.0)
 
 
 def test_writer_keeps_the_schema_of_a_tree_without_partitions(tmp_path: Path) -> None:

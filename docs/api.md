@@ -730,6 +730,7 @@ def convert(
     batch_rows: int = 262_144,
     spill_rows: int = 4_000_000,
     overwrite: bool = False,
+    epoch: float | None = None,
 ) -> ConvertReport
 ```
 
@@ -753,6 +754,14 @@ def convert(
   write each partition sorted by `_healpix_29` with spec-conformant metadata.
   `ra_column`/`dec_column` default to the source's HATS columns or one
   unambiguous common name.
+- `epoch` (a Julian year, e.g. `2016.0`) is the coordinate epoch of the
+  positions, recorded in the HATS output as `hats_coordinate_epoch`, which
+  the engines, `epoch_candidates` and `qa_hats` read. Without it a HATS
+  source's declared epoch is kept (one that is not a Julian year, such as
+  `B1950`, is copied as written) and other sources record none. convert does
+  not move positions: an `epoch` that differs from the epoch a HATS source
+  declares, an `epoch` with a non-HATS output, and a value that is not a
+  finite Julian year (a JD, say) raise an error before anything is written.
 - `columns` selects and orders columns; `hdu` names the FITS table HDU
   (default 1).
 - Reading a HATS tree drops `_healpix_29` unless `keep_healpix29=True`;
