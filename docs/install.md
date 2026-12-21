@@ -40,9 +40,9 @@ Install only the backends you use:
 | Extra | Packages | Enables |
 |---|---|---|
 | `cds` | `astroquery` | CDS VizieR queries and the CDS XMatch service |
-| `hats` | `hats`, `cdshealpix` | Writing a `.hats` match output and mirroring a TAP table to HATS (both need `cdshealpix`). Reading HATS trees and `xmatcher convert` need no extra |
-| `ray` | `ray`, `cdshealpix` | The Ray engines: pixel-batch matching, `ray-union`, `ray-anchor` |
-| `hats-ray` | `hats`, `ray`, `cdshealpix` | `hats` and `ray` together |
+| `hats` | `hats` | The `hats` reader check in `qa-hats` (`lsdb` is checked too when installed; without them those checks are skipped). Reading, writing and mirroring HATS trees and `xmatcher convert` need no extra |
+| `ray` | `ray` | The Ray engines: pixel-batch matching, `ray-union`, `ray-anchor` |
+| `hats-ray` | `hats`, `ray` | `hats` and `ray` together |
 | `ml` | `scikit-learn>=1.4`, `xgboost>=2`, `joblib` | The `ml` (scikit-learn) and `xgb` (XGBoost) matchers |
 | `all` | All of the above | Everything |
 

@@ -58,9 +58,7 @@ flowchart LR
 A remote HATS tree (HTTP(S), `vos:`, `s3://`, `hf://`) is matched from its
 local mirror: run `xmatcher sync` first ([§3](#3-local-mirroring--offline-caching-xmatcher-sync)),
 or use `engine="ray-union"` / `engine="ray-anchor"`, which mirror their inputs
-on demand. Writing a `.hats` match output, and mirroring a TAP catalogue to
-HATS, need the optional `cdshealpix` package
-([install.md](install.md#optional-extras)).
+on demand.
 
 ### Lazy results and output files
 
@@ -928,10 +926,8 @@ CANFAR cluster, else a private local cluster. See
 [Running on a Ray cluster](ray-cluster.md) for discovery, the token, worker
 software, preflight checks and task pacing.
 
-`engine="ray"` groups both inputs by HEALPix pixel (order 5, via
-`cdshealpix`) and runs one Ray task per pixel group; without `cdshealpix` it
-falls back to the single-machine `fast` search, or fails under
-`fallback_policy="error"`. The driver reads both inputs into frames and
+`engine="ray"` groups both inputs by HEALPix pixel (order 5) and runs one Ray
+task per pixel group. The driver reads both inputs into frames and
 assembles the final candidate result, so coordinator memory still grows with
 the input and output. Use it when parallel candidate search is useful and the
 coordinator can hold those data; it does not turn a flat-file match into an

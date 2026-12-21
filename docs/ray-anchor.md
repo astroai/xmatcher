@@ -109,11 +109,11 @@ other. Torchsky (`>=0.6.0`) is a core dependency of `xmatcher`.
 
 `--target-epoch` propagates both the anchor and any survey row that has epoch
 and proper-motion metadata. The anchor's coordinate columns in the output hold
-the propagated position, and `properties` records the epoch in `hats_epoch`
-(`J2020.000` for `--target-epoch 2020`). Surveys without motion metadata stay
+the propagated position, and `hats.properties` records the epoch in
+`hats_coordinate_epoch` (`J2020.0` for `--target-epoch 2020`). Surveys without motion metadata stay
 at their published coordinates; `pm_warn` still flags the anchor's motion over
-the anchor-survey epoch baseline. Without `--target-epoch`, `hats_epoch`
-records the anchor epoch when one is configured, and `J2000` otherwise. For a
+the anchor-survey epoch baseline. Without `--target-epoch`, `hats_coordinate_epoch`
+records the anchor epoch when one is configured, and is left out otherwise. For a
 reproducible run, set `--target-epoch` to the anchor epoch (2016.0 for Gaia
 DR3) and use `--fallback-policy error`.
 

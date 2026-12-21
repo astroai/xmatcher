@@ -8,7 +8,7 @@ module or name is internal.
 xmatcher needs Python 3.12 or later. `torchsky>=0.6.0` (sky indexing and
 association statistics) and `torchfits>=1.3.3` (FITS tables) are core
 dependencies, together with Polars, PyArrow, NumPy, SciPy, Astropy, PyVO and
-PyYAML. Ray, cdshealpix, hats, astroquery and the ML packages are extras.
+PyYAML and cdshealpix. Ray, hats, astroquery and the ML packages are extras.
 
 `import xmatcher` is lazy: each public name is imported on first access.
 
@@ -286,7 +286,7 @@ survey do not create rows.
   output HATS path is required, and `lazy=True` raises `CrossMatchError`.
 - The output keeps the anchor's selected columns (its schema, or its
   `default_columns`). With `target_epoch`, coordinates are propagated and the
-  `properties` file records the epoch in `hats_epoch`. The anchor ID column is
+  `hats.properties` file records the epoch in `hats_coordinate_epoch`. The anchor ID column is
   renamed to `source_id` by default (`anchor_id_name`, CLI
   `--anchor-id-name`); an anchor without a usable identifier is rejected.
 - Per survey, the output adds `<survey>_sep_arcsec`, `<survey>_sep_second`,
@@ -551,7 +551,7 @@ counterparts.
 | `torchsky` | `torchsky.catalogs.crossmatch_sky` | In process | `sky` and `skyerr` only; `extra_distance_cols` or another matcher raises `CrossMatchError`. |
 | `astropy` | Astropy `match_to_catalog_sky` (`sky`, `find="best"`) or `search_around_sky` | In process | `sky`, `skyerr`, `skyellipse`, and candidates for the scoring matchers; `extra_distance_cols` ranking as `fast`. |
 | `stilts` | STILTS `tmatch2` | Java subprocess; needs a working `stilts` command | Explicit reference engine. `sky` and `skyerr`. Other matchers, target-epoch `skyerr`, `extra_distance_cols`, `prior_columns`, probabilistic scoring and `filter_expr` fall back to `fast` (or raise under `fallback_policy="error"`); so does a failed STILTS run. |
-| `ray` | Depth-5 HEALPix pixel batches (cdshealpix); each Ray task queries a torchsky `SkyIndex` over its pixel's neighbours | Ray tasks; inputs materialized and results collected on the coordinator | All pairwise matchers and `extra_distance_cols`. Falls back to `fast` when Ray or cdshealpix is missing or a private local Ray cluster fails to start (raises under `fallback_policy="error"`). A remote cluster that cannot be joined always raises; see [Running on a Ray cluster](ray-cluster.md). |
+| `ray` | Depth-5 HEALPix pixel batches (cdshealpix); each Ray task queries a torchsky `SkyIndex` over its pixel's neighbours | Ray tasks; inputs materialized and results collected on the coordinator | All pairwise matchers and `extra_distance_cols`. Falls back to `fast` when Ray is missing or a private local Ray cluster fails to start (raises under `fallback_policy="error"`). A remote cluster that cannot be joined always raises; see [Running on a Ray cluster](ray-cluster.md). |
 | `ray-union` | Mirrored HATS partitions; per-chunk neighbourhoods with SciPy `cKDTree` | Ray tasks; HATS output | `sky`, `skyerr`, `skyellipse`; full-outer joins only; handles mixed-order and RING inputs and uncertainty/epoch halos. |
 | `ray-anchor` | Mirrored HATS partitions; per anchor partition a torchsky `SkyIndex` (`match_nearest` with `k=2`, `count_within`) | One Ray task per anchor partition; resumable; HATS output | `sky` only; best counterpart per survey plus `sep_second`, `n_within`, `crowded`, `pm_warn`, `quality`. |
 
@@ -607,7 +607,7 @@ from xmatcher import (
 |---|---|---|
 | `FrameLike` | type alias | `pl.DataFrame \| pl.LazyFrame`. |
 | `scan_frame` | `(path: str \| Path) -> pl.LazyFrame` | Lazy scan of `.parquet`, `.csv`, `.tsv` and `.tab`. `.fits`/`.fit`/`.fts` files are read eagerly through `xmatcher.io_utils.read_fits_batches` (torchfits; Astropy for Astropy-serialized masks or a table torchfits rejects), with NaN floats and blank strings read as nulls as Astropy does, and returned as a lazy frame. Other suffixes, including HATS directories, raise `InputError`; use `scan_hats` for HATS. |
-| `write_frame` | `(frame: FrameLike, output_file: str \| Path, *, ra_column: str = "ra", dec_column: str = "dec", hats_threshold: int = 100_000, fallback_positions: Sequence[tuple[str, str]] = ()) -> None` | Format by suffix. `.parquet` and `.csv` use Polars streaming sinks; `.tsv`/`.tab` are tab-separated; `.fits`/`.fit`/`.fts` are standard binary tables streamed by the `convert` writer (`TNULL` integer nulls, NaN float nulls, blank string nulls) from a staged Parquet copy. A single-file output goes to a temporary file beside it and is renamed into place, so an interrupted write leaves the previous file. `.hats` writes a HATS tree partitioned on `ra_column`/`dec_column` with at most `hats_threshold` rows per pixel (needs cdshealpix). With `fallback_positions` (other catalogues' `(ra, dec)` columns), a `.hats` output adds `_union_ra`/`_union_dec`, the first non-null position per row, and partitions on them. A `vos:` output is staged locally and uploaded. |
+| `write_frame` | `(frame: FrameLike, output_file: str \| Path, *, ra_column: str = "ra", dec_column: str = "dec", hats_threshold: int = 100_000, fallback_positions: Sequence[tuple[str, str]] = ()) -> None` | Format by suffix. `.parquet` and `.csv` use Polars streaming sinks; `.tsv`/`.tab` are tab-separated; `.fits`/`.fit`/`.fts` are standard binary tables streamed by the `convert` writer (`TNULL` integer nulls, NaN float nulls, blank string nulls) from a staged Parquet copy. A single-file output goes to a temporary file beside it and is renamed into place, so an interrupted write leaves the previous file. `.hats` writes a HATS tree partitioned on `ra_column`/`dec_column` with at most `hats_threshold` rows per pixel. With `fallback_positions` (other catalogues' `(ra, dec)` columns), a `.hats` output adds `_union_ra`/`_union_dec`, the first non-null position per row, and partitions on them. A `vos:` output is staged locally and uploaded. |
 | `is_hats_dir` | `(path: str \| Path) -> bool` | `True` when `path` is a directory containing a `properties` (or `hats.properties`) file. A bare `_metadata` file does not count. |
 | `astropy_table_to_polars` | `(table) -> pl.DataFrame` | Converts through Arrow/NumPy buffers. Multidimensional columns are dropped, byte-string columns decoded as UTF-8, masked values become nulls. |
 | `polars_to_astropy` | `(frame: FrameLike) -> astropy.table.Table` | Collects a lazy frame; nullable columns become `MaskedColumn`. |
@@ -871,11 +871,11 @@ it must, atomically. They return a summary dict.
 
 | Function | What it does |
 |---|---|
-| `repair_string_photometry_tree(src_path, staging_dir, ...)` | Rebuilds the tree in `staging_dir` with string-typed photometry and morphology columns (scalar, or space- or comma-separated per band, as in J-PLUS and J-PAS) cast to numbers or numeric lists, and placeholder values (`99`, `-99`, `-999`, empty) made null. |
-| `deduplicate_hats_tree(src_path, staging_dir, *, id_cols, epoch=None)` | Writes the tree to `staging_dir` with one row per `id_cols` key, within and across partitions, keeping the row with the most finite values, and updates the row counts and metadata. |
+| `repair_string_photometry_tree(src_path, staging_dir, ...)` | Rebuilds the tree in `staging_dir` with string-typed photometry and morphology columns (scalar, or space- or comma-separated per band, as in J-PLUS and J-PAS) cast to numbers or numeric lists, streaming each file. Columns are found from every file's schema and a sample of 16 files; name, identifier and unit columns are never cast. Placeholder values (`99`, `-99`, `-999`, empty) become null only in magnitude-like columns; flux and inverse-variance columns only lose non-finite values. A value holding several numbers where one is expected, or an explicit column missing from the tree, raises. The staging directory must not be, contain or lie inside the source. |
+| `deduplicate_hats_tree(src_path, staging_dir, *, id_cols, epoch=None)` | Writes the tree to `staging_dir` with one row per `id_cols` key, within and across partitions, keeping the row with the most finite values, and updates the row counts and metadata. Duplicates are found through hash buckets on disk, so memory stays bounded; file names and the schema are kept. |
 | `fix_acl_public(root_path, *, dry_run=False)` | Adds world read and traverse permission (`o+rX`) to a tree, leaving owner, group and special bits alone, and skips paths it may not change. |
 | `upgrade_hats_metadata_additive(root_path, *, epoch=None, survey_id=None, generate_parquet_metadata=False, dry_run=False)` | Writes or updates `hats.properties` (HATS v1.0, with `hats_coordinate_epoch` and `hats_cols_survey_id`) next to a legacy `properties` file, which stays, and optionally `_common_metadata` and `_metadata`; data files are not touched. |
-| `repair_partitions_surgical(root_path, *, recompute_hp29=False, dedup_id_cols=None, epoch=None, backup_dir=None, dry_run=False)` | Scans every partition in bounded batches and rewrites only those with a wrong `_healpix_29` or duplicate identifiers, after backing them up. |
+| `repair_partitions_surgical(root_path, *, recompute_hp29=False, dedup_id_cols=None, epoch=None, backup_dir=None, dry_run=False)` | Scans every partition in bounded batches and rewrites only those with a wrong or null `_healpix_29` or duplicate identifiers (across all the files of one `Npix=N/` partition), after backing them up. The partition index is updated in its own format and place (CSV or Parquet, root or `dataset/`); an index that disagrees with the files raises. |
 | `verify_and_swap_staged_tree(staged_path, target_path, *, qa_output_dir, ...)` | Runs `qa_hats` on a staged tree and swaps it into `target_path` atomically only if every layer passes (with `allow_warn=True`, if none fails), keeping a backup and rolling back on error. |
 
 `scripts/canfar/repair_upstream_hats.py` applies these to the shared trees on
