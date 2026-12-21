@@ -24,7 +24,7 @@ from __future__ import annotations
 import difflib
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 
@@ -40,32 +40,11 @@ FrameInput = str | Path | pl.DataFrame | pl.LazyFrame
 # the source options, plus secondary catalogue n's magnitude column for
 # matcher="lr" / nway_match.
 _SIDE_PARAM_KEYS = frozenset({*SIDE_SOURCE_OPTIONS, "lr_magnitude_column"})
-# Every other keyword the ``CrossMatch`` match methods read from ``**params``.
+# Every other keyword the ``CrossMatch`` match methods read from ``**params``:
+# every MatchSpec field, and the request and engine options below.
 _MATCH_PARAM_KEYS = frozenset(
-    {
-        # MatchSpec
-        "radius_arcsec",
-        "matcher",
-        "max_error",
-        "join_type",
-        "find",
-        "prior_columns",
-        "probabilistic",
-        "target_epoch",
-        "pairwise_epochs",
-        "diagnostics",
-        "filter_expr",
-        "extra_distance_cols",
-        "lr_magnitude_column",
-        "lr_color_column",
-        "lr_q",
-        "ml_color_columns",
-        "ml_model_path",
-        "xgb_model_path",
-        "macauff_flux_columns",
-        "pm_prior",
-        "pm_prior_magnitude_column",
-        "fallback_policy",
+    {f.name for f in fields(MatchSpec)}
+    | {
         # MatchRequest
         "engine",
         "id_join",
