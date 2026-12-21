@@ -55,7 +55,7 @@ from typing import Any
 import numpy as np
 import polars as pl
 
-from . import _torchsky, matchers, ray_cluster
+from . import _torchsky, alignment, matchers, ray_cluster
 from .exceptions import CrossMatchError
 from .hats_properties import TREE_METADATA, hats_properties, partition_rel, write_hats_metadata
 from .ray_union import (
@@ -716,7 +716,7 @@ def _read_frame(
         before = matchers._radec_to_xyz(
             frame[cat.ra].cast(pl.Float64).to_numpy(), frame[cat.dec].cast(pl.Float64).to_numpy()
         )
-        frame = matchers.align_to_epoch(
+        frame = alignment.align_to_epoch(
             frame,
             _plan_source(cat),
             float(plan.target_epoch),

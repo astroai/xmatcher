@@ -265,7 +265,7 @@ def _report_static(root: Path, pm: tuple[str, str], n_static: int, n_read: int) 
     """Log, once, the reference rows read that have no proper motion.
 
     They stay at their position at the reference epoch (the model), as rows
-    without motion do in a pairwise match (``matchers._report_missing_motion``).
+    without motion do in a pairwise match (``alignment._report_missing_motion``).
     """
     if n_static:
         logger.warning(

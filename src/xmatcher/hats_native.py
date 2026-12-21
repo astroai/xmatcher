@@ -34,13 +34,13 @@ import numpy as np
 import polars as pl
 
 from . import _torchsky, capabilities
+from .alignment import align_to_epoch
 from .exceptions import CrossMatchError
 from .matchers import (
     _ONE_TO_ONE_FIND_MODES,
     MatchSpec,
     _require_declared_columns,
     _right_column_renames,
-    align_to_epoch,
     match_columns,
     resolve_error_matcher,
     sky_match,
@@ -782,7 +782,7 @@ def _unmatched_right(
     left_columns: Sequence[str],
 ) -> pl.DataFrame:
     """The right rows in no pair, moved and named as the in-memory match writes them."""
-    from .matchers import _EPOCH_SIGMA, _PM_DRIFT_COLUMN, _PROPAGATED_COV_PREFIX  # noqa: PLC0415
+    from .alignment import _EPOCH_SIGMA, _PM_DRIFT_COLUMN, _PROPAGATED_COV_PREFIX  # noqa: PLC0415
 
     ids = (
         matched.filter(pl.col(_RROW).is_not_null()).select(_RPIX, _RROW).unique()

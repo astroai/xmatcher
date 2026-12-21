@@ -9,6 +9,7 @@ import polars as pl
 import pytest
 
 from xmatcher import CrossMatch, MatchSpec, fill_missing_motion
+from xmatcher.alignment import _PM_DRIFT_COLUMN, align_to_epoch
 from xmatcher.astro_utils import (
     apply_annual_parallax,
     epoch_to_jyear,
@@ -16,12 +17,7 @@ from xmatcher.astro_utils import (
     propagate_space_motion,
 )
 from xmatcher.exceptions import ConfigError, CrossMatchError
-from xmatcher.matchers import (
-    _PM_DRIFT_COLUMN,
-    SEP_COLUMN,
-    align_to_epoch,
-    sky_match,
-)
+from xmatcher.matchers import SEP_COLUMN, sky_match
 from xmatcher.sources import CatalogueSource
 
 J2000 = 2451545.0
@@ -309,7 +305,7 @@ def test_pairwise_epochs_report_rows_without_motion(caplog):
     gaia = gaia.with_columns(
         pl.when(pl.col("source_id") < 3).then(None).otherwise(pl.col("pmra")).alias("pmra")
     )
-    with caplog.at_level(logging.WARNING, logger="xmatcher.matchers"):
+    with caplog.at_level(logging.WARNING, logger="xmatcher.alignment"):
         _match(gaia, twomass, MatchSpec(radius_arcsec=0.3, pairwise_epochs=True))
     assert "3 of 60 rows have no proper motion" in caplog.text
     assert "fill_missing_motion" in caplog.text
@@ -475,12 +471,12 @@ def test_target_epoch_notes_that_the_earth_observer_needs_pairwise_epochs(caplog
 
 def test_target_epoch_reports_rows_without_motion(caplog):
     gaia = _with_gaps()
-    with caplog.at_level(logging.INFO, logger="xmatcher.matchers"):
+    with caplog.at_level(logging.INFO, logger="xmatcher.alignment"):
         align_to_epoch(gaia.lazy(), _mover(), 2000.0).collect()
     assert "2 of 6 rows have no proper motion" in caplog.text
     assert "WARNING" in [r.levelname for r in caplog.records if "no proper motion" in r.message]
     caplog.clear()
-    with caplog.at_level(logging.INFO, logger="xmatcher.matchers"):
+    with caplog.at_level(logging.INFO, logger="xmatcher.alignment"):
         align_to_epoch(gaia.lazy(), _mover(), 2000.0, pm_prior=True).collect()
     levels = {r.levelname for r in caplog.records if "no proper motion" in r.message}
     assert levels == {"INFO"}
@@ -498,9 +494,9 @@ def test_drift_prior_inflates_only_rows_without_motion():
 
 
 def test_skyerr_alignment_gives_rows_without_motion_the_drift_prior(monkeypatch):
-    from xmatcher import matchers
+    from xmatcher import alignment
 
-    monkeypatch.setattr(matchers, "_galactic_latitude", lambda ra, dec: np.zeros(len(ra)))
+    monkeypatch.setattr(alignment, "_galactic_latitude", lambda ra, dec: np.zeros(len(ra)))
     gaia = _with_gaps(4).with_columns(pl.lit(0.0).alias("pmra"), pl.lit(0.0).alias("pmdec"))
     gaia = gaia.with_columns(
         pl.when(pl.col("source_id") == 0).then(None).otherwise(pl.col("pmra")).alias("pmra")
@@ -518,9 +514,9 @@ def test_skyerr_alignment_gives_rows_without_motion_the_drift_prior(monkeypatch)
 
 
 def test_skyerr_drift_prior_matches_the_documented_radial_rms(monkeypatch):
-    from xmatcher import matchers
+    from xmatcher import alignment
 
-    monkeypatch.setattr(matchers, "_galactic_latitude", lambda ra, dec: np.zeros(len(ra)))
+    monkeypatch.setattr(alignment, "_galactic_latitude", lambda ra, dec: np.zeros(len(ra)))
     frame = pl.DataFrame(
         {
             "source_id": [0],
@@ -546,11 +542,11 @@ def test_skyerr_drift_prior_matches_the_documented_radial_rms(monkeypatch):
 def test_dated_catalogue_without_motion_aligns_at_its_nominal_epoch(monkeypatch):
     # 2MASS dates every row but is nominally J2000.0: a skyerr match at J2000.0
     # keeps it as before; the drift prior uses each row's own date.
-    from xmatcher import matchers
+    from xmatcher import alignment
     from xmatcher.out_of_core import _required_columns
     from xmatcher.request import SideOverrides
 
-    monkeypatch.setattr(matchers, "_galactic_latitude", lambda ra, dec: np.zeros(len(ra)))
+    monkeypatch.setattr(alignment, "_galactic_latitude", lambda ra, dec: np.zeros(len(ra)))
     frame = pl.DataFrame(
         {
             "designation": ["a", "b"],

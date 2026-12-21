@@ -250,7 +250,7 @@ $$
 
 Epochs are Julian years $J$; an `epoch_column` in Julian Dates or Modified Julian Dates (`epoch_unit="jd"` or `"mjd"`) is converted with $J = 2000 + (\mathrm{JD} - 2451545)/365.25$ and $\mathrm{JD} = \mathrm{MJD} + 2400000.5$.
 
-Every path moves positions with one function, `xmatcher.matchers.align_to_epoch`: the in-memory engines, the bounded-memory path, HATS-native pixel tasks, `fof_match`, the $N$-way association, `ray-union` and `ray-anchor`, so they agree row for row. Its rules:
+Every path moves positions with one function, `xmatcher.alignment.align_to_epoch`: the in-memory engines, the bounded-memory path, HATS-native pixel tasks, `fof_match`, the $N$-way association, `ray-union` and `ray-anchor`, so they agree row for row. Its rules:
 
 - A row moves when it has a finite proper motion and an epoch: its own (`epoch_column`) or, when that is null, the catalogue `epoch` (an information line counts these rows).
 - A catalogue that declares neither an epoch nor proper motions is taken to be at the target epoch (except for `skyerr`, whose uncertainty needs a date).

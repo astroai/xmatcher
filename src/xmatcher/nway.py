@@ -16,11 +16,9 @@ import numpy as np
 import polars as pl
 
 from . import _torchsky
+from .alignment import _EPOCH_SIGMA, _PM_DRIFT_COLUMN, _PROPAGATED_COV_PREFIX
 from .exceptions import CrossMatchError
 from .matchers import (
-    _EPOCH_SIGMA,
-    _PM_DRIFT_COLUMN,
-    _PROPAGATED_COV_PREFIX,
     LOG_LR_COLUMN,
     NWAY_BEST_COLUMN,
     NWAY_P_ANY_COLUMN,

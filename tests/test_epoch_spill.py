@@ -5,8 +5,8 @@ import polars as pl
 import pytest
 
 from xmatcher import CatalogueSource, MatchRequest, MatchSpec, SideOverrides, astro_utils
+from xmatcher.alignment import align_to_epoch
 from xmatcher.exceptions import CrossMatchError
-from xmatcher.matchers import align_to_epoch
 from xmatcher.out_of_core import match_to_output
 from xmatcher.sources import ASTROMETRIC_COVARIANCE_KEYS
 
@@ -353,9 +353,9 @@ def test_eager_epoch_skyerr_outer_rows_do_not_leak_evaluated_uncertainty(monkeyp
 
 
 def test_epoch_uncertainty_prior_uses_existing_radial_rms_convention(monkeypatch):
-    from xmatcher import matchers
+    from xmatcher import alignment
 
-    monkeypatch.setattr(matchers, "_galactic_latitude", lambda ra, dec: np.zeros(len(ra)))
+    monkeypatch.setattr(alignment, "_galactic_latitude", lambda ra, dec: np.zeros(len(ra)))
     frame = pl.DataFrame(
         {"id": [1], "ra": [10.0], "dec": [0.0], "ra_error": [3.0], "dec_error": [4.0]}
     )
@@ -559,7 +559,7 @@ def test_sky_epoch_alignment_is_one_rule_in_memory_and_spilled(tmp_path, caplog)
     motion columns) stay put with a warning on both paths: the spill used to
     refuse them under "warn", the in-memory match kept the catalogue silently."""
     eager, spill = _sky_epoch_paths(tmp_path, "warn")
-    with caplog.at_level("WARNING", logger="xmatcher.matchers"):
+    with caplog.at_level("WARNING", logger="xmatcher.alignment"):
         in_memory = eager()
         spilled = spill()
     for result in (in_memory, spilled):

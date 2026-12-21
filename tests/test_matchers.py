@@ -511,7 +511,7 @@ def pm_frames():
 
 
 def _align(frame, src, epoch, **kwargs):
-    from xmatcher.matchers import align_to_epoch
+    from xmatcher.alignment import align_to_epoch
 
     return align_to_epoch(frame, src, epoch, **kwargs)
 
@@ -540,7 +540,7 @@ def test_proper_motion_row_without_motion_keeps_its_position(pm_frames, caplog):
     left = left.with_columns(pl.Series("pmra", [np.nan, 0.0]), pl.Series("pmdec", [np.nan, 0.0]))
     l_src = _src("a", pm_ra_column="pmra", pm_dec_column="pmdec", epoch_column="ref_epoch")
 
-    with caplog.at_level(logging.WARNING, logger="xmatcher.matchers"):
+    with caplog.at_level(logging.WARNING, logger="xmatcher.alignment"):
         new_left = _align(left, l_src, 2016.0)
     assert abs(new_left["ra"][0] - left["ra"][0]) < 1e-10
     assert "1 of 2 rows have no proper motion" in caplog.text
@@ -716,7 +716,7 @@ def test_angular_motion_transports_gaia_covariance_without_rv(monkeypatch):
 
 
 def test_invalid_gaia_covariance_row_is_not_zero_imputed():
-    from xmatcher.matchers import _astrometric_covariance_mas
+    from xmatcher.alignment import _astrometric_covariance_mas
     from xmatcher.sources import ASTROMETRIC_COVARIANCE_KEYS
 
     covariance_columns = {key: key for key in ASTROMETRIC_COVARIANCE_KEYS}
@@ -782,7 +782,7 @@ def test_pm_drift_has_same_radial_budget_for_sigma_and_covariance():
 
 
 def test_angular_covariance_remains_valid_without_parallax_uncertainty():
-    from xmatcher.matchers import _astrometric_covariance_mas
+    from xmatcher.alignment import _astrometric_covariance_mas
     from xmatcher.sources import ASTROMETRIC_COVARIANCE_KEYS
 
     covariance_columns = {key: key for key in ASTROMETRIC_COVARIANCE_KEYS}
@@ -863,7 +863,7 @@ def test_proper_motion_missing_epoch_keeps_positions(pm_frames, caplog):
     left = left.drop("ref_epoch")
     l_src = _src("a", pm_ra_column="pmra", pm_dec_column="pmdec")  # no epoch!
 
-    with caplog.at_level(logging.WARNING, logger="xmatcher.matchers"):
+    with caplog.at_level(logging.WARNING, logger="xmatcher.alignment"):
         assert _align(left, l_src, 2016.0)["ra"].to_list() == left["ra"].to_list()
     assert "2 of 2 rows have no epoch" in caplog.text
     with pytest.raises(CrossMatchError, match="2 rows without an epoch"):

@@ -17,15 +17,13 @@ import numpy as np
 import polars as pl
 
 from . import capabilities, io_utils
+from .alignment import _EPOCH_SIGMA, _validate_sigma, align_to_epoch
 from .exceptions import CrossMatchError
 from .matchers import (
-    _EPOCH_SIGMA,
     MatchSpec,
     _pos_sigma_values,
     _right_column_renames,
     _validate_coordinate_frames,
-    _validate_sigma,
-    align_to_epoch,
     match_columns,
     resolve_error_matcher,
     sky_match,

@@ -72,7 +72,7 @@ from typing import Any
 import numpy as np
 import polars as pl
 
-from . import matchers, ray_cluster
+from . import alignment, matchers, ray_cluster
 from .exceptions import CrossMatchError
 from .hats_native import _pixel_parquet_files
 from .hats_properties import (
@@ -975,7 +975,7 @@ def _align(frame: pl.DataFrame, cat: CataloguePlan, plan: UnionPlan) -> pl.DataF
     if plan.target_epoch is None or not frame.height:
         return frame
     target_epoch = float(plan.target_epoch)
-    frame = matchers.align_to_epoch(
+    frame = alignment.align_to_epoch(
         frame,
         _plan_source(cat),
         target_epoch,

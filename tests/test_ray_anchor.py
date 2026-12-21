@@ -216,15 +216,15 @@ def test_rows_made_non_finite_by_propagation_are_not_kept(tmp_path: Path, monkey
     """A position propagation leaves non-finite is caught after propagation:
     a survey drops and counts it against its partition, an anchor aborts.
     (np.nanmax skipped it, so it reached the matcher and the output.)"""
-    from xmatcher import matchers, ray_anchor
+    from xmatcher import alignment, ray_anchor
 
-    real = matchers._propagate_rows
+    real = alignment._propagate_rows
 
     def broken(rows, *args, **kwargs):
         ra, dec, covariance = real(rows, *args, **kwargs)
         return np.where(rows["pmra"].to_numpy() > 50.0, np.nan, ra), dec, covariance
 
-    monkeypatch.setattr(matchers, "_propagate_rows", broken)
+    monkeypatch.setattr(alignment, "_propagate_rows", broken)
     rows = {"dec": [5.0, 5.0], "pmdec": [0.0, 0.0]}
     plan, cat = _moving_plan(
         tmp_path,
@@ -826,7 +826,7 @@ def test_concurrent_reads_match_serial_reads(mixed_order_trees: Path) -> None:
 
 
 def test_surveys_without_motion_skip_propagation(survey_tree: Path, monkeypatch) -> None:
-    from xmatcher import matchers
+    from xmatcher import alignment
     from xmatcher.ray_anchor import _read_frame
 
     anchor = _source(
@@ -837,13 +837,13 @@ def test_surveys_without_motion_skip_propagation(survey_tree: Path, monkeypatch)
         anchor, [survey], sep_arcsec=1.5, out_dir=str(survey_tree / "out"), target_epoch=2016.0
     )
     calls: list[str] = []
-    real = matchers.align_to_epoch
+    real = alignment.align_to_epoch
 
     def spy(frame, src, *args, **kwargs):
         calls.append(src.name)
         return real(frame, src, *args, **kwargs)
 
-    monkeypatch.setattr(matchers, "align_to_epoch", spy)
+    monkeypatch.setattr(alignment, "align_to_epoch", spy)
     cat = plan.surveys[0]
     _read_frame(cat, list(range(len(cat.partitions))), plan, invalid={})
     assert calls == []  # no motion columns: nothing to propagate

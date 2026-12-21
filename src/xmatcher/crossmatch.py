@@ -1623,7 +1623,7 @@ class CrossMatch:
         frames = [s.lazy().collect() for s in sources]
         orig_cols = [list(f.columns) for f in frames]
         if req.spec.target_epoch is not None:
-            from .matchers import align_to_epoch
+            from .alignment import align_to_epoch
 
             frames = [
                 align_to_epoch(
@@ -2575,7 +2575,7 @@ class CrossMatch:
         params: dict[str, Any],
     ) -> pl.DataFrame | None:
         """Resolve, localise and epoch-align the inputs, then associate them N-way."""
-        from . import matchers as _matchers
+        from . import alignment as _alignment
         from . import nway as _nway
 
         if not np.isfinite(radius_arcsec) or radius_arcsec <= 0:
@@ -2652,7 +2652,7 @@ class CrossMatch:
         if target_epoch is not None:
             # N-way association scores with full covariances: transport them.
             frames = [
-                _matchers.align_to_epoch(
+                _alignment.align_to_epoch(
                     frame,
                     source,
                     float(target_epoch),

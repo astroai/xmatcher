@@ -267,6 +267,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `xmatcher.matchers` keeps the pairwise engines, filters and scorers; the
+  epoch alignment (`align_to_epoch` and the columns it adds) is
+  `xmatcher.alignment` and the N-way association (`nway_associate`,
+  `build_nway_frame`) is `xmatcher.nway`. Nothing is re-exported from
+  `matchers`.
 - HATS works with hats 0.12 and later: the `hats`, `hats-ray` and `all`
   extras and the Pixi environment require `hats>=0.12`, with no upper bound.
   The HATS writer (`ray-union`, `ray-anchor`, `write_hats`, mirrored
@@ -331,7 +336,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `filter_expr`, the `ray-anchor`/`ray-union` output checks,
   `anchor_partitions` without `ray-anchor`, a `union_match` join other than a
   full outer join, and `columns_N` on HATS inputs.
-- **Breaking:** one epoch alignment (`matchers.align_to_epoch`) for every
+- **Breaking:** one epoch alignment (`xmatcher.alignment.align_to_epoch`) for every
   path, so every engine moves the same rows the same way. A dated catalogue
   without motion away from the target epoch keeps its positions with a
   warning (an error under `fallback_policy="error"`, or for `skyerr`); rows

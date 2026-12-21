@@ -7,7 +7,7 @@ import polars as pl
 import pytest
 
 from tests.test_ray_union import _pixeled_catalogue
-from xmatcher import hats_native, matchers, ray_union
+from xmatcher import alignment, hats_native, matchers, ray_union
 from xmatcher.hats_properties import hats_dir
 from xmatcher.healpix import healpix
 
@@ -342,13 +342,13 @@ def test_union_rejects_positions_that_propagation_makes_non_finite(tmp_path, mon
     never a NaN that the motion bound or the matcher skips."""
     from xmatcher.exceptions import CrossMatchError
 
-    real = matchers._propagate_rows
+    real = alignment._propagate_rows
 
     def broken(rows, *args, **kwargs):
         ra, dec, covariance = real(rows, *args, **kwargs)
         return np.full_like(ra, np.nan), dec, covariance
 
-    monkeypatch.setattr(matchers, "_propagate_rows", broken)
+    monkeypatch.setattr(alignment, "_propagate_rows", broken)
     moving = _pixeled_catalogue(
         tmp_path / "a",
         "a",
@@ -716,7 +716,7 @@ def test_nway_scores_use_propagated_covariance(monkeypatch):
         transported[:, 0, 0], transported[:, 1, 1] = 4.0, 16.0
         return rows[src.ra_column].to_numpy(), rows[src.dec_column].to_numpy(), transported
 
-    monkeypatch.setattr(matchers, "_propagate_rows", propagate)
+    monkeypatch.setattr(alignment, "_propagate_rows", propagate)
     frame = pl.DataFrame(
         {"ra": [42.0], "dec": [5.0], "pmra": [1.0], "pmdec": [0.0]}
         | {key: [1.0] for key in ASTROMETRIC_COVARIANCE_KEYS[:5]}
