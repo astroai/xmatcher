@@ -13,19 +13,21 @@ import tempfile
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 
-from . import io_utils
+from . import capabilities, io_utils
 from .exceptions import CrossMatchError
 from .matchers import (
     _EPOCH_SIGMA,
     MatchSpec,
+    _pos_sigma_values,
     _right_column_renames,
-    _sigma_expr,
     _validate_coordinate_frames,
     _validate_sigma,
     align_to_epoch,
     match_columns,
+    resolve_error_matcher,
     sky_match,
 )
 from .request import MatchRequest, SideOverrides
@@ -104,6 +106,8 @@ def spill_required(req: MatchRequest, src1: CatalogueSource, src2: CatalogueSour
     )
     if estimate <= budget:
         return False
+    # The inputs exceed the budget: the request must be one the spill honours.
+    capabilities.require("spill", capabilities.request_features(req))
     suffixes = {path.suffix.lower() for path in paths if path is not None}
     if not suffixes <= _SUPPORTED_INPUT_SUFFIXES:
         raise CrossMatchError(
@@ -345,51 +349,8 @@ def match_to_output(
 
 def _validate_semantics(req: MatchRequest, src1: CatalogueSource, src2: CatalogueSource) -> None:
     _validate_coordinate_frames([src1, src2], target_epoch=req.spec.target_epoch)
-    if req.id_join:
-        raise CrossMatchError(
-            "Bounded-memory ID joins are not part of the first local spill tranche."
-        )
-    if req.spec.join_type not in {"1and2", "1or2", "all"}:
-        raise CrossMatchError(
-            "Bounded-memory matching currently supports join_type='1and2' or '1or2' only."
-        )
-    if req.spec.matcher not in {"sky", "skyerr"}:
-        raise CrossMatchError(
-            "Bounded-memory matching currently supports matcher='sky' and 'skyerr' only."
-        )
-    if req.spec.find in {"unique", "mutual"}:
-        raise CrossMatchError(
-            f"Bounded-memory matching does not support find={req.spec.find!r} (a one-to-one "
-            "selection over the whole candidate set); use find='best' or 'all', or raise the "
-            "memory budget."
-        )
-    if (
-        req.probabilistic
-        or req.spec.prior_columns
-        or req.spec.extra_distance_cols
-        or req.spec.filter_expr
-    ):
-        raise CrossMatchError(
-            "Bounded-memory matching does not yet support priors, extra-distance columns, "
-            "or filter expressions."
-        )
-    if req.spec.pm_prior:
-        raise CrossMatchError(
-            "Bounded-memory matching does not yet support a missing-motion prior."
-        )
-    if req.spec.pairwise_epochs:
-        raise CrossMatchError(
-            "Bounded-memory matching does not support pairwise_epochs; raise the memory "
-            "budget or match with one target_epoch."
-        )
-    if req.spec.diagnostics:
-        raise CrossMatchError(
-            "Bounded-memory matching does not support diagnostics (they count candidates "
-            "across chunks); raise the memory budget."
-        )
-    if req.spec.target_epoch is not None and (
-        not math.isfinite(req.spec.target_epoch) or req.spec.target_epoch <= 0
-    ):
+    capabilities.require("spill", capabilities.request_features(req))
+    if req.spec.target_epoch is not None and req.spec.target_epoch <= 0:
         raise CrossMatchError("target_epoch must be a finite positive Julian year.")
     for src in (src1, src2):
         if not src.ra_column or not src.dec_column:
@@ -422,6 +383,9 @@ def _required_columns(
     if spec.target_epoch is not None and spec.matcher == "skyerr":
         # The epoch-propagated covariance reads the five-parameter terms.
         required.update(dict.fromkeys((src.astrometric_covariance_columns or {}).values(), ""))
+    if spec.pm_prior and spec.pm_prior_magnitude_column in schema_names:
+        # The drift prior scales with magnitude where a catalogue holds it.
+        required[spec.pm_prior_magnitude_column] = ""
     selected_set = set(requested) | set(required)
     missing = selected_set - set(schema_names)
     if missing:
@@ -433,26 +397,12 @@ def _required_columns(
     return selected
 
 
-def _has_errors(src: CatalogueSource) -> bool:
-    return bool(src.ra_err_column and src.dec_err_column) or (
-        src.default_pos_error_arcsec is not None
-    )
-
-
 def _prepare_inputs(
     req: MatchRequest,
     src1: CatalogueSource,
     src2: CatalogueSource,
 ) -> tuple[MatchSpec, pl.LazyFrame, pl.LazyFrame, float]:
-    spec = req.spec
-    matcher = spec.matcher
-    if matcher == "skyerr" and not (_has_errors(src1) and _has_errors(src2)):
-        if spec.fallback_policy == "error" or spec.target_epoch is not None:
-            raise CrossMatchError(
-                "matcher='skyerr' requires positional errors for the requested science"
-            )
-        logger.warning("skyerr lacks positional errors; bounded-memory matching falls back to sky.")
-        spec = dataclasses.replace(spec, matcher="sky")
+    spec = resolve_error_matcher(req.spec, src1, src2)
 
     names1 = src1.lazy().collect_schema().names()
     names2 = src2.lazy().collect_schema().names()
@@ -468,6 +418,8 @@ def _prepare_inputs(
                 src,
                 spec.target_epoch,
                 matcher=spec.matcher,
+                pm_prior=spec.pm_prior,
+                magnitude_column=spec.pm_prior_magnitude_column,
                 fallback_policy=spec.fallback_policy,
             )
             for lf, src in ((lf1, src1), (lf2, src2))
@@ -475,16 +427,8 @@ def _prepare_inputs(
     if spec.matcher == "sky":
         return spec, lf1, lf2, float(spec.radius_arcsec)
 
-    lf1 = lf1.with_columns(
-        pl.col(_EPOCH_SIGMA).alias(_LEFT_SIGMA)
-        if spec.target_epoch is not None
-        else _sigma_expr(src1, _LEFT_SIGMA)
-    )
-    lf2 = lf2.with_columns(
-        pl.col(_EPOCH_SIGMA).alias(_RIGHT_SIGMA)
-        if spec.target_epoch is not None
-        else _sigma_expr(src2, _RIGHT_SIGMA)
-    )
+    lf1 = _with_sigma(lf1, src1, _LEFT_SIGMA, aligned=spec.target_epoch is not None)
+    lf2 = _with_sigma(lf2, src2, _RIGHT_SIGMA, aligned=spec.target_epoch is not None)
     _validate_sigma(lf1, _LEFT_SIGMA, src1)
     _validate_sigma(lf2, _RIGHT_SIGMA, src2)
     max_left = lf1.select(pl.col(_LEFT_SIGMA).max()).collect(engine="streaming").item()
@@ -494,6 +438,35 @@ def _prepare_inputs(
     if spec.radius_arcsec is not None:
         max_halo = min(max_halo, float(spec.radius_arcsec))
     return spec, lf1, lf2, max_halo
+
+
+def _with_sigma(
+    lf: pl.LazyFrame, src: CatalogueSource, alias: str, *, aligned: bool
+) -> pl.LazyFrame:
+    """Each row's radial positional uncertainty (arcsec) in ``alias``.
+
+    The in-memory rule (:func:`~xmatcher.matchers._pos_sigma_values`):
+    the epoch-propagated uncertainty of aligned rows, otherwise the declared
+    errors, astrometric covariance or default error, batch by batch.
+    """
+    if aligned:
+        return lf.with_columns(pl.col(_EPOCH_SIGMA).alias(alias))
+    schema = lf.collect_schema()
+
+    def sigma(batch: pl.DataFrame) -> pl.DataFrame:
+        values = _pos_sigma_values(batch, src)
+        if values is None:
+            values = np.full(batch.height, np.nan)
+        return batch.with_columns(pl.Series(alias, values, dtype=pl.Float64))
+
+    return lf.map_batches(
+        sigma,
+        schema=pl.Schema({**schema, alias: pl.Float64}),
+        streamable=True,
+        predicate_pushdown=False,
+        projection_pushdown=False,
+        slice_pushdown=False,
+    )
 
 
 def _validate_coordinates(lf: pl.LazyFrame, src: CatalogueSource) -> None:
@@ -636,7 +609,10 @@ def _match_partition_pair(
         find=candidate_find,
         join_type="1and2",
         prior_columns=[],
-        target_epoch=None,  # Positions were already aligned before spatial staging.
+        # Positions (and the drift prior) were aligned before spatial staging.
+        target_epoch=None,
+        pm_prior=False,
+        pm_prior_magnitude_column=None,
     )
     engine = "fast" if req.engine == "auto" else req.engine
     for left_offset, left_len in _slices(left_rows, left_batch_rows):

@@ -7,6 +7,7 @@ from typing import Any
 
 import polars as pl
 
+from . import capabilities
 from .exceptions import CrossMatchError, TapError
 from .io_utils import astropy_table_to_polars
 from .matchers import _RIGHT_SUFFIX, SEP_COLUMN, MatchSpec
@@ -203,25 +204,7 @@ def tap_self_join(
         )
     if not all((src1.ra_column, src1.dec_column, src2.ra_column, src2.dec_column)):
         raise CrossMatchError("tap_self_join requires RA and Dec columns on both catalogues.")
-    unsupported = []
-    if spec.matcher != "sky":
-        unsupported.append(f"matcher={spec.matcher!r}")
-    if spec.find != "all":
-        unsupported.append("find='best'")
-    if spec.join_type != "1and2":
-        unsupported.append(f"join_type={spec.join_type!r}")
-    if spec.probabilistic:
-        unsupported.append("probabilistic")
-    if spec.prior_columns:
-        unsupported.append("prior_columns")
-    if spec.extra_distance_cols:
-        unsupported.append("extra_distance_cols")
-    if spec.filter_expr:
-        unsupported.append("filter_expr")
-    if spec.target_epoch is not None or spec.pm_prior:
-        unsupported.append("proper-motion options")
-    if unsupported:
-        raise CrossMatchError("tap_self_join cannot honor " + ", ".join(unsupported))
+    capabilities.require("tap-server", capabilities.spec_features(spec))
 
     radius_deg = spec.radius_arcsec / 3600.0
     list1 = _join_columns(src1, auth_session)

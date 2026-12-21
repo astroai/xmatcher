@@ -438,7 +438,7 @@ def test_cli_anchor_requires_output_and_best_find(capsys) -> None:
         main(["match", "gaia", "sdss", "--engine", "ray-anchor", "-o", "out.hats", "--find", "all"])
         == 1
     )
-    assert "always keeps the best counterpart" in capsys.readouterr().err
+    assert "keeps the best counterpart per survey" in capsys.readouterr().err
 
 
 def test_cli_project_hats_writes_a_narrow_tree(tmp_path: Path, capsys) -> None:

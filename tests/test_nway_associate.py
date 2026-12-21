@@ -289,3 +289,16 @@ def test_nway_cli_defaults_are_not_requests():
 
     args = cli._build_match_subparser().parse_args(["a", "b", "c", "--nway"])
     assert _unhonoured_params(cli._build_params(args), _NWAY_PARAMS) == []
+
+
+def test_lr_with_three_catalogues_aligns_at_a_target_epoch():
+    """crossmatch_multi(matcher='lr') at a target_epoch is the N-way association
+    aligned at that epoch (the sequential-chain epoch rule used to refuse it)."""
+    frames, _ = _scene(seed=6, n=60, n_bg=300)
+    cm = CrossMatch()
+    common = dict(radius_arcsec=30.0, matcher="lr", lr_magnitude_column="mag", **_ERRORS)
+    plain = cm.crossmatch_multi(frames, **common)
+    # No catalogue declares motion: every one stays at its position.
+    aligned = cm.crossmatch_multi(frames, target_epoch=2016.0, **common)
+    assert plain is not None and aligned is not None
+    assert aligned.sort("id").equals(plain.sort("id"))

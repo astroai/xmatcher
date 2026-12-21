@@ -575,3 +575,97 @@ def test_sky_epoch_alignment_refuses_rows_without_motion_under_error(tmp_path):
     for run in (eager, spill):
         with pytest.raises(CrossMatchError, match=r"needs finite proper motion.*\(1 rows"):
             run()
+
+
+def _spill_and_eager(tmp_path, left, source_left, right, source_right, spec):
+    from xmatcher.matchers import sky_match
+
+    eager = sky_match(
+        source_left, source_right, left.lazy(), right.lazy(), spec, engine="fast"
+    ).collect()
+    request = MatchRequest(
+        source_left.path,
+        source_right.path,
+        spec=spec,
+        engine="fast",
+        memory_budget_bytes=2048,
+        partition_order=4,
+        output_file=tmp_path / "spill.parquet",
+    )
+    match_to_output(request, source_left, source_right)
+    return eager, pl.read_parquet(request.output_file)
+
+
+def _right_offsets(tmp_path, **metadata):
+    right = pl.DataFrame(
+        {
+            "id": [2, 3, 4],
+            "ra": [10 + offset / 3600 for offset in (0.4, 0.6, 0.9)],
+            "dec": [0.0] * 3,
+            "ra_error": [1.0] * 3,
+            "dec_error": [1.0] * 3,
+        }
+    )
+    path = tmp_path / "right.parquet"
+    right.write_parquet(path)
+    source = CatalogueSource(
+        name="right",
+        is_local=True,
+        path=path,
+        id_column="id",
+        ra_column="ra",
+        dec_column="dec",
+        ra_err_column="ra_error",
+        dec_err_column="dec_error",
+        pos_err_units="mas",
+        **metadata,
+    )
+    return right, source
+
+
+def test_spill_pm_prior_widens_the_same_rows_as_in_memory(tmp_path, monkeypatch):
+    """pm_prior was refused by the bounded-memory path; both paths now align
+    with the one aligner, so the drift prior widens the same rows."""
+    monkeypatch.setattr(astro_utils, "propagate_proper_motion_with_jacobian", _zero_motion_jacobian)
+    left = _covariance_frame()
+    left_path = tmp_path / "left.parquet"
+    left.write_parquet(left_path)
+    source_left = _covariance_source(left)
+    source_left.path, source_left._frame = left_path, None
+    # No motion columns, observed at J2000: ten years of drift prior by 2010.
+    right, source_right = _right_offsets(tmp_path, epoch=2000.0)
+    spec = MatchSpec(
+        matcher="skyerr", target_epoch=2010.0, max_error=1.0, find="all", pm_prior=True
+    )
+    eager, spill = _spill_and_eager(tmp_path, left, source_left, right, source_right, spec)
+    # The left sigma is ~0.71 arcsec after ten years of 50 mas/yr errors.
+    assert eager["id_2"].sort().to_list() == spill["id_2"].sort().to_list() == [2, 3]
+    assert (
+        eager.select("id", "id_2", "sep_arcsec")
+        .sort("id_2")
+        .equals(spill.select("id", "id_2", "sep_arcsec").sort("id_2"))
+    )
+
+
+def test_spill_skyerr_reads_astrometric_covariance_errors(tmp_path):
+    """A catalogue whose errors are its five-parameter covariance has errors
+    for skyerr on every path (the spill used to fall back to sky)."""
+    left = _covariance_frame().with_columns(
+        pl.lit(300.0).alias("ra_error"), pl.lit(300.0).alias("dec_error")
+    )
+    left_path = tmp_path / "left.parquet"
+    left.write_parquet(left_path)
+    source_left = CatalogueSource(
+        name="covariance",
+        is_local=True,
+        path=left_path,
+        id_column="id",
+        ra_column="ra",
+        dec_column="dec",
+        astrometric_covariance_columns={key: key for key in ASTROMETRIC_COVARIANCE_KEYS},
+    )
+    right, source_right = _right_offsets(tmp_path)
+    spec = MatchSpec(matcher="skyerr", max_error=1.0, find="all", fallback_policy="error")
+    eager, spill = _spill_and_eager(tmp_path, left, source_left, right, source_right, spec)
+    # sigma = hypot(0.3, 0.3) arcsec: only the 0.4 arcsec neighbour is in reach.
+    assert eager["id_2"].to_list() == spill["id_2"].to_list() == [2]

@@ -48,7 +48,7 @@ from typing import overload
 import numpy as np
 import polars as pl
 
-from . import _torchsky
+from . import _torchsky, capabilities
 from .astro_utils import (
     check_jyear_epochs,
     epoch_to_jyear,
@@ -441,6 +441,34 @@ def _has_error_info(src: CatalogueSource) -> bool:
         or bool(src.astrometric_covariance_columns)
         or src.default_pos_error_arcsec is not None
     )
+
+
+def resolve_error_matcher(
+    spec: MatchSpec, left_src: CatalogueSource, right_src: CatalogueSource
+) -> MatchSpec:
+    """``spec`` with the matcher the catalogues' declared errors support.
+
+    ``skyerr`` and ``skyellipse`` need positional errors (error columns, an
+    astrometric covariance or a default error) on both catalogues.  Without
+    them the match is an error under ``fallback_policy="error"`` and for a
+    target-epoch ``skyerr`` (its uncertainty is the science); otherwise it
+    warns and runs ``sky``.  Every path resolves the matcher here once.
+    """
+    if spec.matcher not in ("skyerr", "skyellipse") or (
+        _has_error_info(left_src) and _has_error_info(right_src)
+    ):
+        return spec
+    if spec.fallback_policy == "error" or (
+        spec.matcher == "skyerr" and spec.target_epoch is not None
+    ):
+        raise CrossMatchError(
+            f"matcher={spec.matcher!r} requires positional errors for the requested science"
+        )
+    logger.warning(
+        "Matcher '%s' needs positional errors on both catalogues; falling back to 'sky'.",
+        spec.matcher,
+    )
+    return dataclasses.replace(spec, matcher="sky")
 
 
 def _error_columns(src: CatalogueSource) -> list[str]:
@@ -4048,21 +4076,7 @@ def sky_match(
         if not spec.ml_color_columns:
             raise CrossMatchError(f"matcher={spec.matcher!r} requires ml_color_columns")
         _ml_classifier(spec.matcher)
-    elif spec.matcher in ("auf", "macauff"):
-        # The empirical radial model needs no positional errors.
-        pass
-    elif spec.matcher != "sky" and not (_has_error_info(left_src) and _has_error_info(right_src)):
-        if spec.fallback_policy == "error" or (
-            spec.matcher == "skyerr" and spec.target_epoch is not None
-        ):
-            raise CrossMatchError(
-                f"matcher={spec.matcher!r} requires positional errors for the requested science"
-            )
-        logger.warning(
-            "Matcher '%s' needs positional errors on both catalogues; falling back to 'sky'.",
-            spec.matcher,
-        )
-        spec = dataclasses.replace(spec, matcher="sky")
+    spec = resolve_error_matcher(spec, left_src, right_src)
 
     from . import stilts
 
@@ -4074,15 +4088,12 @@ def sky_match(
     best_here = spec.diagnostics and spec.find == "best"
     engine_spec = dataclasses.replace(spec, find="all") if one_to_one or best_here else spec
 
-    unsupported = _stilts_unsupported(engine_spec)
     # ``auto`` is the in-memory torchsky engine on every machine: the result
     # must not depend on whether a JVM and STILTS happen to be installed.
     chosen = "fast" if engine == "auto" else engine
-    if chosen == "stilts" and unsupported:
-        message = "engine='stilts' cannot honor " + ", ".join(unsupported)
-        if spec.fallback_policy == "error":
-            raise CrossMatchError(message)
-        logger.warning("%s; falling back to fast engine.", message)
+    if chosen == "stilts" and capabilities.fall_back(
+        "stilts", capabilities.spec_features(engine_spec), spec.fallback_policy
+    ):
         chosen = "fast"
 
     # --- proper motion propagation (common to all engines) -----------------
@@ -4168,11 +4179,8 @@ def sky_match(
     if spec.matcher == "lr":
         # torchsky's association searches with each pair's own gate; an
         # engine search would be discarded.
-        if chosen in ("astropy", "ray"):
-            message = f"matcher='lr' runs torchsky's association; engine={chosen!r} does not apply"
-            if spec.fallback_policy == "error":
-                raise CrossMatchError(message)
-            logger.warning("%s; using it.", message)
+        if chosen in capabilities.PATHS:
+            capabilities.fall_back(chosen, capabilities.spec_features(spec), spec.fallback_policy)
         left = _collect_side(left_lf, left_src, "left")
         right = _collect_side(right_lf, right_src, "right")
         l_idx = r_idx = np.zeros(0, dtype=np.int64)
@@ -4460,23 +4468,3 @@ def _stilts_candidate_pairs(
         result[right_row].to_numpy().astype(np.int64),
         result[SEP_COLUMN].to_numpy().astype(float),
     )
-
-
-def _stilts_unsupported(spec: MatchSpec) -> list[str]:
-    """The parts of ``spec`` that STILTS ``tmatch2`` cannot honour."""
-    unsupported = []
-    if spec.matcher not in {"sky", "skyerr"}:
-        unsupported.append(f"matcher={spec.matcher!r}")
-    if spec.matcher == "skyerr" and spec.target_epoch is not None:
-        unsupported.append("target-epoch skyerr uncertainty")
-    if spec.extra_distance_cols:
-        unsupported.append("extra_distance_cols")
-    if spec.prior_columns:
-        unsupported.append("prior_columns")
-    if spec.probabilistic:
-        unsupported.append("probabilistic scoring")
-    if spec.filter_expr:
-        unsupported.append("filter_expr")
-    if spec.pairwise_epochs:
-        unsupported.append("pairwise_epochs")
-    return unsupported

@@ -32,7 +32,7 @@ from typing import Any
 import numpy as np
 import polars as pl
 
-from . import auth, io_utils
+from . import auth, capabilities, io_utils
 from .astro_utils import (
     coord_arrays,
     epoch_jyear_expr,
@@ -140,6 +140,52 @@ def _side_overrides(params: dict[str, Any], side: int) -> dict[str, Any]:
         ):
             out[key[: -len(suffix)]] = value
     return out
+
+
+def _multi_features(
+    catalogues: list[Any], params: dict[str, Any], *, find: str, join_type: str
+) -> dict[str, Any]:
+    """The capability features of a multi-catalogue request.
+
+    ``find`` and ``join_type`` are the path's defaults when they are unset.
+    Building the request also validates every match option.
+    """
+    req = MatchRequest._from_checked_params(
+        catalogues[0],
+        catalogues[1],
+        **{
+            **params,
+            "find": params.get("find") or find,
+            "join_type": params.get("join_type") or join_type,
+        },
+    )
+    columns = any(params.get(f"columns_{side}") for side in range(1, len(catalogues) + 1))
+    return capabilities.request_features(req, columns=columns)
+
+
+def _ray_union_takes(
+    catalogues: list[Any],
+    output_file: str | Path | None,
+    params: dict[str, Any],
+    *,
+    union_match: bool,
+) -> bool:
+    """Whether ``engine='ray'`` runs a multi-catalogue request as ``ray-union``.
+
+    A full-outer join of files written to a HATS (or ``vos:``) output runs
+    the distributed union when it honours the whole request; otherwise the
+    sequential path runs, with the in-memory Ray engine for each step.
+    """
+    return (
+        (union_match or (params.get("join_type") or "1and2") in capabilities.FULL_OUTER_JOINS)
+        and output_file is not None
+        and (str(output_file).endswith(".hats") or str(output_file).startswith("vos:"))
+        and not any(isinstance(c, (pl.DataFrame, pl.LazyFrame)) for c in catalogues)
+        and capabilities.first_gap(
+            "ray-union", _multi_features(catalogues, params, find="all", join_type="1or2")
+        )
+        is None
+    )
 
 
 # Keywords N-way association reads besides the per-catalogue ones; values
@@ -372,8 +418,7 @@ def _mark_member(lf: pl.LazyFrame, ra_column: str, k: int) -> pl.LazyFrame:
 
 # Joins that keep rows without a catalogue-1 match, whose catalogue-1
 # position is therefore null.
-_FULL_OUTER_JOINS = frozenset({"1or2", "all"})
-_JOINS_WITH_RIGHT_ONLY_ROWS = _FULL_OUTER_JOINS | {"all2", "2not1"}
+_JOINS_WITH_RIGHT_ONLY_ROWS = capabilities.FULL_OUTER_JOINS | {"all2", "2not1"}
 
 
 def _project(
@@ -1336,7 +1381,7 @@ class CrossMatch:
         check_match_params(params, method="union_match", n_catalogues=len(catalogues))
         union_params = dict(params)
         join_type = params.get("join_type")
-        if join_type is not None and join_type not in _FULL_OUTER_JOINS:
+        if join_type is not None and join_type not in capabilities.FULL_OUTER_JOINS:
             raise CrossMatchError("union_match supports full-outer join types '1or2'/'all' only.")
         union_params["join_type"] = join_type or "1or2"
 
@@ -1469,11 +1514,7 @@ class CrossMatch:
               original dtype.
         """
         check_match_params(params, method="fof_match", n_catalogues=len(catalogues))
-        if params.get("find") not in (None, "all"):
-            raise CrossMatchError(
-                f"fof_match links every pair within the radius; find={params['find']!r} "
-                "does not apply."
-            )
+        capabilities.require("fof", {"find": params.get("find") or "all"})
         if len(catalogues) < 2:
             raise CrossMatchError(
                 "fof_match requires at least 2 catalogues, got %d" % len(catalogues),
@@ -1748,48 +1789,9 @@ class CrossMatch:
         """
         if output_file is None:
             raise CrossMatchError("engine='ray-union' requires an output file (-o/--output .hats).")
-        if params.get("find") not in (None, "all"):
-            raise CrossMatchError(
-                "engine='ray-union' enumerates counterpart combinations and does not "
-                f"support --matches {params.get('find')}. Use --matches all or omit --matches."
-            )
-        unsupported = [
-            key
-            for key in (
-                "id_join",
-                "extra_distance_cols",
-                "prior_columns",
-                "probabilistic",
-                "filter_expr",
-                "columns_1",
-                "columns_2",
-                "memory_budget_bytes",
-                "ra",
-                "dec",
-                "radius_deg",
-                "region",
-            )
-            if params.get(key) is not None
-            and params.get(key) is not False
-            and params.get(key) != []
-            and params.get(key) != {}
-        ]
-        if unsupported:
-            raise CrossMatchError(
-                "engine='ray-union' does not support "
-                + ", ".join(unsupported)
-                + "; use a pairwise or sequential engine for these options."
-            )
-        matcher = params.get("matcher") or "sky"
-        if matcher not in ("sky", "skyerr", "skyellipse"):
-            raise CrossMatchError(
-                f"engine='ray-union' supports matcher in ('sky', 'skyerr', 'skyellipse'), got matcher='{matcher}'."
-            )
-        if params.get("pm_prior") and params.get("target_epoch") is None:
-            raise CrossMatchError(
-                "engine='ray-union' does not support missing-motion priors without target_epoch; "
-                "set target_epoch or use the local candidate-release pipeline."
-            )
+        features = _multi_features(catalogues, params, find="all", join_type="1or2")
+        capabilities.require("ray-union", features)
+        matcher = features["matcher"]
         if params.get("target_epoch") is not None:
             pre_sources = [
                 self.resolve_source(cat, _side_overrides(params, i))
@@ -1805,12 +1807,6 @@ class CrossMatch:
                     "engine='ray-union' motion alignment requires source epoch and "
                     "proper-motion metadata (or pm_prior with epoch)."
                 )
-        join_type = params.get("join_type") or "1or2"
-        if join_type not in _FULL_OUTER_JOINS:
-            raise CrossMatchError(
-                "engine='ray-union' supports full-outer join types '1or2'/'all' only; "
-                f"got join_type='{join_type}'."
-            )
 
         from . import ray_cluster, ray_union
         from .mirror import ensure_mirrored, locate_mirrored
@@ -2035,51 +2031,9 @@ class CrossMatch:
             )
         if len(catalogues) < 2:
             raise CrossMatchError("engine='ray-anchor' needs an anchor and at least one survey.")
-        unsupported = [
-            key
-            for key in (
-                "id_join",
-                "extra_distance_cols",
-                "prior_columns",
-                "probabilistic",
-                "filter_expr",
-                "columns_1",
-                "columns_2",
-                "memory_budget_bytes",
-                "ra",
-                "dec",
-                "radius_deg",
-                "region",
-                "pm_prior",
-            )
-            if params.get(key) is not None
-            and params.get(key) is not False
-            and params.get(key) != []
-            and params.get(key) != {}
-        ]
-        if unsupported:
-            raise CrossMatchError(
-                "engine='ray-anchor' does not support "
-                + ", ".join(unsupported)
-                + "; use a pairwise or sequential engine for these options."
-            )
-        matcher = params.get("matcher") or "sky"
-        if matcher != "sky":
-            raise CrossMatchError(
-                "engine='ray-anchor' currently supports matcher='sky'; "
-                f"got matcher='{matcher}'. Use ray-union for skyerr/skyellipse."
-            )
-        find = params.get("find") or "best"
-        if find != "best":
-            raise CrossMatchError(
-                "engine='ray-anchor' always keeps the best counterpart per survey."
-            )
-        join_type = params.get("join_type") or "1and2"
-        if join_type not in ("1and2", "1or2", "all"):
-            raise CrossMatchError(
-                "engine='ray-anchor' always writes a left join from the anchor; "
-                f"got join_type='{join_type}'."
-            )
+        features = _multi_features(catalogues, params, find="best", join_type="all1")
+        capabilities.require("ray-anchor", features)
+        matcher = features["matcher"]
         if str(output_file).startswith("vos:"):
             raise CrossMatchError(
                 "engine='ray-anchor' currently writes a local HATS directory; "
@@ -2217,19 +2171,8 @@ class CrossMatch:
                 **params,
             )
             return None
-        if (
-            engine_choice == "ray"
-            and (union_match or (params.get("join_type") or "1and2") in ("1or2", "all"))
-            and output_file is not None
-            and (str(output_file).endswith(".hats") or str(output_file).startswith("vos:"))
-            and (params.get("matcher") or "sky") in ("sky", "skyerr", "skyellipse")
-            and params.get("find") in (None, "all")
-            and not params.get("id_join")
-            and not params.get("filter_expr")
-            and not params.get("extra_distance_cols")
-            and not params.get("prior_columns")
-            and not params.get("probabilistic")
-            and not any(isinstance(c, (pl.DataFrame, pl.LazyFrame)) for c in catalogues)
+        if engine_choice == "ray" and _ray_union_takes(
+            catalogues, output_file, params, union_match=union_match
         ):
             self._ray_union_multi(
                 catalogues,
@@ -2246,16 +2189,6 @@ class CrossMatch:
             lazy=True,
             **params,
         )
-        if (
-            len(catalogues) > 2
-            and req.spec.target_epoch is not None
-            and (req.spec.matcher != "sky" or req.spec.pm_prior)
-        ):
-            raise CrossMatchError(
-                "Sequential epoch alignment for more than two catalogues supports plain "
-                "sky matching with measured motion. The accumulated row does not carry "
-                "per-member propagated uncertainties. Use ray-union for an uncertainty-aware union."
-            )
         if req.memory_budget_bytes is not None:
             if union_match and len(catalogues) == 2:
                 from .out_of_core import match_to_output, preflight_request, spill_required
@@ -2273,42 +2206,14 @@ class CrossMatch:
                         spill_req, left, right, source_tags=True, progress_cb=progress_cb
                     )
                     return None
-            elif len(catalogues) > 2:
-                raise CrossMatchError(
-                    "Bounded-memory union matching currently supports exactly two local "
-                    "CSV/Parquet catalogues; N-way spill matching is not yet supported. "
-                    "Use --engine ray-union for distributed N-way unions."
-                )
             else:
-                raise CrossMatchError(
-                    "Bounded-memory matching currently supports pairwise crossmatch or "
-                    "two-catalogue union output only."
-                )
+                capabilities.require("sequential", {"memory_budget": True})
 
         if req.spec.matcher == "lr" and len(catalogues) > 2 and not union_match:
             # Likelihood ratios of three or more catalogues are one N-way
             # association (torchsky associate_many), not a chain of pairwise
             # matches against an accumulated position.
-            if req.spec.join_type not in ("1and2", "all1"):
-                raise CrossMatchError(
-                    "matcher='lr' with more than two catalogues supports join_type "
-                    f"'1and2' or 'all1', got {req.spec.join_type!r}"
-                )
-            unsupported = [
-                name
-                for name, value in (
-                    ("filter_expr", req.spec.filter_expr),
-                    ("extra_distance_cols", req.spec.extra_distance_cols),
-                    ("prior_columns", req.spec.prior_columns),
-                    ("probabilistic", req.spec.probabilistic),
-                )
-                if value
-            ]
-            if unsupported:
-                raise CrossMatchError(
-                    "matcher='lr' with more than two catalogues does not support "
-                    + ", ".join(unsupported)
-                )
+            capabilities.require("lr-association", capabilities.spec_features(req.spec))
             result = self._nway_impl(
                 catalogues,
                 output_file,
@@ -2327,6 +2232,9 @@ class CrossMatch:
             if result is None:
                 return None
             return result.lazy() if lazy else result
+
+        if len(catalogues) > 2:
+            capabilities.require("sequential", capabilities.spec_features(req.spec))
 
         # Resolve ALL sources up front.
         sources: list[CatalogueSource] = []
@@ -2793,6 +2701,10 @@ class CrossMatch:
             if spill_required(req, src1, src2):
                 self.last_spill_stats = match_to_output(req, src1, src2, progress_cb=progress_cb)
                 return None
+        elif req.memory_budget_bytes is not None:
+            capabilities.fall_back(
+                "non-local", capabilities.request_features(req), req.spec.fallback_policy
+            )
 
         result_lf = self._dispatch(src1, src2, req, progress_cb=progress_cb)
 
@@ -2933,25 +2845,14 @@ class CrossMatch:
         local_lf = local.lazy()
         remote_prefix = "2" if src1.is_local else "1"
 
+        # The server-side join is an optimisation: an explicit local engine,
+        # or a request it cannot honour, downloads the rows instead.
         if (
             remote.access_method == "cds_xmatch"
-            and not req.id_join
-            and req.spec.target_epoch is None
-            and not req.spec.pairwise_epochs
-            and not req.spec.diagnostics
-            and not req.probabilistic
-            and not req.spec.prior_columns
-            and req.spec.matcher == "sky"
-            and req.spec.find == "all"
-            and req.spec.join_type == "1and2"
-            and not req.spec.extra_distance_cols
-            and not req.spec.filter_expr
-            and not req.side1.columns
-            and not req.side2.columns
             and req.engine in (None, "auto")
-            and req.ra is None
-            and req.dec is None
-            and req.radius_deg is None
+            and not capabilities.fall_back(
+                "cds-server", capabilities.request_features(req), req.spec.fallback_policy
+            )
         ):
             from .remote_cds import cds_xmatch_local_remote
 
@@ -2985,23 +2886,10 @@ class CrossMatch:
             src1.access_method == "tap"
             and src2.access_method == "tap"
             and src1.tap_url == src2.tap_url
-            and not req.id_join
-            and req.spec.target_epoch is None
-            and not req.spec.pairwise_epochs
-            and not req.spec.diagnostics
-            and not req.probabilistic
-            and not req.spec.prior_columns
-            and req.spec.matcher == "sky"
-            and req.spec.find == "all"
-            and req.spec.join_type == "1and2"
-            and not req.spec.extra_distance_cols
-            and not req.spec.filter_expr
-            and not req.side1.columns
-            and not req.side2.columns
             and req.engine in (None, "auto")
-            and req.ra is None
-            and req.dec is None
-            and req.radius_deg is None
+            and not capabilities.fall_back(
+                "tap-server", capabilities.request_features(req), req.spec.fallback_policy
+            )
         ):
             from .remote_tap import tap_self_join
 

@@ -131,7 +131,7 @@ def test_fof_rejects_a_find_mode(wide_pair):
     from xmatcher.exceptions import CrossMatchError
 
     a, b = wide_pair
-    with pytest.raises(CrossMatchError, match="find='best' does not apply"):
+    with pytest.raises(CrossMatchError, match="fof_match cannot honor find='best'"):
         CrossMatch().fof_match([str(a), str(b)], radius_arcsec=1.0, find="best")
 
 

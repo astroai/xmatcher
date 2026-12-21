@@ -415,13 +415,20 @@ def test_frame_overrides_reach_typed_and_params_matching():
         CrossMatch().crossmatch(frame, frame, frame_1="galactic", frame_2="icrs", engine="fast")
 
 
-@pytest.mark.parametrize("motion", [{"target_epoch": 2016.0}, {"pm_prior": True}])
-def test_distributed_union_rejects_unimplemented_motion(tmp_path, motion):
+@pytest.mark.parametrize(
+    ("motion", "message"),
+    [
+        ({"target_epoch": 2016.0}, "ray-union.*motion"),
+        # Validated as for every other path (MatchSpec).
+        ({"pm_prior": True}, "pm_prior .* requires target_epoch"),
+    ],
+)
+def test_distributed_union_rejects_unimplemented_motion(tmp_path, motion, message):
     from xmatcher import CrossMatch
     from xmatcher.exceptions import CrossMatchError
 
     frame = pl.DataFrame({"id": [1], "ra": [10.0], "dec": [0.0]})
-    with pytest.raises(CrossMatchError, match="ray-union.*motion"):
+    with pytest.raises(CrossMatchError, match=message):
         CrossMatch().union_match(
             [frame, frame],
             output_file=tmp_path / "union.hats",
