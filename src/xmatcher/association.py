@@ -1924,39 +1924,45 @@ def _build_components(
         return []
     left = sources.join(nodes, on=_KEY, how="left", maintain_order="left")["node"].to_numpy()
     right = candidates.join(nodes, on=_KEY, how="left", maintain_order="left")["node"].to_numpy()
-    members = nodes.with_columns(component=pl.Series(_component_labels(nodes.height, left, right)))
+    labels = _component_labels(nodes.height, left, right)
+    members = nodes.select(*_KEY).with_columns(component=pl.Series(labels)).sort("component", *_KEY)
+    del nodes, left, right, labels
 
-    releases = {
-        release: _json_str(_text(release, "input_release_id"))
-        for release in members["input_release_id"].unique().to_list()
-    }
+    names = members["input_release_id"].unique().sort().to_list()
+    codes = {_text(name, "input_release_id"): code for code, name in enumerate(names)}
     members = members.with_columns(
         line=pl.concat_str(
             pl.lit('{"input_release_id":'),
-            pl.col("input_release_id").replace_strict(releases, return_dtype=pl.String),
+            pl.col("input_release_id").replace_strict(
+                {name: _json_str(name) for name in names}, return_dtype=pl.String
+            ),
             pl.lit(',"member_id":'),
             pl.lit(json_text(members["member_id"], "member_id")),
             pl.lit("}\n"),
         )
-    ).sort("component", *_KEY)
-    components = members.group_by("component", maintain_order=True).agg(
-        pl.col("line").str.join(""), pl.len().alias("count"), *_KEY
     )
+    # Each component's members are one block of rows, blocks in label order.
     identity = pl.concat_str(
         pl.lit(f'{{"association_release_id":{_json_str(association_release_id)},"member_count":'),
         pl.col("count").cast(pl.String),
         pl.lit(',"members_sha256":"sha256:'),
-        pl.col("line").map_batches(sha256_hex, return_dtype=pl.String),
+        pl.col("lines").map_batches(sha256_hex, return_dtype=pl.String),
         pl.lit(f'","schema_version":"{ASSOCIATION_COMPONENT_SCHEMA_VERSION}"}}'),
     )
-    components = components.select(
-        "component",
-        *_KEY,
-        (
-            pl.lit(f"{ASSOCIATION_COMPONENT_SCHEMA_VERSION}:")
-            + identity.map_batches(sha256_hex, return_dtype=pl.String)
-        ).alias("component_id"),
+    components = (
+        members.group_by("component", maintain_order=True)
+        .agg(pl.len().alias("count"), pl.col("line").str.join("").alias("lines"))
+        .select(
+            "component",
+            (pl.col("count").cum_sum() - pl.col("count")).alias("start"),
+            "count",
+            (
+                pl.lit(f"{ASSOCIATION_COMPONENT_SCHEMA_VERSION}:")
+                + identity.map_batches(sha256_hex, return_dtype=pl.String)
+            ).alias("component_id"),
+        )
     )
+    members = members.drop("line")
     if parent_members is None:
         components = components.with_columns(parents=pl.lit([], dtype=pl.List(pl.String)))
     else:
@@ -1968,14 +1974,23 @@ def _build_components(
         components = components.join(overlaps, on="component", how="left").with_columns(
             pl.col("parents").fill_null([])
         )
+    components = components.sort("component_id").select("component_id", "start", "count", "parents")
+    # Python strings for the members, with one object per input release.
+    member_releases = [
+        names[code]
+        for code in members["input_release_id"]
+        .replace_strict(codes, return_dtype=pl.UInt32)
+        .to_list()
+    ]
+    member_ids = members["member_id"].to_list()
+    del members
     result = []
-    for component_id, member_releases, member_ids, parents in (
-        components.sort("component_id").select("component_id", *_KEY, "parents").iter_rows()
-    ):
+    for component_id, begin, count, parents in components.iter_rows():
+        end = begin + count
         component = object.__new__(AssociationComponent)
         component.__dict__.update(
             association_release_id=association_release_id,
-            members=tuple(map(_trusted_member, member_releases, member_ids)),
+            members=tuple(map(_trusted_member, member_releases[begin:end], member_ids[begin:end])),
             parent_component_ids=tuple(parents),
             component_id=component_id,
         )
