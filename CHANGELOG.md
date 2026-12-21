@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `r_Mn1`, `r_Mo1` in Gaia-ESO) failed layer 5 as text magnitudes. A band
   letter and `m` or `mag` must now end the name or a part of it (`j_m`,
   `Gmag`, `j_m_ext`, `Vmag1`).
+- `qa-hats` layer 5 no longer warns on inverse variances of 0, the usual
+  "no measurement" (SDSS, DESI, Legacy Surveys): only a negative ivar is
+  invalid. Each error/ivar column reports `zero_count`; errors must still be
+  positive.
 
 ### Changed
 

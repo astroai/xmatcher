@@ -378,6 +378,35 @@ def test_qa_hats_detects_duplicate_ids_and_non_pd_cov_and_ps1_ndet(tmp_path: Pat
     assert l5["errors_and_ivars"]["gMeanPSFMagErr"]["le_zero_count"] == 2
 
 
+def test_qa_hats_zero_ivar_is_no_measurement_but_negative_ivar_warns(tmp_path: Path) -> None:
+    """An inverse variance of 0 (no measurement) is counted, not warned; < 0 is; an error must be > 0."""
+    n = 40
+    df = pl.DataFrame(
+        {
+            "objID": list(range(n)),
+            "ra": np.linspace(45.0, 45.2, n),
+            "dec": np.linspace(20.0, 20.2, n),
+            "FLUX_G": [0.0] * 10 + [12.5] * (n - 10),
+            "FLUX_IVAR_G": [0.0] * 10 + [3.0] * (n - 10),
+            "FLUX_IVAR_R": [0.0] * 10 + [-1.0] * 2 + [3.0] * (n - 12),
+            "FLUX_G_ERR": [0.0] * 3 + [0.1] * (n - 3),
+        }
+    )
+    tree = _write_hats_v1(tmp_path / "ivar", df, survey_id="objID", threshold=100)
+    errs = ["FLUX_IVAR_G", "FLUX_IVAR_R", "FLUX_G_ERR"]
+    rep = qa_hats(
+        tree, tmp_path / "qa_ivar", id_cols=["objID"], phot_cols=["FLUX_G"], err_cols=errs
+    )
+    l5 = rep["layers"]["layer5_photometry"]
+    ev = l5["errors_and_ivars"]
+    assert (ev["FLUX_IVAR_G"]["zero_count"], ev["FLUX_IVAR_G"]["le_zero_count"]) == (10, 10)
+    assert (ev["FLUX_IVAR_R"]["zero_count"], ev["FLUX_IVAR_R"]["le_zero_count"]) == (10, 12)
+    assert not any("FLUX_IVAR_G" in w for w in l5["warnings"])
+    assert any("'FLUX_IVAR_R' has 2 values < 0" in w for w in l5["warnings"])
+    assert any("'FLUX_G_ERR' has 3 values <= 0" in w for w in l5["warnings"])
+    assert l5["verdict"] == "WARN"
+
+
 def test_qa_hats_acl_enforcement_and_sample_parts(tmp_path: Path) -> None:
     """Layer 6 enforces public (o+rX) and private (o-rwx) POSIX modes; sample_parts caps L2-L6."""
     df = pl.DataFrame(
