@@ -1,6 +1,6 @@
 """Real-catalogue benchmark suite comparing xmatcher matcher engines.
 
-Runs the three xmatcher in-process tiers (astropy, fast/cKDTree, zone/HEALPix)
+Runs the xmatcher in-process engines (astropy, and fast on torchsky's zone index)
 plus STILTS (when ``--run-stilts`` is passed) against real astronomical
 catalogues.  Measures wall-clock time, match counts, and separation agreement
 between engines.

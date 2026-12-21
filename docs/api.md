@@ -583,7 +583,12 @@ Paths outside the `engine` switch:
 `fast` and `astropy` are alternative in-process candidate
 searches. Their relative speed depends on catalogue sizes, candidate density
 and hardware; measure on representative data with
-[`scripts/bench_engines.py`](../scripts/bench_engines.py). The zone index, the
+[`scripts/bench_engines.py`](../scripts/bench_engines.py) (`pixi run bench --help`):
+identity, displaced-counterpart, crowded and `skyerr` workloads, each run
+checked against the true pairs or the `fast` engine's, plus wide-table and
+CLI timings, a choice of engines (Ray starts only when chosen), and JSON
+results that a later run compares against as a baseline. CI keeps each
+`pixi run bench-smoke` result as the `bench-linux` artifact. The zone index, the
 search radius per matcher and the `extra_distance_cols` ranking are described
 in [algorithms §3](algorithms.md#3-candidate-search).
 
