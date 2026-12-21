@@ -81,6 +81,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   elapsed time in the summary line.
 - `scripts/bench_releases.py` times observation, candidate and association
   release building on synthetic data, with peak memory per step.
+- `xmatcher.capabilities`: one table of what each execution path honours
+  (in-memory engines, the bounded-memory path, HATS-native, `ray-union`,
+  `ray-anchor`, the sequential, FoF and N-way paths, server-side CDS XMatch
+  and TAP joins). Every engine gate reads it; a gap raises, falls back under
+  `fallback_policy`, or reroutes to a general path (logged), as the path
+  declares. `docs/api.md` lists the table.
+- HATS-native matching runs as pixel tasks for mixed-order trees,
+  `skyerr`/`skyellipse`, every join type (right-only rows added from row
+  identities), `find="unique"`/`"mutual"` with outer joins, and target
+  epochs (each pixel's margin grows by the measured motion halos). Results
+  equal the global match's; rows come per pixel, then right-only rows.
+- Bounded-memory matches write `.hats` outputs through the streaming
+  converter, and estimate their candidate pairs before matching (stats
+  `estimated_candidate_rows`, `estimated_candidate_bytes`).
 - One per-catalogue option syntax for any number of catalogues: `--KEY-N
   VALUE` is the keyword `KEY_N` (`--ra-column-3 RAdeg`).
 - `xmatcher match --help` shows the common options; `--help-all` (also
@@ -226,6 +240,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `sep_arcsec` and `p_match`, each pair column holds the latest step's value.
 - An empty `auf`, `macauff`, `ml` or `xgb` match keeps its score column.
 - `convert` reports invalid option values as `OptionError` (CLI exit 2).
+- A catalogue dated row by row without motion, projected with `columns_N`
+  and matched at a `target_epoch`, failed with a missing epoch column.
+- A dense field could fill the disk or exceed the memory budget of a
+  bounded-memory match unannounced: candidates beyond the free disk are an
+  error, and beyond the budget a warning (an error under
+  `fallback_policy="error"`).
 - A `ray-anchor` tree's `_metadata` and `_common_metadata` no longer carry one
   partition's dropped-row counts and writer record as if they described the
   tree; each partition keeps its own.
@@ -291,6 +311,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `OptionError`/`UnknownOptionError` now exit 2 (they exited 1).
 - `discover` on an unconfigured public endpoint uses the credentials `adopt`
   uses.
+- **Breaking:** option combinations no path runs raise `OptionError` (CLI
+  exit 2) instead of `CrossMatchError` (exit 1): capability gaps, `nway` with
+  `filter_expr`, the `ray-anchor`/`ray-union` output checks,
+  `anchor_partitions` without `ray-anchor`, a `union_match` join other than a
+  full outer join, and `columns_N` on HATS inputs.
+- **Breaking:** one epoch alignment (`matchers.align_to_epoch`) for every
+  path, so every engine moves the same rows the same way. A dated catalogue
+  without motion away from the target epoch keeps its positions with a
+  warning (an error under `fallback_policy="error"`, or for `skyerr`); rows
+  without their own epoch take the catalogue's; a catalogue that declares
+  neither an epoch nor motion is taken to be at the target epoch.
+- **Breaking:** `union_match` no longer runs `ray-anchor`; use
+  `anchor_match`.
+- The bounded-memory path accepts `pm_prior` and astrometric-covariance
+  `skyerr`; a memory budget on HATS or remote inputs follows
+  `fallback_policy`; `lr` with three or more catalogues at a `target_epoch`
+  runs the aligned N-way association; `match --plan` reports the same
+  `ray-union` and N-way routes the match takes.
 - `qa-hats` moves Gaia positions and converts epochs with the matcher's
   functions (`propagate_proper_motion`, `epoch_to_jyear`), so its checks
   validate the positions a match uses.
@@ -317,6 +355,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - LightGBM from the `ml` extra.
 - The `vos` command-line backend of `vos:` roots: vostools installs no `vos`
   command, so only the python `vos` client (`pip install vos`) was ever used.
+- `matchers._apply_proper_motion`, `_apply_pm_drift_prior`,
+  `_missing_motion` and `_stilts_unsupported`, `out_of_core._align_epoch` and
+  `_has_errors`: `align_to_epoch` and the capability table replace them.
 - **Breaking:** the other CLI spellings: `--radius`, `--matcher`,
   `--max-error`, `--join` (and its values, including `all`), `--find`,
   `--filter-expr`, `--ra1`/`--dec1`/`--ra2`/`--dec2`/`--id1`/`--id2`,
