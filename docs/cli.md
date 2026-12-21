@@ -235,7 +235,7 @@ xmatcher match xray.fits optical.parquet --match-method scaled-positional-errors
 
 | Option | Default | Description |
 |---|---|---|
-| `--hats-split-rows INT` | `100000` | Row count above which HATS writers subdivide a HEALPix cell. Ray also uses this value as a leaf row estimate if it cannot read the footer count. |
+| `--hats-split-rows INT` | `100000` | Row count above which HATS writers subdivide a HEALPix cell. |
 | `--memory-budget-bytes INT` | none | Memory budget for two local CSV or Parquet catalogues. Above this size the match uses temporary files. |
 | `--scratch-dir PATH` | system temp | Parent directory for memory-limited matching. Its work there is checkpointed: rerunning an interrupted command resumes it. |
 | `--partition-order ORDER` | `auto` | Sky partition order for memory-limited matching, from 0 to 12 or `auto`. |

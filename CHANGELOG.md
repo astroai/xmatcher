@@ -249,6 +249,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A `.hats` match output at a `target_epoch` records it as
   `hats_coordinate_epoch`: its positions were moved there. Only the
   bounded-memory path recorded it before.
+- `ray-union` and `ray-anchor` size their tasks from every partition's real
+  row count, read from its Parquet footers on `vos:` roots as on local ones;
+  they assumed `--hats-split-rows` rows for a partition whose footer they did
+  not read. A footer that cannot be read is now an error naming the file,
+  and an unlisted partition is checked from its footer, never read whole.
 - A `ray-anchor` tree's `_metadata` and `_common_metadata` no longer carry one
   partition's dropped-row counts and writer record as if they described the
   tree; each partition keeps its own.
@@ -327,6 +332,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   neither an epoch nor motion is taken to be at the target epoch.
 - **Breaking:** `union_match` no longer runs `ray-anchor`; use
   `anchor_match`.
+- **Breaking:** `ray_union_match`, `ray_anchor_match`, `build_union_plan`
+  and `build_anchor_plan` take no `hats_threshold`: partition sizes come from
+  the input trees, and row counts from their footers. The Ray sizing errors
+  name re-tiling the input (`convert --hats-split-rows`) instead of a match
+  option that had no effect on them.
 - The bounded-memory path accepts `pm_prior` and astrometric-covariance
   `skyerr`; a memory budget on HATS or remote inputs follows
   `fallback_policy`; `lr` with three or more catalogues at a `target_epoch`

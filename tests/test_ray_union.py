@@ -196,7 +196,6 @@ def test_union_plan_rejects_missing_partitions_for_nonempty_hats(tmp_path: Path)
         ray_union.build_union_plan(
             [source],
             sep_arcsec=2.0,
-            hats_threshold=100,
             task_rows=1000,
             chunk_memory_gb=1.0,
             max_tuples=100,
@@ -273,9 +272,7 @@ def test_ray_union_3catalogue_vs_oracle(tmp_path: Path) -> None:
     src_b = _tiled_catalogue(tmp_path / "b", "b", b, threshold=15)
     src_c = _tiled_catalogue(tmp_path / "c", "c", c, threshold=15)
     out = tmp_path / "out"
-    ray_union.ray_union_match(
-        [src_a, src_b, src_c], sep_arcsec=5.0, output_file=str(out), hats_threshold=15
-    )
+    ray_union.ray_union_match([src_a, src_b, src_c], sep_arcsec=5.0, output_file=str(out))
 
     plan = ray_union.last_plan()
     assert plan is not None
@@ -390,7 +387,6 @@ def test_ray_union_matches_brute_force_oracle(tmp_path: Path) -> None:
         [src_a, src_b],
         sep_arcsec=30.0,
         output_file=str(out),
-        hats_threshold=1_000_000,
         max_tuples=100_000,
     )
 
@@ -476,9 +472,7 @@ def test_far_partner_rows_survive_as_singles(tmp_path: Path) -> None:
     src_a = _catalogue(base / "a", "a", a)
     src_b = _catalogue(base / "b", "b", b)
     out = tmp_path / "out"
-    ray_union.ray_union_match(
-        [src_a, src_b], sep_arcsec=5.0, output_file=str(out), hats_threshold=1_000_000
-    )
+    ray_union.ray_union_match([src_a, src_b], sep_arcsec=5.0, output_file=str(out))
 
     pixels = hats_native.list_hats_pixels(out)
     total = sum(pl.read_parquet(p).height for _, _, p in pixels)
@@ -544,7 +538,7 @@ def _tiled_catalogue(root: Path, name: str, df: pl.DataFrame, threshold: int) ->
 
 def test_rest_partition_rows_emitted_once(tmp_path: Path) -> None:
     """Regression: rows of a partition no earlier cone covers were emitted
-    TWICE (own centre chunk + rest task).  Fine tiling (hats_threshold=15)
+    TWICE (own centre chunk + rest task).  Fine input tiling (threshold=15)
     with a far-flung B cluster: the far partition is genuinely uncovered, and
     the covered near rows are identical twins of A rows (matched at 0")."""
     a = pl.DataFrame(
@@ -564,9 +558,7 @@ def test_rest_partition_rows_emitted_once(tmp_path: Path) -> None:
     src_a = _tiled_catalogue(tmp_path / "a", "a", a, threshold=15)
     src_b = _tiled_catalogue(tmp_path / "b", "b", b, threshold=15)
     out = tmp_path / "out"
-    ray_union.ray_union_match(
-        [src_a, src_b], sep_arcsec=5.0, output_file=str(out), hats_threshold=15
-    )
+    ray_union.ray_union_match([src_a, src_b], sep_arcsec=5.0, output_file=str(out))
 
     plan = ray_union.last_plan()
     assert plan is not None
@@ -795,7 +787,6 @@ def test_union_counts_centre_rows_with_several_mates(tmp_path: Path) -> None:
     plan = ray_union.build_union_plan(
         sources,
         sep_arcsec=1.0,
-        hats_threshold=100,
         task_rows=100,
         chunk_memory_gb=1.0,
         max_tuples=10,
@@ -955,7 +946,6 @@ def test_union_mixed_orders_oracle(tmp_path: Path) -> None:
         [src_a, src_b, src_c],
         sep_arcsec=60.0,
         output_file=str(out),
-        hats_threshold=1_000_000,
         max_tuples=100_000,
     )
     df = _read_output(out)
@@ -1012,7 +1002,6 @@ def test_union_ring_input_converted(tmp_path: Path) -> None:
         [src_a, src_b],
         sep_arcsec=60.0,
         output_file=str(out),
-        hats_threshold=1_000_000,
         max_tuples=100_000,
     )
 
@@ -1060,7 +1049,6 @@ def test_ray_init_without_address_starts_private_local_cluster(tmp_path: Path, m
             [a, b],
             sep_arcsec=60.0,
             output_file=str(out),
-            hats_threshold=1_000_000,
             max_tuples=100_000,
         )
         assert [call["address"] for call in calls] == ["local"]
@@ -1161,7 +1149,6 @@ def test_union_output_dir_convention_for_deep_pixels(tmp_path: Path) -> None:
         [src_a, src_b],
         sep_arcsec=5.0,
         output_file=str(out),
-        hats_threshold=1_000_000,
         max_tuples=1_000,
     )
 
@@ -1378,7 +1365,6 @@ def test_dense_block_is_split_to_fit_the_task_estimate(tmp_path: Path, monkeypat
         plan = ray_union.build_union_plan(
             sources,
             sep_arcsec=2.0,
-            hats_threshold=10_000,
             task_rows=10_000,
             chunk_memory_gb=1.0,
             max_tuples=100,
@@ -1414,7 +1400,6 @@ def test_union_refuses_a_budget_below_one_output_block(tmp_path: Path) -> None:
         ray_union.build_union_plan(
             _dense_pair(tmp_path),
             sep_arcsec=2.0,
-            hats_threshold=10_000,
             task_rows=10_000,
             chunk_memory_gb=1e-5,
             max_tuples=10_000,
@@ -1487,7 +1472,7 @@ def test_ray_union_output_is_a_strictly_valid_hats_catalogue(tmp_path: Path) -> 
         ),
     )
     out = tmp_path / "union.hats"
-    ray_union.ray_union_match([a, b], sep_arcsec=1.0, output_file=str(out), hats_threshold=50)
+    ray_union.ray_union_match([a, b], sep_arcsec=1.0, output_file=str(out))
 
     assert is_valid_catalog(out, strict=True)
     rows = hats.read_hats(out).catalog_info.total_rows

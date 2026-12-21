@@ -598,10 +598,7 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
         metavar="ROWS",
         type=int,
         default=100_000,
-        help=more(
-            "Subdivide a HEALPix cell above this row count when writing HATS. "
-            "Also used to estimate leaf sizes when Ray cannot read row counts."
-        ),
+        help=more("Subdivide a HEALPix cell above this row count when writing HATS."),
     )
     g_storage.add_argument(
         "--memory-budget-bytes",

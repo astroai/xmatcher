@@ -673,8 +673,8 @@ def test_cli_anchor_partitions_reach_the_engine(monkeypatch, tmp_path: Path) -> 
     assert exc.value.code == 2
 
 
-def test_footer_row_count_sums_npix_directories(tmp_path: Path) -> None:
-    from xmatcher.ray_union import _footer_row_count
+def test_row_count_sums_npix_directories_and_names_an_unreadable_footer(tmp_path: Path) -> None:
+    from xmatcher.ray_union import _row_count
     from xmatcher.storage import LocalStorage
 
     part = tmp_path / "dataset" / "Norder=3" / "Dir=0" / "Npix=158"
@@ -682,10 +682,39 @@ def test_footer_row_count_sums_npix_directories(tmp_path: Path) -> None:
     pl.DataFrame({"a": [1, 2]}).write_parquet(part / "part0.parquet")
     pl.DataFrame({"a": [3, 4, 5]}).write_parquet(part / "part1.parquet")
     pl.DataFrame({"a": [9]}).write_parquet(part.parent / "Npix=159.parquet")
+    (part.parent / "Npix=160.parquet").write_bytes(b"not parquet")
     storage = LocalStorage(str(tmp_path))
-    assert _footer_row_count(storage, "dataset/Norder=3/Dir=0/Npix=158") == 5
-    assert _footer_row_count(storage, "dataset/Norder=3/Dir=0/Npix=159.parquet") == 1
-    assert _footer_row_count(storage, "dataset/Norder=3/Dir=0/missing.parquet") is None
+    assert _row_count(storage, "dataset/Norder=3/Dir=0/Npix=158") == 5
+    assert _row_count(storage, "dataset/Norder=3/Dir=0/Npix=159.parquet") == 1
+    for rel in (
+        "dataset/Norder=3/Dir=0/missing.parquet",
+        "dataset/Norder=3/Dir=0/Npix=160.parquet",
+    ):
+        with pytest.raises(CrossMatchError, match=rel):
+            _row_count(storage, rel)
+
+
+def test_partition_rows_come_from_footers_on_any_storage(tmp_path: Path) -> None:
+    """A non-local root's rows are its footers' counts, never a guessed size."""
+    from xmatcher.ray_union import PartitionPlan, _partition_rows, _prefetch_rows
+    from xmatcher.storage import LocalStorage, Storage
+
+    class Remote(Storage):
+        def __init__(self, root: Path) -> None:
+            self.root = f"vos:test/{root.name}"
+            self._local = LocalStorage(str(root))
+
+        def parquet_footers(self, rel: str):  # type: ignore[no-untyped-def]
+            return self._local.parquet_footers(rel)
+
+    for pix, n in ((1, 3), (2, 7)):
+        pl.DataFrame({"a": list(range(n))}).write_parquet(tmp_path / f"Npix={pix}.parquet")
+    storage = Remote(tmp_path)
+    parts = [PartitionPlan(order=0, pix=pix, rel=f"Npix={pix}.parquet") for pix in (1, 2)]
+    _prefetch_rows([(part, storage) for part in parts], threads=2)
+    assert [part.est_rows for part in parts] == [3, 7]
+    with pytest.raises(CrossMatchError, match="vos:test/.*Npix=3.parquet"):
+        _partition_rows(PartitionPlan(order=0, pix=3, rel="Npix=3.parquet"), storage)
 
 
 # --------------------------------------------------------------------------- #
@@ -822,9 +851,9 @@ def test_surveys_without_motion_skip_propagation(survey_tree: Path, monkeypatch)
     assert calls  # the anchor moves
 
 
-def test_prefetch_est_rows_reads_every_footer(mixed_order_trees: Path) -> None:
-    from xmatcher.ray_anchor import _prefetch_est_rows
-    from xmatcher.ray_union import _footer_row_count
+def test_prefetch_rows_reads_every_footer(mixed_order_trees: Path) -> None:
+    from xmatcher.ray_anchor import _prefetch_rows
+    from xmatcher.ray_union import _row_count
     from xmatcher.storage import open_storage
 
     plan = build_anchor_plan(
@@ -837,8 +866,8 @@ def test_prefetch_est_rows_reads_every_footer(mixed_order_trees: Path) -> None:
     storage = open_storage(survey.root)
     for part in survey.partitions:
         part.est_rows = None
-    _prefetch_est_rows([(p, storage) for p in survey.partitions], 100_000, threads=4)
+    _prefetch_rows([(p, storage) for p in survey.partitions], threads=4)
     assert [p.est_rows for p in survey.partitions] == [
-        _footer_row_count(storage, p.rel) for p in survey.partitions
+        _row_count(storage, p.rel) for p in survey.partitions
     ]
     assert sum(p.est_rows for p in survey.partitions) == 3000

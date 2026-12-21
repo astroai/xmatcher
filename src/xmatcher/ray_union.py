@@ -129,7 +129,7 @@ class PartitionPlan:
     order: int  # HEALPix order (depth)
     pix: int  # nested pixel index at that order
     rel: str  # storage-relative path of the partition parquet file
-    est_rows: int | None = None  # footer row count when cheap, else hats_threshold
+    est_rows: int | None = None  # footer row count, read once
     #: Largest move of any row to the plan's target epoch, degrees (0 without one).
     motion_deg: float = 0.0
 
@@ -330,25 +330,19 @@ def _pool_row_bytes(
     return per_row
 
 
-def _footer_row_count(storage: Storage, rel: str) -> int | None:
-    """Parquet footer row count (None when unavailable, e.g. remote).
+def _row_count(storage: Storage, rel: str) -> int:
+    """Rows of the Parquet file or ``Npix=N/`` partition directory at ``rel``.
 
-    A partition may be one ``Npix=N.parquet`` file or an ``Npix=N/``
-    directory of Parquet files (e.g. Euclid DR1 MER); the latter sums its
-    files' footers.
+    Read from the footers only, on any storage
+    (:meth:`~xmatcher.storage.Storage.parquet_row_count`); a footer that
+    cannot be read is an error naming the file.
     """
-    if isinstance(storage, LocalStorage):
-        try:
-            import pyarrow.parquet as pq  # noqa: PLC0415
-
-            path = Path(storage.root) / rel
-            files = _pixel_parquet_files(path)
-            if not files:
-                return None
-            return int(sum(pq.read_metadata(f).num_rows for f in files))
-        except Exception:  # noqa: BLE001
-            return None
-    return None
+    try:
+        return storage.parquet_row_count(rel)
+    except (OSError, ValueError) as exc:
+        raise CrossMatchError(
+            f"cannot read the Parquet footer of {str(storage.root).rstrip('/')}/{rel}: {exc}"
+        ) from exc
 
 
 def _catalogue_root(src: CatalogueSource, cache_root: str | None) -> tuple[str, str]:
@@ -453,10 +447,10 @@ def _validate_partition_inventory(
 ) -> None:
     """Check the partition files against the tree's declared inventory.
 
-    With ``count_rows`` (and a local root) every footer is read: each
-    partition's ``est_rows`` is set and the total must match ``hats_nrows``.
-    Without it only the inventory is compared, so a planner that reads
-    footers lazily keeps doing so.
+    With ``count_rows`` every footer is read: each partition's ``est_rows``
+    is set and the total must match ``hats_nrows``. Without it only the
+    inventory is compared (and the footers of unlisted partitions read), so
+    a planner that reads footers lazily keeps doing so.
     """
     declared = _declared_pixels(rel, storage)
     on_disk = {(part.order, part.pix) for part in parts}
@@ -465,36 +459,18 @@ def _validate_partition_inventory(
     if len(on_disk) != len(parts):
         raise CrossMatchError(f"Catalogue '{source}' has duplicate HATS partitions.")
     total = 0
-    counted = count_rows and isinstance(storage, LocalStorage)
-    if counted:
-        for part, count in zip(parts, _footer_row_counts(storage, parts), strict=True):
-            if count is None:
-                raise CrossMatchError(
-                    f"Catalogue '{source}': cannot read Parquet footer {part.rel}"
-                )
-            part.est_rows = count
-            total += count
+    if count_rows:
+        _prefetch_rows([(part, storage) for part in parts])
+        total = sum(_partition_rows(part, storage) for part in parts)
     if declared is not None:
         missing = declared - on_disk
         # A source can have placeholder files for empty sky pixels. Accept
-        # extra partitions only when they hold no rows.  Footers counted above
-        # are reused; otherwise only the unlisted files are read, and they are
-        # empty placeholders unless the inventory is wrong.
-        for part in parts:
-            if (part.order, part.pix) not in declared and part.est_rows is None:
-                count = _footer_row_count(storage, part.rel)
-                if count is None:
-                    try:
-                        count = storage.read_parquet(part.rel).height
-                    except Exception as exc:  # noqa: BLE001
-                        raise CrossMatchError(
-                            f"Catalogue '{source}': cannot read unlisted partition {part.rel}"
-                        ) from exc
-                part.est_rows = count
+        # extra partitions only when they hold no rows: their footers are
+        # read (or reused), and they are empty unless the inventory is wrong.
         unlisted = {
             (part.order, part.pix)
             for part in parts
-            if (part.order, part.pix) not in declared and part.est_rows != 0
+            if (part.order, part.pix) not in declared and _partition_rows(part, storage) != 0
         }
         if missing or unlisted:
             raise CrossMatchError(
@@ -502,7 +478,12 @@ def _validate_partition_inventory(
                 f"({len(missing)} missing, {len(unlisted)} unlisted)."
             )
     advertised = props.get("hats_nrows")
-    if counted and advertised is not None and advertised.isdecimal() and total != int(advertised):
+    if (
+        count_rows
+        and advertised is not None
+        and advertised.isdecimal()
+        and total != int(advertised)
+    ):
         raise CrossMatchError(
             f"Catalogue '{source}' advertises {advertised} HATS rows, but its files contain {total}."
         )
@@ -516,11 +497,10 @@ def _catalogue_schema(storage: Storage, rel: str) -> dict[str, pl.DataType]:
         return {}
 
 
-def _est_rows(part: PartitionPlan, storage: Storage, fallback: int) -> int:
-    if part.est_rows is not None:
-        return part.est_rows
-    count = _footer_row_count(storage, part.rel)
-    part.est_rows = count if count is not None else fallback
+def _partition_rows(part: PartitionPlan, storage: Storage) -> int:
+    """A partition's rows, from its footers: read once, then kept in ``est_rows``."""
+    if part.est_rows is None:
+        part.est_rows = _row_count(storage, part.rel)
     return part.est_rows
 
 
@@ -528,32 +508,18 @@ def _est_rows(part: PartitionPlan, storage: Storage, fallback: int) -> int:
 _FOOTER_THREADS = 16
 
 
-def _footer_row_counts(
-    storage: Storage, parts: Sequence[PartitionPlan], threads: int = _FOOTER_THREADS
-) -> list[int | None]:
-    """:func:`_footer_row_count` of every partition, read on a thread pool."""
-    threads = min(threads, len(parts))
-    if threads <= 1:
-        return [_footer_row_count(storage, part.rel) for part in parts]
-    with ThreadPoolExecutor(max_workers=threads) as pool:
-        return list(pool.map(lambda part: _footer_row_count(storage, part.rel), parts))
-
-
-def _prefetch_est_rows(
-    parts: Sequence[tuple[PartitionPlan, Storage]],
-    fallback: int,
-    *,
-    threads: int = _FOOTER_THREADS,
+def _prefetch_rows(
+    parts: Sequence[tuple[PartitionPlan, Storage]], *, threads: int = _FOOTER_THREADS
 ) -> None:
-    """Fill ``est_rows`` (footer row counts) of ``parts`` with a thread pool."""
+    """Fill the ``est_rows`` of ``parts`` from their footers, on a thread pool."""
     todo = [(part, storage) for part, storage in parts if part.est_rows is None]
     threads = min(threads, len(todo))
     if threads <= 1:
         for part, storage in todo:
-            _est_rows(part, storage, fallback)
+            _partition_rows(part, storage)
         return
     with ThreadPoolExecutor(max_workers=threads) as pool:
-        list(pool.map(lambda item: _est_rows(item[0], item[1], fallback), todo))
+        list(pool.map(lambda item: _partition_rows(*item), todo))
 
 
 TileIndex = tuple[np.ndarray, np.ndarray, np.ndarray]
@@ -647,7 +613,6 @@ def build_union_plan(
     sources: Sequence[CatalogueSource],
     *,
     sep_arcsec: float,
-    hats_threshold: int,
     task_rows: int,
     chunk_memory_gb: float,
     max_tuples: int,
@@ -680,7 +645,6 @@ def build_union_plan(
     for name, value in (
         ("max_tuples", max_tuples),
         ("task_rows", task_rows),
-        ("hats_threshold", hats_threshold),
     ):
         if isinstance(value, bool) or not math.isfinite(value) or value <= 0 or int(value) != value:
             raise CrossMatchError(f"{name} must be a positive integer, got {value}")
@@ -717,7 +681,7 @@ def build_union_plan(
                 len(parts),
             )
         parts.sort(key=lambda p: (p.order, p.pix))
-        _prefetch_est_rows([(part, storage) for part in parts], hats_threshold)
+        _prefetch_rows([(part, storage) for part in parts])
         max_delta = max(max_delta, _max_pixel_diagonal_deg(parts))
         schema_rel = (
             parts[0].rel
@@ -849,16 +813,14 @@ def build_union_plan(
     out_row_bytes = _output_row_bytes(catalogues)
 
     def rows_of(j: int, idxs: Iterable[int]) -> int:
-        return sum(
-            _est_rows(catalogues[j].partitions[i], storages[j], hats_threshold) for i in idxs
-        )
+        return sum(_partition_rows(catalogues[j].partitions[i], storages[j]) for i in idxs)
 
     def check_memory(what: str, data: int) -> None:
         if data > chunk_memory_gb * _GIB:
             raise CrossMatchError(
                 f"{what} needs ~{data / _GIB:,.2f} GiB for its rows (input pools and one "
                 f"output block, from the column types), above --chunk-memory-gb="
-                f"{chunk_memory_gb:g}; raise it or shrink --hats-split-rows."
+                f"{chunk_memory_gb:g}; raise it or re-tile the input with smaller partitions (xmatcher convert --hats-split-rows)."
             )
 
     for ci, cat in enumerate(catalogues):
@@ -875,7 +837,7 @@ def build_union_plan(
             if extra > task_rows:
                 raise CrossMatchError(
                     f"Catalogue '{cat.name}' partition {part.rel} drives a pool of ~{extra} rows "
-                    f"— exceeds --task-rows={task_rows}; raise --task-rows or shrink --hats-split-rows."
+                    f"— exceeds --task-rows={task_rows}; raise --task-rows or re-tile the input with smaller partitions (xmatcher convert --hats-split-rows)."
                 )
             memory = _chunk_memory_bytes(
                 catalogues, ci, rows, out_row_bytes, max_tuples, target_epoch
@@ -2407,7 +2369,6 @@ def ray_union_match(
     *,
     sep_arcsec: float,
     output_file: str,
-    hats_threshold: int = 100_000,
     task_rows: int | None = None,
     chunk_memory_gb: float | None = None,
     max_tuples: int | None = None,
@@ -2460,7 +2421,6 @@ def ray_union_match(
                 sources,
                 out,
                 sep_arcsec=float(sep_arcsec),
-                hats_threshold=int(hats_threshold),
                 task_rows=DEFAULT_TASK_ROWS if task_rows is None else task_rows,
                 chunk_memory_gb=(
                     DEFAULT_CHUNK_MEMORY_GB if chunk_memory_gb is None else chunk_memory_gb
@@ -2487,7 +2447,6 @@ def _run_union(
     out: Path,
     *,
     sep_arcsec: float,
-    hats_threshold: int,
     task_rows: int,
     chunk_memory_gb: float,
     max_tuples: int,
@@ -2505,7 +2464,6 @@ def _run_union(
     plan = build_union_plan(
         list(sources),
         sep_arcsec=sep_arcsec,
-        hats_threshold=hats_threshold,
         task_rows=task_rows,
         chunk_memory_gb=chunk_memory_gb,
         max_tuples=max_tuples,
@@ -2521,10 +2479,9 @@ def _run_union(
     )
     _LAST_PLAN = plan
     fingerprint: dict[str, Any] = {
-        # Only what changes the output: --task-rows, --chunk-memory-gb and
-        # --hats-split-rows are sizing guards, and the planner asks the user to
-        # raise them, which must not discard finished chunks.  est_rows
-        # depends on --hats-split-rows for remote roots.
+        # Only what changes the output: --task-rows and --chunk-memory-gb are
+        # sizing guards, and the planner asks the user to raise them, which
+        # must not discard finished chunks.
         "sep_arcsec": sep_arcsec,
         "max_tuples": max_tuples,
         "plan_version": 7,

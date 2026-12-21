@@ -112,7 +112,6 @@ def test_union_ellipse_handles_ra_wrap():
 def _plan(sources, out, **kwargs):
     options = {
         "sep_arcsec": 1.0,
-        "hats_threshold": 1000,
         "task_rows": 10000,
         "chunk_memory_gb": 1.0,
         "max_tuples": 1000,
@@ -375,13 +374,13 @@ def test_union_planner_reads_footers_concurrently(tmp_path, monkeypatch):
 
     source = _spread_catalogue(tmp_path / "a", "a")
     barrier = threading.Barrier(2, timeout=10)
-    real = ray_union._footer_row_count
+    real = ray_union._row_count
 
     def paired(storage, rel):
         barrier.wait()
         return real(storage, rel)
 
-    monkeypatch.setattr(ray_union, "_footer_row_count", paired)
+    monkeypatch.setattr(ray_union, "_row_count", paired)
     plan = _plan([source, source], tmp_path / "out")
     assert sum(p.est_rows for p in plan.catalogues[0].partitions) == 24
 
@@ -477,7 +476,6 @@ def test_union_plan_rejects_nonfinite_or_nonpositive_radius(tmp_path, radius):
         ray_union.build_union_plan(
             [src],
             sep_arcsec=radius,
-            hats_threshold=1000,
             task_rows=10000,
             chunk_memory_gb=1.0,
             max_tuples=1000,

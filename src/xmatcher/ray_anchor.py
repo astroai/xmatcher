@@ -69,8 +69,6 @@ from .ray_union import (
     _catalogue_schema,
     _check_coords,
     _cone_ranges,
-    _est_rows,
-    _footer_row_count,
     _gather_rows,
     _input_fingerprint,
     _list_partitions,
@@ -78,12 +76,14 @@ from .ray_union import (
     _moves,
     _output_lock,
     _partition_index,
+    _partition_rows,
     _plan_source,
     _pool_row_bytes,
-    _prefetch_est_rows,
+    _prefetch_rows,
     _read_hats_properties,
     _ring_to_nested,
     _row_bytes,
+    _row_count,
     _sweep_temporaries,
     _validate_partition_inventory,
 )
@@ -273,7 +273,6 @@ def _build_catalogue_plan(
     is_anchor: bool,
     anchor_id_name: str,
     cache_root: str | None,
-    hats_threshold: int,
     used: set[str],
 ) -> CataloguePlan:
     """Plan one input; its output column names are allocated from ``used``
@@ -478,7 +477,6 @@ def build_anchor_plan(
     sep_arcsec: float,
     out_dir: str,
     cache_root: str | None = None,
-    hats_threshold: int = 100_000,
     task_rows: int = DEFAULT_TASK_ROWS,
     chunk_memory_gb: float = DEFAULT_CHUNK_MEMORY_GB,
     target_epoch: float | None = None,
@@ -533,7 +531,6 @@ def build_anchor_plan(
         is_anchor=True,
         anchor_id_name=anchor_id_name,
         cache_root=cache_root,
-        hats_threshold=hats_threshold,
         used=names,
     )
     subset = parse_anchor_partitions(anchor_partitions)
@@ -555,7 +552,6 @@ def build_anchor_plan(
             is_anchor=False,
             anchor_id_name=anchor_id_name,
             cache_root=cache_root,
-            hats_threshold=hats_threshold,
             used=names,
         )
         for source, tag in zip(surveys, tags, strict=True)
@@ -589,16 +585,16 @@ def build_anchor_plan(
     for survey, tag, storage in zip(survey_plans, tags, storages[1:], strict=True):
         wanted = sorted({i for cand in selected for i in cand[tag]})
         needed.extend((survey.partitions[i], storage) for i in wanted)
-    _prefetch_est_rows(needed, hats_threshold, threads=max(1, int(read_threads)) * 2)
+    _prefetch_rows(needed, threads=max(1, int(read_threads)) * 2)
 
     candidates: list[dict[str, list[int]]] = []
     task_memory: list[int] = []
     for part, cand in zip(anchor_plan.partitions, selected, strict=True):
         survey_rows = [
-            sum(_est_rows(survey.partitions[i], storage, hats_threshold) for i in cand[tag])
+            sum(_partition_rows(survey.partitions[i], storage) for i in cand[tag])
             for survey, tag, storage in zip(survey_plans, tags, storages[1:], strict=True)
         ]
-        anchor_rows = _est_rows(part, storages[0], hats_threshold)
+        anchor_rows = _partition_rows(part, storages[0])
         memory = _task_memory_bytes(
             anchor_plan, anchor_rows, survey_plans, survey_rows, target_epoch
         )
@@ -610,14 +606,14 @@ def build_anchor_plan(
             raise CrossMatchError(
                 f"anchor partition {part.rel} holds ~{held} rows at once ({anchor_rows} anchor "
                 f"rows and the largest survey's candidates), above --task-rows={task_rows}; "
-                "raise --task-rows or lower --hats-split-rows"
+                "raise --task-rows or re-tile the input with smaller partitions (xmatcher convert --hats-split-rows)"
             )
         data = memory - _TASK_BASE_BYTES
         if data > chunk_memory_gb * _GIB:
             raise CrossMatchError(
                 f"anchor partition {part.rel} needs ~{data / _GIB:,.2f} GiB for its rows "
                 f"(anchor output plus the largest survey, from the column types), above "
-                f"--chunk-memory-gb={chunk_memory_gb:g}; raise it or lower --hats-split-rows"
+                f"--chunk-memory-gb={chunk_memory_gb:g}; raise it or re-tile the input with smaller partitions (xmatcher convert --hats-split-rows)"
             )
         candidates.append(cand)
 
@@ -1091,11 +1087,9 @@ def _write_metadata(
         dest = dataset / _output_rel(part)
         if not dest.is_file():
             continue
-        count = _footer_row_count(local, str(dest.relative_to(out)))
-        if count is None:
-            raise CrossMatchError(f"ray-anchor: cannot read the output footer of {dest}")
-        expected = _footer_row_count(anchor_storage, part.rel)
-        if expected is not None and expected != count:
+        count = _row_count(local, str(dest.relative_to(out)))
+        expected = _row_count(anchor_storage, part.rel)
+        if expected != count:
             raise CrossMatchError(
                 f"ray-anchor: {dest.name} holds {count} rows but anchor partition "
                 f"{part.rel} has {expected}"
@@ -1190,7 +1184,6 @@ def ray_anchor_match(
     *,
     sep_arcsec: float,
     output_file: str,
-    hats_threshold: int = 100_000,
     task_rows: int | None = None,
     chunk_memory_gb: float | None = None,
     cache_root: str | None = None,
@@ -1258,7 +1251,6 @@ def ray_anchor_match(
                 progress_cb=progress_cb,
                 sep_arcsec=float(sep_arcsec),
                 cache_root=cache_root,
-                hats_threshold=int(hats_threshold),
                 task_rows=int(task_rows or DEFAULT_TASK_ROWS),
                 chunk_memory_gb=float(chunk_memory_gb or DEFAULT_CHUNK_MEMORY_GB),
                 target_epoch=target_epoch,

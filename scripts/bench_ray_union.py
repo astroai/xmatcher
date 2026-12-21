@@ -106,7 +106,6 @@ def main() -> None:
                         sources,
                         sep_arcsec=1,
                         output_file=str(output),
-                        hats_threshold=args.threshold,
                         max_tuples=10,
                         fallback_policy="error",
                     )

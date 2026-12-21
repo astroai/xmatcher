@@ -304,5 +304,7 @@ including why SDSS DR16 is the photometry source, are in
   hold more than `--task-rows` rows at once (its anchor rows plus the largest
   survey's candidates, since surveys are matched one at a time) or when its
   memory estimate without the worker baseline exceeds `--chunk-memory-gb`;
-  raise the limits or lower `--hats-split-rows` where row counts are
-  estimated.
+  raise the limits, or re-tile the input with smaller partitions
+  (`xmatcher convert --hats-split-rows`). Row counts come from the Parquet
+  footers, on local and `vos:` roots alike; a footer that cannot be read is
+  an error.
