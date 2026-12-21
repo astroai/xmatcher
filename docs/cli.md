@@ -560,15 +560,16 @@ Six layers each report PASS, WARN or FAIL:
    partitions. Above 4 million rows the check across partitions samples the
    identifiers, and the layer warns that it did.
 4. Astrometry and epochs: the epoch range and placeholder values, positional
-   error quantiles, positive-definite covariances and, with `--gaia-ref`, the
-   sign of high proper motions. The format of `--epoch-col` is detected from
-   the first real values, never from placeholders.
+   error quantiles (from RA/Dec error column pairs, or the columns given a
+   positional `--column-kind`), positive-definite covariances and, with
+   `--gaia-ref`, the sign of high proper motions. The format of `--epoch-col`
+   is detected from the first real values, never from placeholders.
 5. Photometry: finite fractions, quantiles and placeholder values for every
    band, and, with `--gaia-ref`, a bright-star colour check.
 6. Usability: a 60-arcsecond cone search through the partition index (the
    partitions the cone overlaps, neighbours included, must return the row at
    its centre), a column projection and, with `--expect-acl`, the POSIX
-   world-access policy of every sampled partition and file.
+   world-access policy of every directory and file of the tree.
 
 Layer 1 reads every partition; `--sample-parts` limits the row-level layers
 to a deterministic sample. The exit status is `0` for PASS or WARN, `1` when
@@ -595,7 +596,8 @@ xmatcher qa-hats /arc/projects/hats/ps1/otmo --output-dir ./qa/ps1 \
 | `-o DIR`, `--output-dir DIR` | required | Directory for `qa_report.json` and `QA_REPORT.md`. |
 | `--id-cols COLS` | none | Comma-separated identifier column(s) for the layer 3 uniqueness check. |
 | `--phot-cols COLS` | none | Comma-separated photometric columns for the layer 1 type and layer 5 checks. |
-| `--err-cols COLS` | none | Comma-separated positional or photometric error (or inverse-variance) columns. |
+| `--err-cols COLS` | none | Comma-separated photometric error or inverse-variance columns for layer 5. Positional errors come from RA/Dec error column pairs or a positional `--column-kind`. |
+| `--column-kind COL=KIND` | by name | What column `COL` holds, overriding its name, `--phot-cols` and `--err-cols`; repeatable. `KIND` is `mag` or `flux` (photometry), `phot_error` or `phot_ivar` (photometric error or inverse variance), `pos_error_mas`, `pos_error_arcsec`, `pos_error_deg` or `pos_ivar_deg2` (positional error in that unit, or inverse variance in 1/deg²), or `ignore` (no photometric or positional check). |
 | `--epoch JYEAR` | `hats_coordinate_epoch` | The catalogue's coordinate epoch in Julian years. |
 | `--epoch-col COL` | none | Per-row epoch column for the layer 4 checks. |
 | `--epoch-format jyear\|mjd\|jd` | detected | What `--epoch-col` holds. |
@@ -604,6 +606,23 @@ xmatcher qa-hats /arc/projects/hats/ps1/otmo --output-dir ./qa/ps1 \
 | `--expect-acl public\|private` | none | Require world read access (`public`: `o+rX`) or none (`private`: `o-rwx`). |
 | `--ps1-ndet-audit` | off | Tabulate Pan-STARRS `nDetections`/`nStackDetections` against finite photometry. |
 | `--ra-col COL`, `--dec-col COL` | `hats_col_ra`, `hats_col_dec` | Coordinate columns. |
+
+### Gaia reference checks
+
+The thresholds of the `--gaia-ref` checks, which they need. Each option is a
+field of `xmatcher.hats_qa.GaiaChecks` with a `gaia-` prefix and dashes:
+`--gaia-pm-min-mas-yr` sets `pm_min_mas_yr`.
+
+| Option | Default | Description |
+|---|---|---|
+| `--gaia-pm-min-mas-yr MAS_YR` | `50` | Layer 4 proper-motion sign check: Gaia stars moving faster than this. |
+| `--gaia-pm-radius-arcsec ARCSEC` | `1.5` | Match radius of the sign check. |
+| `--gaia-pm-unknown-epoch-radius-arcsec ARCSEC` | `5` | Match radius of the sign check when the catalogue's epoch is unknown. |
+| `--gaia-locus-radius-arcsec ARCSEC` | `1` | Layer 5 colour locus: match radius. |
+| `--gaia-locus-g-min MAG`, `--gaia-locus-g-max MAG` | `15`, `18` | Layer 5 colour locus: Gaia stars with G between these. |
+| `--gaia-locus-max-abs-median MAG` | `10` | Warn on a band whose \|band − G\| median exceeds this. |
+| `--gaia-locus-max-mad MAG` | `5` | Warn on a band whose band − G MAD exceeds this. |
+| `--gaia-max-matches N` | `50000` | Stop each check after this many matched stars. |
 
 ---
 
@@ -678,6 +697,7 @@ xmatcher convert survey.hats survey.fits --overwrite
 | `--hats-max-order INT` | `10` | Deepest HEALPix order of a HATS output (0 to 29). |
 | `--keep-healpix29` | off | Keep a HATS input's `_healpix_29` column. |
 | `--batch-rows INT` | `262144` | Rows per streamed batch. |
+| `--epoch JYEAR` | the HATS source's | Coordinate epoch of the positions, a Julian year, recorded as `hats_coordinate_epoch` in a HATS output. Without it a HATS source's declared epoch is kept and other sources record none. An epoch with another output format, one that differs from a HATS source's declared epoch (`convert` does not move positions), or an implausible Julian year (such as a Julian Date) is an error. |
 | `--overwrite` | off | Replace an existing output. |
 
 ### Behaviour

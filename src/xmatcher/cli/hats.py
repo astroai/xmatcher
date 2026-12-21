@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 from collections.abc import Sequence
@@ -27,6 +28,92 @@ from .common import (
     setup_logging,
     split_csv,
 )
+
+#: The ``qa-hats --column-kind`` kinds: ``xmatcher.hats_qa.COLUMN_KINDS``, named
+#: here so that building the parser does not import the QA module.
+COLUMN_KINDS = (
+    "mag",
+    "flux",
+    "phot_error",
+    "phot_ivar",
+    "pos_error_mas",
+    "pos_error_arcsec",
+    "pos_error_deg",
+    "pos_ivar_deg2",
+    "ignore",
+)
+
+#: ``qa-hats --gaia-<FIELD>`` thresholds: (``xmatcher.hats_qa.GaiaChecks`` field,
+#: metavar, type, help with the field's default).
+GAIA_CHECKS = (
+    (
+        "pm_min_mas_yr",
+        "MAS_YR",
+        finite_float,
+        "Layer 4 sign check: stars moving faster than this (default 50).",
+    ),
+    (
+        "pm_radius_arcsec",
+        "ARCSEC",
+        finite_float,
+        "Layer 4 sign check: match radius (default 1.5).",
+    ),
+    (
+        "pm_unknown_epoch_radius_arcsec",
+        "ARCSEC",
+        finite_float,
+        "Layer 4 sign check: match radius when the epoch is unknown (default 5).",
+    ),
+    (
+        "locus_radius_arcsec",
+        "ARCSEC",
+        finite_float,
+        "Layer 5 colour locus: match radius (default 1).",
+    ),
+    (
+        "locus_g_min",
+        "MAG",
+        finite_float,
+        "Layer 5 colour locus: stars with G above this (default 15).",
+    ),
+    (
+        "locus_g_max",
+        "MAG",
+        finite_float,
+        "Layer 5 colour locus: stars with G below this (default 18).",
+    ),
+    (
+        "locus_max_abs_median",
+        "MAG",
+        finite_float,
+        "Layer 5 colour locus: warn on a band whose |band - G| median exceeds this (default 10).",
+    ),
+    (
+        "locus_max_mad",
+        "MAG",
+        finite_float,
+        "Layer 5 colour locus: warn on a band whose band - G MAD exceeds this (default 5).",
+    ),
+    (
+        "max_matches",
+        "N",
+        positive_int,
+        "Stop each Gaia check after this many matched stars (default 50000).",
+    ),
+)
+
+
+def _column_kind(value: str) -> tuple[str, str]:
+    """argparse type for ``--column-kind COL=KIND``."""
+    column, sep, kind = value.partition("=")
+    column, kind = column.strip(), kind.strip()
+    if not sep or not column:
+        raise argparse.ArgumentTypeError(f"expected COL=KIND; got {value!r}")
+    if kind not in COLUMN_KINDS:
+        raise argparse.ArgumentTypeError(
+            f"unknown kind {kind!r} for {column!r}; expected one of {', '.join(COLUMN_KINDS)}"
+        )
+    return column, kind
 
 
 def build_project_hats_parser():
@@ -139,7 +226,8 @@ def build_qa_hats_parser():
         description=(
             "Run the bounded-memory 6-layer Per-HATS QA suite on a local HATS v0/v1.0\n"
             "catalogue and emit qa_report.json + QA_REPORT.md with PASS/WARN/FAIL verdicts.\n\n"
-            "Exit code is 0 for PASS/WARN and 1 if any layer reports FAIL."
+            "Exit status: 0 for PASS/WARN, 1 if any layer reports FAIL, 2 when the check\n"
+            "cannot run."
         ),
         epilog=(
             "Examples:\n"
@@ -177,7 +265,18 @@ def build_qa_hats_parser():
         "--err-cols",
         dest="err_cols",
         metavar="COL,...",
-        help="Comma-separated positional/photometric error or ivar columns.",
+        help="Comma-separated photometric error or inverse-variance columns (layer 5). "
+        "Positional errors come from RA/Dec error pairs or a positional --column-kind.",
+    )
+    parser.add_argument(
+        "--column-kind",
+        dest="column_kinds",
+        metavar="COL=KIND",
+        type=_column_kind,
+        action="append",
+        default=[],
+        help="Check COL as KIND, overriding its name and --phot-cols/--err-cols; repeatable. "
+        f"KIND: {', '.join(COLUMN_KINDS)}.",
     )
     parser.add_argument(
         "--epoch",
@@ -235,6 +334,17 @@ def build_qa_hats_parser():
         metavar="COL",
         help="Override Dec column name (default: hats_col_dec from properties).",
     )
+    gaia = parser.add_argument_group(
+        "Gaia reference checks", "Thresholds of the --gaia-ref checks (they need --gaia-ref)."
+    )
+    for name, metavar, kind, text in GAIA_CHECKS:
+        gaia.add_argument(
+            "--gaia-" + name.replace("_", "-"),
+            dest="gaia_" + name,
+            metavar=metavar,
+            type=kind,
+            help=text,
+        )
     add_global_options(parser, config=False)
     return parser
 
@@ -328,6 +438,13 @@ def build_convert_parser():
         default=262_144,
         help="Rows per streamed batch (default 262,144).",
     )
+    parser.add_argument(
+        "--epoch",
+        metavar="JYEAR",
+        type=finite_float,
+        help="Coordinate epoch of the positions (Julian year), recorded as "
+        "hats_coordinate_epoch in a HATS output (default: a HATS source's declared epoch).",
+    )
     parser.add_argument("--overwrite", action="store_true", help="Replace an existing output.")
     add_global_options(parser, config=False)
     return parser
@@ -399,11 +516,24 @@ def run_export_hats(argv: Sequence[str]) -> int:
 
 def run_qa_hats(argv: Sequence[str]) -> int:
     """``xmatcher qa-hats``: 0 for PASS or WARN, 1 for FAIL, 2 when the check cannot run."""
-    args = build_qa_hats_parser().parse_args(list(argv))
+    parser = build_qa_hats_parser()
+    args = parser.parse_args(list(argv))
+    column_kinds: dict[str, str] = {}
+    for column, kind in args.column_kinds:
+        if column in column_kinds:
+            parser.error(f"--column-kind names {column!r} twice")
+        column_kinds[column] = kind
+    thresholds = {
+        name: getattr(args, "gaia_" + name)
+        for name, *_ in GAIA_CHECKS
+        if getattr(args, "gaia_" + name) is not None
+    }
+    if thresholds and not args.gaia_ref:
+        parser.error("the --gaia-* thresholds need --gaia-ref")
     setup_logging(args.verbose)
     console = make_console(no_color=bool(args.no_color))
     try:
-        from ..hats_qa import qa_hats  # noqa: PLC0415 - keeps --help light
+        from ..hats_qa import GaiaChecks, qa_hats  # noqa: PLC0415 - keeps --help light
 
         report = qa_hats(
             args.hats_path,
@@ -420,6 +550,8 @@ def run_qa_hats(argv: Sequence[str]) -> int:
             ps1_ndet_audit=bool(args.ps1_ndet_audit),
             ra_col=args.ra_col,
             dec_col=args.dec_col,
+            column_kinds=column_kinds or None,
+            gaia_checks=GaiaChecks(**thresholds) if thresholds else None,
         )
     except (CrossMatchError, OSError, ValueError) as exc:
         console.error(f"Error: {exc}")
@@ -493,6 +625,7 @@ def run_convert(argv: Sequence[str]) -> int:
             keep_healpix29=bool(args.keep_healpix29),
             batch_rows=int(args.batch_rows),
             overwrite=bool(args.overwrite),
+            epoch=args.epoch,
         )
         parts = f", {report.partitions} partition(s)" if report.dst_format == "hats" else ""
         console.info(
