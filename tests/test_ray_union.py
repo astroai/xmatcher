@@ -761,6 +761,62 @@ def test_driver_progress_state_and_run_log(tmp_path: Path) -> None:
     joined = _read_output(out)
     assert {c for c in ("ra", "dec", "m", "n", "_src_cats", "sep_arcsec")} <= set(joined.columns)
 
+    # Every task's telemetry is kept, keyed like its chunk file.
+    plan = ray_union.last_plan()
+    assert plan is not None
+    keys = {c.key for c in plan.chunks} | {r.key for r in plan.rest}
+    assert set(state["task_stats"]) == keys
+    for stats in state["task_stats"].values():
+        assert stats["seconds"] >= 0 and stats["peak_rss_gib"] > 0
+        assert "centre_rows" in stats and "pool_rows" in stats
+
+
+def test_union_tasks_run_one_per_worker_process(monkeypatch) -> None:
+    """A fresh worker per task returns the pools' memory and makes the peak
+    RSS in task_stats the task's own; each task checks its worker and limits
+    its threads first."""
+    from xmatcher import ray_cluster
+
+    chunk_fn = ray_union._chunk_task_factory()
+    rest_fn = ray_union._rest_task_factory()
+    assert chunk_fn._default_options["max_calls"] == 1
+    assert rest_fn._default_options["max_calls"] == 1
+    calls: list[object] = []
+    monkeypatch.setattr(ray_cluster, "start_task", lambda expected: calls.append(expected))
+    monkeypatch.setattr(ray_union, "_run_chunk", lambda plan, chunk: {"key": "c", "rows": 1})
+    monkeypatch.setattr(ray_union, "_run_rest", lambda plan, rest: {"key": "r", "rows": 0})
+    result = chunk_fn._function(None, None, {"python": "3.13"})
+    assert result["stats"]["seconds"] >= 0 and result["stats"]["peak_rss_gib"] > 0
+    assert rest_fn._function(None, None, None)["key"] == "r"
+    assert calls == [{"python": "3.13"}, None]
+
+
+def test_union_joins_the_cluster_before_it_plans(tmp_path: Path, monkeypatch) -> None:
+    """A cluster that cannot be joined is reported before the planner reads
+    every partition footer."""
+    from xmatcher import ray_cluster
+
+    source = _catalogue(tmp_path / "a", "a", pl.DataFrame({"ra": [1.0], "dec": [2.0]}))
+    planned: list[bool] = []
+    monkeypatch.setattr(ray_union, "build_union_plan", lambda *a, **k: planned.append(True))
+
+    def refuse(ray, *, engine, settings=None):
+        raise ray_cluster.RayInitError("cluster stopped", target=ray_cluster.LOCAL)
+
+    monkeypatch.setattr(ray_cluster, "connect", refuse)
+    with pytest.raises(CrossMatchError, match="cluster stopped"):
+        ray_union.ray_union_match([source, source], sep_arcsec=1.0, output_file=str(tmp_path / "o"))
+    assert planned == []
+
+
+def test_union_without_ray_names_the_extra(tmp_path: Path, monkeypatch) -> None:
+    import sys
+
+    source = _catalogue(tmp_path / "a", "a", pl.DataFrame({"ra": [1.0], "dec": [2.0]}))
+    monkeypatch.setitem(sys.modules, "ray", None)
+    with pytest.raises(CrossMatchError, match=r"needs Ray: install xmatcher with the 'ray' extra"):
+        ray_union.ray_union_match([source, source], sep_arcsec=1.0, output_file=str(tmp_path / "o"))
+
 
 # --------------------------------------------------------------------------- #
 # mixed HATS depths + RING ordering + RAY_ADDRESS-less init fallback

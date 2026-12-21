@@ -77,7 +77,8 @@ def _get_ray_pixel_batch():
         """
         from .matchers import _chord_to_arcsec, _SkySearch
 
-        ray_cluster.check_worker(expected)
+        # One torch thread per Ray task; tasks parallelise across pixels.
+        ray_cluster.start_task(expected)
         empty = (
             np.array([], dtype=np.int64),
             np.array([], dtype=np.int64),
@@ -109,10 +110,6 @@ def _get_ray_pixel_batch():
             dec = np.degrees(np.arctan2(xyz[:, 2], np.hypot(xyz[:, 0], xyz[:, 1])))
             return ra, dec
 
-        # One torch thread per Ray task; tasks parallelise across pixels.
-        import torch  # noqa: PLC0415
-
-        torch.set_num_threads(1)
         search = _SkySearch(*radec(margin_xyz))
         local_l, local_r, seps = search.within(
             *radec(batch_xyz), float(_chord_to_arcsec(chord_max))

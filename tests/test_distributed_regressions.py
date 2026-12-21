@@ -851,6 +851,16 @@ def test_native_hats_ray_worker_limits_tree_threads(monkeypatch):
     assert calls == [1]
 
 
+def test_native_hats_ray_task_checks_the_worker_and_limits_threads(monkeypatch):
+    from xmatcher import hats_native, ray_cluster
+
+    calls = []
+    monkeypatch.setattr(ray_cluster, "start_task", lambda expected: calls.append(expected))
+    monkeypatch.setattr(hats_native, "_pixel_task_payload", lambda *args: args)
+    assert hats_native._checked_pixel_task({"python": "3.13"}, 1, 2) == (1, 2)
+    assert calls == [{"python": "3.13"}]
+
+
 @pytest.mark.parametrize("backend", ["pair", "union"])
 def test_strict_ray_preserves_failed_explicit_address(monkeypatch, tmp_path, backend):
     import os

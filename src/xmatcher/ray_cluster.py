@@ -400,6 +400,17 @@ def _token_environment(target: ClusterTarget, token: Path | None) -> Iterator[No
                 os.environ[_TOKEN_PATH_ENV] = previous
 
 
+def import_ray(engine: str) -> Any:
+    """The ``ray`` module, or an error that names the extra providing it."""
+    try:
+        return importlib.import_module("ray")
+    except ImportError as exc:
+        raise CrossMatchError(
+            f"engine='{engine}' needs Ray: install xmatcher with the 'ray' extra "
+            f"(pip install 'xmatcher[ray]') ({exc})."
+        ) from exc
+
+
 def check_target(engine: str) -> ClusterTarget:
     """The checks :func:`connect` makes before it connects, without connecting.
 
@@ -408,13 +419,7 @@ def check_target(engine: str) -> ClusterTarget:
     work (mirroring inputs, planning) runs this first, so these problems are
     reported before that work rather than after it.
     """
-    try:
-        importlib.import_module("ray")
-    except ImportError as exc:
-        raise CrossMatchError(
-            f"engine='{engine}' needs Ray: install xmatcher with the 'ray' extra "
-            f"(pip install 'xmatcher[ray]') ({exc})."
-        ) from exc
+    import_ray(engine)
     target = resolve_target()
     use_ray_token(target)
     return target
@@ -645,6 +650,19 @@ def check_worker(expected: Mapping[str, Any] | None) -> None:
         where = f"Ray worker {actual['host']} ({actual['executable']})"
         raise CrossMatchError(_skew_message(problems, where, expected))
     _CHECKED.add(key)
+
+
+def peak_rss_gib() -> float:
+    """Peak resident set size of this process, GiB (``ru_maxrss``).
+
+    Under Ray each xmatcher task runs in a fresh worker process
+    (``max_calls=1``), so this is the task's own peak.
+    """
+    import resource  # noqa: PLC0415 - POSIX only, like the supported platforms
+
+    peak = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    # Linux reports KiB, macOS bytes.
+    return round(peak / (_GIB if sys.platform == "darwin" else 1024**2), 3)
 
 
 def start_task(expected: Mapping[str, Any] | None) -> None:
@@ -1179,7 +1197,9 @@ __all__ = [
     "diagnose_stall",
     "environment_mismatches",
     "environment_report",
+    "import_ray",
     "largest_worker_memory",
+    "peak_rss_gib",
     "preflight",
     "put",
     "require_memory_fit",

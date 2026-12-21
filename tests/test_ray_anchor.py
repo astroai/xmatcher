@@ -143,6 +143,39 @@ def test_ray_anchor_match_writes_metadata(survey_tree: Path, monkeypatch) -> Non
     assert is_valid_catalog(out, strict=True)
 
 
+def test_anchor_joins_the_cluster_before_it_plans(survey_tree: Path, monkeypatch) -> None:
+    """A cluster that cannot be joined is reported before the planner reads
+    the anchor's footers."""
+    from xmatcher import ray_anchor, ray_cluster
+
+    planned: list[bool] = []
+    monkeypatch.setattr(ray_anchor, "build_anchor_plan", lambda *a, **k: planned.append(True))
+
+    def refuse(ray, *, engine, settings=None):
+        raise ray_cluster.RayInitError("cluster stopped", target=ray_cluster.LOCAL)
+
+    monkeypatch.setattr(ray_cluster, "connect", refuse)
+    with pytest.raises(CrossMatchError, match="cluster stopped"):
+        ray_anchor_match(
+            _source("anchor", survey_tree / "anchor"),
+            [_source("a", survey_tree / "a", id_column="sid")],
+            sep_arcsec=1.5,
+            output_file=str(survey_tree / "out"),
+        )
+    assert planned == []
+
+
+def test_anchor_tasks_check_the_worker_and_limit_threads(monkeypatch) -> None:
+    from xmatcher import ray_anchor, ray_cluster
+
+    calls: list[object] = []
+    monkeypatch.setattr(ray_cluster, "start_task", lambda expected: calls.append(expected))
+    monkeypatch.setattr(ray_anchor, "run_anchor_partition", lambda plan, index: {"index": index})
+    task = ray_anchor._anchor_task_factory()
+    assert task._function(None, 3, {"python": "3.13"}) == {"index": 3}
+    assert calls == [{"python": "3.13"}]
+
+
 def test_hats_aliases_resolve_without_network() -> None:
     cm = CrossMatch()
     expected = {

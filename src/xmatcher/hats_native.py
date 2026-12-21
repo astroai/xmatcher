@@ -344,10 +344,11 @@ def _match_frames(
 
 
 def _checked_pixel_task(expected: dict[str, Any] | None, *args: Any) -> pl.DataFrame:
-    """:func:`_pixel_task_payload` on a worker checked against the driver."""
+    """:func:`_pixel_task_payload` on a worker checked against the driver,
+    with PyTorch limited to the one CPU the task reserves."""
     from . import ray_cluster  # noqa: PLC0415
 
-    ray_cluster.check_worker(expected)
+    ray_cluster.start_task(expected)
     return _pixel_task_payload(*args)
 
 

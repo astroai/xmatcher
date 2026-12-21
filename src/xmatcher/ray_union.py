@@ -1488,7 +1488,11 @@ def _run_chunk(plan: UnionPlan, chunk: ChunkPlan) -> dict[str, Any]:
                     writer.write_table(block.to_arrow())
                     rows += block.height
         durable_replace(staged, dest)
-    return {"key": chunk.key, "rows": rows}
+    stats = {
+        "centre_rows": n,
+        "pool_rows": {str(k + 1): int(len(pools[kk][0])) for kk, k in enumerate(partner_globals)},
+    }
+    return {"key": chunk.key, "rows": rows, "stats": stats}
 
 
 def _atomic_write_parquet(
@@ -1529,9 +1533,10 @@ def _run_rest(plan: UnionPlan, rest: RestPlan) -> dict[str, Any]:
     dest_root = Path(plan.out_dir) / "chunks"
     dest_root.mkdir(parents=True, exist_ok=True)
     dest = dest_root / f"{rest.key}.parquet"
+    stats: dict[str, Any] = {"centre_rows": m, "pool_rows": {}}
     if not m:
         _atomic_write_parquet(_empty_union(plan), dest)
-        return {"key": rest.key, "rows": 0}
+        return {"key": rest.key, "rows": 0, "stats": stats}
 
     ra_full = frame[cat.ra].to_numpy()
     dec_full = frame[cat.dec].to_numpy()
@@ -1550,6 +1555,9 @@ def _run_rest(plan: UnionPlan, rest: RestPlan) -> dict[str, Any]:
             )
         )
 
+    stats["pool_rows"] = {
+        str(k + 1): int(len(pools[kk][0])) for kk, k in enumerate(partner_globals)
+    }
     sep_chord = _effective_pair_chord(plan, centre_err, pool_errs)
     from scipy.spatial import cKDTree  # noqa: PLC0415
 
@@ -1590,7 +1598,7 @@ def _run_rest(plan: UnionPlan, rest: RestPlan) -> dict[str, Any]:
     kept_ids = np.flatnonzero(keep)
     if not len(kept_ids):
         _atomic_write_parquet(_empty_union(plan), dest)
-        return {"key": rest.key, "rows": 0}
+        return {"key": rest.key, "rows": 0, "stats": stats}
     sub = _gather_rows(frame, kept_ids)
     table = _assemble_block(
         plan,
@@ -1603,7 +1611,7 @@ def _run_rest(plan: UnionPlan, rest: RestPlan) -> dict[str, Any]:
         np.arange(sub.height, dtype=np.int64),
     )
     _atomic_write_parquet(table, dest)
-    return {"key": rest.key, "rows": table.height}
+    return {"key": rest.key, "rows": table.height, "stats": stats}
 
 
 def _hub_router(
@@ -1665,15 +1673,27 @@ def _node_memory_cap(ray: Any) -> int:
     return int(0.9 * max(sizes, default=0.0))
 
 
+def _timed(run: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """Run one task body and add its wall time and peak memory to ``stats``."""
+    started = time.perf_counter()
+    result = run()
+    stats = result.setdefault("stats", {})
+    stats["seconds"] = round(time.perf_counter() - started, 3)
+    stats["peak_rss_gib"] = ray_cluster.peak_rss_gib()
+    return result
+
+
 def _chunk_task_factory() -> Any:
     import ray  # noqa: PLC0415
 
-    @ray.remote(num_cpus=1.0)
+    # One task per worker process: a chunk holds its pools and output blocks,
+    # a fresh process returns that memory, and ``ru_maxrss`` is the task's own.
+    @ray.remote(num_cpus=1.0, max_calls=1)
     def chunk_task(
         plan: UnionPlan, chunk: ChunkPlan, expected: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        ray_cluster.check_worker(expected)
-        return _run_chunk(plan, chunk)
+        ray_cluster.start_task(expected)
+        return _timed(lambda: _run_chunk(plan, chunk))
 
     return chunk_task
 
@@ -1681,12 +1701,12 @@ def _chunk_task_factory() -> Any:
 def _rest_task_factory() -> Any:
     import ray  # noqa: PLC0415
 
-    @ray.remote(num_cpus=1.0)
+    @ray.remote(num_cpus=1.0, max_calls=1)
     def rest_task(
         plan: UnionPlan, rest: RestPlan, expected: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        ray_cluster.check_worker(expected)
-        return _run_rest(plan, rest)
+        ray_cluster.start_task(expected)
+        return _timed(lambda: _run_rest(plan, rest))
 
     return rest_task
 
@@ -2122,13 +2142,17 @@ def _input_fingerprint(catalogues: Sequence[CataloguePlan]) -> list[dict[str, An
     return files
 
 
-def _local_input_roots(catalogues: Sequence[CataloguePlan]) -> list[Path]:
-    """The input catalogue directories every worker must see (local roots only)."""
+def _local_input_roots(sources: Sequence[CatalogueSource], cache_root: str | None) -> list[Path]:
+    """The input catalogue directories every worker must see (local roots only).
+
+    Known from the sources alone, so the preflight runs before the plan.
+    """
     roots = []
-    for cat in catalogues:
-        storage = open_storage(cat.root)
+    for src in sources:
+        root, rel = _catalogue_root(src, cache_root)
+        storage = open_storage(root)
         if isinstance(storage, LocalStorage):
-            roots.append(Path(storage.root) / cat.rel)
+            roots.append(Path(storage.root) / rel)
     return roots
 
 
@@ -2216,6 +2240,11 @@ def ray_union_match(
     skip chunks whose file already exists.  The plan's parameters and inputs
     are recorded in ``resume.state``; rerunning with different parameters
     into the same directory wipes the stale chunks first.
+
+    The driver joins the Ray cluster and checks its workers before it plans,
+    so a cluster it cannot use is reported before the planning reads any
+    partition.  Each task's wall time, peak memory and pool sizes are kept
+    under ``task_stats`` in ``resume.state``.
     """
     matchers._validate_coordinate_frames(list(sources), target_epoch=target_epoch)
     out = Path(str(output_file))
@@ -2228,99 +2257,7 @@ def ray_union_match(
                 raise CrossMatchError("ray-union output must not overlap an input catalogue")
     out.mkdir(parents=True, exist_ok=True)
     with _output_lock(out, "ray-union"):
-        task_rows = DEFAULT_TASK_ROWS if task_rows is None else task_rows
-        chunk_memory_gb = DEFAULT_CHUNK_MEMORY_GB if chunk_memory_gb is None else chunk_memory_gb
-        max_tuples = DEFAULT_MAX_TUPLES if max_tuples is None else max_tuples
-        sep_arcsec = float(sep_arcsec)
-        global _LAST_PLAN  # noqa: PLW0603 - inspectable by tests / doctor
-        plan = build_union_plan(
-            list(sources),
-            sep_arcsec=sep_arcsec,
-            hats_threshold=int(hats_threshold),
-            task_rows=task_rows,
-            chunk_memory_gb=chunk_memory_gb,
-            max_tuples=max_tuples,
-            out_dir=str(out),
-            cache_root=cache_root,
-            matcher=matcher,
-            max_error=float(max_error),
-            target_epoch=target_epoch,
-            pm_prior=pm_prior,
-            pm_prior_magnitude_column=pm_prior_magnitude_column,
-            fallback_policy=fallback_policy,
-        )
-        _LAST_PLAN = plan
-        fingerprint: dict[str, Any] = {
-            # Only what changes the output: --task-rows, --chunk-memory-gb and
-            # --hats-threshold are sizing guards, and the run-time guard asks the
-            # user to raise --chunk-memory-gb, which must not discard finished
-            # chunks.  est_rows depends on --hats-threshold for remote roots.
-            "sep_arcsec": sep_arcsec,
-            "max_tuples": max_tuples,
-            "plan_version": 6,
-            "fallback_policy": fallback_policy,
-            "inputs": [
-                {
-                    **asdict(cat),
-                    "partitions": [[p.order, p.pix, p.rel] for p in cat.partitions],
-                    "dtypes": {col: str(dtype) for col, dtype in cat.dtypes.items()},
-                }
-                for cat in plan.catalogues
-            ],
-            # Local freshness uses stat, not a full O(bytes) digest;
-            # nonlocal files require content hashes because their mtimes are unknown.
-            "input_files": _input_fingerprint(plan.catalogues),
-        }
-        if matcher != "sky":
-            fingerprint["matcher"] = matcher
-            fingerprint["max_error"] = float(max_error)
-        if target_epoch is not None:
-            fingerprint["target_epoch"] = float(target_epoch)
-        if pm_prior:
-            fingerprint["pm_prior"] = True
-            if pm_prior_magnitude_column is not None:
-                fingerprint["pm_prior_magnitude_column"] = pm_prior_magnitude_column
-
-        state_path = out / _STATE_NAME
-        prior_fp = None
-        if state_path.exists():
-            try:
-                prior_state = json.loads(state_path.read_text())
-                prior_fp = prior_state.get("fingerprint")
-                if prior_fp == fingerprint:
-                    ray_cluster.warn_on_writer_change(prior_state.get("writer"), "ray-union", out)
-            except (OSError, ValueError, AttributeError):
-                prior_fp = None
-        if prior_fp is None and any((out / sub).exists() for sub in ("chunks", "dataset")):
-            raise CrossMatchError(
-                "Cannot resume existing output without a valid fingerprint; use a new output directory."
-            )
-        if prior_fp is not None and prior_fp != fingerprint:
-            # different parameters/inputs into the same out dir: stale chunks and
-            # an assembled dataset from the old run must not leak into this one.
-            import shutil  # noqa: PLC0415
-
-            for sub in ("chunks", "dataset"):
-                if (out / sub).exists():
-                    shutil.rmtree(out / sub)
-            for name in _TREE_METADATA:
-                (out / name).unlink(missing_ok=True)
-
-        if progress_cb:
-            progress_cb(
-                f"plan: {len(plan.chunks)} chunks, {len(plan.rest)} rest runs, "
-                f"delta={plan.delta_deg:.4f} deg, radius={sep_arcsec} arcsec"
-            )
-        writer = ray_cluster.writer_record()
-        _atomic_write_text(
-            json.dumps(
-                {"status": "running", "fingerprint": fingerprint, "writer": writer}, indent=2
-            ),
-            state_path,
-        )
-
-        import ray  # noqa: PLC0415
-
+        ray = ray_cluster.import_ray("ray-union")
         session = ray_cluster.connect(ray, engine="ray-union")
         try:
             ray_cluster.preflight(
@@ -2328,100 +2265,223 @@ def ray_union_match(
                 session,
                 engine="ray-union",
                 out_dir=out,
-                paths=_local_input_roots(plan.catalogues),
+                paths=_local_input_roots(sources, cache_root),
             )
-            _sweep_temporaries(out)
-            plan_ref = ray_cluster.put(
-                ray, plan, session=session, engine="ray-union", what="union plan"
-            )
-            chunk_fn = _chunk_task_factory()
-            rest_fn = _rest_task_factory()
-            # Chunks are planned to fit chunk_memory_gb; reserve it so Ray does
-            # not pack more of them onto a node than its memory holds.
-            cap = _node_memory_cap(ray)
-            memory = int(min(plan.chunk_memory_gb * 1024**3, cap)) if cap else 0
-            if memory:
-                chunk_fn = chunk_fn.options(memory=memory)
-                rest_fn = rest_fn.options(memory=memory)
-            todo: list[tuple[Any, ChunkPlan | RestPlan]] = [
-                (chunk_fn, chunk)
-                for chunk in plan.chunks
-                if not _finished_parquet(out / "chunks" / f"{chunk.key}.parquet")
-            ]
-            todo += [
-                (rest_fn, rest)
-                for rest in plan.rest
-                if not _finished_parquet(out / "chunks" / f"{rest.key}.parquet")
-            ]
-            total = len(todo)
-            if progress_cb:
-                progress_cb(f"ray-union: {total} task(s) to run")
-            _append_event(out, "start", tasks=total)
-            started_at = time.time()
-            done = 0
-            last_report = 0.0
-
-            def finished(item: tuple[Any, ChunkPlan | RestPlan], _result: Any) -> None:
-                nonlocal done, last_report
-                done += 1
-                _append_event(out, "chunk_done", key=item[1].key)
-                now = time.time()
-                if now - last_report >= 1.0:
-                    last_report = now
-                    rate = done / max(now - started_at, 1e-6)
-                    eta = int((total - done) / rate) if rate > 0 else None
-                    eta_s = f", ETA {eta}s" if eta is not None else ""
-                    if progress_cb:
-                        progress_cb(
-                            f"ray-union: {done}/{total} tasks "
-                            f"({100.0 * done / max(total, 1):.0f}%, {rate:.1f}/s{eta_s})"
-                        )
-                    _atomic_write_text(
-                        json.dumps(
-                            {
-                                "status": "running",
-                                "done": done,
-                                "total": total,
-                                "fingerprint": fingerprint,
-                                "writer": writer,
-                                "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                            },
-                            indent=2,
-                        ),
-                        state_path,
-                    )
-
-            ray_cluster.run_bounded(
+            _run_union(
                 ray,
-                todo,
-                # Ray retries a task whose worker dies; a task's error propagates.
-                lambda item: item[0].remote(plan_ref, item[1], session.expected),
-                finished,
-                settings=session.settings,
-                label="ray-union",
-                request_of=lambda _item: {"CPU": 1.0, "memory": float(memory)},
-                target=session.target,
-            )
-            assembled = _assemble(plan)
-            rows = int(assembled.get("rows", 0))  # assembled total, not the task delta
-            _atomic_write_text(
-                json.dumps(
-                    {
-                        "status": "done",
-                        "chunks": assembled["chunks"],
-                        "rows": rows,
-                        "fingerprint": fingerprint,
-                        "writer": writer,
-                    },
-                    indent=2,
+                session,
+                sources,
+                out,
+                sep_arcsec=float(sep_arcsec),
+                hats_threshold=int(hats_threshold),
+                task_rows=DEFAULT_TASK_ROWS if task_rows is None else task_rows,
+                chunk_memory_gb=(
+                    DEFAULT_CHUNK_MEMORY_GB if chunk_memory_gb is None else chunk_memory_gb
                 ),
-                state_path,
+                max_tuples=DEFAULT_MAX_TUPLES if max_tuples is None else max_tuples,
+                cache_root=cache_root,
+                progress_cb=progress_cb,
+                matcher=matcher,
+                max_error=float(max_error),
+                target_epoch=target_epoch,
+                pm_prior=pm_prior,
+                pm_prior_magnitude_column=pm_prior_magnitude_column,
+                fallback_policy=fallback_policy,
             )
-            _append_event(out, "done", rows=rows, chunks=assembled["chunks"])
-            if progress_cb:
-                progress_cb(
-                    f"ray-union: {total} tasks, {rows} rows, {assembled['chunks']} partitions"
-                )
         finally:
             if session.owns:
                 ray.shutdown()
+
+
+def _run_union(
+    ray: Any,
+    session: ray_cluster.RaySession,
+    sources: Sequence[CatalogueSource],
+    out: Path,
+    *,
+    sep_arcsec: float,
+    hats_threshold: int,
+    task_rows: int,
+    chunk_memory_gb: float,
+    max_tuples: int,
+    cache_root: str | None,
+    progress_cb: Callable[[str], None] | None,
+    matcher: str,
+    max_error: float,
+    target_epoch: float | None,
+    pm_prior: bool,
+    pm_prior_magnitude_column: str | None,
+    fallback_policy: str,
+) -> None:
+    """Plan, run and assemble a union on a joined, checked Ray cluster."""
+    global _LAST_PLAN  # noqa: PLW0603 - inspectable by tests / doctor
+    plan = build_union_plan(
+        list(sources),
+        sep_arcsec=sep_arcsec,
+        hats_threshold=hats_threshold,
+        task_rows=task_rows,
+        chunk_memory_gb=chunk_memory_gb,
+        max_tuples=max_tuples,
+        out_dir=str(out),
+        cache_root=cache_root,
+        matcher=matcher,
+        max_error=max_error,
+        target_epoch=target_epoch,
+        pm_prior=pm_prior,
+        pm_prior_magnitude_column=pm_prior_magnitude_column,
+        fallback_policy=fallback_policy,
+    )
+    _LAST_PLAN = plan
+    fingerprint: dict[str, Any] = {
+        # Only what changes the output: --task-rows, --chunk-memory-gb and
+        # --hats-threshold are sizing guards, and the run-time guard asks the
+        # user to raise --chunk-memory-gb, which must not discard finished
+        # chunks.  est_rows depends on --hats-threshold for remote roots.
+        "sep_arcsec": sep_arcsec,
+        "max_tuples": max_tuples,
+        "plan_version": 6,
+        "fallback_policy": fallback_policy,
+        "inputs": [
+            {
+                **asdict(cat),
+                "partitions": [[p.order, p.pix, p.rel] for p in cat.partitions],
+                "dtypes": {col: str(dtype) for col, dtype in cat.dtypes.items()},
+            }
+            for cat in plan.catalogues
+        ],
+        # Local freshness uses stat, not a full O(bytes) digest;
+        # nonlocal files require content hashes because their mtimes are unknown.
+        "input_files": _input_fingerprint(plan.catalogues),
+    }
+    if matcher != "sky":
+        fingerprint["matcher"] = matcher
+        fingerprint["max_error"] = max_error
+    if target_epoch is not None:
+        fingerprint["target_epoch"] = float(target_epoch)
+    if pm_prior:
+        fingerprint["pm_prior"] = True
+        if pm_prior_magnitude_column is not None:
+            fingerprint["pm_prior_magnitude_column"] = pm_prior_magnitude_column
+
+    state_path = out / _STATE_NAME
+    prior_fp = None
+    task_stats: dict[str, Any] = {}
+    if state_path.exists():
+        try:
+            prior_state = json.loads(state_path.read_text())
+            prior_fp = prior_state.get("fingerprint")
+            if prior_fp == fingerprint:
+                task_stats = dict(prior_state.get("task_stats") or {})
+                ray_cluster.warn_on_writer_change(prior_state.get("writer"), "ray-union", out)
+        except (OSError, ValueError, AttributeError, TypeError):
+            prior_fp = None
+    if prior_fp is None and any((out / sub).exists() for sub in ("chunks", "dataset")):
+        raise CrossMatchError(
+            "Cannot resume existing output without a valid fingerprint; use a new output directory."
+        )
+    if prior_fp is not None and prior_fp != fingerprint:
+        # different parameters/inputs into the same out dir: stale chunks and
+        # an assembled dataset from the old run must not leak into this one.
+        for sub in ("chunks", "dataset"):
+            if (out / sub).exists():
+                shutil.rmtree(out / sub)
+        for name in _TREE_METADATA:
+            (out / name).unlink(missing_ok=True)
+
+    if progress_cb:
+        progress_cb(
+            f"plan: {len(plan.chunks)} chunks, {len(plan.rest)} rest runs, "
+            f"delta={plan.delta_deg:.4f} deg, radius={sep_arcsec} arcsec"
+        )
+    writer = ray_cluster.writer_record()
+    started_stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    def write_state(status: str, **extra: Any) -> None:
+        _atomic_write_text(
+            json.dumps(
+                {
+                    "status": status,
+                    **extra,
+                    "fingerprint": fingerprint,
+                    "writer": writer,
+                    "task_stats": task_stats,
+                },
+                indent=2,
+            ),
+            state_path,
+        )
+
+    write_state("running")
+    _sweep_temporaries(out)
+    plan_ref = ray_cluster.put(ray, plan, session=session, engine="ray-union", what="union plan")
+    chunk_fn = _chunk_task_factory()
+    rest_fn = _rest_task_factory()
+    # Chunks are planned to fit chunk_memory_gb; reserve it so Ray does
+    # not pack more of them onto a node than its memory holds.
+    cap = _node_memory_cap(ray)
+    memory = int(min(plan.chunk_memory_gb * 1024**3, cap)) if cap else 0
+    if memory:
+        chunk_fn = chunk_fn.options(memory=memory)
+        rest_fn = rest_fn.options(memory=memory)
+    todo: list[tuple[Any, ChunkPlan | RestPlan]] = [
+        (chunk_fn, chunk)
+        for chunk in plan.chunks
+        if not _finished_parquet(out / "chunks" / f"{chunk.key}.parquet")
+    ]
+    todo += [
+        (rest_fn, rest)
+        for rest in plan.rest
+        if not _finished_parquet(out / "chunks" / f"{rest.key}.parquet")
+    ]
+    total = len(todo)
+    if progress_cb:
+        progress_cb(f"ray-union: {total} task(s) to run")
+    _append_event(out, "start", tasks=total)
+    started_at = time.time()
+    done = 0
+    last_report = 0.0
+
+    def finished(item: tuple[Any, ChunkPlan | RestPlan], result: dict[str, Any]) -> None:
+        nonlocal done, last_report
+        done += 1
+        key = item[1].key
+        stats = result.get("stats") or {}
+        task_stats[key] = stats
+        _append_event(out, "chunk_done", key=key, rows=result.get("rows"), **stats)
+        logger.info(
+            "ray-union task %s: %d rows, %.1f s, peak RSS %.2f GiB",
+            key,
+            int(result.get("rows", 0)),
+            float(stats.get("seconds", 0.0)),
+            float(stats.get("peak_rss_gib", 0.0)),
+        )
+        now = time.time()
+        if now - last_report >= 1.0:
+            last_report = now
+            rate = done / max(now - started_at, 1e-6)
+            eta = int((total - done) / rate) if rate > 0 else None
+            eta_s = f", ETA {eta}s" if eta is not None else ""
+            if progress_cb:
+                progress_cb(
+                    f"ray-union: {done}/{total} tasks "
+                    f"({100.0 * done / max(total, 1):.0f}%, {rate:.1f}/s{eta_s})"
+                )
+            write_state("running", done=done, total=total, started_at=started_stamp)
+
+    ray_cluster.run_bounded(
+        ray,
+        todo,
+        # Ray retries a task whose worker dies; a task's error propagates.
+        lambda item: item[0].remote(plan_ref, item[1], session.expected),
+        finished,
+        settings=session.settings,
+        label="ray-union",
+        request_of=lambda _item: {"CPU": 1.0, "memory": float(memory)},
+        target=session.target,
+    )
+    assembled = _assemble(plan)
+    rows = int(assembled.get("rows", 0))  # assembled total, not the task delta
+    write_state("done", chunks=assembled["chunks"], rows=rows)
+    _append_event(out, "done", rows=rows, chunks=assembled["chunks"])
+    if progress_cb:
+        progress_cb(f"ray-union: {total} tasks, {rows} rows, {assembled['chunks']} partitions")

@@ -44,9 +44,7 @@ import json
 import logging
 import math
 import re
-import resource
 import shutil
-import sys
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -933,13 +931,6 @@ def _output_rel(part: PartitionPlan) -> str:
     return f"Norder={part.order}/Dir={_hats_dir(part.pix)}/Npix={part.pix}.parquet"
 
 
-def _peak_rss_gib() -> float:
-    """Peak resident set size of this process, GiB (``ru_maxrss``)."""
-    peak = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
-    # Linux reports KiB, macOS bytes.
-    return round(peak / (1024**3 if sys.platform == "darwin" else 1024**2), 3)
-
-
 def run_anchor_partition(plan: AnchorPlan, index: int) -> dict[str, Any]:
     """Process one anchor partition and write its output partition.
 
@@ -957,7 +948,7 @@ def run_anchor_partition(plan: AnchorPlan, index: int) -> dict[str, Any]:
 
     def finish(result: dict[str, Any]) -> dict[str, Any]:
         stats["seconds"] = round(time.perf_counter() - started, 3)
-        stats["peak_rss_gib"] = _peak_rss_gib()
+        stats["peak_rss_gib"] = ray_cluster.peak_rss_gib()
         if plan.task_memory:
             stats["memory_estimate_gib"] = round(plan.task_memory[index] / 1024**3, 3)
         stats["anchor_read_s"] = anchor_stats.get("read_s", 0.0)
@@ -1024,7 +1015,7 @@ def _anchor_task_factory() -> Any:
     def anchor_task(
         plan: AnchorPlan, index: int, expected: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        ray_cluster.check_worker(expected)
+        ray_cluster.start_task(expected)
         return run_anchor_partition(plan, index)
 
     return anchor_task
@@ -1244,10 +1235,12 @@ def ray_anchor_match(
     ``anchor_partitions`` restricts the run to those anchor partitions.
 
     Under Ray each task reserves ``task_memory_scale`` x its estimated peak
-    memory (:func:`_task_memory_bytes`; capped at 90% of the largest node's
-    schedulable memory), so memory-heavy partitions are not packed onto one
-    node; ``task_memory_scale=0`` schedules by CPU only.  ``read_threads``
-    partition files are read concurrently within a task.
+    memory (:func:`_task_memory_bytes`), so memory-heavy partitions are not
+    packed onto one node; ``task_memory_scale=0`` schedules by CPU only.
+    ``read_threads`` partition files are read concurrently within a task.
+    The driver joins the cluster and checks its workers before it plans, so
+    a cluster it cannot use is reported before the planning reads any footer.
+    Without Ray installed the partitions run serially in this process.
     """
     scale = 1.0 if task_memory_scale is None else float(task_memory_scale)
     if not math.isfinite(scale) or scale < 0:
@@ -1262,198 +1255,216 @@ def ray_anchor_match(
                 output_path = out.resolve()
                 if output_path.is_relative_to(input_path) or input_path.is_relative_to(output_path):
                     raise CrossMatchError("ray-anchor output must not overlap an input catalogue")
-
-        global _LAST_PLAN
-        plan = build_anchor_plan(
-            anchor,
-            surveys,
-            sep_arcsec=float(sep_arcsec),
-            out_dir=str(out),
-            cache_root=cache_root,
-            hats_threshold=int(hats_threshold),
-            task_rows=int(task_rows or DEFAULT_TASK_ROWS),
-            chunk_memory_gb=float(chunk_memory_gb or DEFAULT_CHUNK_MEMORY_GB),
-            target_epoch=target_epoch,
-            anchor_id_name=anchor_id_name,
-            matcher=matcher,
-            fallback_policy=fallback_policy,
-            motion_halo_arcsec=motion_halo_arcsec,
-            anchor_partitions=anchor_partitions,
-            read_threads=int(read_threads or DEFAULT_READ_THREADS),
-        )
-        _LAST_PLAN = plan
-
-        fingerprint = _fingerprint(plan)
-        state_path = out / _STATE_NAME
-        prior = None
-        invalid: dict[str, dict[str, int]] = {}
-        task_stats: dict[str, Any] = {}
-        # Anchor partitions with no rows write no output file; the state records
-        # them so a resumed run does not schedule them again.
-        empty: set[str] = set()
-        if state_path.exists():
-            try:
-                prior_state = json.loads(state_path.read_text())
-                prior = prior_state.get("fingerprint")
-                if prior == fingerprint:
-                    task_stats = dict(prior_state.get("task_stats") or {})
-                    empty = {str(rel) for rel in prior_state.get("empty_partitions") or []}
-                    ray_cluster.warn_on_writer_change(prior_state.get("writer"), "ray-anchor", out)
-            except (OSError, ValueError, AttributeError, TypeError):
-                prior = None
-        if prior is None and any((out / sub).exists() for sub in ("dataset", "chunks")):
-            raise CrossMatchError(
-                "cannot resume an existing anchor output without a valid fingerprint; "
-                "use a new output directory"
-            )
-        if prior is not None and prior != fingerprint:
-            _clean_output(out)
-
-        writer = ray_cluster.writer_record()
-
-        def write_state(status: str, **extra: Any) -> None:
-            _atomic_write_text(
-                json.dumps(
-                    {
-                        "status": status,
-                        **extra,
-                        "fingerprint": fingerprint,
-                        "writer": writer,
-                        "invalid_rows": invalid,
-                        "empty_partitions": sorted(empty),
-                        "task_stats": task_stats,
-                    },
-                    indent=2,
-                ),
-                state_path,
-            )
-
-        def record(result: dict[str, Any] | None) -> None:
-            _merge_invalid(invalid, result)
-            if result is not None and int(result.get("rows", 0)) == 0:
-                empty.add(str(result["rel"]))
-            stats = (result or {}).get("stats")
-            if not stats:
-                return
-            task_stats[str(result["rel"])] = stats  # type: ignore[index]
-            logger.info(
-                "anchor task %s: %d rows, %.1f s, peak RSS %.2f GiB, %d survey rows read",
-                result["rel"],  # type: ignore[index]
-                int(stats.get("anchor_rows", 0)),
-                float(stats.get("seconds", 0.0)),
-                float(stats.get("peak_rss_gib", 0.0)),
-                sum(int(s.get("rows", 0)) for s in (stats.get("surveys") or {}).values()),
-            )
-
-        write_state("running")
-        if progress_cb:
-            progress_cb(
-                f"anchor plan: {len(plan.anchor.partitions)} anchor partitions, "
-                f"{len(plan.surveys)} survey(s), radius={plan.sep_arcsec} arcsec"
-            )
-
-        _sweep_temporaries(out)
-        todo = []
-        for index, part in enumerate(plan.anchor.partitions):
-            rel = _output_rel(part)
-            if rel in empty:
-                continue
-            done_invalid = _finished_partition(out / "dataset" / rel)
-            if done_invalid is None:
-                todo.append(index)
-            else:
-                _merge_invalid(invalid, {"invalid": done_invalid})
-        started = time.time()
-        if not todo:
-            assembled = _write_metadata(plan, invalid, empty)
-            if progress_cb:
-                progress_cb(f"anchor: {assembled['rows']} rows, reused existing partitions")
-            write_state("done", rows=assembled["rows"])
-            return
-
         ray: Any = None
         try:
             ray = importlib.import_module("ray")
         except ImportError:
             ray = None
-
-        if ray is None:
-            for done, index in enumerate(todo, start=1):
-                record(run_anchor_partition(plan, index))
-                if done % 50 == 0:
-                    write_state("running")
-                if progress_cb and (done == len(todo) or done % 10 == 0):
-                    progress_cb(f"anchor: {done}/{len(todo)} partitions")
-        else:
-            session = ray_cluster.connect(ray, engine="ray-anchor")
-            try:
+        session = ray_cluster.connect(ray, engine="ray-anchor") if ray is not None else None
+        try:
+            if session is not None:
                 ray_cluster.preflight(
                     ray,
                     session,
                     engine="ray-anchor",
                     out_dir=out,
-                    paths=_local_input_roots([plan.anchor, *plan.surveys]),
+                    paths=_local_input_roots([anchor, *surveys], cache_root),
                 )
-                plan_ref = ray_cluster.put(
-                    ray, plan, session=session, engine="ray-anchor", what="anchor plan"
-                )
-                task = _anchor_task_factory()
-                cap = _node_memory_cap(ray)
-                if progress_cb and scale > 0 and cap:
-                    need = max(plan.task_memory[i] for i in todo) * scale
-                    progress_cb(
-                        f"anchor: reserving task memory (largest {need / 1024**3:.1f} GiB, "
-                        f"node cap {cap / 1024**3:.1f} GiB)"
-                    )
+            _run_anchor(
+                ray,
+                session,
+                anchor,
+                surveys,
+                out,
+                scale=scale,
+                progress_cb=progress_cb,
+                sep_arcsec=float(sep_arcsec),
+                cache_root=cache_root,
+                hats_threshold=int(hats_threshold),
+                task_rows=int(task_rows or DEFAULT_TASK_ROWS),
+                chunk_memory_gb=float(chunk_memory_gb or DEFAULT_CHUNK_MEMORY_GB),
+                target_epoch=target_epoch,
+                anchor_id_name=anchor_id_name,
+                matcher=matcher,
+                fallback_policy=fallback_policy,
+                motion_halo_arcsec=motion_halo_arcsec,
+                anchor_partitions=anchor_partitions,
+                read_threads=int(read_threads or DEFAULT_READ_THREADS),
+            )
+        finally:
+            if session is not None and session.owns:
+                ray.shutdown()
 
-                def submit(index: int) -> Any:
-                    memory = _task_reservation(plan, index, scale, cap)
-                    fn = task.options(memory=memory) if memory else task
-                    return fn.remote(plan_ref, index, session.expected)
 
-                done = 0
+def _run_anchor(
+    ray: Any,
+    session: ray_cluster.RaySession | None,
+    anchor: CatalogueSource,
+    surveys: Sequence[CatalogueSource],
+    out: Path,
+    *,
+    scale: float,
+    progress_cb: Callable[[str], None] | None,
+    **plan_options: Any,
+) -> None:
+    """Plan and run an anchor master on a joined cluster (``session``) or serially."""
+    global _LAST_PLAN
+    plan = build_anchor_plan(anchor, surveys, out_dir=str(out), **plan_options)
+    _LAST_PLAN = plan
 
-                def finished(_index: int, result: dict[str, Any]) -> None:
-                    nonlocal done
-                    record(result)
-                    write_state("running")
-                    done += 1
-                    if progress_cb:
-                        elapsed = max(time.time() - started, 1e-6)
-                        progress_cb(
-                            f"anchor: {done}/{len(todo)} partitions "
-                            f"({100.0 * done / len(todo):.0f}%, {done / elapsed:.1f}/s)"
-                        )
+    fingerprint = _fingerprint(plan)
+    state_path = out / _STATE_NAME
+    prior = None
+    invalid: dict[str, dict[str, int]] = {}
+    task_stats: dict[str, Any] = {}
+    # Anchor partitions with no rows write no output file; the state records
+    # them so a resumed run does not schedule them again.
+    empty: set[str] = set()
+    if state_path.exists():
+        try:
+            prior_state = json.loads(state_path.read_text())
+            prior = prior_state.get("fingerprint")
+            if prior == fingerprint:
+                task_stats = dict(prior_state.get("task_stats") or {})
+                empty = {str(rel) for rel in prior_state.get("empty_partitions") or []}
+                ray_cluster.warn_on_writer_change(prior_state.get("writer"), "ray-anchor", out)
+        except (OSError, ValueError, AttributeError, TypeError):
+            prior = None
+    if prior is None and any((out / sub).exists() for sub in ("dataset", "chunks")):
+        raise CrossMatchError(
+            "cannot resume an existing anchor output without a valid fingerprint; "
+            "use a new output directory"
+        )
+    if prior is not None and prior != fingerprint:
+        _clean_output(out)
 
-                ray_cluster.run_bounded(
-                    ray,
-                    todo,
-                    submit,
-                    finished,
-                    settings=session.settings,
-                    label="ray-anchor",
-                    request_of=lambda index: {
-                        "CPU": 1.0,
-                        "memory": float(_task_reservation(plan, index, scale, cap)),
-                    },
-                    target=session.target,
-                )
-            finally:
-                if session.owns:
-                    ray.shutdown()
+    writer = ray_cluster.writer_record()
 
+    def write_state(status: str, **extra: Any) -> None:
+        _atomic_write_text(
+            json.dumps(
+                {
+                    "status": status,
+                    **extra,
+                    "fingerprint": fingerprint,
+                    "writer": writer,
+                    "invalid_rows": invalid,
+                    "empty_partitions": sorted(empty),
+                    "task_stats": task_stats,
+                },
+                indent=2,
+            ),
+            state_path,
+        )
+
+    def record(result: dict[str, Any] | None) -> None:
+        _merge_invalid(invalid, result)
+        if result is not None and int(result.get("rows", 0)) == 0:
+            empty.add(str(result["rel"]))
+        stats = (result or {}).get("stats")
+        if not stats:
+            return
+        task_stats[str(result["rel"])] = stats  # type: ignore[index]
+        logger.info(
+            "anchor task %s: %d rows, %.1f s, peak RSS %.2f GiB, %d survey rows read",
+            result["rel"],  # type: ignore[index]
+            int(stats.get("anchor_rows", 0)),
+            float(stats.get("seconds", 0.0)),
+            float(stats.get("peak_rss_gib", 0.0)),
+            sum(int(s.get("rows", 0)) for s in (stats.get("surveys") or {}).values()),
+        )
+
+    write_state("running")
+    if progress_cb:
+        progress_cb(
+            f"anchor plan: {len(plan.anchor.partitions)} anchor partitions, "
+            f"{len(plan.surveys)} survey(s), radius={plan.sep_arcsec} arcsec"
+        )
+
+    _sweep_temporaries(out)
+    todo = []
+    for index, part in enumerate(plan.anchor.partitions):
+        rel = _output_rel(part)
+        if rel in empty:
+            continue
+        done_invalid = _finished_partition(out / "dataset" / rel)
+        if done_invalid is None:
+            todo.append(index)
+        else:
+            _merge_invalid(invalid, {"invalid": done_invalid})
+    started = time.time()
+    if not todo:
         assembled = _write_metadata(plan, invalid, empty)
-        write_state("done", rows=assembled["rows"])
-        totals = _invalid_totals(invalid)
-        if totals:
-            logger.warning(
-                "ray-anchor dropped survey rows with invalid coordinates: %s",
-                ", ".join(f"{tag}={n}" for tag, n in totals.items()),
-            )
         if progress_cb:
+            progress_cb(f"anchor: {assembled['rows']} rows, reused existing partitions")
+        write_state("done", rows=assembled["rows"])
+        return
+
+    if session is None:
+        for done, index in enumerate(todo, start=1):
+            record(run_anchor_partition(plan, index))
+            if done % 50 == 0:
+                write_state("running")
+            if progress_cb and (done == len(todo) or done % 10 == 0):
+                progress_cb(f"anchor: {done}/{len(todo)} partitions")
+    else:
+        plan_ref = ray_cluster.put(
+            ray, plan, session=session, engine="ray-anchor", what="anchor plan"
+        )
+        task = _anchor_task_factory()
+        cap = _node_memory_cap(ray)
+        if progress_cb and scale > 0 and cap:
+            need = max(plan.task_memory[i] for i in todo) * scale
             progress_cb(
-                f"anchor: {assembled['rows']} rows, {assembled['partitions']} output partitions"
+                f"anchor: reserving task memory (largest {need / 1024**3:.1f} GiB, "
+                f"node cap {cap / 1024**3:.1f} GiB)"
             )
+
+        def submit(index: int) -> Any:
+            memory = _task_reservation(plan, index, scale, cap)
+            fn = task.options(memory=memory) if memory else task
+            return fn.remote(plan_ref, index, session.expected)
+
+        done = 0
+
+        def finished(_index: int, result: dict[str, Any]) -> None:
+            nonlocal done
+            record(result)
+            write_state("running")
+            done += 1
+            if progress_cb:
+                elapsed = max(time.time() - started, 1e-6)
+                progress_cb(
+                    f"anchor: {done}/{len(todo)} partitions "
+                    f"({100.0 * done / len(todo):.0f}%, {done / elapsed:.1f}/s)"
+                )
+
+        ray_cluster.run_bounded(
+            ray,
+            todo,
+            submit,
+            finished,
+            settings=session.settings,
+            label="ray-anchor",
+            request_of=lambda index: {
+                "CPU": 1.0,
+                "memory": float(_task_reservation(plan, index, scale, cap)),
+            },
+            target=session.target,
+        )
+
+    assembled = _write_metadata(plan, invalid, empty)
+    write_state("done", rows=assembled["rows"])
+    totals = _invalid_totals(invalid)
+    if totals:
+        logger.warning(
+            "ray-anchor dropped survey rows with invalid coordinates: %s",
+            ", ".join(f"{tag}={n}" for tag, n in totals.items()),
+        )
+    if progress_cb:
+        progress_cb(
+            f"anchor: {assembled['rows']} rows, {assembled['partitions']} output partitions"
+        )
 
 
 __all__ = [
