@@ -66,6 +66,7 @@ import polars as pl
 
 from . import io_utils
 from .exceptions import CrossMatchError, TapError
+from .hats_properties import hats_properties, partition_rel, write_hats_metadata
 from .hf import HFRemote, is_hf_uri
 from .http_retry import DEFAULT_DELAY_S, backoff_sleep, retry_after_seconds
 from .remote_tap import _quote_id, _select_columns, _table_ref
@@ -1627,7 +1628,7 @@ def _assert_fits(
     if free - need < min_free_gb * gib:
         raise CrossMatchError(
             f"sync {src.name}: {need / gib:.1f} GiB still to download but {cache.root} has "
-            f"{free / gib:.1f} GiB free, which would leave less than the --min-free-gb "
+            f"{free / gib:.1f} GiB free, which would leave less than the --min-free-gib "
             f"floor of {min_free_gb:g} GiB; free space or point --cache-root elsewhere."
         )
 
@@ -2051,8 +2052,9 @@ def _write_hats_native(
     Adaptive NESTED tiling: any cell holding more than ``threshold`` rows is
     split until ``max_order``.  The pixel files are written as
     ``dataset/Norder=…/Dir=…/Npix=….parquet``; the metadata comes from
-    :func:`xmatcher.ray_union._write_hats_tree` (root ``hats.properties`` and
-    ``partition_info.csv``, ``dataset/_metadata`` with every footer).
+    :func:`xmatcher.hats_properties.write_hats_metadata` (root
+    ``hats.properties`` and ``partition_info.csv``, ``dataset/_metadata`` with
+    every footer).
 
     Every row's order-29 index is computed once (:func:`xmatcher.healpix.healpix29`,
     the cdshealpix rule HATS uses); its cell at each order is a shift of it.
@@ -2101,26 +2103,12 @@ def _write_hats_native(
                 continue
             stack.extend(split(sub, order + 1))
 
-    info: list[dict[str, Any]] = []
+    info: list[tuple[int, int, int]] = []
     for order, pix, sub in segments:
-        dirtree = (pix // 10000) * 10000
-        rel = f"Norder={order}/Dir={dirtree}/Npix={pix}.parquet"
-        dest = dataset / rel
+        dest = dataset / partition_rel(order, pix)
         dest.parent.mkdir(parents=True, exist_ok=True)
         sub.drop(index_column).write_parquet(dest)
-        info.append(
-            {
-                "Norder": int(order),
-                "Dir": int(dirtree),
-                "Npix": int(pix),
-                "Nfiles": 1,
-                "file_loc": rel.removesuffix(".parquet"),
-                "file_size": dest.stat().st_size,
-                "count": sub.height,
-            }
-        )
-
-    from .hats_properties import hats_properties  # noqa: PLC0415
+        info.append((order, pix, sub.height))
 
     props = hats_properties(
         name=name or out_dir.name,
@@ -2131,15 +2119,10 @@ def _write_hats_native(
         survey_id=survey_id,
     )
     # One writer for every tree xmatcher produces, so `.hats` output and TAP
-    # mirrors pass `hats` strict validation like ray-anchor/project-hats trees.
-    from .ray_union import _write_hats_tree  # noqa: PLC0415 - ray_union imports Ray lazily
-
-    _write_hats_tree(out_dir, info, props)
-    if not info:
-        # No partitions: the input frame's own schema is still known.
-        import pyarrow.parquet as pq  # noqa: PLC0415
-
-        pq.write_metadata(frame.to_arrow().schema, dataset / "_common_metadata")
+    # mirrors pass `hats` strict validation like ray-anchor/project-hats trees;
+    # a tree without partitions keeps the frame's schema.
+    schema = frame.drop(index_column, strict=False).head(0).to_arrow().schema
+    write_hats_metadata(out_dir, info, props, schema=schema)
 
 
 def _mirror_identity(src: CatalogueSource) -> dict[str, Any]:

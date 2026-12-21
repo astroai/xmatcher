@@ -215,7 +215,7 @@ def test_cli_convert(tmp_path: Path) -> None:
                 "convert",
                 str(tmp_path / "a.parquet"),
                 str(tmp_path / "a.hats"),
-                "--hats-max-rows",
+                "--hats-split-rows",
                 "100",
             ]
         )
@@ -406,7 +406,7 @@ def test_fits_input_falls_back_to_astropy(tmp_path: Path, monkeypatch) -> None:
 )
 def test_convert_rejects_invalid_numeric_options_before_reading(tmp_path, option):
     from xmatcher.convert import convert
-    from xmatcher.exceptions import InputError
+    from xmatcher.exceptions import OptionError
 
-    with pytest.raises(InputError, match=next(iter(option))):
+    with pytest.raises(OptionError, match=next(iter(option))):
         convert(tmp_path / "missing.parquet", tmp_path / "out.hats", **option)

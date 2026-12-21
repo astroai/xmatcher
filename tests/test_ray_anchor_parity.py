@@ -435,7 +435,19 @@ def test_cli_anchor_requires_output_and_best_find(capsys) -> None:
     assert "requires an output HATS path" in capsys.readouterr().err
 
     assert (
-        main(["match", "gaia", "sdss", "--engine", "ray-anchor", "-o", "out.hats", "--find", "all"])
+        main(
+            [
+                "match",
+                "gaia",
+                "sdss",
+                "--engine",
+                "ray-anchor",
+                "-o",
+                "out.hats",
+                "--matches",
+                "all",
+            ]
+        )
         == 1
     )
     assert "keeps the best counterpart per survey" in capsys.readouterr().err

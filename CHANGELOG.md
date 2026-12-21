@@ -62,6 +62,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   checking every run against the true pairs or `fast`'s, plus wide tables and
   the CLI end to end; it writes JSON and compares against a baseline. CI keeps
   each `pixi run bench-smoke` result.
+- `qa_hats(column_kinds=...)` (`QAConfig.column_kinds`) names what a column
+  holds (`mag`, `flux`, `phot_error`, `phot_ivar`, `pos_error_mas`,
+  `pos_error_arcsec`, `pos_error_deg`, `pos_ivar_deg2`, `ignore`), and
+  `qa_hats(gaia_checks=GaiaChecks(...))` sets the Gaia proper-motion-sign and
+  colour-locus thresholds and apertures.
+- `convert(..., epoch=)` records `hats_coordinate_epoch` in a HATS output;
+  without it a HATS source's declared epoch is kept. A conflicting, non-finite
+  or JD epoch, or an epoch with a non-HATS output, is refused before writing.
+- `Storage.parquet_footers` and `Storage.parquet_row_count`: on `vos:` roots,
+  schemas and row counts read only the Parquet footer (HTTP range requests).
+- `xmatcher match --plan` prints the resolved inputs, engine and route, the
+  columns each input reads, rows, size and bytes to read, and the planned
+  output schema, then exits without matching (`CrossMatch.match_route` names
+  the route). `--summary-json FILE` (`-` for stdout) records a run: inputs,
+  engine, output, rows, pairs, matched fraction, separation percentiles and
+  checks, wall seconds and warnings. `-q/--quiet`, `--no-clobber`, and the
+  elapsed time in the summary line.
+- One per-catalogue option syntax for any number of catalogues: `--KEY-N
+  VALUE` is the keyword `KEY_N` (`--ra-column-3 RAdeg`).
+- `xmatcher match --help` shows the common options; `--help-all` (also
+  `xmatcher --help-all`) shows every option.
+- `convert --epoch JYEAR`, `qa-hats --column-kind COL=KIND` and the
+  `qa-hats --gaia-*` thresholds (one flag per `GaiaChecks` field).
 
 ### Fixed
 
@@ -183,6 +206,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and `RAY_AUTH_TOKEN_PATH` is restored after connecting.
 - HATS-native Ray matching preflights its input trees and sends each pixel
   task only the shards of a local right catalogue within its margin.
+- `qa-hats` checks the access mode of every path of the tree, whatever
+  `--sample-parts` says, and reports the exact count (`acl.n_violations`).
+- The `qa-hats` Gaia colour locus moves Gaia to each row's epoch, keeps a star
+  with one missing proper-motion component static, and no longer cuts bands
+  or Gaia rows.
+- `project-hats` over HTTP(S) reads the source properties before writing its
+  resume state, and a resume refuses a remote tree whose partitions changed.
+- `epoch_candidates` counts the reference rows without proper motion (either
+  component null or NaN), keeps them static as documented, and warns once
+  with the total.
+- The release and PyPI jobs run only in `astroai/xmatcher`: a `v*` tag pushed
+  to a fork no longer publishes a GitHub release or tries PyPI.
+- A multi-catalogue chain with a scoring matcher (`auf`, `macauff`, and the
+  `log_lr`, `reliability`, `ml_score`, `xgb_score` and diagnostics columns)
+  no longer fails with a duplicate column at the third catalogue: like
+  `sep_arcsec` and `p_match`, each pair column holds the latest step's value.
+- An empty `auf`, `macauff`, `ml` or `xgb` match keeps its score column.
+- `convert` reports invalid option values as `OptionError` (CLI exit 2).
 
 ### Changed
 
@@ -226,6 +267,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Union, anchor and HATS-native Ray tasks limit PyTorch to one thread, and
   the `ray` engine splits pixels with more than 200k left rows into several
   tasks.
+- **Breaking:** `qa_hats(err_cols=...)` (`--err-cols`) names photometric
+  error columns only; positional errors come from the RA/Dec error pairs or a
+  positional `column_kinds` entry.
+- **Breaking:** the staged repairs (`repair_string_photometry_tree`,
+  `deduplicate_hats_tree`) write only `hats.properties`, no legacy
+  `properties` copy.
+- One HATS metadata writer, `hats_properties.write_hats_metadata`, writes the
+  properties, partition info and Parquet metadata of every tree (`ray-union`,
+  `ray-anchor`, repair, `convert`, mirrors); it refuses duplicate or missing
+  partitions, footer row-count mismatches and mixed schemas.
+- **Breaking:** the CLI is the package `xmatcher.cli` (`xmatcher.cli.match`,
+  `.catalogues`, `.hats`, `.doctor`, `.plan`, `.completion`).
+- **Breaking:** exit statuses are 0 success, 1 failure, 2 usage error and
+  130 interrupted; `qa-hats`, `qa-match` and `doctor` exit 0 on pass or warn,
+  1 on fail and 2 when they cannot run. A configuration that cannot be
+  loaded, a `qa-match` input that is not a match result, and library
+  `OptionError`/`UnknownOptionError` now exit 2 (they exited 1).
+- `discover` on an unconfigured public endpoint uses the credentials `adopt`
+  uses.
 
 ### Removed
 
@@ -235,6 +295,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   KDE helpers (the $N$-way association is `nway_match`).
 - `astro_utils.sky_extent_from_frame`.
 - LightGBM from the `ml` extra.
+- The `vos` command-line backend of `vos:` roots: vostools installs no `vos`
+  command, so only the python `vos` client (`pip install vos`) was ever used.
+- **Breaking:** the other CLI spellings: `--radius`, `--matcher`,
+  `--max-error`, `--join` (and its values, including `all`), `--find`,
+  `--filter-expr`, `--ra1`/`--dec1`/`--ra2`/`--dec2`/`--id1`/`--id2`,
+  `--side N`, `--side1`/`--side2`, `--catalogue-option N KEY=VALUE`,
+  `--ra`/`--dec`/`--radius-deg`, `--lr-color-column`, `--lr-q`,
+  `--macauff-flux-cols`, `--max-tuples`, the `--lr-magnitude-column A,B`
+  list, `--hats-threshold` (match, sync, project-hats), convert
+  `--hats-max-rows`, `--min-free-gb`, sync `--threads` and
+  `--rate-limit-rps`; and abbreviated long options. `docs/cli.md` lists the
+  one spelling of each.
 
 ## [0.7.3] — 2026-12-11
 

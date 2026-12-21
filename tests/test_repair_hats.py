@@ -609,14 +609,14 @@ def test_permission_denied_resilience_in_acl_metadata_and_batch_a(
     # 2. Direct upgrade_hats_metadata_additive skips non-writable tree cleanly.
     import xmatcher.repair_hats as repair_mod
 
-    real_atomic_write = repair_mod._atomic_write_text
+    real_atomic_write = repair_mod.write_text_atomic
 
-    def fake_atomic_write(path: Path, text: str) -> None:
+    def fake_atomic_write(text: str, path: Path) -> None:
         if "clauds" in str(path):
             raise PermissionError(errno.EACCES, "Permission denied", str(path))
-        real_atomic_write(path, text)
+        real_atomic_write(text, path)
 
-    monkeypatch.setattr(repair_mod, "_atomic_write_text", fake_atomic_write)
+    monkeypatch.setattr(repair_mod, "write_text_atomic", fake_atomic_write)
 
     meta_denied = upgrade_hats_metadata_additive(clauds_dir, epoch=2018.0, dry_run=False)
     assert meta_denied["status"] == "skipped_permission_denied"
@@ -1067,3 +1067,26 @@ def test_dedup_external_buckets_keep_the_complete_row(tmp_path: Path, monkeypatc
     assert out["source_id"].n_unique() == n_ids
     assert out["g"].to_list() == [18.0] * n_ids
     assert not list((tmp_path / "staged").glob(".dedup-keys*"))
+
+
+def test_staged_rebuild_of_a_legacy_tree_writes_only_hats_properties(tmp_path: Path) -> None:
+    """A staged rebuild is a new tree: hats.properties, never a legacy ``properties`` copy.
+
+    Its ``_metadata`` lists every row group (the shared footer writer).
+    """
+    df = pl.DataFrame(
+        {
+            "source_id": [1, 1, 2, 3],
+            "ra": [10.0, 10.0, 10.1, 200.0],
+            "dec": [5.0, 5.0, 5.1, -45.0],
+            "g": [15.0, 15.1, 16.0, 17.0],
+        }
+    )
+    src = _write_tree(tmp_path / "legacy", df, threshold=10, hats_v1=False)
+    assert (src / "properties").is_file() and not (src / "hats.properties").exists()
+    staged = tmp_path / "staged"
+    deduplicate_hats_tree(src, staged, id_cols=["source_id"])
+    assert (staged / "hats.properties").is_file()
+    assert not (staged / "properties").exists()
+    meta = pq.read_metadata(staged / "dataset" / "_metadata")
+    assert meta.num_rows == 3

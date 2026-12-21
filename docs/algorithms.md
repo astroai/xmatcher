@@ -318,7 +318,7 @@ $$
 \qquad t \text{ in years from } T
 $$
 
-with $\mathbf v_j \perp \hat{\mathbf p}_j$ the proper motion as a tangent vector (a missing motion is zero). Source $j$ is a candidate of $i$ when it comes within $R_i$ during the window: $\min_{t \in [t_0, t_1]} \theta(\hat{\mathbf u}_j(t), \hat{\mathbf q}_i) \le R_i$.
+with $\mathbf v_j \perp \hat{\mathbf p}_j$ the proper motion as a tangent vector. A source whose motion is missing (either component null or NaN) has $\mathbf v_j = 0$ and stays at $\hat{\mathbf p}_j$; the rows read without one are counted and logged once as a warning. Source $j$ is a candidate of $i$ when it comes within $R_i$ during the window: $\min_{t \in [t_0, t_1]} \theta(\hat{\mathbf u}_j(t), \hat{\mathbf q}_i) \le R_i$.
 
 **Closest approach.** With $a = \hat{\mathbf p}\cdot\hat{\mathbf q}$, $b = \mathbf v\cdot\hat{\mathbf q}$ and $e = \mathbf v\cdot\mathbf v$,
 

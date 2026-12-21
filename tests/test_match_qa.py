@@ -81,5 +81,7 @@ def test_qa_match_command(tmp_path, capsys):
     assert "[FAIL] radius" in capsys.readouterr().out
     plain = tmp_path / "plain.csv"
     pl.DataFrame({"ra": [1.0]}).write_csv(plain)
-    assert main(["qa-match", str(plain)]) == 1
+    # The check cannot run on a result that is not a match: exit 2, as for an unreadable file.
+    assert main(["qa-match", str(plain)]) == 2
     assert "not a pairwise match" in capsys.readouterr().err
+    assert main(["qa-match", str(tmp_path / "missing.parquet")]) == 2

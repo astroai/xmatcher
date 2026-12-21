@@ -156,7 +156,7 @@ def download_from_tap(
         hint = ""
         if ra is not None and not _uses_box_cone(src.tap_url):
             hint = (
-                " Tip: pass an explicit --ra/--dec/--radius-deg region, or try a "
+                " Tip: pass an explicit --cone-ra-deg/--cone-dec-deg/--cone-radius-deg region, or try a "
                 "local file cone download first."
             )
         raise TapError(f"{exc}{hint}") from exc

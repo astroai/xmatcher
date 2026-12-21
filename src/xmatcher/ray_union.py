@@ -75,7 +75,13 @@ import polars as pl
 from . import matchers, ray_cluster
 from .exceptions import CrossMatchError
 from .hats_native import _pixel_parquet_files
-from .hats_properties import hats_properties, named_columns, properties_epoch
+from .hats_properties import (
+    TREE_METADATA,
+    hats_properties,
+    partition_rel,
+    properties_epoch,
+    write_hats_metadata,
+)
 from .healpix import HEALPIX29, healpix29
 from .sources import CatalogueSource
 from .storage import LocalStorage, Storage, durable_replace, open_storage
@@ -502,17 +508,6 @@ def _validate_partition_inventory(
         )
 
 
-def _hats_dir(pix: int) -> int:
-    """HATS/HiPS ``Dir=`` directory number for a nested pixel.
-
-    The `hats` library derives the directory from the pixel number as
-    ``(pixel // 10000) * 10000`` (``HealpixPixel.dir``) and *reconstructs* the
-    file path from it, so a ``pix // 10000`` grouping writes partitions a
-    conforming reader cannot find.
-    """
-    return (int(pix) // 10_000) * 10_000
-
-
 def _catalogue_schema(storage: Storage, rel: str) -> dict[str, pl.DataType]:
     """Column name -> complete polars dtype ('{}' when unknown)."""
     try:
@@ -863,7 +858,7 @@ def build_union_plan(
             raise CrossMatchError(
                 f"{what} needs ~{data / _GIB:,.2f} GiB for its rows (input pools and one "
                 f"output block, from the column types), above --chunk-memory-gb="
-                f"{chunk_memory_gb:g}; raise it or shrink --hats-threshold."
+                f"{chunk_memory_gb:g}; raise it or shrink --hats-split-rows."
             )
 
     for ci, cat in enumerate(catalogues):
@@ -880,7 +875,7 @@ def build_union_plan(
             if extra > task_rows:
                 raise CrossMatchError(
                     f"Catalogue '{cat.name}' partition {part.rel} drives a pool of ~{extra} rows "
-                    f"— exceeds --task-rows={task_rows}; raise --task-rows or shrink --hats-threshold."
+                    f"— exceeds --task-rows={task_rows}; raise --task-rows or shrink --hats-split-rows."
                 )
             memory = _chunk_memory_bytes(
                 catalogues, ci, rows, out_row_bytes, max_tuples, target_epoch
@@ -2087,19 +2082,6 @@ def _union_props(plan: UnionPlan, out: Path) -> dict[str, str]:
     )
 
 
-def _props_text(props: dict[str, str]) -> str:
-    return "".join(f"{k}={props[k]}\n" for k in sorted(props))
-
-
-def _atomic_write_csv(table: pl.DataFrame, dest: Path) -> None:
-    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
-    try:
-        table.write_csv(tmp)
-        durable_replace(tmp, dest)
-    finally:
-        tmp.unlink(missing_ok=True)
-
-
 def _parquet_row_count(path: Path) -> int:
     """Row count from the parquet footer (no data pages read).
 
@@ -2119,131 +2101,6 @@ def _atomic_write_text(text: str, dest: Path) -> None:
     tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
     try:
         tmp.write_text(text)
-        durable_replace(tmp, dest)
-    finally:
-        tmp.unlink(missing_ok=True)
-
-
-#: Root metadata files of a tree: a rewrite or a fresh run replaces all of them.
-_TREE_METADATA = (
-    "hats.properties",
-    "properties",
-    "partition_info.csv",
-    "partition_info.parquet",
-    "dataset/partition_info.csv",
-    "dataset/partition_info.parquet",
-)
-
-
-def _write_hats_tree(
-    out: Path,
-    info_rows: Sequence[dict[str, Any]],
-    props: dict[str, str],
-    *,
-    create_metadata: bool = True,
-) -> dict[str, int]:
-    """Write the HATS metadata for a tree whose partitions are already on disk.
-
-    Shared by ``ray-anchor`` and ``project-hats``: both write one
-    ``Npix=<pix>.parquet`` file per HEALPix pixel, so ``hats_npix_suffix`` is
-    always ``.parquet`` whatever the source tree used.  The ``file_loc``
-    values in ``info_rows`` are relative to ``dataset/`` and omit the
-    ``.parquet`` suffix.
-
-    Layout follows the HATS spec (and ``hats.io.validation`` strict mode):
-    root ``hats.properties`` and ``partition_info.csv``; ``dataset/`` holds
-    only the pixel files and ``_common_metadata``. By default it also writes
-    ``_metadata``, which carries every partition's row-group footers. Older
-    metadata a previous run left (a legacy ``properties``, a
-    ``partition_info.parquet``) is removed, so no reader finds stale counts.
-
-    ``props`` come from :func:`xmatcher.hats_properties.hats_properties`;
-    this adds ``hats_nrows``, ``hats_max_depth``, ``hats_npix_suffix`` and
-    ``hats_version=v1.0``, and raises when a column they name is not in the
-    tree.
-
-    Returns ``{"rows": total, "partitions": n}``.
-    """
-    import pyarrow.parquet as pq  # noqa: PLC0415
-
-    dataset = out / "dataset"
-    dataset.mkdir(parents=True, exist_ok=True)
-    schema = {
-        "Norder": pl.Int64,
-        "Dir": pl.Int64,
-        "Npix": pl.Int64,
-        "Nfiles": pl.Int64,
-        "file_loc": pl.Utf8,
-        "file_size": pl.Int64,
-        "count": pl.Int64,
-    }
-    info = pl.DataFrame(list(info_rows), schema=schema).sort(["Norder", "Npix"])
-    sizes = []
-    footers = []
-    arrow_schema = None
-    first = ""
-    for loc, count in zip(info["file_loc"], info["count"], strict=True):
-        rel = f"{loc}.parquet"
-        path = dataset / rel
-        footer = pq.read_metadata(path)
-        if footer.num_rows != count:
-            raise CrossMatchError(
-                f"HATS partition {rel} contains {footer.num_rows} rows but expected {count}"
-            )
-        if create_metadata and footer.num_row_groups == 0:
-            # Polars writes a zero-row frame with no row group, so `_metadata`
-            # could not name the partition; pyarrow writes one empty row group.
-            tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-            pq.write_table(pq.read_table(path), tmp)
-            durable_replace(tmp, path)
-            footer = pq.read_metadata(path)
-        part_schema = footer.schema.to_arrow_schema()
-        if arrow_schema is None:
-            arrow_schema, first = part_schema, rel
-        elif not part_schema.equals(arrow_schema):
-            raise CrossMatchError(
-                f"HATS partition {rel} has a different schema from {first}; "
-                "a HATS catalogue needs one schema for every partition"
-            )
-        if create_metadata:
-            footer.set_file_path(rel)
-            footers.append(footer)
-        sizes.append(path.stat().st_size)
-    if arrow_schema is not None:
-        missing = [c for c in named_columns(props) if c not in arrow_schema.names]
-        if missing:
-            raise CrossMatchError(
-                f"HATS properties name column(s) {missing} that the tree at {out} does not have"
-            )
-    info = info.with_columns(pl.Series("file_size", sizes, dtype=pl.Int64))
-    for name in _TREE_METADATA:
-        if name not in ("hats.properties", "partition_info.csv"):
-            (out / name).unlink(missing_ok=True)
-    _atomic_write_csv(info, out / "partition_info.csv")
-    total = int(info["count"].sum()) if info.height else 0
-    tree_props = dict(props)
-    tree_props["hats_nrows"] = str(total)
-    tree_props["hats_npix_suffix"] = ".parquet"
-    tree_props["hats_version"] = "v1.0"
-    tree_props["hats_max_depth"] = str(int(info["Norder"].max())) if info.height else "0"  # type: ignore[arg-type]
-    # HATS v1.0 names the file hats.properties; hats 0.12 reads no other name.
-    _atomic_write_text(_props_text(tree_props), out / "hats.properties")
-    if arrow_schema is not None:
-        _atomic_write_metadata(arrow_schema, dataset / "_common_metadata")
-        if create_metadata:
-            _atomic_write_metadata(arrow_schema, dataset / "_metadata", footers)
-        else:
-            (dataset / "_metadata").unlink(missing_ok=True)
-    return {"rows": total, "partitions": info.height}
-
-
-def _atomic_write_metadata(schema: Any, dest: Path, footers: list[Any] | None = None) -> None:
-    """Write a ``_metadata``/``_common_metadata`` file via temp file + rename."""
-    import pyarrow.parquet as pq  # noqa: PLC0415
-
-    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
-    try:
-        pq.write_metadata(schema, tmp, metadata_collector=footers)
         durable_replace(tmp, dest)
     finally:
         tmp.unlink(missing_ok=True)
@@ -2325,10 +2182,9 @@ def _assemble(plan: UnionPlan) -> dict[str, Any]:
 
     schemas = {path: pl.read_parquet_schema(path) for paths in pieces.values() for path in paths}
     target = _partition_schema(schemas.values(), plan)
-    info: list[dict[str, Any]] = []
+    info: list[tuple[int, int, int]] = []
     for (order, pix), paths in sorted(pieces.items()):
-        loc = f"Norder={order}/Dir={_hats_dir(pix)}/Npix={pix}"
-        dest = dataset / f"{loc}.parquet"
+        dest = dataset / partition_rel(order, pix)
         dest.parent.mkdir(parents=True, exist_ok=True)
         if len(paths) == 1 and list(schemas[paths[0]].items()) == list(target.items()):
             durable_replace(paths[0], dest)
@@ -2343,20 +2199,10 @@ def _assemble(plan: UnionPlan) -> dict[str, Any]:
             ]
             _atomic_write_parquet(pl.concat(frames), dest)
             rows = _parquet_row_count(dest)
-        info.append(
-            {
-                "Norder": order,
-                "Dir": _hats_dir(pix),
-                "Npix": pix,
-                "Nfiles": 1,
-                "file_loc": loc,
-                "file_size": dest.stat().st_size,
-                "count": rows,
-            }
-        )
+        info.append((order, pix, rows))
     shutil.rmtree(staging)
     # the union's row count (set by the writer), never the hub's inherited one
-    stats = _write_hats_tree(out, info, _union_props(plan, out))
+    stats = write_hats_metadata(out, info, _union_props(plan, out))
     # Repartitioning moves rows between files; it must neither drop nor
     # duplicate one.
     chunk_rows = sum(_parquet_row_count(path) for path in files)
@@ -2676,9 +2522,9 @@ def _run_union(
     _LAST_PLAN = plan
     fingerprint: dict[str, Any] = {
         # Only what changes the output: --task-rows, --chunk-memory-gb and
-        # --hats-threshold are sizing guards, and the planner asks the user to
+        # --hats-split-rows are sizing guards, and the planner asks the user to
         # raise them, which must not discard finished chunks.  est_rows
-        # depends on --hats-threshold for remote roots.
+        # depends on --hats-split-rows for remote roots.
         "sep_arcsec": sep_arcsec,
         "max_tuples": max_tuples,
         "plan_version": 7,
@@ -2727,7 +2573,7 @@ def _run_union(
         for sub in ("chunks", "dataset"):
             if (out / sub).exists():
                 shutil.rmtree(out / sub)
-        for name in _TREE_METADATA:
+        for name in TREE_METADATA:
             (out / name).unlink(missing_ok=True)
 
     if progress_cb:

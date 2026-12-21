@@ -225,10 +225,11 @@ def test_nway_match_cli_end_to_end(tmp_path):
         frame.rename({"mag": f"m{i}"}).write_parquet(path)
         paths.append(str(path))
     out = tmp_path / "nway.parquet"
-    argv = ["match", *paths, "-r", "30", "--matcher", "lr", "--engine", "fast"]
-    argv += ["--lr-magnitude-column", "m2,m3", "--lr-color-column", "m1", "--lr-q", "0.7"]
+    argv = ["match", *paths, "-r", "30", "--match-method", "likelihood-ratio", "--engine", "fast"]
+    argv += ["--lr-magnitude-column-2", "m2", "--lr-magnitude-column-3", "m3"]
+    argv += ["--lr-primary-magnitude-column", "m1", "--lr-counterpart-fraction", "0.7"]
     for i in (1, 2, 3):
-        argv += ["--side", str(i), "ra_err_column=err,dec_err_column=err"]
+        argv += [f"--ra-err-column-{i}", "err", f"--dec-err-column-{i}", "err"]
     argv += ["-o", str(out)]
     assert main(argv) == 0
     result = pl.read_parquet(out)
@@ -238,14 +239,10 @@ def test_nway_match_cli_end_to_end(tmp_path):
     assert result["id"].is_unique().all()
     assert _map_accuracy(result, truth) > 0.85
 
-    # A per-catalogue magnitude column through --side; a wrong count fails.
-    argv_side = [a for a in argv if a not in ("m2,m3",)]
-    argv_side.remove("--lr-magnitude-column")
-    argv_side += ["--side", "2", "lr_magnitude_column=m2", "--side", "3", "lr_magnitude_column=m3"]
-    assert main(argv_side) == 0
-    bad = [*argv]
-    bad[bad.index("m2,m3")] = "m2,m3,m4"
-    assert main(bad) == 1
+    # A magnitude column for a catalogue that does not exist is a usage error.
+    with pytest.raises(SystemExit) as exc:
+        main([*argv, "--lr-magnitude-column-4", "m4"])
+    assert exc.value.code == 2
 
 
 def test_nway_cli_runs_the_full_association_with_priors_and_budget(tmp_path):
@@ -258,9 +255,10 @@ def test_nway_cli_runs_the_full_association_with_priors_and_budget(tmp_path):
         frame.write_parquet(path)
         paths.append(str(path))
     out = tmp_path / "nway.parquet"
-    argv = ["match", *paths, "-r", "30", "--nway", "--priors", "mag", "--max-tuples", "50"]
+    argv = ["match", *paths, "-r", "30", "--nway", "--priors", "mag"]
+    argv += ["--max-combinations-per-source", "50"]
     for i in (1, 2, 3):
-        argv += ["--catalogue-option", str(i), "ra_err_column=err,dec_err_column=err"]
+        argv += [f"--ra-err-column-{i}", "err", f"--dec-err-column-{i}", "err"]
     assert main([*argv, "-o", str(out)]) == 0
     result = pl.read_parquet(out)
     assert {"p_match", "log_lr", "p_any", "nway_best"} <= set(result.columns)
@@ -277,18 +275,20 @@ def test_nway_rejects_options_it_does_not_use(tmp_path, capsys):
         path = tmp_path / f"cat{i}.parquet"
         frame.write_parquet(path)
         paths.append(str(path))
-    assert main(["match", *paths, "--nway", "--filter", "sep_arcsec < 1"]) == 1
+    assert main(["match", *paths, "--nway", "--post-match-filter", "sep_arcsec < 1"]) == 1
     assert "nway_match does not use filter_expr" in capsys.readouterr().err
-    assert main(["match", *paths, "--nway", "--fof"]) == 2
+    with pytest.raises(SystemExit) as exc:
+        main(["match", *paths, "--nway", "--fof"])
+    assert exc.value.code == 2
     assert "--fof and --nway" in capsys.readouterr().err
 
 
 def test_nway_cli_defaults_are_not_requests():
-    from xmatcher import cli
+    from xmatcher.cli.match import build_params, parse_args
     from xmatcher.crossmatch import _NWAY_PARAMS, _unhonoured_params
 
-    args = cli._build_match_subparser().parse_args(["a", "b", "c", "--nway"])
-    assert _unhonoured_params(cli._build_params(args), _NWAY_PARAMS) == []
+    args, options = parse_args(["a", "b", "c", "--nway"])
+    assert _unhonoured_params(build_params(args, options), _NWAY_PARAMS) == []
 
 
 def test_lr_with_three_catalogues_aligns_at_a_target_epoch():

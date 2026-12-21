@@ -8,6 +8,7 @@ import pytest
 
 from tests.test_ray_union import _pixeled_catalogue
 from xmatcher import hats_native, matchers, ray_union
+from xmatcher.hats_properties import hats_dir
 from xmatcher.healpix import healpix
 
 
@@ -485,24 +486,25 @@ def test_union_plan_rejects_nonfinite_or_nonpositive_radius(tmp_path, radius):
 
 
 def test_cli_global_config_can_precede_subcommand():
-    from xmatcher.cli import _split_subcommand
+    from xmatcher.cli import split_subcommand
 
-    assert _split_subcommand(["--config", "custom.yaml", "list"]) == (
+    assert split_subcommand(["--config", "custom.yaml", "list"]) == (
         "list",
         ["--config", "custom.yaml"],
     )
-    assert _split_subcommand(["--config", "list", "describe", "gaia"]) == (
+    assert split_subcommand(["--config", "list", "describe", "gaia"]) == (
         "describe",
         ["--config", "list", "gaia"],
     )
 
 
-def test_cli_invalid_ranking_weights_fail_loudly():
-    from xmatcher.cli import _parse_extra_distance_cols
-    from xmatcher.exceptions import CrossMatchError
+def test_cli_invalid_ranking_weights_fail_loudly(capsys):
+    from xmatcher.cli.match import parse_args
 
-    with pytest.raises(CrossMatchError, match="weight"):
-        _parse_extra_distance_cols("mag:oops")
+    with pytest.raises(SystemExit) as exc:
+        parse_args(["a.csv", "b.csv", "--extra-distance-cols", "mag:oops"])
+    assert exc.value.code == 2
+    assert "invalid weight" in capsys.readouterr().err
 
 
 def _capture_nway_covariances(monkeypatch) -> list[np.ndarray]:
@@ -982,7 +984,7 @@ def test_mirrored_cone_honours_ring_partition_ordering(tmp_path, monkeypatch):
         source.path
         / "dataset"
         / f"Norder={order}"
-        / f"Dir={ray_union._hats_dir(ring)}"
+        / f"Dir={hats_dir(ring)}"
         / f"Npix={ring}.parquet"
     )
     ring_file.parent.mkdir(parents=True, exist_ok=True)

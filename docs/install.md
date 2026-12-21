@@ -49,6 +49,9 @@ Install only the backends you use:
 Local matching (`fast`), file conversion and remote TAP queries need no
 extra.
 
+A `vos:` (VOSpace) cache or output root needs the python `vos` client
+(`pip install vos`); it is not an extra.
+
 ## Developer environment (Pixi)
 
 The repository ships a locked [Pixi](https://pixi.sh) environment with Python

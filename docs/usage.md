@@ -51,7 +51,7 @@ flowchart LR
 | **TSV / Tab** | `.tsv`, `.tab` | `pl.scan_csv(separator="\t")` | Polars sink | As Parquet |
 | **FITS** | `.fits`, `.fit`, `.fts` | torchfits, with an Astropy fallback for Astropy-serialized masks or unsupported tables; NaN floats and blank strings read as nulls | Streaming binary table (the `convert` writer) | Read eager; write staged through Parquet, bounded |
 | **HATS** | directory | Native HATS pixel reader | `write_hats()` / `ray_union` | Partitioned input; matching memory depends on engine and path |
-| **VOSpace** | `vos:*` | Staged locally (`storage.py`); a missing node reads as absent, while a denied, failed or timed-out `vos` command is an error | Written locally, uploaded to a temporary node and renamed over the target | As the local format |
+| **VOSpace** | `vos:*` | Staged locally through the python `vos` client (`storage.py`); schemas and row counts read only the Parquet footer (HTTP range requests); a missing node reads as absent, while a denied or failed request is an error | Written locally, uploaded to a temporary node and renamed over the target | As the local format |
 | **S3 (HATS)** | `s3://bucket/prefix` | Anonymous HTTPS listing/GET (`s3.py`) into the local mirror | Not a write target | Streamed transfer |
 | **Hugging Face (HATS)** | `hf://datasets/owner/name` | Hub tree API listing + `/resolve` download (`hf.py`) into the local mirror | Not a write target | Streamed transfer |
 
@@ -323,7 +323,7 @@ xmatcher sync hats:mmu_cfa_seccsn
 ```
 
 Other options: `--rate-limit` (requests per second per host, default 1.0; 0
-disables throttling), `--threads` (parallel download workers, default 8),
+disables throttling), `--workers` (parallel download workers, default 8),
 `--fresh-after DAYS` (skip the change probe for copies fully synced within that
 many days), and `--min-free-gib` (fail early when the cache filesystem has less
 free space; default 10 GiB, or `XMATCHER_MIN_FREE_GB`).
@@ -368,14 +368,14 @@ only narrow it. Set it to the largest separation you are willing to accept.
 
 Small local files rarely carry the column metadata that `skyerr`,
 `skyellipse` and probabilistic scoring need. In Python, pass a
-`SideOverrides` for each catalogue. On the CLI, use the repeatable
-`--catalogue-option N KEY=VALUE` for any input catalogue `N`. A single flag
-can carry several comma-separated pairs.
+`SideOverrides` for each catalogue, or the keyword `KEY_N` (`ra_err_column_2`).
+On the CLI, the same keyword with dashes is the flag `--KEY-N VALUE` for any
+input catalogue `N` (`--ra-err-column-2 e_RAJ2000`).
 
 ```bash
 xmatcher match xray.fits optical.parquet --match-method scaled-positional-errors -r 5 \
-  --catalogue-option 1 ra_err_column=ra_err,dec_err_column=dec_err,pos_err_units=arcsec \
-  --catalogue-option 2 ra_err_column=e_RAJ2000,dec_err_column=e_DEJ2000,pos_err_units=arcsec
+  --ra-err-column-1 ra_err --dec-err-column-1 dec_err --pos-err-units-1 arcsec \
+  --ra-err-column-2 e_RAJ2000 --dec-err-column-2 e_DEJ2000 --pos-err-units-2 arcsec
 ```
 
 Accepted keys are `ra_column`, `dec_column`, `id_column`, `ra_err_column`,
@@ -383,7 +383,8 @@ Accepted keys are `ra_column`, `dec_column`, `id_column`, `ra_err_column`,
 `deg`), `default_pos_error_arcsec`, `epoch`, `epoch_column`, `epoch_unit`
 (`jyear`, `jd` or `mjd`), `observer` (`barycentric` or `earth`),
 `pm_ra_column`, `pm_dec_column`, `parallax_column`, `radial_velocity_column`,
-`frame` and `lr_magnitude_column`. They override YAML metadata and auto-detection for that
+`frame` and `lr_magnitude_column` (on the CLI with dashes, plus `columns` for
+catalogues 1 and 2). They override YAML metadata and auto-detection for that
 catalogue only. In the Python multi-catalogue methods (`crossmatch_multi`,
 `union_match`, `fof_match`) the same keys are keyword arguments with a
 catalogue suffix, e.g. `ra_err_column_3="e_ra"`.
@@ -498,7 +499,7 @@ More generally, both inputs must declare the same coordinate frame:
 An `epoch_column` holds Julian years unless `epoch_unit` says otherwise:
 `"jd"` for Julian Dates (2MASS `jdate`) or `"mjd"` for Modified Julian Dates
 (`SideOverrides(epoch_column="mjd_obs", epoch_unit="mjd")`, CLI
-`--catalogue-option 2 epoch_column=mjd_obs,epoch_unit=mjd`). A catalogue-level
+`--epoch-column-2 mjd_obs --epoch-unit-2 mjd`). A catalogue-level
 `epoch` is always a Julian year. Naming your own `epoch_column` for a
 registered catalogue resets the unit to Julian years, unless it is the
 registry's own column (`jdate` for `twomass_psc_hats` stays a Julian Date).
@@ -690,8 +691,9 @@ result = cm.crossmatch_multi(
 # primaries without a counterpart; find="all" keeps every hypothesis.
 ```
 
-On the CLI, `--lr-magnitude-column` takes one name for every secondary or a
-comma-separated list with one per secondary (e.g. `W1mag,Jmag`).
+On the CLI, `--lr-magnitude-column` names the magnitude column of every
+secondary, and `--lr-magnitude-column-N` that of catalogue `N` (e.g.
+`--lr-magnitude-column-2 W1mag --lr-magnitude-column-3 Jmag`).
 
 ### G. Machine-learning classifiers (`matcher="ml"`, `matcher="xgb"`)
 

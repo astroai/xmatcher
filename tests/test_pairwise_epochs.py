@@ -705,19 +705,23 @@ def test_config_rejects_unknown_epoch_unit_or_observer(tmp_path):
 
 
 def test_cli_builds_pairwise_epoch_parameters():
-    from xmatcher.cli import _build_match_subparser, _build_params
+    from xmatcher.cli.match import build_params, parse_args
 
-    args = _build_match_subparser().parse_args(
-        [
-            "gaia.parquet",
-            "twomass.parquet",
-            "--pairwise-epochs",
-            "--catalogue-option",
-            "2",
-            "epoch_column=jdate,epoch_unit=jd,observer=earth",
-        ]
+    params = build_params(
+        *parse_args(
+            [
+                "gaia.parquet",
+                "twomass.parquet",
+                "--pairwise-epochs",
+                "--epoch-column-2",
+                "jdate",
+                "--epoch-unit-2",
+                "jd",
+                "--observer-2",
+                "earth",
+            ]
+        )
     )
-    params = _build_params(args)
     assert params["pairwise_epochs"] is True
     assert (params["epoch_column_2"], params["epoch_unit_2"], params["observer_2"]) == (
         "jdate",

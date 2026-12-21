@@ -6,15 +6,11 @@ import polars as pl
 import pytest
 
 import xmatcher
-from xmatcher.cli import (
-    Progress,
-    _build_convert_subparser,
-    _build_match_subparser,
-    _build_params,
-    _build_project_hats_subparser,
-    _build_sync_subparser,
-    main,
-)
+from xmatcher.cli import main
+from xmatcher.cli.catalogues import build_sync_parser
+from xmatcher.cli.common import Console, Progress
+from xmatcher.cli.hats import build_convert_parser, build_project_hats_parser
+from xmatcher.cli.match import build_params, parse_args
 
 
 @pytest.fixture
@@ -32,12 +28,12 @@ def mock_bundled_config(monkeypatch):
 
     import yaml
 
-    import xmatcher.cli
+    import xmatcher.cli.doctor
 
     def fake_load():
         return Path("bundled_xmatcher.yaml"), yaml.safe_load(_BUNDLED_TEXT)
 
-    monkeypatch.setattr(xmatcher.cli, "_load_bundled_config", fake_load)
+    monkeypatch.setattr(xmatcher.cli.doctor, "_load_bundled_config", fake_load)
 
 
 def test_cli_version(capsys):
@@ -55,7 +51,9 @@ def test_cli_version(capsys):
 
 
 def test_cli_requires_two_catalogues(capsys):
-    assert main([]) == 2
+    with pytest.raises(SystemExit) as exc:
+        main([])
+    assert exc.value.code == 2
     assert "two catalogues" in capsys.readouterr().err
 
 
@@ -89,7 +87,8 @@ def test_cli_unknown_catalogue_returns_error(capsys):
 def test_cli_list_reports_missing_config_without_traceback(tmp_path, capsys):
     missing = tmp_path / "missing.yaml"
 
-    assert main(["list", "--config", str(missing)]) == 1
+    # A configuration that cannot be loaded is a usage error.
+    assert main(["list", "--config", str(missing)]) == 2
 
     err = capsys.readouterr().err
     assert "Config file not found" in err
@@ -148,7 +147,9 @@ def test_cli_multi_three_way(local_files, capsys):
 
 def test_cli_requires_at_least_two_catalogues(capsys):
     """One catalogue alone is not enough."""
-    assert main(["some_file.csv"]) == 2
+    with pytest.raises(SystemExit) as exc:
+        main(["some_file.csv"])
+    assert exc.value.code == 2
     assert "at least two" in capsys.readouterr().err.lower()
 
 
@@ -202,114 +203,181 @@ def test_cli_top_level_help_includes_examples(capsys):
     assert "xmatcher a.parquet b.csv" in out
 
 
-def test_cli_match_help_uses_grouped_sections(capsys):
-    """`xmatcher match --help` should show the grouped option headings."""
+def _match_help(capsys, flag: str) -> str:
     with pytest.raises(SystemExit) as exc:
-        main(["match", "--help"])
+        main(["match", flag])
     assert exc.value.code == 0
-    out = capsys.readouterr().out
+    return capsys.readouterr().out
+
+
+def test_cli_match_help_uses_grouped_sections(capsys):
+    """`xmatcher match --help` shows the common options in grouped sections."""
+    out = _match_help(capsys, "--help")
     synopsis, description = out.split("\n\n", 1)
     assert synopsis == "usage: xmatcher match CATALOGUE1 CATALOGUE2 [CATALOGUE ...] [options]"
     assert description.startswith("Cross-match two or more catalogues.")
     sections = (
-        "Sky coordinates and match radius",
-        "Counterpart criteria",
-        "Match selection",
-        "Output catalogue",
-        "Proper motion and coordinate epoch",
+        "Matching",
+        "Output",
+        "Catalogue options",
         "Remote cone search",
+        "Proper motion and coordinate epoch",
         "Execution engine",
-        "Distributed HATS matching",
+        "Run control",
     )
     offsets = [out.index(f"\n{section}:") for section in sections]
     assert offsets == sorted(offsets)
+    assert "Distributed HATS matching" not in out
+    assert "--help-all" in out
+
+
+def test_cli_match_help_is_concise_and_help_all_shows_every_option(capsys, monkeypatch):
+    """`--help` fits on a screen; `--help-all` lists every option the parser accepts."""
+    from xmatcher.cli import match
+
+    monkeypatch.setenv("COLUMNS", "80")
+    concise = _match_help(capsys, "--help")
+    full = _match_help(capsys, "--help-all")
+    assert len(concise.splitlines()) <= 80  # was 295 lines before the split
+    assert len(full.splitlines()) > 2 * len(concise.splitlines())
+    for action in match.build_parser()._actions:
+        for flag in action.option_strings:
+            assert flag in full, f"--help-all is missing {flag}"
+    assert "--chunk-memory-gb" not in concise
+    assert "Distributed HATS matching" in full
+    # Every catalogue option key is listed, dashed.
+    for key in match.CATALOGUE_OPTIONS:
+        assert key.replace("_", "-") in full
 
 
 def test_cli_match_help_preserves_example_lines(capsys):
     """The epilog must keep one example per line instead of collapsing it."""
-    with pytest.raises(SystemExit) as exc:
-        main(["match", "--help"])
-    assert exc.value.code == 0
-    out = capsys.readouterr().out
+    out = _match_help(capsys, "--help-all")
     assert "Examples:\n  # Two local files" in out
     assert "\n  # Keep every target" in out
     assert "--matches best --keep-rows all-from-1" in out
-    assert "--catalogue-option 1 ra_err_column=ra_err" in out
+    assert "--ra-err-column-1 ra_err --dec-err-column-1 dec_err" in out
+
+
+def test_top_level_help_all_prints_every_command(capsys):
+    assert main(["--help-all"]) == 0
+    out = capsys.readouterr().out
+    assert "usage: xmatcher [-h]" in out
+    for name in xmatcher.cli.COMMANDS:
+        assert f"usage: xmatcher {name}" in out
+    assert "--chunk-memory-gb" in out
 
 
 @pytest.mark.parametrize(
-    ("preferred", "legacy"),
+    "removed",
     [
-        (["--match-radius-arcsec", "2.5"], ["--radius", "2.5"]),
-        (["--match-method", "angular-separation"], ["--matcher", "sky"]),
-        (["--match-method", "scaled-positional-errors"], ["--matcher", "skyerr"]),
-        (["--match-method", "error-ellipse"], ["--matcher", "skyellipse"]),
-        (["--match-method", "likelihood-ratio"], ["--matcher", "lr"]),
-        (["--keep-rows", "matched"], ["--join", "1and2"]),
-        (["--keep-rows", "all-sources"], ["--join", "1or2"]),
-        (["--keep-rows", "all-from-1"], ["--join", "all1"]),
-        (["--keep-rows", "all-from-2"], ["--join", "all2"]),
-        (["--keep-rows", "unmatched-1"], ["--join", "1not2"]),
-        (["--keep-rows", "unmatched-2"], ["--join", "2not1"]),
-        (["--matches", "all"], ["--find", "all"]),
-        (["--ra-column-1", "RA", "--dec-column-1", "DEC"], ["--ra1", "RA", "--dec1", "DEC"]),
-        (["--ra-column-2", "ra", "--dec-column-2", "dec"], ["--ra2", "ra", "--dec2", "dec"]),
-        (["--id-column-1", "uid", "--id-column-2", "id"], ["--id1", "uid", "--id2", "id"]),
-        (
-            ["--catalogue-option", "2", "ra_err_column=e_RA,pos_err_units=mas"],
-            ["--side2", "ra_err_column=e_RA,pos_err_units=mas"],
-        ),
-        (["--catalogue-option", "3", "epoch=2016"], ["--side", "3", "epoch=2016"]),
-        (
-            ["--cone-ra-deg", "15", "--cone-dec-deg", "-20", "--cone-radius-deg", "0.1"],
-            ["--ra", "15", "--dec", "-20", "--radius-deg", "0.1"],
-        ),
-        (["--max-normalized-offset", "2.5"], ["--max-error", "2.5"]),
-        (["--post-match-filter", "g > 12"], ["--filter-expr", "g > 12"]),
-        (["--lr-primary-magnitude-column", "G"], ["--lr-color-column", "G"]),
-        (["--lr-counterpart-fraction", "0.7"], ["--lr-q", "0.7"]),
-        (["--macauff-magnitude-columns", "r,i"], ["--macauff-flux-cols", "r,i"]),
-        (["--hats-split-rows", "40000"], ["--hats-threshold", "40000"]),
-        (["--max-combinations-per-source", "300"], ["--max-tuples", "300"]),
-        (["--min-free-gib", "5"], ["--min-free-gb", "5"]),
+        ["--radius", "2.5"],
+        ["--matcher", "skyerr"],
+        ["--match-method", "skyerr"],
+        ["--join", "1or2"],
+        ["--keep-rows", "1or2"],
+        ["--keep-rows", "all"],
+        ["--find", "all"],
+        ["--ra1", "RA"],
+        ["--dec2", "DEC"],
+        ["--id1", "uid"],
+        ["--side", "3", "epoch=2016"],
+        ["--side1", "ra_err_column=e_RA"],
+        ["--side2", "ra_err_column=e_RA"],
+        ["--catalogue-option", "2", "ra_err_column=e_RA"],
+        ["--ra", "15", "--dec", "-20", "--radius-deg", "0.1"],
+        ["--max-error", "2.5"],
+        ["--filter-expr", "g > 12"],
+        ["--lr-color-column", "G"],
+        ["--lr-q", "0.7"],
+        ["--lr-magnitude-column", "m2", "--lr-magnitude-column-4", "m4"],
+        ["--macauff-flux-cols", "r,i"],
+        ["--hats-threshold", "40000"],
+        ["--max-tuples", "300"],
+        ["--min-free-gb", "5"],
+        # abbreviations would be hidden second spellings
+        ["--match-radius", "2.5"],
+        ["--post-match", "g > 12"],
     ],
 )
-def test_cli_match_aliases_build_same_request(preferred, legacy):
-    parser = _build_match_subparser()
-    inputs = ["targets.fits", "comparison.parquet", "third.parquet"]
-    assert _build_params(parser.parse_args(inputs + preferred)) == _build_params(
-        parser.parse_args(inputs + legacy)
+def test_cli_match_rejects_removed_spellings(removed, capsys):
+    with pytest.raises(SystemExit) as exc:
+        parse_args(["targets.fits", "comparison.parquet", "third.parquet", *removed])
+    assert exc.value.code == 2
+    assert "Traceback" not in capsys.readouterr().err
+
+
+def test_catalogue_options_are_python_keywords_for_any_catalogue():
+    args, options = parse_args(
+        [
+            "a.csv",
+            "b.csv",
+            "c.csv",
+            "--ra-column-1",
+            "RA",
+            "--dec-column-3=DEdeg",
+            "--epoch-3",
+            "2016",
+            "--pos-err-units-2",
+            "mas",
+            "--columns-2",
+            "x,y",
+            "--lr-magnitude-column-3",
+            "W1",
+        ]
     )
-
-
-def test_cli_match_preserves_implicit_union_and_legacy_all():
-    parser = _build_match_subparser()
-    inputs = ["targets.fits", "comparison.parquet"]
-    defaults = _build_params(parser.parse_args([*inputs, "--union"]))
-    assert defaults["matcher"] == "sky"
-    assert "join_type" not in defaults
-    assert _build_params(parser.parse_args([*inputs, "--join", "all"]))["join_type"] == "all"
+    params = build_params(args, options)
+    assert params["ra_column_1"] == "RA"
+    assert params["dec_column_3"] == "DEdeg"
+    assert params["epoch_3"] == 2016.0
+    assert params["pos_err_units_2"] == "mas"
+    assert params["columns_2"] == "x,y"
+    assert params["lr_magnitude_column_3"] == "W1"
+    assert args.catalogues == ["a.csv", "b.csv", "c.csv"]
 
 
 @pytest.mark.parametrize(
-    ("builder", "arguments", "preferred", "legacy"),
+    ("argv", "message"),
     [
-        (_build_sync_subparser, ["gaia"], "--hats-split-rows", "--hats-threshold"),
-        (_build_sync_subparser, ["gaia"], "--min-free-gib", "--min-free-gb"),
+        (["--ra-column-3", "RA"], "there is no catalogue 3"),
+        (["--columns-3", "x"], "catalogues 1 and 2 only"),
+        (["--epoch-1", "soon"], "invalid value"),
+        (["--ra-column-1"], "expected one argument"),
+    ],
+)
+def test_catalogue_option_usage_errors(argv, message, capsys):
+    with pytest.raises(SystemExit) as exc:
+        parse_args(["a.csv", "b.csv", *argv])
+    assert exc.value.code == 2
+    assert message in capsys.readouterr().err
+
+
+def test_cli_match_union_keeps_its_own_join_default():
+    args, options = parse_args(["targets.fits", "comparison.parquet", "--union"])
+    params = build_params(args, options)
+    assert params["matcher"] == "sky"
+    assert "join_type" not in params
+
+
+@pytest.mark.parametrize(
+    ("builder", "arguments", "removed"),
+    [
+        (build_sync_parser, ["gaia"], "--hats-threshold"),
+        (build_sync_parser, ["gaia"], "--min-free-gb"),
+        (build_sync_parser, ["gaia"], "--rate-limit-rps"),
+        (build_sync_parser, ["gaia"], "--threads"),
         (
-            _build_project_hats_subparser,
+            build_project_hats_parser,
             ["gaia", "core.hats", "--columns", "source_id,ra,dec"],
-            "--hats-split-rows",
             "--hats-threshold",
         ),
-        (_build_convert_subparser, ["in.fits", "out.hats"], "--hats-split-rows", "--hats-max-rows"),
+        (build_convert_parser, ["in.fits", "out.hats"], "--hats-max-rows"),
     ],
 )
-def test_cli_storage_option_aliases(builder, arguments, preferred, legacy):
-    parser = builder()
-    assert parser.parse_args(arguments + [preferred, "10"]) == parser.parse_args(
-        arguments + [legacy, "10"]
-    )
+def test_cli_storage_options_have_one_spelling(builder, arguments, removed):
+    with pytest.raises(SystemExit) as exc:
+        builder().parse_args([*arguments, removed, "10"])
+    assert exc.value.code == 2
 
 
 def test_cli_match_keeps_unmatched_targets(local_files, tmp_path):
@@ -343,8 +411,8 @@ def test_cli_match_keeps_unmatched_targets(local_files, tmp_path):
     assert rows["sep_arcsec"].is_null().to_list() == [False, True]
 
 
-def test_cli_match_side_overrides_enable_skyerr(tmp_path, capsys):
-    """`--side1/--side2` expose the error columns needed by skyerr."""
+def test_cli_match_catalogue_options_enable_scaled_errors(tmp_path, capsys):
+    """`--ra-err-column-N` and friends expose the error columns scaled errors need."""
     a = tmp_path / "a.parquet"
     b = tmp_path / "b.parquet"
     pl.DataFrame(
@@ -366,18 +434,18 @@ def test_cli_match_side_overrides_enable_skyerr(tmp_path, capsys):
         }
     ).write_parquet(b)
 
-    side = "ra_err_column=ra_err,dec_err_column=dec_err,pos_err_units=arcsec"
+    errors = []
+    for n in (1, 2):
+        errors += [f"--ra-err-column-{n}", "ra_err", f"--dec-err-column-{n}", "dec_err"]
+        errors += [f"--pos-err-units-{n}", "arcsec"]
     rc = main(
         [
             "match",
             str(a),
             str(b),
-            "--matcher",
-            "skyerr",
-            "--side1",
-            side,
-            "--side2",
-            side,
+            "--match-method",
+            "scaled-positional-errors",
+            *errors,
             "-o",
             str(tmp_path / "out.parquet"),
         ]
@@ -386,43 +454,17 @@ def test_cli_match_side_overrides_enable_skyerr(tmp_path, capsys):
     assert pl.read_parquet(tmp_path / "out.parquet").height == 2
 
 
-def test_cli_side_overrides_replace_dedicated_column_flags(tmp_path):
-    """`--side1 ra_column=...` feeds the same key as `--ra-column-1`.
-
-    Both spellings land in ``params`` as ``ra_column_1``; supplying both used
-    to raise ``TypeError: dict() got multiple values``.
-    """
-    a = tmp_path / "a.parquet"
-    b = tmp_path / "b.parquet"
-    for path, shift in ((a, 0.0), (b, 0.00001)):
-        pl.DataFrame(
-            {
-                "id": [1, 2],
-                "ra": [10.0 + shift, 20.0 + shift],
-                "dec": [5.0, 6.0],
-                "ra_err": [0.1, 0.1],
-                "dec_err": [0.1, 0.1],
-            }
-        ).write_parquet(path)
-
-    side = "ra_column=ra,dec_column=dec,ra_err_column=ra_err,dec_err_column=dec_err"
-    rc = main(
-        [
-            "match",
-            str(a),
-            str(b),
-            "--matcher",
-            "skyerr",
-            "--side1",
-            side,
-            "--side2",
-            side,
-            "-o",
-            str(tmp_path / "out.parquet"),
-        ]
-    )
-    assert rc == 0
-    assert pl.read_parquet(tmp_path / "out.parquet").height == 2
+def test_cli_catalogue_options_reach_the_third_catalogue(tmp_path):
+    """`--ra-column-3`/`--dec-column-3` name catalogue 3's coordinates."""
+    paths = []
+    for i, (ra, dec) in enumerate((("ra", "dec"), ("ra", "dec"), ("RAdeg", "DEdeg")), start=1):
+        path = tmp_path / f"c{i}.parquet"
+        pl.DataFrame({ra: [10.0, 20.0], dec: [5.0, 6.0], f"id{i}": [1, 2]}).write_parquet(path)
+        paths.append(str(path))
+    out = tmp_path / "out.parquet"
+    argv = [*paths, "--ra-column-3", "RAdeg", "--dec-column-3", "DEdeg", "-o", str(out)]
+    assert main(["match", *argv]) == 0
+    assert pl.read_parquet(out).height == 2
 
 
 def test_cli_rematching_a_hats_output_keeps_right_columns_unique(tmp_path):
@@ -449,7 +491,7 @@ def test_cli_rematching_a_hats_output_keeps_right_columns_unique(tmp_path):
 
 def test_discover_case_fallback_lowercases_a_miss(monkeypatch):
     """TAP name filters are case-sensitive; a miss retries lowercased."""
-    from xmatcher import cli as cli_module
+    from xmatcher.cli import catalogues as cli_module
 
     seen: list[str | None] = []
     empty = pl.DataFrame(schema={"table_name": pl.Utf8})
@@ -483,8 +525,8 @@ def test_cli_fallback_policy_error_fails_instead_of_substituting(tmp_path, capsy
             "match",
             str(a),
             str(b),
-            "--matcher",
-            "skyerr",
+            "--match-method",
+            "scaled-positional-errors",
             "--fallback-policy",
             "error",
             "-o",
@@ -548,7 +590,7 @@ def test_cli_global_flag_before_subcommand(capsys):
 
 
 def test_discover_forwards_configured_archive_auth_session(monkeypatch):
-    import xmatcher.cli as cli
+    import xmatcher.cli.catalogues as cli
     from xmatcher import CrossMatch
 
     cm = CrossMatch()
@@ -583,7 +625,7 @@ def test_discover_forwards_configured_archive_auth_session(monkeypatch):
 
     monkeypatch.setattr(cli, "discover_tables", fake_discover_tables)
     monkeypatch.setattr(cli, "get_table_schema", fake_get_table_schema)
-    console = cli.Console(enabled=False)
+    console = Console(enabled=False)
 
     assert cli.handle_discover(cm, "noirlab", None, console) == 0
     assert cli.handle_discover(cm, "noirlab", "nsc_dr2.object", console) == 0
@@ -591,7 +633,7 @@ def test_discover_forwards_configured_archive_auth_session(monkeypatch):
 
 
 def test_search_forwards_configured_archive_auth_session(monkeypatch):
-    import xmatcher.cli as cli
+    import xmatcher.cli.catalogues as cli
     import xmatcher.discovery as discovery
     from xmatcher import CrossMatch
 
@@ -624,7 +666,7 @@ def test_search_forwards_configured_archive_auth_session(monkeypatch):
 
     monkeypatch.setattr(cli, "discover_tables", fake_discover_tables)
 
-    assert cli.handle_search(cm, "nsc", cli.Console(enabled=False)) == 0
+    assert cli.handle_search(cm, "nsc", Console(enabled=False)) == 0
     # The public endpoint and the configured archive share one URL: one query.
     assert calls == [("https://datalab.noirlab.edu/tap", session)]
 
@@ -1012,21 +1054,23 @@ def test_cli_completion_dispatches_through_main(capsys):
 
 def test_bare_xmatcher_prints_a_usage_synopsis(capsys):
     """No positional arguments should show the shape of a command, not only a hint."""
-    assert main(["only-one"]) == 2
+    with pytest.raises(SystemExit) as exc:
+        main(["only-one"])
+    assert exc.value.code == 2
     err = capsys.readouterr().err
-    assert "Usage: xmatcher CAT1 CAT2" in err
+    assert "usage: xmatcher match CATALOGUE1 CATALOGUE2" in err
 
 
 def test_guarded_reports_io_errors_without_a_traceback(capsys):
     """An unreadable input is a user-path error, not an unexpected crash."""
-    from xmatcher.cli import Console, _guarded
+    from xmatcher.cli.common import Console, guarded
 
     cm = xmatcher.CrossMatch()
 
     def body() -> int:
         raise OSError("cannot read part.parquet: Permission denied")
 
-    assert _guarded(cm, Console(enabled=False), body) == 1
+    assert guarded(cm, Console(enabled=False), body) == 1
     captured = capsys.readouterr()
     assert "Error: cannot read part.parquet: Permission denied" in captured.err
     assert "Unexpected error" not in captured.err

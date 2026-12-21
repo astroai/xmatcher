@@ -377,38 +377,28 @@ def _build_result(
     right_renamed = _rename_right(right, left.columns, suffix=right_suffix)
 
     matched = _gather(left, left_idx).hstack(_gather(right_renamed, right_idx))
-    # Drop any previous sep_arcsec carried from the left side (accumulator in
-    # multi-way crossmatching) so the latest match separation is unambiguous.
-    if SEP_COLUMN in matched.columns:
-        matched = matched.drop(SEP_COLUMN)
-    matched = matched.hstack(pl.DataFrame({SEP_COLUMN: np.asarray(seps, dtype=float)}))
-    if p_match is not None and p_match.size == matched.height:
-        if PMATCH_COLUMN in matched.columns:
-            matched = matched.drop(PMATCH_COLUMN)
-        matched = matched.hstack(pl.DataFrame({PMATCH_COLUMN: np.asarray(p_match, dtype=float)}))
-    if lr is not None and lr.size == matched.height:
-        matched = matched.hstack(pl.DataFrame({LOG_LR_COLUMN: np.asarray(lr, dtype=float)}))
-    if reliability is not None and reliability.size == matched.height:
-        matched = matched.hstack(
-            pl.DataFrame({"reliability": np.asarray(reliability, dtype=float)})
-        )
-    if ml_score is not None and ml_score.size == matched.height:
-        matched = matched.hstack(
-            pl.DataFrame({"ml_score": np.asarray(ml_score, dtype=float)}).fill_nan(None)
-        )
-    if xgb_score is not None and xgb_score.size == matched.height:
-        matched = matched.hstack(
-            pl.DataFrame({"xgb_score": np.asarray(xgb_score, dtype=float)}).fill_nan(None)
-        )
-    if auf_prob is not None and auf_prob.size == matched.height:
-        matched = matched.hstack(pl.DataFrame({"auf_prob": np.asarray(auf_prob, dtype=float)}))
-    if macauff_prob is not None and macauff_prob.size == matched.height:
-        matched = matched.hstack(
-            pl.DataFrame({"macauff_prob": np.asarray(macauff_prob, dtype=float)})
-        )
+    # The pair columns of this match. In a multi-catalogue chain the left side
+    # (the accumulator) already carries the previous step's: each holds the
+    # latest step's value, so the previous ones are dropped.
+    pair: dict[str, pl.Series] = {SEP_COLUMN: pl.Series(SEP_COLUMN, np.asarray(seps, dtype=float))}
+    scores = {
+        PMATCH_COLUMN: p_match,
+        LOG_LR_COLUMN: lr,
+        "reliability": reliability,
+        "ml_score": ml_score,
+        "xgb_score": xgb_score,
+        "auf_prob": auf_prob,
+        "macauff_prob": macauff_prob,
+    }
+    for name, values in scores.items():
+        if values is not None and values.size == matched.height:
+            series = pl.Series(name, np.asarray(values, dtype=float))
+            pair[name] = series.fill_nan(None) if name in ("ml_score", "xgb_score") else series
     for name, values in (extra_columns or {}).items():
         column = pl.Series(name, np.asarray(values))
-        matched = matched.hstack([column.fill_nan(None) if column.dtype.is_float() else column])
+        pair[name] = column.fill_nan(None) if column.dtype.is_float() else column
+    matched = matched.drop([name for name in pair if name in matched.columns])
+    matched = matched.hstack(list(pair.values()))
 
     jt = spec.join_type
     parts = []
@@ -4224,7 +4214,7 @@ def sky_match(
     # --- classifier scoring (post-engine) ---------------------------------
     ml_score_arr: np.ndarray | None = None
     xgb_score_arr: np.ndarray | None = None
-    if spec.matcher in ("ml", "xgb") and l_idx.size > 0:
+    if spec.matcher in ("ml", "xgb"):
         l_idx, r_idx, seps, classifier_score = _ml_score(
             left, right, left_src, right_src, l_idx, r_idx, seps, engine_spec
         )
@@ -4235,7 +4225,7 @@ def sky_match(
 
     # --- AUF match probability scoring (post-engine) ----------------------
     auf_prob_arr: np.ndarray | None = None
-    if spec.matcher == "auf" and l_idx.size > 0:
+    if spec.matcher == "auf":
         l_idx, r_idx, seps, auf_prob_arr = _auf_score(
             left,
             right,
@@ -4249,7 +4239,7 @@ def sky_match(
 
     # --- macauff scoring (post-engine) -----------------------------------
     macauff_prob_arr: np.ndarray | None = None
-    if spec.matcher == "macauff" and l_idx.size > 0:
+    if spec.matcher == "macauff":
         l_idx, r_idx, seps, macauff_prob_arr = _macauff_score(
             left,
             right,

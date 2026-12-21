@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 # The per-catalogue options that describe a catalogue's columns and astrometry,
-# with the caster ``--catalogue-option KEY=VALUE`` applies (``None``: not
+# with the caster the CLI's ``--<key>-<n> VALUE`` applies (``None``: not
 # settable from the command line).  This one table drives the ``<key>_<n>``
 # keyword parameters, :class:`~xmatcher.request.SideOverrides`, the resolver
 # overrides and the CLI; a test keeps ``SideOverrides`` in step with it.
