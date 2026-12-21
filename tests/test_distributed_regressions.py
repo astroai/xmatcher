@@ -1057,7 +1057,6 @@ def test_ray_pixel_task_uses_one_cpu(monkeypatch, find):
     xyz = np.array([[1.0, 0.0, 0.0]])
     try:
         left, right, _ = function(
-            0,
             np.array([0]),
             xyz,
             {0: xyz},
@@ -1070,6 +1069,44 @@ def test_ray_pixel_task_uses_one_cpu(monkeypatch, find):
     assert left.tolist() == right.tolist() == [0]
     # One torch thread per Ray task: tasks parallelise across pixels.
     assert calls == [1]
+
+
+def test_ray_engine_splits_a_dense_pixel_and_keeps_every_pair(monkeypatch):
+    """A pixel denser than _MAX_BATCH_ROWS becomes several tasks (one dense
+    pixel was one straggler task), and every pair still comes back once."""
+    from types import SimpleNamespace
+
+    import ray
+
+    from tests.test_ray_cluster import FakeRay
+    from xmatcher import ray_cluster, ray_engine
+    from xmatcher.sources import CatalogueSource
+
+    real_fn = ray_engine._get_ray_pixel_batch()._function
+    sizes = []
+
+    def recorded(indices, *args):
+        sizes.append(len(indices))
+        return real_fn(indices, *args)
+
+    fake = FakeRay()
+    monkeypatch.setattr(ray, "get", lambda value: value)  # the task's nested refs
+    monkeypatch.setattr(ray_engine, "_get_ray_pixel_batch", lambda: fake.remote(recorded))
+    monkeypatch.setattr(ray_engine, "_MAX_BATCH_ROWS", 4)
+    rng = np.random.default_rng(11)
+    ra = 10.0 + rng.uniform(0, 1e-3, 10)
+    dec = rng.uniform(0, 1e-3, 10)
+    left = pl.DataFrame({"ra": ra, "dec": dec})
+    right = pl.DataFrame({"ra": ra + 1e-5, "dec": dec})
+    src = CatalogueSource(name="l", is_local=True, ra_column="ra", dec_column="dec")
+    session = SimpleNamespace(
+        settings=ray_cluster.RaySettings(), expected=None, target=ray_cluster.LOCAL
+    )
+    spec = matchers.MatchSpec(radius_arcsec=10.0, find="all")
+    li, rj, _ = ray_engine._ray_zone_dispatch(fake, session, left, right, src, src, spec)
+    assert sorted(sizes) == [2, 4, 4]
+    expected_l, expected_r, _ = matchers._local_match(left, right, src, src, spec)
+    assert li.tolist() == expected_l.tolist() and rj.tolist() == expected_r.tolist()
 
 
 def test_native_hats_ray_worker_limits_tree_threads(monkeypatch):
