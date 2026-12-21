@@ -19,7 +19,7 @@ import time
 
 import pytest
 
-from xmatcher.crossmatch import CrossMatch
+from xmatcher import CatalogueResolver
 from xmatcher.discovery import get_table_schema
 from xmatcher.exceptions import ConfigError, TapError
 
@@ -42,11 +42,11 @@ pytestmark = pytest.mark.skipif(
 
 def _cases() -> list[tuple[str, object]]:
     """Configured catalogues that read from a TAP service, with their source."""
-    cm = CrossMatch()
+    resolver = CatalogueResolver()
     cases: list[tuple[str, object]] = []
-    for name in sorted(cm.catalogues_config):
+    for name in sorted(resolver.catalogues_config):
         try:
-            source = cm.resolve_source(name, {})
+            source = resolver.resolve_source(name, {})
         except ConfigError:
             # Local HATS aliases require an environment variable that may be
             # unset on a laptop; they are not TAP catalogues anyway.

@@ -20,7 +20,7 @@ from .common import (
     bounded_int,
     finite_float,
     guarded,
-    load_crossmatch,
+    load_catalogues,
     make_console,
     new_parser,
     non_negative_float,
@@ -454,14 +454,14 @@ def run_project_hats(argv: Sequence[str]) -> int:
     args = build_project_hats_parser().parse_args(list(argv))
     setup_logging(args.verbose)
     console = make_console(no_color=bool(args.no_color))
-    cm = load_crossmatch(args.config_file, console)
-    if cm is None:
+    resolver = load_catalogues(args.config_file, console)
+    if resolver is None:
         return EXIT_USAGE
 
     def body() -> int:
         from ..hats_project import project_hats  # noqa: PLC0415 - keeps --help light
 
-        source = cm.resolve_source(args.source, {})
+        source = resolver.resolve_source(args.source, {})
         progress = Progress(f"Projecting {args.source}", enabled=console.enabled)
         with progress:
             stats = project_hats(
@@ -481,21 +481,21 @@ def run_project_hats(argv: Sequence[str]) -> int:
         )
         return EXIT_OK
 
-    return guarded(cm, console, body)
+    return guarded(resolver, console, body)
 
 
 def run_export_hats(argv: Sequence[str]) -> int:
     args = build_export_hats_parser().parse_args(list(argv))
     setup_logging(args.verbose)
     console = make_console(no_color=bool(args.no_color))
-    cm = load_crossmatch(args.config_file, console)
-    if cm is None:
+    resolver = load_catalogues(args.config_file, console)
+    if resolver is None:
         return EXIT_USAGE
 
     def body() -> int:
         from ..hats_export import export_hats  # noqa: PLC0415 - keeps --help light
 
-        source = cm.resolve_source(args.source, {})
+        source = resolver.resolve_source(args.source, {})
         progress = Progress(f"Exporting {args.source}", enabled=console.enabled)
         with progress:
             stats = export_hats(
@@ -511,7 +511,7 @@ def run_export_hats(argv: Sequence[str]) -> int:
         )
         return EXIT_OK
 
-    return guarded(cm, console, body)
+    return guarded(resolver, console, body)
 
 
 def run_qa_hats(argv: Sequence[str]) -> int:

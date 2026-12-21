@@ -15,6 +15,7 @@ import pytest
 
 import xmatcher.cli as cli
 import xmatcher.cli.match as match_cli
+from xmatcher import CatalogueResolver
 
 ROOT = Path(__file__).resolve().parents[1]
 CURRENT_DOCS = [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))]
@@ -56,17 +57,18 @@ def test_documented_flags_exist_in_the_cli():
 
 def test_naming_migration_table_matches_the_registry():
     """The documented former→canonical table is the actual alias contract."""
-    from xmatcher import CrossMatch
 
     text = (ROOT / "docs" / "naming.md").read_text()
     section = text.split("## Migration (applied)", 1)[1].split("###", 1)[0]
     rows = re.findall(r"^\| `([a-z0-9_]+)` \| `([a-z0-9_]+)` \|", section, re.MULTILINE)
     assert rows, "naming.md migration table not found"
 
-    cm = CrossMatch()
+    resolver = CatalogueResolver()
     for former, canonical in rows:
-        assert canonical in cm.catalogues_config, f"{canonical} is not a catalogue key"
-        assert cm.resolve_name(former) == canonical, f"{former} no longer resolves to {canonical}"
+        assert canonical in resolver.catalogues_config, f"{canonical} is not a catalogue key"
+        assert resolver.resolve_name(former) == canonical, (
+            f"{former} no longer resolves to {canonical}"
+        )
 
 
 def _slug(heading: str) -> str:

@@ -19,7 +19,7 @@ from typing import Any
 import polars as pl
 import pytest
 
-from xmatcher import CrossMatch
+from xmatcher import CatalogueResolver
 from xmatcher.association import (
     AssociationComponentMember,
     AssociationDecision,
@@ -67,7 +67,7 @@ def _require_pinned_writer() -> None:
 
 
 def _observation_sources() -> list[CatalogueSource]:
-    resolver = CrossMatch()
+    resolver = CatalogueResolver()
     first = resolver.resolve_source(
         pl.DataFrame(
             {

@@ -4,9 +4,9 @@
 records supplied conventions and upstream evidence; it does not choose physical
 counterparts, adopt conflicting properties, or infer limits from missing data.
 
-Use the existing `CrossMatch.resolve_source` registry and local overrides. Each
-input needs an explicit `release_namespace` identifying its upstream release
-and product, and a unique string/integer `id_column`. The source identity is
+Resolve inputs with `CatalogueResolver.resolve_source` (the registry and
+local overrides). Each input needs an explicit `release_namespace` identifying
+its upstream release and product, and a unique string/integer `id_column`. The source identity is
 `source_id = "xmatch.source.v1:"` followed by the hex SHA-256 of the canonical
 JSON `[release_namespace, "int" | "str", native_id]`, so reordering or
 partitioning rows does not change it, and integer `17` and string `"17"` are
@@ -15,7 +15,7 @@ as authoritative IDs.
 
 ```python
 import polars as pl
-from xmatcher import CrossMatch
+from xmatcher import CatalogueResolver
 from xmatcher.observations import (
     normalize_photometry,
     normalize_property_evidence,
@@ -24,7 +24,7 @@ from xmatcher.observations import (
     write_observation_release,
 )
 
-source = CrossMatch().resolve_source(
+source = CatalogueResolver().resolve_source(
     pl.DataFrame(
         {
             "id": [10, 11],

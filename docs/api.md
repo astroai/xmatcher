@@ -16,10 +16,10 @@ PyYAML and cdshealpix. Ray, hats, astroquery and the ML packages are extras.
 
 ## `CrossMatch`
 
-`CrossMatch` loads the catalogue registry, resolves inputs, manages remote
-archive access, checks that the inputs declare compatible coordinate frames,
-and dispatches requests to the matching engines. It does not transform
-coordinates between frames.
+`CrossMatch` resolves its inputs through its
+[`CatalogueResolver`](#catalogueresolver) (`cm.catalogues`), checks that they
+declare compatible coordinate frames, and dispatches requests to the matching
+engines. It does not transform coordinates between frames.
 
 ```python
 from xmatcher import CrossMatch
@@ -38,17 +38,12 @@ CrossMatch(
 )
 ```
 
-- `config_file`: a YAML file to use instead of the bundled registry and user
-  overlay. A missing file raises `ConfigError`.
+- `config_file`, `endpoint`: passed to the `CatalogueResolver` it builds as
+  `cm.catalogues`.
 - `stilts_cmd_base`, `java_opts`, `tmpdir`: STILTS command, JVM options and
   scratch directory; default to the `stilts_config` block of the registry.
-- `endpoint`: default TAP endpoint for bare table ids that do not name one.
 
 `cm.close()` closes the archive sessions' pooled connections; `with CrossMatch() as cm:` closes them on exit.
-
-The registry is validated on load: an alias that shadows a catalogue key,
-two aliases that differ only by case, an alias cycle, or an alias chain that
-does not end at a catalogue key raises `ConfigError`.
 
 ### Methods
 
@@ -61,9 +56,6 @@ does not end at a catalogue key raises `ConfigError`.
 | [`anchor_match(...)`](#anchor_match) | One row per anchor source with the best counterpart per survey (HATS output). |
 | [`nway_match(...)`](#nway_match) | Simultaneous Bayesian $N$-way association (torchsky `associate_many`). |
 | [`fof_match(...)`](#fof_match) | Friends-of-friends bundles over all cross-catalogue edges. |
-| `resolve_source(value, overrides)` | Build a `CatalogueSource` from a frame, path, configured name or alias, remote HATS URI, or `vizier:` / `tap:` / `hats:` identifier. `overrides` is a dict of `SideOverrides` keys. |
-| `resolve_name(name)` | Canonical catalogue key for a name or alias (case-insensitive, follows alias chains). Unknown names are returned lower-cased. |
-| `get_catalogue_config(name)` | Registry entry for a name or alias merged with its archive service settings. Raises `CrossMatchError` for an unknown catalogue, archive or service. |
 
 ### Keyword parameters
 
@@ -434,6 +426,48 @@ member's value with its dtype kept. See
 
 ---
 
+## `CatalogueResolver`
+
+`CatalogueResolver` (defined in `xmatcher.resolver`) loads and validates the
+catalogue registry and turns what a user names into a `CatalogueSource`. It
+also holds the archives' authenticated sessions. Use one directly when only
+resolution is needed; a `CrossMatch` holds one as `cm.catalogues`.
+
+```python
+from xmatcher import CatalogueResolver
+
+with CatalogueResolver() as resolver:  # bundled xmatcher.yaml plus the overlays
+    source = resolver.resolve_source("gaia", {})
+```
+
+```python
+CatalogueResolver(config_file: str | Path | None = None, *, endpoint: str | None = None)
+```
+
+- `config_file`: a YAML file to use instead of the bundled registry and its
+  overlays. A missing file raises `ConfigError`.
+- `endpoint`: default TAP endpoint for bare table ids that do not name one.
+
+The registry is validated on load: an alias that shadows a catalogue key,
+two aliases that differ only by case, an alias cycle, or an alias chain that
+does not end at a catalogue key raises `ConfigError`. `close()` closes the
+archive sessions' pooled connections.
+
+| Member | Purpose |
+|---|---|
+| `resolve_source(value, overrides)` | Build a `CatalogueSource` from a frame, path, configured name or alias, remote HATS URI, or `vizier:` / `tap:` / `hats:` identifier. `overrides` is a dict of `SideOverrides` keys. A local HATS tree takes its position columns and coordinate epoch from its `hats.properties` where `overrides` leaves them unset. |
+| `source_from_table_id(table_id, *, endpoint, overrides=None)` | Describe a TAP or VizieR table from its TAP_SCHEMA, without writing it to the registry. |
+| `resolve_name(name)` | Canonical catalogue key for a name or alias (case-insensitive, follows alias chains). Unknown names are returned lower-cased. |
+| `get_catalogue_config(name)` | Registry entry for a name or alias merged with its archive service settings. Raises `CrossMatchError` for an unknown catalogue, archive or service. |
+| `find_catalogue_by_access_id(table_id)` | The catalogue key whose `access_identifier` or `table_name` is `table_id`, or `None`. |
+| `suggest(name, *, n=3, cutoff=0.4)` | Catalogue or alias names close to `name`, for "did you mean" hints. |
+| `cache_config()` | The registry's `cache:` block. |
+| `config`, `config_file` | The loaded registry and the file it came from (the last overlay applied, or the explicit file). |
+| `catalogues_config`, `archives_config`, `aliases_config` | Its `catalogues:`, `archives:` and `catalogue_aliases:` blocks. |
+| `auth_config` | The archives' authenticated sessions (`get_auth_session(archive)`). |
+
+---
+
 ## Request objects
 
 ### `MatchRequest`
@@ -529,14 +563,14 @@ Supply `astrometric_covariance_columns` through Python or YAML.
 ### `CatalogueSource`
 
 `xmatcher.CatalogueSource` (defined in `xmatcher.sources`) is the resolved
-input that `resolve_source` returns and that `project_hats`, `export_hats`,
+input that `CatalogueResolver.resolve_source` returns and that `project_hats`, `export_hats`,
 `scan_hats` and the observation functions accept. It carries `name`,
 `is_local`, the column and astrometry fields of `SideOverrides` (with
 `pos_err_units="arcsec"`, `frame="icrs"`, `epoch_unit="jyear"` and
 `observer="barycentric"` as defaults), the access fields
 `access_method`, `archive`, `access_identifier`, `tap_url` and
 `default_columns`, a local `path`, and release metadata. Build one with
-`CrossMatch.resolve_source` rather than directly.
+`CatalogueResolver.resolve_source` rather than directly.
 
 ---
 

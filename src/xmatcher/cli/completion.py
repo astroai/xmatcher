@@ -17,7 +17,7 @@ from ..discovery import get_public_endpoints
 from .common import Command, add_global_options, make_console, new_parser, setup_logging
 
 if TYPE_CHECKING:
-    from ..crossmatch import CrossMatch
+    from ..resolver import CatalogueResolver
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +67,9 @@ FALLBACK_ENDPOINTS: tuple[str, ...] = (
 )
 
 
-def collect_completion_names(cm: CrossMatch | None) -> tuple[list[str], list[str]]:
+def collect_completion_names(
+    resolver: CatalogueResolver | None,
+) -> tuple[list[str], list[str]]:
     """Return ``(catalogues, endpoints)`` lists for shell-tab completion.
 
     ``catalogues`` is the union of catalogue names, aliases, and public
@@ -83,10 +85,10 @@ def collect_completion_names(cm: CrossMatch | None) -> tuple[list[str], list[str
     """
     catalogues: set[str] = set(FALLBACK_CATALOGUES)
     endpoints: set[str] = set(FALLBACK_ENDPOINTS)
-    if cm is not None:
+    if resolver is not None:
         try:
-            catalogues.update(cm.catalogues_config.keys())
-            catalogues.update(cm.aliases_config.keys())
+            catalogues.update(resolver.catalogues_config.keys())
+            catalogues.update(resolver.aliases_config.keys())
         except Exception as exc:  # noqa: BLE001
             logger.debug("completion: could not enumerate catalogues: %s", exc)
         try:
@@ -402,17 +404,17 @@ def run(argv: Sequence[str]) -> int:
     catalogue set.  When the config can't be loaded the emitters fall back
     to a short hardcoded list so completion is never broken.
     """
-    from ..crossmatch import CrossMatch  # noqa: PLC0415 - keeps --help light
+    from ..resolver import CatalogueResolver  # noqa: PLC0415 - keeps --help light
     from . import COMMANDS  # noqa: PLC0415 - the table imports this module
 
     args = build_parser().parse_args(list(argv))
     setup_logging(args.verbose)
     console = make_console(no_color=bool(args.no_color))
-    cm: CrossMatch | None = None
+    resolver: CatalogueResolver | None = None
     try:
-        cm = CrossMatch(config_file=args.config_file)
+        resolver = CatalogueResolver(args.config_file)
     except Exception as exc:  # noqa: BLE001
         console.hint(f"# Couldn't load config ({exc}); using fallback catalogue list.")
-    catalogues, endpoints = collect_completion_names(cm)
+    catalogues, endpoints = collect_completion_names(resolver)
     sys.stdout.write(EMITTERS[args.shell](COMMANDS, catalogues, endpoints))
     return 0

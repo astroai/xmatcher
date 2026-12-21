@@ -25,6 +25,7 @@ from ..exceptions import ConfigError, CrossMatchError, OptionError, UnknownOptio
 
 if TYPE_CHECKING:
     from ..crossmatch import CrossMatch
+    from ..resolver import CatalogueResolver
 
 logger = logging.getLogger(__name__)
 
@@ -408,9 +409,24 @@ class Command:
     completes: str | None = None
 
 
-def suggest(cm: CrossMatch, name: str, *, n: int = 3) -> str:
-    matches = cm.suggest(name, n=n)
+def suggest(resolver: CatalogueResolver, name: str, *, n: int = 3) -> str:
+    matches = resolver.suggest(name, n=n)
     return f"Did you mean: {', '.join(matches)}?" if matches else ""
+
+
+def load_catalogues(config_file: str | Path | None, console: Console) -> CatalogueResolver | None:
+    """The :class:`CatalogueResolver` of the active configuration, or ``None`` (reported).
+
+    For the commands that only resolve catalogues. A configuration that
+    cannot be loaded is a usage error: callers return :data:`EXIT_USAGE`.
+    """
+    from ..resolver import CatalogueResolver  # noqa: PLC0415 - keeps --help light
+
+    try:
+        return CatalogueResolver(config_file)
+    except ConfigError as exc:
+        console.error(f"Error: {exc}")
+        return None
 
 
 def load_crossmatch(config_file: str | Path | None, console: Console) -> CrossMatch | None:
@@ -428,7 +444,7 @@ def load_crossmatch(config_file: str | Path | None, console: Console) -> CrossMa
         return None
 
 
-def guarded(cm: CrossMatch | None, console: Console, body: Callable[[], int]) -> int:
+def guarded(resolver: CatalogueResolver | None, console: Console, body: Callable[[], int]) -> int:
     """Run ``body()`` with the CLI's standard exception handlers and exit statuses.
 
     An invalid option value or combination that the library detects
@@ -436,7 +452,8 @@ def guarded(cm: CrossMatch | None, console: Console, body: Callable[[], int]) ->
     is a usage error (2); any other :class:`~xmatcher.CrossMatchError`, an
     I/O error or an unexpected exception is a failure (1); an interrupt is
     130.  argparse's ``SystemExit`` (``-h``, ``--version``, usage errors)
-    passes through.
+    passes through. An error naming an unknown source gets a "did you
+    mean" hint from ``resolver``'s catalogue names.
     """
     try:
         return body()
@@ -446,7 +463,7 @@ def guarded(cm: CrossMatch | None, console: Console, body: Callable[[], int]) ->
     except CrossMatchError as exc:
         console.error(f"Error: {exc}")
         source = getattr(exc, "source", None)
-        hint = suggest(cm, source) if cm is not None and source else ""
+        hint = suggest(resolver, source) if resolver is not None and source else ""
         if hint:
             console.hint(f"  {hint}")
         return EXIT_FAILURE

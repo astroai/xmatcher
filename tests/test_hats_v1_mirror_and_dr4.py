@@ -12,7 +12,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from xmatcher import CrossMatch, cli, community, hats_native, mirror
+from xmatcher import CatalogueResolver, cli, community, hats_native, mirror
 from xmatcher.sources import CatalogueSource
 
 
@@ -260,7 +260,7 @@ def test_gaia_dr4_registry_entries_and_community_relative_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """All 8 Gaia DR4 collections are registered at J2017.5 with community relative paths."""
-    cm = CrossMatch()
+    resolver = CatalogueResolver()
     expected = {
         "gaia_dr4": ("https://data.lsdb.io/hats/gaia_dr4/gaia", "gaia/dr4", "ra", "dec"),
         "gaia_dr4_all_source": (
@@ -307,7 +307,7 @@ def test_gaia_dr4_registry_entries_and_community_relative_paths(
         ),
     }
     for name, (url, rel_path, ra_c, dec_c) in expected.items():
-        src = cm.resolve_source(name, {})
+        src = resolver.resolve_source(name, {})
         assert src.access_method == "hats"
         assert src.access_identifier == url
         assert src.epoch == 2017.5
@@ -316,9 +316,9 @@ def test_gaia_dr4_registry_entries_and_community_relative_paths(
         assert rel_path in src.local_paths
 
     # Aliases resolve cleanly.
-    assert cm.resolve_name("gaia_dr4_xp_continuous_mean_spectrum") == "gaia_dr4_xp"
-    assert cm.resolve_name("gaia_dr4_rvs_mean_spectrum") == "gaia_dr4_rvs"
-    assert cm.resolve_name("gaia_dr4_hats") == "gaia_dr4"
+    assert resolver.resolve_name("gaia_dr4_xp_continuous_mean_spectrum") == "gaia_dr4_xp"
+    assert resolver.resolve_name("gaia_dr4_rvs_mean_spectrum") == "gaia_dr4_rvs"
+    assert resolver.resolve_name("gaia_dr4_hats") == "gaia_dr4"
 
     # Relative local_paths resolves against XMATCHER_COMMUNITY_ROOTS with hats.properties.
     comm_root = tmp_path / "arc_hats"
@@ -331,7 +331,7 @@ def test_gaia_dr4_registry_entries_and_community_relative_paths(
     (dr4_tree / "partition_info.csv").write_text("Norder,Npix\n0,0\n", encoding="utf-8")
     monkeypatch.setenv("XMATCHER_COMMUNITY_ROOTS", str(comm_root))
 
-    src_dr4 = cm.resolve_source("gaia_dr4", {})
+    src_dr4 = resolver.resolve_source("gaia_dr4", {})
     found = community.find_read_only_copy(src_dr4, read_roots=[str(comm_root)])
     assert found is not None
     assert found.path == dr4_tree

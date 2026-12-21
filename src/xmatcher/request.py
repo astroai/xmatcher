@@ -28,14 +28,11 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 
-import polars as pl
-
 from . import capabilities
 from .exceptions import OptionError, UnknownOptionError
 from .matchers import MatchSpec
+from .resolver import FrameInput
 from .side_options import SIDE_SOURCE_OPTIONS
-
-FrameInput = str | Path | pl.DataFrame | pl.LazyFrame
 
 # Per-catalogue keyword parameters, spelled ``<key>_<n>`` for catalogue n:
 # the source options, plus secondary catalogue n's magnitude column for
@@ -178,7 +175,7 @@ class SideOverrides:
     """Declared coordinate frame; mixed-frame matching requires prior conversion."""
 
     def as_dict(self) -> dict[str, Any]:
-        """Return a dict suitable for ``resolve_source(…, overrides=…)``."""
+        """Return a dict suitable for ``CatalogueResolver.resolve_source(…, overrides=…)``."""
         return {
             name: getattr(self, name)
             for name in (*SIDE_SOURCE_OPTIONS, "endpoint")

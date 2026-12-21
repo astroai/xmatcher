@@ -8,7 +8,7 @@ import json
 import polars as pl
 import pytest
 
-from xmatcher import CrossMatch
+from xmatcher import CatalogueResolver
 from xmatcher.observations import (
     _digest,
     namespaced_source_id,
@@ -35,7 +35,7 @@ _INT_IDS = [0, -1, 1, 2**53 + 1, 2**63 - 1, -(2**63)]
 
 
 def _source(frame: pl.DataFrame | pl.LazyFrame, **metadata: object):
-    return CrossMatch().resolve_source(
+    return CatalogueResolver().resolve_source(
         frame,
         {"id_column": "id", "release_namespace": 'ns:"é"\\1', **metadata},
     )

@@ -529,13 +529,13 @@ def run(argv: Sequence[str]) -> int:
         console.error(f"Error: {exc}")
         return EXIT_USAGE
 
-    from ..crossmatch import CrossMatch  # noqa: PLC0415 - keeps --help light
+    from ..resolver import CatalogueResolver  # noqa: PLC0415 - keeps --help light
 
     active_path: Path | None = None
     overlays: list[Path] = []
     try:
         # Validates the active configuration exactly as every command loads it.
-        CrossMatch(config_file=args.config_file)
+        CatalogueResolver(args.config_file).close()
         if args.config_file:
             active_path = Path(args.config_file)
             active_cfg = load_yaml_mapping(active_path)

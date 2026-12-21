@@ -9,7 +9,7 @@ import numpy as np
 import polars as pl
 import pytest
 
-from xmatcher import CrossMatch, MatchRequest, SideOverrides
+from xmatcher import CatalogueResolver, CrossMatch, MatchRequest, SideOverrides
 from xmatcher.exceptions import InputError
 from xmatcher.side_options import SIDE_SOURCE_OPTIONS
 
@@ -106,24 +106,24 @@ def test_declared_error_columns_absent_from_the_data_are_an_error(wide_pair):
 
 
 def test_an_explicit_endpoint_wins_over_the_table_id_heuristic(monkeypatch):
-    cm = CrossMatch()
+    resolver = CatalogueResolver()
     seen = []
 
     def record(table_id, *, endpoint, overrides=None):
         seen.append(endpoint)
         raise InputError("stop")
 
-    monkeypatch.setattr(cm, "source_from_table_id", record)
+    monkeypatch.setattr(resolver, "source_from_table_id", record)
     for overrides in ({"endpoint": "noirlab"}, {}):
         with pytest.raises(InputError, match="stop"):
-            cm.resolve_source("J/A+A/600/A1", overrides)
+            resolver.resolve_source("J/A+A/600/A1", overrides)
     assert seen == ["noirlab", "vizier"]
 
 
 def test_a_home_relative_path_resolves(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     pl.DataFrame({"ra": [1.0], "dec": [2.0]}).write_parquet(tmp_path / "x.parquet")
-    src = CrossMatch().resolve_source("~/x.parquet", {})
+    src = CatalogueResolver().resolve_source("~/x.parquet", {})
     assert src.is_local and src.path == tmp_path / "x.parquet"
 
 
@@ -157,15 +157,15 @@ def test_option_errors_are_one_family():
 
 
 def test_tap_identifiers_resolve_configured_archives_and_their_credentials(monkeypatch):
-    import xmatcher.crossmatch as crossmatch
+    import xmatcher.resolver as resolver_module
 
-    cm = CrossMatch()
+    resolver = CatalogueResolver()
     sessions = []
     monkeypatch.setattr(
-        cm.auth_config, "get_auth_session", lambda archive: sessions.append(archive)
+        resolver.auth_config, "get_auth_session", lambda archive: sessions.append(archive)
     )
     monkeypatch.setattr(
-        crossmatch,
+        resolver_module,
         "get_table_schema",
         lambda url, table, auth_session=None: {
             "columns_count": 3,
@@ -177,15 +177,15 @@ def test_tap_identifiers_resolve_configured_archives_and_their_credentials(monke
         },
     )
     # A configured archive name, which the public-endpoint table did not know.
-    src = cm.resolve_source("tap:noao_datalab/my_schema.my_table", {})
+    src = resolver.resolve_source("tap:noao_datalab/my_schema.my_table", {})
     assert src.tap_url == "https://datalab.noirlab.edu/tap"
     assert sessions == ["noao_datalab"]
     with pytest.raises(InputError, match="Unknown TAP endpoint"):
-        cm.resolve_source("tap:nowhere/my_schema.my_table", {})
+        resolver.resolve_source("tap:nowhere/my_schema.my_table", {})
 
 
 def test_crossmatch_closes_its_archive_sessions(monkeypatch):
     closed = []
     with CrossMatch() as cm:
-        monkeypatch.setattr(cm.auth_config, "close", lambda: closed.append(True))
+        monkeypatch.setattr(cm.catalogues.auth_config, "close", lambda: closed.append(True))
     assert closed == [True]

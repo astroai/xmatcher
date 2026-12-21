@@ -3,11 +3,11 @@ import json
 import polars as pl
 import pytest
 
-from xmatcher import CrossMatch
+from xmatcher import CatalogueResolver, CrossMatch
 
 
 def _source(data, **metadata):
-    return CrossMatch().resolve_source(
+    return CatalogueResolver().resolve_source(
         pl.DataFrame(data),
         {"id_column": "id", "release_namespace": "pilot:dr1", **metadata},
     )
@@ -214,8 +214,8 @@ def test_raw_property_evidence_keeps_conflicts_and_native_types():
 
 def test_resolution_preserves_observation_metadata_for_config_and_local_sources():
     mapping = {"passband": "pilot:g", "value_column": "f", "unit": "Jy"}
-    cm = CrossMatch()
-    cm.catalogues_config["pilot"] = {
+    resolver = CatalogueResolver()
+    resolver.catalogues_config["pilot"] = {
         "archive": "cds",
         "service_id": "tap_service",
         "access_identifier": "pilot.main",
@@ -223,7 +223,7 @@ def test_resolution_preserves_observation_metadata_for_config_and_local_sources(
         "photometry": [mapping],
         "release_metadata": {"citation": "explicit upstream reference"},
     }
-    remote = cm.resolve_source("pilot", {})
+    remote = resolver.resolve_source("pilot", {})
     local = _source({"id": [1], "f": [1.0]}, photometry=[mapping])
     assert remote.release_namespace == local.release_namespace == "pilot:dr1"
     assert remote.photometry == local.photometry == [mapping]
@@ -508,7 +508,7 @@ def test_nway_rejects_mixed_frames_before_remote_download():
 
     cm = CrossMatch()
     for name, frame in [("equatorial", "icrs"), ("galactic", "galactic")]:
-        cm.catalogues_config[name] = {
+        cm.catalogues.catalogues_config[name] = {
             "archive": "cds",
             "service_id": "tap_service",
             "access_method": "unsupported",

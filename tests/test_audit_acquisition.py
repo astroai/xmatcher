@@ -390,7 +390,9 @@ def test_local_match_uses_the_completed_mirror_of_a_remote_tree(
         with pytest.raises(CrossMatchError, match="must be mirrored"):
             cm.crossmatch(targets, url, radius_arcsec=1.0)
         stats = mirror.sync_catalogue(
-            cm.resolve_source(url, {}), cache_root=str(tmp_path / "cache"), rate_limit_rps=0.0
+            cm.catalogues.resolve_source(url, {}),
+            cache_root=str(tmp_path / "cache"),
+            rate_limit_rps=0.0,
         )
         assert stats.failed == 0
         out = cm.crossmatch(targets, url, radius_arcsec=1.0)

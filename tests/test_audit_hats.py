@@ -27,7 +27,7 @@ from hats.io.validation import is_valid_catalog  # noqa: E402
 from hats.pixel_math.healpix_pixel import HealpixPixel  # noqa: E402
 from hats.pixel_math.spatial_index import compute_spatial_index  # noqa: E402
 
-from xmatcher import CatalogueSource, MatchSpec, hats_native  # noqa: E402
+from xmatcher import CatalogueResolver, CatalogueSource, MatchSpec, hats_native  # noqa: E402
 from xmatcher.exceptions import CrossMatchError  # noqa: E402
 from xmatcher.hats_project import project_hats  # noqa: E402
 from xmatcher.hats_properties import (  # noqa: E402
@@ -363,10 +363,9 @@ def _local_collection(tmp_path: Path, primary: str) -> Path:
 
 @pytest.mark.parametrize("spelling", ["{p}", "hats:{p}"])
 def test_local_collection_resolves_to_its_primary_tree(tmp_path: Path, spelling: str) -> None:
-    from xmatcher import CrossMatch
 
     collection = _local_collection(tmp_path, "gaia")
-    source = CrossMatch().resolve_source(spelling.format(p=collection), {})
+    source = CatalogueResolver().resolve_source(spelling.format(p=collection), {})
     assert Path(source.path) == collection / "gaia"
     assert hats_native.load_hats_all(source).height == 200
 
@@ -375,9 +374,8 @@ def test_local_collection_resolves_to_its_primary_tree(tmp_path: Path, spelling:
 def test_local_collection_without_a_readable_primary_is_refused(
     tmp_path: Path, primary: str
 ) -> None:
-    from xmatcher import CrossMatch
     from xmatcher.exceptions import InputError
 
     collection = _local_collection(tmp_path, primary)
     with pytest.raises(InputError, match="does not name a readable primary"):
-        CrossMatch().resolve_source(str(collection), {})
+        CatalogueResolver().resolve_source(str(collection), {})
