@@ -1009,7 +1009,7 @@ class CrossMatch:
                 **params,
             )
             return None
-        req = MatchRequest.from_params(
+        req = MatchRequest._from_checked_params(
             catalogue_1_input,
             catalogue_2_input,
             output_file=output_file,
@@ -1257,7 +1257,7 @@ class CrossMatch:
             )
 
         # Resolve all sources (reuse shared multi-match plumbing).
-        req = MatchRequest.from_params(
+        req = MatchRequest._from_checked_params(
             catalogues[0],
             catalogues[1],
             output_file=None,
@@ -2055,7 +2055,7 @@ class CrossMatch:
             )
             return None
 
-        req = MatchRequest.from_params(
+        req = MatchRequest._from_checked_params(
             catalogues[0],
             catalogues[1],
             output_file=None,
@@ -2504,7 +2504,7 @@ class CrossMatch:
         for i, src in enumerate(sources):
             if not src.is_local:
                 if src.access_method in ("tap", "cds_xmatch"):
-                    req = MatchRequest.from_params(
+                    req = MatchRequest._from_checked_params(
                         catalogues[0],
                         catalogues[0],  # dummy cat1/cat2
                         ra=params.get("ra"),

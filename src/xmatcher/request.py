@@ -319,6 +319,19 @@ class MatchRequest:
         Unknown keywords raise ``TypeError``, as for :meth:`CrossMatch.crossmatch`.
         """
         check_match_params(params, method="MatchRequest.from_params", n_catalogues=2)
+        return cls._from_checked_params(cat1, cat2, output_file, lazy=lazy, **params)
+
+    @classmethod
+    def _from_checked_params(
+        cls,
+        cat1: FrameInput,
+        cat2: FrameInput,
+        output_file: str | Path | None = None,
+        *,
+        lazy: bool = False,
+        **params: Any,
+    ) -> MatchRequest:
+        """:meth:`from_params` for keywords a multi-catalogue caller already checked."""
         prior: list[str] = list(params.get("prior_columns") or [])
         extra_distance: dict[str, float] = dict(params.get("extra_distance_cols") or {})
         # Normalise extra_distance_cols values to float (may arrive as str/int).
