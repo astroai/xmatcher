@@ -516,10 +516,10 @@ decides.
 | `endpoint` | `str \| None` | TAP endpoint for a bare table id. |
 | `frame` | `str \| None` | Declared coordinate frame (registry default `"icrs"`). |
 
-Use repeatable `--catalogue-option N KEY=VALUE` flags for the scalar
-per-catalogue astrometry and identifier settings. Use `--columns-1` and
-`--columns-2` for the input column selections and `--endpoint` for a TAP
-endpoint. Supply `astrometric_covariance_columns` through Python or YAML.
+On the CLI, each scalar setting of catalogue `N` is the flag `--KEY-N VALUE`,
+the keyword `KEY_N` with dashes (`--pos-err-units-2 mas`); `--columns-1` and
+`--columns-2` select the input columns and `--endpoint` names a TAP endpoint.
+Supply `astrometric_covariance_columns` through Python or YAML.
 
 ### `CatalogueSource`
 

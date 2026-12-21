@@ -167,7 +167,7 @@ def test_cli_match_ray_union_from_local_hats(tmp_path) -> None:
             "5.0",
             "-o",
             str(out),
-            "--hats-threshold",
+            "--hats-split-rows",
             "1000000",
         ]
     )
@@ -192,14 +192,14 @@ def test_cli_match_ray_union_from_local_hats(tmp_path) -> None:
 
 def test_cli_resolves_bare_output_under_configured_root(monkeypatch) -> None:
     """The output root applies only to bare names and only when configured."""
-    from xmatcher.cli import _resolve_output_path
+    from xmatcher.cli.match import resolve_output_path
 
     monkeypatch.setenv("XMATCHER_OUTPUT_ROOT", "/data/matches")
-    assert _resolve_output_path("full.hats") == "/data/matches/full.hats"
-    assert _resolve_output_path("out.parquet") == "/data/matches/out.parquet"
-    assert _resolve_output_path("/abs/full.hats") == "/abs/full.hats"
-    assert _resolve_output_path("sub/full.hats") == "sub/full.hats"
-    assert _resolve_output_path(None) is None
+    assert resolve_output_path("full.hats") == "/data/matches/full.hats"
+    assert resolve_output_path("out.parquet") == "/data/matches/out.parquet"
+    assert resolve_output_path("/abs/full.hats") == "/abs/full.hats"
+    assert resolve_output_path("sub/full.hats") == "sub/full.hats"
+    assert resolve_output_path(None) is None
 
     monkeypatch.delenv("XMATCHER_OUTPUT_ROOT")
-    assert _resolve_output_path("full.hats") == "full.hats"
+    assert resolve_output_path("full.hats") == "full.hats"

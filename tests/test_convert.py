@@ -215,7 +215,7 @@ def test_cli_convert(tmp_path: Path) -> None:
                 "convert",
                 str(tmp_path / "a.parquet"),
                 str(tmp_path / "a.hats"),
-                "--hats-max-rows",
+                "--hats-split-rows",
                 "100",
             ]
         )

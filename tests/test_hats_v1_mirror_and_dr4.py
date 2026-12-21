@@ -151,9 +151,9 @@ def test_sync_output_dir_atomic_part_and_clean_resume(tmp_path: Path) -> None:
                 str(out_dir),
                 "--workers",
                 "4",
-                "--rate-limit-rps",
+                "--rate-limit",
                 "0",
-                "--min-free-gb",
+                "--min-free-gib",
                 "0",
             ]
         )

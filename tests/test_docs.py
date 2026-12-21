@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 import xmatcher.cli as cli
+import xmatcher.cli.match as match_cli
 
 ROOT = Path(__file__).resolve().parents[1]
 CURRENT_DOCS = [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))]
@@ -30,19 +31,16 @@ def _current_docs() -> list[Path]:
 
 def _cli_flags() -> set[str]:
     flags = {"--help", "-h", "--version", "-v"}
-    for name in dir(cli):
-        if not (name.startswith("_build_") and name.endswith("_subparser")):
-            continue
-        builder = getattr(cli, name)
-        if not callable(builder):
-            continue
-        try:
-            parser = builder()
-        except TypeError:  # pragma: no cover - future builders may take args
-            continue
+    parsers = [command.parser() for command in cli.COMMANDS.values()]
+    for parser in [cli.build_top_parser(), *parsers]:
         for action in parser._actions:
             flags.update(action.option_strings)
     return flags
+
+
+def _documented_flag_exists(flag: str, flags: set[str]) -> bool:
+    """A parser flag, or a per-catalogue ``--KEY-N`` (``--KEY-N`` itself names the form)."""
+    return flag in flags or match_cli.catalogue_option(flag.replace("-N", "-1")) is not None
 
 
 def test_documented_flags_exist_in_the_cli():
@@ -50,8 +48,8 @@ def test_documented_flags_exist_in_the_cli():
     unknown: list[str] = []
     for path in _current_docs():
         for lineno, line in enumerate(path.read_text().splitlines(), start=1):
-            for match in re.finditer(r"(?<![\w-])--[a-z][a-z0-9-]+", line):
-                if match.group(0) not in flags:
+            for match in re.finditer(r"(?<![\w-])--[a-z][a-z0-9-]*[a-z0-9](?:-N\b)?", line):
+                if not _documented_flag_exists(match.group(0), flags):
                     unknown.append(f"{path.relative_to(ROOT)}:{lineno}: {match.group(0)}")
     assert not unknown, "documented but undefined CLI flags:\n  " + "\n  ".join(unknown)
 

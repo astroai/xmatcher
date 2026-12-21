@@ -1628,7 +1628,7 @@ def _assert_fits(
     if free - need < min_free_gb * gib:
         raise CrossMatchError(
             f"sync {src.name}: {need / gib:.1f} GiB still to download but {cache.root} has "
-            f"{free / gib:.1f} GiB free, which would leave less than the --min-free-gb "
+            f"{free / gib:.1f} GiB free, which would leave less than the --min-free-gib "
             f"floor of {min_free_gb:g} GiB; free space or point --cache-root elsewhere."
         )
 

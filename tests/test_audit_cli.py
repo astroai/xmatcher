@@ -38,7 +38,8 @@ def test_cli_union_keeps_unmatched_rows(pair, tmp_path):
 def test_cli_explicit_join_still_wins_for_pairwise_match(pair, tmp_path):
     a, b = pair
     out = tmp_path / "outer.parquet"
-    rc = main([str(a), str(b), "--join", "1or2", "-r", "2", "--engine", "fast", "-o", str(out)])
+    argv = [str(a), str(b), "--keep-rows", "all-sources", "-r", "2", "--engine", "fast"]
+    rc = main([*argv, "-o", str(out)])
     assert rc == 0
     assert pl.read_parquet(out).height == 4
 
@@ -50,12 +51,12 @@ def test_cli_explicit_join_still_wins_for_pairwise_match(pair, tmp_path):
         ["-r", "-1"],
         ["-r", "nan"],
         ["-r", "inf"],
-        ["--max-error", "0"],
-        ["--lr-q", "2"],
-        ["--ra", "10", "--dec", "95", "--radius-deg", "1"],
-        ["--ra", "10", "--dec", "5", "--radius-deg", "0"],
-        ["--ra", "10"],
-        ["--radius-deg", "0.5"],
+        ["--max-normalized-offset", "0"],
+        ["--lr-counterpart-fraction", "2"],
+        ["--cone-ra-deg", "10", "--cone-dec-deg", "95", "--cone-radius-deg", "1"],
+        ["--cone-ra-deg", "10", "--cone-dec-deg", "5", "--cone-radius-deg", "0"],
+        ["--cone-ra-deg", "10"],
+        ["--cone-radius-deg", "0.5"],
     ],
 )
 def test_cli_rejects_invalid_numeric_flags_without_traceback(pair, capsys, flags):

@@ -785,3 +785,77 @@ def test_pairwise_epochs_halo_spans_the_local_row_dates():
     frame = pl.DataFrame({"ra": [1.0, 2.0], "dec": [0.0, 0.0], "t": [1998.0, 2000.0]})
     spec = MatchSpec(radius_arcsec=1.0, pairwise_epochs=True)
     assert _motion_halo_arcsec(remote, local, frame.lazy(), spec) == pytest.approx(10.4 * 18 + 0.8)
+
+
+def _route_cases(tmp_path):
+    from xmatcher import io_utils
+
+    frame = pl.DataFrame({"id": [1, 2], "ra": [10.0, 10.1], "dec": [5.0, 5.1]})
+    tree = tmp_path / "tree.hats"
+    io_utils.write_hats(frame, tree)
+    left = tmp_path / "left.parquet"
+    pl.DataFrame({"ra": np.linspace(10, 11, 400), "dec": np.full(400, 5.0)}).write_parquet(left)
+    return [
+        ("local", frame, frame, {}),
+        ("spill", left, left, {"memory_budget_bytes": 1024}),
+        ("hats-native", frame, str(tree), {}),
+        ("local", frame, str(tree), {"id_join": True, "id_column_1": "id", "id_column_2": "id"}),
+        ("cds-xmatch", frame, "xmatch", {"find": "all"}),
+        ("download", frame, "xmatch", {"find": "all", "diagnostics": True}),
+        ("download", frame, "xmatch", {"find": "all", "columns_1": "ra,dec"}),
+        ("download", frame, "xmatch", {}),  # find="best" is not a service-side match
+        ("download", frame, "gaia_cds", {"find": "all"}),
+        ("tap-self-join", "gaia_esa", "gaia_esa", {"find": "all"}),
+        ("download", "gaia_esa", "gaia_esa", {"find": "unique"}),
+        ("download", "gaia_esa", "gaia_cds", {"find": "all"}),
+    ]
+
+
+def test_match_route_names_the_path_the_match_takes(cm, monkeypatch, tmp_path):
+    import xmatcher.hats_native as hn
+    import xmatcher.out_of_core as ooc
+    import xmatcher.remote_cds as rc
+    import xmatcher.remote_tap as rt
+
+    taken: list[str] = []
+    empty = pl.DataFrame({"ra": [], "dec": []}, schema={"ra": pl.Float64, "dec": pl.Float64})
+
+    def record(route, value=None):
+        def fake(*args, **kwargs):
+            taken.append(route)
+            return empty if value is None else value
+
+        return fake
+
+    monkeypatch.setattr(ooc, "match_to_output", record("spill", object()))
+    monkeypatch.setattr(hn, "hats_native_crossmatch", record("hats-native"))
+    monkeypatch.setattr(rc, "cds_xmatch_local_remote", record("cds-xmatch"))
+    monkeypatch.setattr(rt, "tap_self_join", record("tap-self-join"))
+    monkeypatch.setattr(cm, "_download_remote", record("download"))
+    monkeypatch.setattr(
+        cm, "_local_match", lambda *a, **k: (taken.append("local"), empty)[1].lazy()
+    )
+    # No bundled catalogue is served by CDS XMatch itself.
+    xmatch = CatalogueSource(
+        name="xmatch",
+        is_local=False,
+        access_method="cds_xmatch",
+        access_identifier="I/355/gaiadr3",
+        ra_column="RA_ICRS",
+        dec_column="DE_ICRS",
+    )
+    resolve = cm.resolve_source
+
+    def resolve_xmatch(value, overrides):
+        return xmatch if isinstance(value, str) and value == "xmatch" else resolve(value, overrides)
+
+    monkeypatch.setattr(cm, "resolve_source", resolve_xmatch)
+
+    for expected, cat1, cat2, params in _route_cases(tmp_path):
+        req = MatchRequest.from_params(cat1, cat2, **params)
+        src1 = cm.resolve_source(req.cat1, req.side1.as_dict())
+        src2 = cm.resolve_source(req.cat2, req.side2.as_dict())
+        assert cm.match_route(req, src1, src2) == expected, (cat1, cat2, params)
+        taken.clear()
+        cm.crossmatch_request(req)
+        assert taken[0] == expected, (cat1, cat2, params, taken)

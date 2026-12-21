@@ -16,10 +16,11 @@ import polars as pl
 import pytest
 import yaml
 
-import xmatcher.cli as cli
+import xmatcher.cli.catalogues as cli
 import xmatcher.discovery as discovery
 from xmatcher import CrossMatch
-from xmatcher.cli import COMMANDS, main
+from xmatcher.cli import COMMANDS, completion, main, split_subcommand
+from xmatcher.cli.common import Console
 from xmatcher.sources import CatalogueSource
 
 # ── C8 / C14: one subcommand table ──────────────────────────────────────────
@@ -28,20 +29,19 @@ from xmatcher.sources import CatalogueSource
 def test_command_table_drives_dispatch_parsers_help_and_completions(capsys):
     catalogues, endpoints = ["gaia"], ["vizier"]
     scripts = {
-        "bash": cli._emit_bash(catalogues, endpoints),
-        "zsh": cli._emit_zsh(catalogues, endpoints),
-        "fish": cli._emit_fish(catalogues, endpoints),
+        "bash": completion.emit_bash(COMMANDS, catalogues, endpoints),
+        "zsh": completion.emit_zsh(COMMANDS, catalogues, endpoints),
+        "fish": completion.emit_fish(COMMANDS, catalogues, endpoints),
     }
     with pytest.raises(SystemExit):
         main(["--help"])
     top_help = capsys.readouterr().out
     for name, command in COMMANDS.items():
-        assert cli._split_subcommand([name, "x"]) == (name, ["x"])
+        assert split_subcommand([name, "x"]) == (name, ["x"])
         assert command.parser().prog == f"xmatcher {name}"
         assert f"  {name} " in top_help
         for shell, script in scripts.items():
             assert name in script, f"{shell} completion is missing {name}"
-    assert tuple(COMMANDS) == cli.SUBCOMMANDS
     # zsh described every command, including the late additions.
     for name in ("export-hats", "qa-hats", "help"):
         assert f"'{name}:" in scripts["zsh"]
@@ -330,7 +330,7 @@ def test_adopt_accepts_a_tap_url_and_uses_its_archive_credentials(cm, monkeypatc
         return _schema(table)
 
     monkeypatch.setattr(cli, "get_table_schema", fake_schema)
-    console = cli.Console(enabled=False)
+    console = Console(enabled=False)
     assert cli.handle_adopt(cm, url, "cfht.megapipe", console, catalogue_name="megapipe") == 0
     assert probes == [(url, session)]
     written = yaml.safe_load(no_overlays.read_text())
@@ -354,7 +354,7 @@ def test_adopt_accepts_a_configured_archive_name(cm, monkeypatch, no_overlays):
         return _schema(table)
 
     monkeypatch.setattr(cli, "get_table_schema", fake_schema)
-    console = cli.Console(enabled=False)
+    console = Console(enabled=False)
     assert cli.handle_adopt(cm, "noao_datalab", "ls_dr10.tractor", console) == 0
     assert probes == [("https://datalab.noirlab.edu/tap", session)]
     written = yaml.safe_load(no_overlays.read_text())
@@ -363,8 +363,38 @@ def test_adopt_accepts_a_configured_archive_name(cm, monkeypatch, no_overlays):
     assert set(written["archives"]) == {"noao_datalab"}
 
 
+def test_discover_and_adopt_query_an_endpoint_with_the_same_credentials(cm, monkeypatch):
+    """`discover` probes with the credentials `adopt` would use for the same endpoint.
+
+    A public endpoint no configured archive serves (CADC) gets the archive
+    name `adopt` writes, so a session configured under that name serves both.
+    """
+    url = discovery._PUBLIC_TAP_ENDPOINTS["cadc"]["url"]
+    session = object()
+    monkeypatch.setattr(
+        cm.auth_config, "get_auth_session", lambda name: session if name == "cadc" else None
+    )
+    probes = []
+
+    def fake_schema(tap_url, table, auth_session=None):
+        probes.append((tap_url, auth_session))
+        return _schema(table)
+
+    def fake_discover(tap_url, auth_session=None, **kwargs):
+        probes.append((tap_url, auth_session))
+        return pl.DataFrame({"schema_name": ["cfht"], "table_name": ["megapipe"]})
+
+    monkeypatch.setattr(cli, "get_table_schema", fake_schema)
+    monkeypatch.setattr(cli, "discover_tables", fake_discover)
+    console = Console(enabled=False)
+    assert cli.handle_discover(cm, "cadc", None, console, as_json=True) == 0
+    assert cli.handle_discover(cm, "cadc", "cfht.megapipe", console, as_json=True) == 0
+    assert cli.handle_adopt(cm, "cadc", "cfht.megapipe", console, dry_run=True) == 0
+    assert probes == [(url, session)] * 3
+
+
 def test_adopt_rejects_an_unknown_endpoint(cm, capsys):
-    assert cli.handle_adopt(cm, "nowhere", "t", cli.Console(enabled=False)) == 1
+    assert cli.handle_adopt(cm, "nowhere", "t", Console(enabled=False)) == 1
     assert "Unknown TAP endpoint 'nowhere'" in capsys.readouterr().err
 
 
@@ -445,7 +475,7 @@ def test_search_reports_failed_endpoints_and_bounds_the_wait(cm, monkeypatch, ca
     monkeypatch.setattr(cli, "discover_tables", fake_discover)
     started = time.monotonic()
     try:
-        rc = cli.handle_search(cm, "gaia", cli.Console(enabled=False), as_json=True, timeout_s=0.3)
+        rc = cli.handle_search(cm, "gaia", Console(enabled=False), as_json=True, timeout_s=0.3)
     finally:
         release.set()
     assert time.monotonic() - started < 3.0
@@ -474,7 +504,7 @@ def test_search_human_output_names_failed_endpoints(cm, monkeypatch, capsys):
         return pl.DataFrame(schema={"schema_name": pl.Utf8, "table_name": pl.Utf8})
 
     monkeypatch.setattr(cli, "discover_tables", fake_discover)
-    assert cli.handle_search(cm, "gaia", cli.Console(enabled=False)) == 1
+    assert cli.handle_search(cm, "gaia", Console(enabled=False)) == 1
     err = capsys.readouterr().err
     assert "1 of 2 endpoint(s) failed: broken" in err
     assert "No matching tables found" in err
@@ -490,3 +520,121 @@ def test_project_hats_library_rejects_a_plain_file(tmp_path):
     with pytest.raises(InputError, match="plain file.*xmatcher convert"):
         project_hats(source, tmp_path / "out", ["ra", "dec"])
     assert not (tmp_path / "out").exists()
+
+
+# ------------------------------------------------- convert --epoch, qa-hats kinds and Gaia
+
+
+def test_convert_records_the_epoch_in_a_hats_output(tmp_path: Path) -> None:
+    from xmatcher.community import read_properties
+    from xmatcher.hats_properties import properties_epoch
+
+    src = tmp_path / "a.parquet"
+    pl.DataFrame(
+        {"id": [1, 2, 3], "ra": [10.0, 10.1, 200.0], "dec": [0.0, 0.1, -30.0]}
+    ).write_parquet(src)
+    assert main(["convert", str(src), str(tmp_path / "a.hats"), "--epoch", "2016.0"]) == 0
+    props = read_properties(tmp_path / "a.hats")
+    assert props is not None
+    assert properties_epoch(props) == 2016.0
+    # The epoch is a HATS property: another output format refuses it.
+    assert main(["convert", str(src), str(tmp_path / "a.fits"), "--epoch", "2016.0"]) != 0
+    assert not (tmp_path / "a.fits").exists()
+    with pytest.raises(SystemExit) as exc:
+        main(["convert", str(src), str(tmp_path / "b.hats"), "--epoch", "nan"])
+    assert exc.value.code == 2
+
+
+def _capture_qa_hats(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    import xmatcher.hats_qa as hats_qa
+
+    seen: dict[str, object] = {}
+
+    def fake(hats_path, output_dir, **kwargs):
+        seen.update(kwargs)
+        return {
+            "overall_verdict": "PASS",
+            "layer_verdicts": {"1": "PASS"},
+            "runtime": {"elapsed_s": 0.0, "peak_rss_mb": 0.0},
+        }
+
+    monkeypatch.setattr(hats_qa, "qa_hats", fake)
+    return seen
+
+
+def test_qa_hats_passes_column_kinds_and_gaia_thresholds(tmp_path: Path, monkeypatch) -> None:
+    from xmatcher.hats_qa import GaiaChecks
+
+    seen = _capture_qa_hats(monkeypatch)
+    argv = ["qa-hats", str(tmp_path), "-o", str(tmp_path / "qa")]
+    assert main(argv) == 0
+    assert seen.get("column_kinds", "missing") is None
+    assert seen.get("gaia_checks", "missing") is None
+
+    assert (
+        main(
+            [
+                *argv,
+                "--column-kind",
+                "e_pos=pos_error_mas",
+                "--column-kind",
+                "flux_g = flux",
+                "--gaia-ref",
+                str(tmp_path),
+                "--gaia-pm-min-mas-yr",
+                "20",
+                "--gaia-locus-g-min",
+                "14",
+                "--gaia-locus-g-max",
+                "17.5",
+                "--gaia-max-matches",
+                "1000",
+            ]
+        )
+        == 0
+    )
+    assert seen["column_kinds"] == {"e_pos": "pos_error_mas", "flux_g": "flux"}
+    assert seen["gaia_checks"] == GaiaChecks(
+        pm_min_mas_yr=20.0, locus_g_min=14.0, locus_g_max=17.5, max_matches=1000
+    )
+
+
+def test_qa_hats_options_mirror_the_library() -> None:
+    """--column-kind takes the library's kinds; --gaia-FIELD sets GaiaChecks.FIELD."""
+    import dataclasses
+
+    from xmatcher.cli.hats import COLUMN_KINDS, GAIA_CHECKS, build_qa_hats_parser
+    from xmatcher.hats_qa import COLUMN_KINDS as LIBRARY_KINDS
+    from xmatcher.hats_qa import GaiaChecks
+
+    assert set(COLUMN_KINDS) == set(LIBRARY_KINDS)
+    defaults = GaiaChecks()
+    assert [name for name, *_ in GAIA_CHECKS] == [f.name for f in dataclasses.fields(GaiaChecks)]
+    helps = {a.dest: a.help for a in build_qa_hats_parser()._actions}
+    for name, *_ in GAIA_CHECKS:
+        assert f"(default {getattr(defaults, name):g})" in helps["gaia_" + name], name
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--column-kind", "e_pos"], "expected COL=KIND"),
+        (["--column-kind", "e_pos=parsec"], "unknown kind 'parsec'"),
+        (["--column-kind", "a=mag", "--column-kind", "a=flux"], "names 'a' twice"),
+        (["--gaia-pm-min-mas-yr", "20"], "need --gaia-ref"),
+        (["--gaia-max-matches", "0"], "--gaia-max-matches"),
+    ],
+)
+def test_qa_hats_option_usage_errors(tmp_path: Path, monkeypatch, capsys, extra, message) -> None:
+    _capture_qa_hats(monkeypatch)
+    with pytest.raises(SystemExit) as exc:
+        main(["qa-hats", str(tmp_path), "-o", str(tmp_path / "qa"), *extra])
+    assert exc.value.code == 2
+    assert message in capsys.readouterr().err
+
+
+def test_qa_hats_rejects_inconsistent_gaia_thresholds(tmp_path: Path, monkeypatch, capsys) -> None:
+    _capture_qa_hats(monkeypatch)
+    argv = ["qa-hats", str(tmp_path), "-o", str(tmp_path / "qa"), "--gaia-ref", str(tmp_path)]
+    assert main([*argv, "--gaia-locus-g-min", "18", "--gaia-locus-g-max", "15"]) == 2
+    assert "locus_g_min < locus_g_max" in capsys.readouterr().err

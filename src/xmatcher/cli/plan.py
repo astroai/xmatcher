@@ -1,0 +1,294 @@
+"""``xmatcher match --plan``: what a match would read and write, without matching it.
+
+The plan resolves every input as the match would, then reports the route the
+match takes, the columns each catalogue is read for, row counts and sizes,
+and the output schema.  The schema comes from running the same match method
+on empty copies of the local inputs, so it is the schema the run writes; it
+is unknown (``None``, with the reason) for remote or HATS inputs and for the
+distributed engines, whose columns are only known when they run.
+"""
+
+from __future__ import annotations
+
+import logging
+import tempfile
+from collections.abc import Sequence
+from dataclasses import replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from ..exceptions import OptionError, UnknownOptionError
+from .common import Console
+
+if TYPE_CHECKING:
+    import polars as pl
+
+    from ..crossmatch import CrossMatch
+    from ..sources import CatalogueSource
+
+_FILE_SUFFIXES = frozenset({".parquet", ".csv", ".tsv", ".tab"})
+
+
+def _kind(src: CatalogueSource) -> str:
+    if src.is_local:
+        return "file" if src.path is not None else "frame"
+    if src.access_method == "hats":
+        return "hats" if src.path is not None else "remote hats"
+    return str(src.access_method or "remote")
+
+
+def _hats_properties(src: CatalogueSource) -> dict[str, str]:
+    from ..community import read_properties  # noqa: PLC0415
+
+    return (read_properties(src.path) or {}) if src.path is not None else {}
+
+
+def _rows(src: CatalogueSource) -> int | None:
+    """The input's row count, from metadata where the format has it."""
+    import polars as pl  # noqa: PLC0415
+
+    from ..io_utils import FITS_SUFFIXES  # noqa: PLC0415
+
+    if src.is_local and src.path is not None:
+        suffix = src.path.suffix.lower()
+        if suffix in FITS_SUFFIXES:
+            from astropy.io import fits  # noqa: PLC0415
+
+            return int(fits.getheader(src.path, 1).get("NAXIS2", 0))
+        return int(src.lazy().select(pl.len()).collect().item())
+    if src.access_method == "hats":
+        nrows = _hats_properties(src).get("hats_nrows")
+        if nrows is not None:
+            return int(nrows)
+    return src.expected_hats_nrows
+
+
+def _file_bytes(src: CatalogueSource) -> int | None:
+    if src.is_local and src.path is not None:
+        return src.path.stat().st_size
+    if src.access_method == "hats":
+        estsize = _hats_properties(src).get("hats_estsize")  # kiB
+        if estsize is not None:
+            return int(float(estsize) * 1024)
+    return None
+
+
+def _empty_frame(src: CatalogueSource) -> pl.DataFrame:
+    """A zero-row frame with the columns and types the match reads from ``src``."""
+    import polars as pl  # noqa: PLC0415
+
+    from ..io_utils import FITS_SUFFIXES, read_fits_batches  # noqa: PLC0415
+
+    assert src.path is not None
+    if src.path.suffix.lower() in FITS_SUFFIXES:
+        schema, _ = read_fits_batches(src.path, mask_invalid=True)
+        return pl.DataFrame(schema.empty_table())
+    return src.lazy().head(0).collect()
+
+
+def _output_schema(
+    cm: CrossMatch,
+    sources: Sequence[CatalogueSource],
+    op: str,
+    params: dict[str, Any],
+    route: str,
+) -> tuple[list[dict[str, str]] | None, str | None]:
+    """``(columns, None)``, or ``(None, why the columns are not known yet)``."""
+    from .match import run_match  # noqa: PLC0415
+
+    if route in ("ray-union", "ray-anchor"):
+        return None, f"engine {route} names its columns when it runs"
+    if not all(src.is_local and src.path is not None for src in sources):
+        return None, "remote and HATS inputs: the columns are known when the match runs"
+    schema_params = dict(params)
+    if schema_params.get("engine") == "stilts":
+        schema_params["engine"] = "fast"  # same columns; STILTS needs Java
+    package_logger = logging.getLogger("xmatcher")
+    level = package_logger.level
+    with tempfile.TemporaryDirectory(prefix="xmatcher-plan-") as tmp:
+        empties = []
+        for i, src in enumerate(sources, start=1):
+            assert src.path is not None
+            target = Path(tmp) / str(i) / f"{src.path.stem}.parquet"
+            target.parent.mkdir()
+            _empty_frame(src).write_parquet(target)
+            empties.append(str(target))
+        # The empty run's warnings (nothing to train on, no pairs) are not the run's.
+        package_logger.setLevel(logging.ERROR)
+        try:
+            result = run_match(cm, empties, op, schema_params, output_file=None)
+        except (OptionError, UnknownOptionError):
+            raise
+        except Exception as exc:  # noqa: BLE001 - reported in the plan
+            return None, f"not derived: {exc}"
+        finally:
+            package_logger.setLevel(level)
+    if result is None:
+        return None, "not derived: the match returned no frame"
+    schema = result.collect_schema() if hasattr(result, "collect_schema") else result.schema
+    return [{"name": name, "dtype": str(dtype)} for name, dtype in schema.items()], None
+
+
+def _route(
+    cm: CrossMatch,
+    op: str,
+    params: dict[str, Any],
+    req: Any,
+    sources: Sequence[CatalogueSource],
+) -> str:
+    from ..sources import is_remote_hats_uri  # noqa: PLC0415
+
+    engine = str(params.get("engine") or "auto").lower()
+    if engine in ("ray-union", "ray-anchor"):
+        return engine
+    if op == "crossmatch":
+        return cm.match_route(req, sources[0], sources[1])
+    region = any(params.get(key) is not None for key in ("ra", "dec", "radius_deg"))
+    remote = all(
+        not src.is_local
+        and not (src.access_method == "hats" and not is_remote_hats_uri(src.access_identifier))
+        for src in sources
+    )
+    if op == "union_match" and engine == "auto" and not region and remote:
+        # union_match sends a full-sky union of remote surveys to ray-union.
+        return "ray-union"
+    return {"fof_match": "fof", "nway_match": "nway"}.get(op, "sequential")
+
+
+def build_plan(
+    cm: CrossMatch,
+    catalogues: Sequence[str],
+    op: str,
+    params: dict[str, Any],
+    *,
+    output_file: str | None,
+) -> dict[str, Any]:
+    """The plan of ``op`` on ``catalogues`` with ``params``: a JSON-ready record."""
+    from ..crossmatch import _side_overrides  # noqa: PLC0415
+    from ..matchers import match_columns  # noqa: PLC0415
+    from ..out_of_core import preflight_request, projected_input_bytes  # noqa: PLC0415
+    from ..request import MatchRequest, SideOverrides, check_match_params  # noqa: PLC0415
+
+    check_match_params(
+        {k: v for k, v in params.items() if k not in ("radius_arcsec", "hats_threshold")},
+        method=op,
+        n_catalogues=len(catalogues),
+    )
+    pair_params = {
+        key: value
+        for key, value in params.items()
+        if not (key.rsplit("_", 1)[-1].isdigit() and int(key.rsplit("_", 1)[-1]) > 2)
+    }
+    req = MatchRequest.from_params(
+        catalogues[0], catalogues[1], output_file=output_file, **pair_params
+    )
+    preflight_request(req)
+    sources = [
+        cm.resolve_source(cat, _side_overrides(params, i)) for i, cat in enumerate(catalogues, 1)
+    ]
+    route = _route(cm, op, params, req, sources)
+
+    inputs = []
+    for i, (cat, src) in enumerate(zip(catalogues, sources, strict=True), start=1):
+        side = 0 if i == 1 else 1
+        lr_column = params.get(f"lr_magnitude_column_{i}") or params.get("lr_magnitude_column")
+        spec = replace(req.spec, lr_magnitude_column=lr_column) if side else req.spec
+        overrides = SideOverrides.from_params(params, i) if i <= 2 else SideOverrides()
+        file_bytes = _file_bytes(src)
+        read_bytes = file_bytes
+        if src.is_local and src.path is not None and src.path.suffix.lower() in _FILE_SUFFIXES:
+            # Parquet and CSV scans read only the selected columns.
+            read_bytes = projected_input_bytes(src, overrides, spec, side=side)
+        inputs.append(
+            {
+                "catalogue": i,
+                "input": cat,
+                "name": src.name,
+                "kind": _kind(src),
+                "location": str(src.path) if src.path is not None else src.access_identifier,
+                "tap_url": src.tap_url,
+                "ra_column": src.ra_column,
+                "dec_column": src.dec_column,
+                "id_column": src.id_column,
+                "frame": src.frame,
+                "epoch": src.epoch,
+                "match_columns": match_columns(src, spec, side=side),
+                "columns": overrides.columns,
+                "rows": _rows(src),
+                "file_bytes": file_bytes,
+                "read_bytes": read_bytes,
+            }
+        )
+
+    columns, note = _output_schema(cm, sources, op, params, route)
+    output: dict[str, Any] = {
+        "path": output_file,
+        "format": _output_format(output_file),
+        "exists": bool(output_file) and Path(str(output_file)).expanduser().exists(),
+        "columns": columns,
+        "columns_note": note,
+    }
+    known = [item["read_bytes"] for item in inputs]
+    return {
+        "operation": op,
+        "engine": str(params.get("engine") or "auto"),
+        "route": route,
+        "radius_arcsec": params.get("radius_arcsec"),
+        "inputs": inputs,
+        "read_bytes": sum(known) if None not in known else None,
+        "output": output,
+        "warnings": [],
+    }
+
+
+def _output_format(output_file: str | None) -> str:
+    if not output_file:
+        return "csv (standard output)"
+    suffix = Path(output_file).suffix.lower().lstrip(".")
+    return suffix or "hats"
+
+
+def _size(n: int | None) -> str:
+    if n is None:
+        return "unknown size"
+    value = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{n} B"  # pragma: no cover - the loop returns
+
+
+def print_plan(plan: dict[str, Any], console: Console) -> None:
+    """Print ``plan`` for a reader, on standard output."""
+
+    def line(text: str = "") -> None:
+        print(text)
+
+    line(f"Plan: {plan['operation']} with engine {plan['engine']}, route {plan['route']}")
+    for item in plan["inputs"]:
+        rows = "unknown rows" if item["rows"] is None else f"{item['rows']:,} rows"
+        line(
+            f"  catalogue {item['catalogue']}: {item['input']} ({item['kind']}"
+            f"{', ' + item['location'] if item['location'] else ''})"
+        )
+        line(f"    {rows}, {_size(item['file_bytes'])}; reads ~{_size(item['read_bytes'])}")
+        line(f"    position: {item['ra_column']}, {item['dec_column']}")
+        reads = ", ".join(f"{name} ({role})" for name, role in item["match_columns"].items())
+        line(f"    match columns: {reads or 'none'}")
+        line(f"    keeps: {', '.join(item['columns']) if item['columns'] else 'all columns'}")
+    output = plan["output"]
+    exists = " (exists; replaced)" if output["exists"] else ""
+    if output["path"]:
+        line(f"  output: {output['path']} ({output['format']}){exists}")
+    else:
+        line("  output: CSV on standard output")
+    if output["columns"] is None:
+        line(f"    columns: unknown ({output['columns_note']})")
+    else:
+        line(f"    {len(output['columns'])} columns:")
+        for column in output["columns"]:
+            line(f"      {column['name']}: {column['dtype']}")
+    for warning in plan["warnings"]:
+        console.error(f"Warning: {warning}")
+    console.hint("Nothing was matched (--plan).")

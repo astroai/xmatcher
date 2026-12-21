@@ -6,7 +6,7 @@ import polars as pl
 import pytest
 
 from xmatcher import _torchsky, matchers
-from xmatcher.cli import _build_match_subparser, _build_params
+from xmatcher.cli.match import build_params, parse_args
 from xmatcher.crossmatch import CrossMatch
 from xmatcher.exceptions import CrossMatchError
 from xmatcher.matchers import MatchSpec, _one_to_one, build_nway_frame, sky_match
@@ -251,8 +251,7 @@ def test_one_to_one_is_rejected_where_a_global_assignment_is_not_available(tmp_p
 
 @pytest.mark.parametrize("find", ["unique", "mutual"])
 def test_cli_accepts_matches_unique_and_mutual(find):
-    parser = _build_match_subparser()
-    params = _build_params(parser.parse_args(["a.parquet", "b.parquet", "--matches", find]))
+    params = build_params(*parse_args(["a.parquet", "b.parquet", "--matches", find]))
     assert params["find"] == find
 
 

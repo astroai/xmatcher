@@ -3,7 +3,9 @@
 The `xmatcher` CLI cross-matches astronomical catalogues held in local files,
 remote TAP/VizieR services and partitioned HATS trees, and manages the local
 HATS cache. Every subcommand prints its own options with
-`xmatcher COMMAND --help`; this page follows that output.
+`xmatcher COMMAND --help`; `xmatcher match --help` lists the common options
+and `xmatcher match --help-all` every option (`xmatcher --help-all` prints the
+full help of every command). This page follows that output.
 
 ---
 
@@ -41,6 +43,21 @@ the usage line and exits with status 2.
 
 ---
 
+## Exit status
+
+| Status | Meaning |
+|---|---|
+| `0` | Success. |
+| `1` | The operation failed: a catalogue could not be resolved, read or matched, a download failed, an output exists and is refused, or (for `search` and `discover`) nothing was found. |
+| `2` | Usage error: an unknown option, an invalid value or option combination (including those the library rejects as `OptionError`), or a configuration that cannot be loaded. |
+| `130` | Interrupted (Ctrl-C). |
+
+The check commands use the same convention: `qa-hats`, `qa-match` and
+`doctor` exit `0` when the check passes (or warns), `1` when it fails, and
+`2` when it cannot run.
+
+---
+
 ## Subcommands
 
 | Command | Purpose |
@@ -73,8 +90,10 @@ identifier columns.
 ### Synopsis
 
 ```bash
-xmatcher match [catalogues ...] [options]
+xmatcher match CATALOGUE1 CATALOGUE2 [CATALOGUE ...] [options]
 ```
+
+`xmatcher match --help` shows the common options; `--help-all` shows them all.
 
 ### Positional arguments
 
@@ -93,8 +112,9 @@ xmatcher match [catalogues ...] [options]
 | Option | Default | Description |
 |---|---|---|
 | `-r ARCSEC`, `--match-radius-arcsec ARCSEC` | `1.0` | Maximum angular separation between counterparts, in (0, 648000] arcseconds. |
-| `--ra-column-1 COL`, `--dec-column-1 COL` | auto | Right ascension and declination columns in catalogue 1. |
-| `--ra-column-2 COL`, `--dec-column-2 COL` | auto | Right ascension and declination columns in catalogue 2. |
+
+The coordinate columns of each catalogue are inferred, or named with
+`--ra-column-N` and `--dec-column-N` (see [catalogue options](#catalogue-options)).
 
 ### Counterpart criteria
 
@@ -113,14 +133,14 @@ xmatcher match [catalogues ...] [options]
 | `--keep-rows ROWS` | `matched` (`all-sources` with `--union`) | Select output rows after match selection. See the table below. |
 | `--union` | off | Include unmatched sources from all inputs. Use `--keep-rows all-sources` if you set row selection explicitly. |
 | `--fof` | off | Group sources linked by chains of matches (Friends-of-Friends). Retain groups containing a source from catalogue 1. |
-| `--nway` | off | Bayesian N-way association (`nway_match`): one row per counterpart hypothesis of each catalogue-1 source with `p_match`, `log_lr`, `p_any` and `nway_best` (`--find best` keeps each source's best). Reads `--priors`, `--lr-magnitude-column`, `--lr-color-column`, `--lr-q` and `--max-combinations-per-source`; other match options are an error. |
+| `--nway` | off | Bayesian N-way association (`nway_match`): one row per counterpart hypothesis of each catalogue-1 source with `p_match`, `log_lr`, `p_any` and `nway_best` (`--matches best` keeps each source's best). Reads `--priors`, `--lr-magnitude-column` (or `--lr-magnitude-column-N`), `--lr-primary-magnitude-column`, `--lr-counterpart-fraction` and `--max-combinations-per-source`; other match options are an error. |
 | `--diagnostics` | off | Add each pair's ambiguity columns, counted over every admitted candidate: `n_within`, `second_sep_arcsec`, `shared_right_count` and `chance_match_prob` (see [algorithms §4](algorithms.md#4-score-columns)). Two catalogues, in-memory engines. |
-| `-o FILE`, `--output FILE` | CSV on stdout | Output path (`.parquet`, `.csv`, `.fits`, `.hats`). An existing file is overwritten. |
+| `-o FILE`, `--output FILE` | CSV on stdout | Output path (`.parquet`, `.csv`, `.fits`, `.hats`). An existing file is overwritten unless `--no-clobber` is given. |
 
-| `--keep-rows` | Compatibility value for `--join` | Rows retained |
+| `--keep-rows` | Python `join_type` | Rows retained |
 |---|---|---|
 | `matched` | `1and2` | Matched rows only. |
-| `all-sources` | `1or2` or `all` | Matched rows and unmatched sources from both catalogues. |
+| `all-sources` | `1or2` | Matched rows and unmatched sources from both catalogues. |
 | `all-from-1` | `all1` | Every row from catalogue 1, with counterpart fields where available. |
 | `all-from-2` | `all2` | Every row from catalogue 2, with counterpart fields where available. |
 | `unmatched-1` | `1not2` | Rows from catalogue 1 without a retained match. |
@@ -142,9 +162,7 @@ first catalogue. See its [engine limits](ray-anchor.md#limits).
 
 | Option | Default | Description |
 |---|---|---|
-| `--id-join` | off | Match rows with equal source identifiers. |
-| `--id-column-1 COL` | auto | Identifier column in catalogue 1. |
-| `--id-column-2 COL` | auto | Identifier column in catalogue 2. |
+| `--id-join` | off | Match rows with equal source identifiers, named by `--id-column-1` and `--id-column-2` (or the catalogues' configured `id_column`). |
 
 ### Remote cone search
 
@@ -158,24 +176,34 @@ to select the region to retrieve from a remote catalogue.
 | `--cone-radius-deg DEG` | Angular radius of the remote search region, in degrees. |
 | `--endpoint NAME_OR_URL` | TAP endpoint for ad-hoc table IDs, as a configured name or URL. |
 
-### Input catalogue settings
+### Catalogue options
 
-| Option | Default | Description |
-|---|---|---|
-| `--columns-1 COLS` | all | Comma-separated columns to read from catalogue 1 and keep in the output. The columns the match reads are always kept; an unknown name is an error. Not yet supported for HATS inputs. |
-| `--columns-2 COLS` | all | The same for catalogue 2. |
-| `--catalogue-option N KEY=VALUE` | none | Set a column name, uncertainty unit, frame or epoch for catalogue `N`. Repeat the flag or supply comma-separated pairs. |
+A setting of catalogue `N` (1, 2, 3, ...) is the flag `--KEY-N VALUE` (or
+`--KEY-N=VALUE`): the Python keyword `KEY_N` with dashes. `--ra-column-3 RAdeg`
+is `ra_column_3="RAdeg"`, and the same syntax serves any number of catalogues.
+A flag for a catalogue that was not given (`--epoch-3` with two inputs) is a
+usage error.
 
-Keys accepted by `--catalogue-option` are `ra_column`, `dec_column`,
-`id_column`, `ra_err_column`, `dec_err_column`, `corr_column`,
-`pos_err_units`, `default_pos_error_arcsec`, `epoch`, `epoch_column`,
-`epoch_unit` (`jyear`, `jd` or `mjd`: what `epoch_column` holds), `observer`
-(`barycentric` or `earth`), `pm_ra_column`, `pm_dec_column`,
-`parallax_column`, `radial_velocity_column`, `frame` and
-`lr_magnitude_column`. An unknown key is an error.
-Specify positional uncertainty units with `pos_err_units`. The RA
-uncertainty and proper motion columns use the east component on the tangent
-plane (including the cosine of declination).
+| `KEY` | Value |
+|---|---|
+| `ra-column`, `dec-column` | Coordinate columns (default: inferred). |
+| `id-column` | Identifier column, for `--id-join` and `ray-anchor`. |
+| `frame` | Declared coordinate frame (default `icrs`); the catalogues of one match must declare the same frame. |
+| `ra-err-column`, `dec-err-column`, `corr-column` | Positional uncertainty columns and their correlation. The RA uncertainty is the east component on the tangent plane (it includes the cosine of declination). |
+| `pos-err-units` | Unit of the uncertainty columns: `arcsec` (default), `mas`, `arcmin` or `deg`. |
+| `default-pos-error-arcsec` | Uncertainty for rows without one. |
+| `epoch` | Coordinate epoch, in Julian years. |
+| `epoch-column`, `epoch-unit` | Per-row epoch column and what it holds (`jyear`, `jd` or `mjd`). |
+| `observer` | `barycentric`, or `earth` for positions seen from the Earth at each row's epoch (they carry the annual parallax). |
+| `pm-ra-column`, `pm-dec-column`, `parallax-column`, `radial-velocity-column` | Motion columns for epoch propagation (east component for RA). |
+| `columns` | Comma-separated columns to read and keep, catalogues 1 and 2 only (`--columns-1`, `--columns-2`). The columns the match reads are always kept; an unknown name is an error. Not yet supported for HATS inputs. |
+| `lr-magnitude-column` | Magnitude column of secondary catalogue `N` for likelihood-ratio matching and `--nway`. |
+
+```bash
+xmatcher match xray.fits optical.parquet --match-method scaled-positional-errors \
+    --ra-err-column-1 ra_err --dec-err-column-1 dec_err --pos-err-units-1 arcsec \
+    --ra-err-column-2 e_RAJ2000 --dec-err-column-2 e_DEJ2000 --pos-err-units-2 arcsec
+```
 
 ### Bayesian match probabilities
 
@@ -188,7 +216,7 @@ plane (including the cosine of declination).
 
 | Option | Default | Description |
 |---|---|---|
-| `--lr-magnitude-column COL` | none | Comparison catalogue magnitude for likelihood-ratio matching. Supply one name for all comparison catalogues or a comma-separated list, one per catalogue (e.g. `W1mag,Jmag`). With three or more inputs this runs one [N-way association](api.md#nway_match). |
+| `--lr-magnitude-column COL` | none | Magnitude column of every comparison catalogue for likelihood-ratio matching; `--lr-magnitude-column-N COL` names catalogue `N`'s. With three or more inputs this runs one [N-way association](api.md#nway_match). |
 | `--lr-primary-magnitude-column COL` | none | Use comparison magnitude minus primary magnitude as the likelihood-ratio photometric term (e.g. supply `G` for W1 − G). |
 | `--lr-counterpart-fraction FRACTION` | `0.8` | Prior fraction of primary sources expected to have a counterpart in a comparison catalogue (0–1). |
 | `--ml-color-cols COLS` | none | Photometry columns for `ml` or `xgb` (required by both). |
@@ -233,25 +261,43 @@ where the table says otherwise.
 | `--fresh-after DAYS` | always probe | Skip the mirror change-probe for copies fully synced within this many days. |
 | `--min-free-gib FLOAT` | `10.0` | Fail fast when the cache root or output filesystem has less free space than this many GiB. `XMATCHER_MIN_FREE_GB` overrides the default. |
 
-### Compatibility spellings
+### Run control
 
-The parser accepts these names from existing scripts.
+| Option | Default | Description |
+|---|---|---|
+| `--plan` | off | Resolve the inputs as the match would and print what it would read and write, then exit 0 without matching or downloading. |
+| `--summary-json FILE` | none | Write a JSON record of the run (or of the `--plan`) to `FILE`; `-` writes it to stdout, which needs `-o` or `--plan` (the matched rows go to stdout otherwise). |
+| `-q`, `--quiet` | off | Print no progress and no summary line. Errors and warnings still print. |
+| `--no-clobber` | off | Refuse to replace an existing output: exit 1 before matching. |
+| `--help-all` | | Print the help with every option and exit. |
 
-| Preferred spelling | Previous spelling |
-|---|---|
-| `--match-radius-arcsec` | `--radius` |
-| `--match-method angular-separation` | `--matcher sky` |
-| `--match-method scaled-positional-errors` | `--matcher skyerr` |
-| `--match-method error-ellipse` | `--matcher skyellipse` |
-| `--match-method likelihood-ratio` | `--matcher lr` |
-| `--max-normalized-offset`, `--matches`, `--post-match-filter` | `--max-error`, `--find`, `--filter-expr` |
-| `--ra-column-1`, `--dec-column-1`, `--id-column-1` and the catalogue 2 equivalents | `--ra1`, `--dec1`, `--id1` and the catalogue 2 equivalents |
-| `--catalogue-option N KEY=VALUE` | `--side N KEY=VALUE`, `--side1 KEY=VALUE`, `--side2 KEY=VALUE` |
-| `--cone-ra-deg`, `--cone-dec-deg`, `--cone-radius-deg` | `--ra`, `--dec`, `--radius-deg` |
-| `--lr-primary-magnitude-column`, `--lr-counterpart-fraction`, `--macauff-magnitude-columns` | `--lr-color-column`, `--lr-q`, `--macauff-flux-cols` |
-| `--hats-split-rows`, `--max-combinations-per-source`, `--min-free-gib` | `--hats-threshold` (`--hats-max-rows` for `convert`), `--max-tuples`, `--min-free-gb` |
+The summary line on stderr gives the elapsed time: `Results written to
+out.parquet in 2.4 s.` or, for CSV on stdout, `Matched 812 rows in 2.4 s.`
 
-Use `--memory-budget-bytes` to control memory-limited matching.
+`--plan` reports the match method (`operation`), the engine and the route
+(`local`, `spill`, `hats-native`, `cds-xmatch`, `tap-self-join`, `download`
+for a pairwise match; `sequential`, `fof`, `nway`, `ray-union` or
+`ray-anchor` otherwise). For each input it reports the resolved source (kind,
+location, coordinate and id columns, frame, epoch), the columns the match
+reads and their role, the kept columns, the row count (from Parquet, FITS or
+HATS metadata; a CSV is counted) and the file size with the projected bytes
+read. It also reports the output path, format, whether it exists and the
+output schema. The schema comes from running the same match on empty copies
+of the local inputs, so it is the schema the run writes. It is `null`, with
+`columns_note` giving the reason, for remote or HATS inputs and for the
+distributed engines.
+
+```bash
+xmatcher match targets.csv gaia -r 1 -o out.parquet --plan
+xmatcher match a.parquet b.csv -o out.parquet --plan --summary-json - | jq .output.columns
+```
+
+The run record of `--summary-json` has `status`, `operation`, `inputs`,
+`engine`, `output`, `rows`, `pairs`, `matched_fraction`, the median, 95th
+percentile and largest separation with the checks of
+[`qa-match`](#xmatcher-qa-match) (`qa_status`), `wall_seconds`, and
+`warnings` (the warnings logged during the run). A result without separations
+(an id join, Friends-of-Friends bundles, N-way hypotheses) reports `rows` only.
 
 ---
 
@@ -413,7 +459,7 @@ replica root inside a read-only root is refused.
 | `--force` | off | Refetch every file or page, ignoring the incremental manifest. |
 | `--cache-root PATH` | as for `match` | Durable cache root for mirrored HATS catalogues. |
 | `--output-dir DIR` | none | Mirror one remote HATS catalogue straight into `DIR` as a flat HATS tree, downloading to `.part` files and resuming cleanly. The cache, replica and community roots are not used, and the free-space check applies to `DIR`. `DIR` may not hold another catalogue's or release's mirror unless `--force` is given, and readers refuse it until a sync has finished (`sync.json` records `fetched_at`). |
-| `--threads INT`, `--workers INT` | `8` | Parallel download workers. |
+| `--workers INT` | `8` | Parallel download workers. |
 | `--hats-split-rows INT` | `100000` | Subdivide a HEALPix cell above this row count when a TAP table is converted to HATS. |
 | `--fresh-after DAYS` | always probe | Skip the change-probe for copies fully synced within this many days. |
 | `--min-free-gib FLOAT` | `10.0` | Fail fast when the cache root (or `--output-dir`) has less free space than this many GiB. `XMATCHER_MIN_FREE_GB` overrides the default. |
@@ -514,15 +560,16 @@ Six layers each report PASS, WARN or FAIL:
    partitions. Above 4 million rows the check across partitions samples the
    identifiers, and the layer warns that it did.
 4. Astrometry and epochs: the epoch range and placeholder values, positional
-   error quantiles, positive-definite covariances and, with `--gaia-ref`, the
-   sign of high proper motions. The format of `--epoch-col` is detected from
-   the first real values, never from placeholders.
+   error quantiles (from RA/Dec error column pairs, or the columns given a
+   positional `--column-kind`), positive-definite covariances and, with
+   `--gaia-ref`, the sign of high proper motions. The format of `--epoch-col`
+   is detected from the first real values, never from placeholders.
 5. Photometry: finite fractions, quantiles and placeholder values for every
    band, and, with `--gaia-ref`, a bright-star colour check.
 6. Usability: a 60-arcsecond cone search through the partition index (the
    partitions the cone overlaps, neighbours included, must return the row at
    its centre), a column projection and, with `--expect-acl`, the POSIX
-   world-access policy of every sampled partition and file.
+   world-access policy of every directory and file of the tree.
 
 Layer 1 reads every partition; `--sample-parts` limits the row-level layers
 to a deterministic sample. The exit status is `0` for PASS or WARN, `1` when
@@ -549,7 +596,8 @@ xmatcher qa-hats /arc/projects/hats/ps1/otmo --output-dir ./qa/ps1 \
 | `-o DIR`, `--output-dir DIR` | required | Directory for `qa_report.json` and `QA_REPORT.md`. |
 | `--id-cols COLS` | none | Comma-separated identifier column(s) for the layer 3 uniqueness check. |
 | `--phot-cols COLS` | none | Comma-separated photometric columns for the layer 1 type and layer 5 checks. |
-| `--err-cols COLS` | none | Comma-separated positional or photometric error (or inverse-variance) columns. |
+| `--err-cols COLS` | none | Comma-separated photometric error or inverse-variance columns for layer 5. Positional errors come from RA/Dec error column pairs or a positional `--column-kind`. |
+| `--column-kind COL=KIND` | by name | What column `COL` holds, overriding its name, `--phot-cols` and `--err-cols`; repeatable. `KIND` is `mag` or `flux` (photometry), `phot_error` or `phot_ivar` (photometric error or inverse variance), `pos_error_mas`, `pos_error_arcsec`, `pos_error_deg` or `pos_ivar_deg2` (positional error in that unit, or inverse variance in 1/deg²), or `ignore` (no photometric or positional check). |
 | `--epoch JYEAR` | `hats_coordinate_epoch` | The catalogue's coordinate epoch in Julian years. |
 | `--epoch-col COL` | none | Per-row epoch column for the layer 4 checks. |
 | `--epoch-format jyear\|mjd\|jd` | detected | What `--epoch-col` holds. |
@@ -558,6 +606,23 @@ xmatcher qa-hats /arc/projects/hats/ps1/otmo --output-dir ./qa/ps1 \
 | `--expect-acl public\|private` | none | Require world read access (`public`: `o+rX`) or none (`private`: `o-rwx`). |
 | `--ps1-ndet-audit` | off | Tabulate Pan-STARRS `nDetections`/`nStackDetections` against finite photometry. |
 | `--ra-col COL`, `--dec-col COL` | `hats_col_ra`, `hats_col_dec` | Coordinate columns. |
+
+### Gaia reference checks
+
+The thresholds of the `--gaia-ref` checks, which they need. Each option is a
+field of `xmatcher.hats_qa.GaiaChecks` with a `gaia-` prefix and dashes:
+`--gaia-pm-min-mas-yr` sets `pm_min_mas_yr`.
+
+| Option | Default | Description |
+|---|---|---|
+| `--gaia-pm-min-mas-yr MAS_YR` | `50` | Layer 4 proper-motion sign check: Gaia stars moving faster than this. |
+| `--gaia-pm-radius-arcsec ARCSEC` | `1.5` | Match radius of the sign check. |
+| `--gaia-pm-unknown-epoch-radius-arcsec ARCSEC` | `5` | Match radius of the sign check when the catalogue's epoch is unknown. |
+| `--gaia-locus-radius-arcsec ARCSEC` | `1` | Layer 5 colour locus: match radius. |
+| `--gaia-locus-g-min MAG`, `--gaia-locus-g-max MAG` | `15`, `18` | Layer 5 colour locus: Gaia stars with G between these. |
+| `--gaia-locus-max-abs-median MAG` | `10` | Warn on a band whose \|band − G\| median exceeds this. |
+| `--gaia-locus-max-mad MAG` | `5` | Warn on a band whose band − G MAD exceeds this. |
+| `--gaia-max-matches N` | `50000` | Stop each check after this many matched stars. |
 
 ---
 
@@ -583,9 +648,10 @@ separation. For a match run with `--diagnostics` it adds `crowded_fraction`
 | `separations` | FAIL: a separation is negative or not finite. |
 | `radius` (with `--radius-arcsec`) | FAIL: a separation exceeds the radius. |
 | `diagnostics` | FAIL: a pair lacks its diagnostics or has one out of range. |
-| `crowding` | WARN: more than 10% of pairs had several candidates; position alone identifies counterparts poorly there (use `--matcher lr` or `--extra-distance-cols`). |
+| `crowding` | WARN: more than 10% of pairs had several candidates; position alone identifies counterparts poorly there (use `--match-method likelihood-ratio` or `--extra-distance-cols`). |
 
-The exit status is 0 for PASS or WARN, 1 for FAIL or an unreadable result.
+The exit status is 0 for PASS or WARN, 1 for FAIL, and 2 when the check
+cannot run (an unreadable file, or a result without `sep_arcsec`).
 
 | Option | Default | Description |
 |---|---|---|
@@ -631,6 +697,7 @@ xmatcher convert survey.hats survey.fits --overwrite
 | `--hats-max-order INT` | `10` | Deepest HEALPix order of a HATS output (0 to 29). |
 | `--keep-healpix29` | off | Keep a HATS input's `_healpix_29` column. |
 | `--batch-rows INT` | `262144` | Rows per streamed batch. |
+| `--epoch JYEAR` | the HATS source's | Coordinate epoch of the positions, a Julian year, recorded as `hats_coordinate_epoch` in a HATS output. Without it a HATS source's declared epoch is kept and other sources record none. An epoch with another output format, one that differs from a HATS source's declared epoch (`convert` does not move positions), or an implausible Julian year (such as a Julian Date) is an error. |
 | `--overwrite` | off | Replace an existing output. |
 
 ### Behaviour
@@ -756,8 +823,8 @@ xmatcher match my_targets.csv gaia --match-radius-arcsec 1.0 \
 xmatcher match xray.fits optical.parquet \
     --match-method error-ellipse \
     --max-normalized-offset 3.0 \
-    --catalogue-option 1 ra_err_column=e_RA,dec_err_column=e_DE,pos_err_units=arcsec \
-    --catalogue-option 2 ra_err_column=ra_error,dec_err_column=dec_error,pos_err_units=mas
+    --ra-err-column-1 e_RA --dec-err-column-1 e_DE --pos-err-units-1 arcsec \
+    --ra-err-column-2 ra_error --dec-err-column-2 dec_error --pos-err-units-2 mas
 ```
 
 ### 4. Proper motion propagation & Wilson PM prior
@@ -771,8 +838,9 @@ xmatcher match historical_catalog.csv gaia_field.parquet \
     --target-epoch 2016.0 \
     --pm-prior \
     -r 2.0 \
-    --catalogue-option 1 epoch=1995.0,ra_err_column=ra_err,dec_err_column=dec_err,pos_err_units=arcsec \
-    --catalogue-option 2 epoch=2016.0,pm_ra_column=pmra,pm_dec_column=pmdec,ra_err_column=ra_error,dec_err_column=dec_error,pos_err_units=mas \
+    --epoch-1 1995.0 --ra-err-column-1 ra_err --dec-err-column-1 dec_err --pos-err-units-1 arcsec \
+    --epoch-2 2016.0 --pm-ra-column-2 pmra --pm-dec-column-2 pmdec \
+    --ra-err-column-2 ra_error --dec-err-column-2 dec_error --pos-err-units-2 mas \
     -o propagated_matches.parquet
 ```
 
