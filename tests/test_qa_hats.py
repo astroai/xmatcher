@@ -394,7 +394,9 @@ def test_qa_hats_zero_ivar_is_no_measurement_but_negative_ivar_warns(tmp_path: P
     )
     tree = _write_hats_v1(tmp_path / "ivar", df, survey_id="objID", threshold=100)
     errs = ["FLUX_IVAR_G", "FLUX_IVAR_R", "FLUX_G_ERR"]
-    rep = qa_hats(tree, tmp_path / "qa_ivar", id_cols=["objID"], phot_cols=["FLUX_G"], err_cols=errs)
+    rep = qa_hats(
+        tree, tmp_path / "qa_ivar", id_cols=["objID"], phot_cols=["FLUX_G"], err_cols=errs
+    )
     l5 = rep["layers"]["layer5_photometry"]
     ev = l5["errors_and_ivars"]
     assert (ev["FLUX_IVAR_G"]["zero_count"], ev["FLUX_IVAR_G"]["le_zero_count"]) == (10, 10)
