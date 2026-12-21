@@ -346,6 +346,7 @@ def write_hats(
     ra_column: str = "ra",
     dec_column: str = "dec",
     threshold: int = 100_000,
+    epoch: float | None = None,
 ) -> None:
     """Write a frame as a HATS catalogue directory.
 
@@ -365,6 +366,9 @@ def write_hats(
         Declination column name in ``frame``.
     threshold:
         Maximum rows per HEALPix pixel (default 100 000).
+    epoch:
+        Julian year of the positions, recorded as ``hats_coordinate_epoch``
+        (``None``: none is recorded).
     """
     if isinstance(frame, pl.LazyFrame):
         frame = frame.collect()
@@ -378,7 +382,12 @@ def write_hats(
     with tempfile.TemporaryDirectory(prefix=f".{out.name}.staged-", dir=out.parent) as directory:
         staged = Path(directory) / out.name
         _write_hats_native(
-            frame, staged, ra_column=ra_column, dec_column=dec_column, threshold=threshold
+            frame,
+            staged,
+            ra_column=ra_column,
+            dec_column=dec_column,
+            threshold=threshold,
+            epoch=epoch,
         )
         _replace_hats_output(staged, out)
     logger.info(
@@ -468,6 +477,7 @@ def _write_frame_vospace(
     ra_column: str,
     dec_column: str,
     hats_threshold: int,
+    epoch: float | None,
 ) -> None:
     """Write a frame to a ``vos:`` node: VOSpace has no POSIX path, so the
     frame is written to a local staging area and uploaded through the storage
@@ -493,6 +503,7 @@ def _write_frame_vospace(
                 ra_column=ra_column,
                 dec_column=dec_column,
                 threshold=hats_threshold,
+                epoch=epoch,
             )
             from .mirror import _replicate_tree
 
@@ -557,6 +568,7 @@ def write_frame(
     dec_column: str = "dec",
     hats_threshold: int = 100_000,
     fallback_positions: Sequence[tuple[str, str]] = (),
+    epoch: float | None = None,
 ) -> None:
     """Write a frame to ``.parquet`` / ``.csv`` / ``.fits`` / ``.hats`` based on the suffix.
 
@@ -574,7 +586,9 @@ def write_frame(
     catalogues' ``(ra, dec)`` columns of an outer-join result: a HATS output
     then gains ``_union_ra``/``_union_dec``, the first non-null position per
     row (as ``ray-union`` writes), and is partitioned on them, so rows present
-    only in a later catalogue keep a position.
+    only in a later catalogue keep a position. ``epoch`` is the Julian year
+    of the positions, recorded in a HATS output (a match at a
+    ``target_epoch`` writes positions moved to it).
 
     A ``vos:`` output (e.g. ``vos:hats/xmatcher/full.hats``) is staged locally
     and uploaded through the storage layer.
@@ -590,6 +604,7 @@ def write_frame(
             ra_column=ra_column,
             dec_column=dec_column,
             hats_threshold=hats_threshold,
+            epoch=epoch,
         )
         return
     out = Path(output_file)
@@ -597,7 +612,12 @@ def write_frame(
         out.parent.mkdir(parents=True, exist_ok=True)
         if out.suffix.lower() == ".hats":
             write_hats(
-                frame, out, ra_column=ra_column, dec_column=dec_column, threshold=hats_threshold
+                frame,
+                out,
+                ra_column=ra_column,
+                dec_column=dec_column,
+                threshold=hats_threshold,
+                epoch=epoch,
             )
             return
         _write_file(to_lazy(frame), out)

@@ -1786,6 +1786,7 @@ class CrossMatch:
                 ra_column=p_ra_col,
                 dec_column=p_dec_col,
                 hats_threshold=hats_threshold,
+                epoch=req.spec.target_epoch,
             )
             return None
         return result
@@ -2425,6 +2426,7 @@ class CrossMatch:
                 ra_column=first_ra,
                 dec_column=first_dec,
                 hats_threshold=hats_threshold,
+                epoch=req.spec.target_epoch,
                 fallback_positions=(
                     union_positions
                     if union_match or req.spec.join_type in _JOINS_WITH_RIGHT_ONLY_ROWS
@@ -2688,6 +2690,7 @@ class CrossMatch:
                 ra_column=sources[0].ra_column or "ra",
                 dec_column=sources[0].dec_column or "dec",
                 hats_threshold=hats_threshold,
+                epoch=None if target_epoch is None else float(target_epoch),
             )
             return None
         return result
@@ -2760,6 +2763,7 @@ class CrossMatch:
                 dec_column=dec1,
                 hats_threshold=hats_threshold,
                 fallback_positions=fallback,
+                epoch=req.spec.target_epoch,
             )
             return None
         return result_lf if req.lazy else result_lf.collect()

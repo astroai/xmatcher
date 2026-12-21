@@ -246,6 +246,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   bounded-memory match unannounced: candidates beyond the free disk are an
   error, and beyond the budget a warning (an error under
   `fallback_policy="error"`).
+- A `.hats` match output at a `target_epoch` records it as
+  `hats_coordinate_epoch`: its positions were moved there. Only the
+  bounded-memory path recorded it before.
 - A `ray-anchor` tree's `_metadata` and `_common_metadata` no longer carry one
   partition's dropped-row counts and writer record as if they described the
   tree; each partition keeps its own.

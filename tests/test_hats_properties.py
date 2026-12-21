@@ -284,3 +284,51 @@ def test_projection_keeps_ids_only_when_every_part_is_selected() -> None:
     b1950 = _projected_props({**props, "hats_coordinate_epoch": "B1950"}, ["ra"], source=src)
     assert b1950["hats_coordinate_epoch"] == "B1950"
     assert "hats_col_dec" not in b1950
+
+
+@pytest.mark.parametrize(
+    "method, target",
+    [
+        ("crossmatch", 2016.0),
+        ("crossmatch", None),
+        ("crossmatch_multi", 2016.0),
+        ("fof_match", 2016.0),
+        ("nway_match", 2016.0),
+    ],
+)
+def test_a_hats_match_output_records_the_target_epoch(
+    tmp_path: Path, method: str, target: float | None
+) -> None:
+    """A match at a target_epoch writes positions moved to it, and its HATS output says so."""
+    from xmatcher import CrossMatch
+
+    shift = 16 * 1000 / 3.6e6  # 16 yr at 1"/yr
+    frames = {
+        "a": pl.DataFrame(
+            {
+                "id": [1],
+                "ra": [10.0],
+                "dec": [0.0],
+                "pmra": [1000.0],
+                "pmdec": [0.0],
+                "ep": [2000.0],
+            }
+        ),
+        "b": pl.DataFrame({"sid": [1], "ra": [10.0 + shift], "dec": [0.0]}),
+        "c": pl.DataFrame({"tid": [1], "ra": [10.0 + shift], "dec": [1e-5]}),
+    }
+    for name, frame in frames.items():
+        frame.write_parquet(tmp_path / f"{name}.parquet")
+    paths = [str(tmp_path / f"{name}.parquet") for name in frames]
+    kw: dict = {"radius_arcsec": 2.0, "pm_ra_column_1": "pmra", "pm_dec_column_1": "pmdec"}
+    kw["epoch_column_1"] = "ep"
+    if target is not None:
+        kw["target_epoch"] = target
+    if method == "nway_match":
+        kw |= {f"default_pos_error_arcsec_{i}": 0.1 for i in (1, 2, 3)}
+    args = (paths[0], paths[1]) if method == "crossmatch" else (paths,)
+    out = tmp_path / "out.hats"
+    getattr(CrossMatch(), method)(*args, output_file=str(out), **kw)
+    props = read_properties(out)
+    assert props is not None
+    assert properties_epoch(props) == target
