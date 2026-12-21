@@ -148,7 +148,7 @@ def test_fits_read_falls_back_to_astropy_when_torchfits_rejects(tmp_path, sample
     assert back.sort("id").equals(sample.sort("id"))
 
 
-def test_fits_read_reports_a_file_no_reader_can_open(tmp_path):
+def test_fits_read_rejects_a_non_table_hdu(tmp_path):
     path = tmp_path / "image.fits"
     from astropy.io import fits
 
