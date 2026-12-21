@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -41,9 +42,15 @@ from xmatcher.sources import CatalogueSource
 _PINNED_POLARS = "2.1.0"
 
 
-def _rows_digest(path: Path) -> str:
-    """SHA-256 of a Parquet file's schema and rows, independent of the writer."""
+def _rows_digest(path: Path, float_decimals: int | None = None) -> str:
+    """SHA-256 of a Parquet file's schema and rows, independent of the writer.
+
+    ``float_decimals`` rounds float columns first: a separation's last bits
+    come from the platform's trigonometry (macOS and Linux differ).
+    """
     frame = pl.read_parquet(path)
+    if float_decimals is not None:
+        frame = frame.with_columns(pl.selectors.float().round(float_decimals))
     payload = {
         "schema": {name: str(dtype) for name, dtype in frame.schema.items()},
         "rows": frame.rows(),
@@ -255,7 +262,7 @@ def _candidate_source(name: str, ids: list[Any], ra: list[float], dec: list[floa
 
 _CANDIDATE_ROWS = {
     "sources.parquet": "75a2ffbd9c936a6ea987ee4b4060253bf981f1f86ded93bcaf673a219583140d",
-    "candidates.parquet": "e2a4a13365ba384bc1084ec3ffea240a34417db07749447e0080dcd4bda04665",
+    "candidates.parquet": "cbd08c0e75c186f990ab04882d8c5210a0624fc64d282a81b5903aef158a976d",
 }
 _CANDIDATE_BYTES = {
     "candidates.parquet": "sha256:512972618d7bc7e2e86b143f15614f4ed96c1cb060ec358c999463561a52a385",
@@ -283,7 +290,10 @@ def candidate_release(tmp_path_factory) -> dict[str, Any]:
         partition_order=3,
         provenance={"observation_release_id": "pinned"},
     )
-    rows = {name: _rows_digest(root / name) for name in ("sources.parquet", "candidates.parquet")}
+    rows = {
+        name: _rows_digest(root / name, float_decimals=9)
+        for name in ("sources.parquet", "candidates.parquet")
+    }
     files = {name: value["sha256"] for name, value in manifest["files"].items()}
     files["release_id"] = manifest["release_id"]
     _report("candidate", rows=rows, files=files)
@@ -295,6 +305,11 @@ def test_candidate_release_rows_are_pinned(candidate_release) -> None:
     assert candidate_release["rows"] == _CANDIDATE_ROWS
 
 
+@pytest.mark.skipif(
+    sys.platform != "darwin",
+    reason="candidates.parquet stores sep_arcsec at full precision, whose last bits "
+    "differ between platforms' trigonometry; the bytes were captured on macOS",
+)
 def test_candidate_release_bytes_are_pinned(candidate_release) -> None:
     _require_pinned_writer()
     assert candidate_release["files"] == _CANDIDATE_BYTES
