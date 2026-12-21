@@ -1136,47 +1136,28 @@ class CrossMatch:
                     "catalogue's access_identifier."
                 )
             access_identifier = expanded
+        # The entry's catalogue metadata, then the caller's overrides; a None
+        # override clears only ``epoch`` (no catalogue epoch).
+        metadata = {k: cfg[k] for k in _SOURCE_METADATA_KEYS if cfg.get(k) is not None}
+        metadata.update(_source_metadata(overrides))
+        if "epoch" in overrides:
+            metadata["epoch"] = overrides["epoch"]
+        # A user's epoch column is in Julian years unless they say otherwise;
+        # the registry's unit describes only the registry's own column.
+        if "epoch_unit" not in overrides and overrides.get("epoch_column") not in (
+            None,
+            cfg.get("epoch_column"),
+        ):
+            metadata["epoch_unit"] = "jyear"
         src = CatalogueSource(
             name=cfg["_catalogue_name"],
             is_local=False,
-            ra_column=overrides.get("ra_column") or cfg.get("ra_column"),
-            dec_column=overrides.get("dec_column") or cfg.get("dec_column"),
-            id_column=overrides.get("id_column") or cfg.get("id_column"),
-            release_namespace=overrides.get("release_namespace", cfg.get("release_namespace")),
-            release_metadata=overrides.get("release_metadata", cfg.get("release_metadata", {})),
-            photometry=overrides.get("photometry", cfg.get("photometry", [])),
-            property_evidence=overrides.get("property_evidence", cfg.get("property_evidence", [])),
-            frame=overrides.get("frame", cfg.get("frame", "icrs")),
-            ra_err_column=overrides.get("ra_err_column") or cfg.get("ra_err_column"),
-            dec_err_column=overrides.get("dec_err_column") or cfg.get("dec_err_column"),
-            corr_column=overrides.get("corr_column") or cfg.get("corr_column"),
-            astrometric_covariance_columns=overrides.get("astrometric_covariance_columns")
-            or cfg.get("astrometric_covariance_columns"),
-            pos_err_units=overrides.get("pos_err_units") or cfg.get("pos_err_units", "arcsec"),
-            default_pos_error_arcsec=overrides.get(
-                "default_pos_error_arcsec", cfg.get("default_pos_error_arcsec")
-            ),
-            epoch=overrides.get("epoch") if "epoch" in overrides else cfg.get("epoch"),
-            epoch_column=overrides.get("epoch_column") or cfg.get("epoch_column"),
-            # A user's epoch column is in Julian years unless they say otherwise;
-            # the registry's unit describes only the registry's own column.
-            epoch_unit=overrides.get("epoch_unit")
-            or (
-                cfg.get("epoch_unit", "jyear")
-                if overrides.get("epoch_column") in (None, cfg.get("epoch_column"))
-                else "jyear"
-            ),
-            observer=overrides.get("observer") or cfg.get("observer", "barycentric"),
-            pm_ra_column=overrides.get("pm_ra_column") or cfg.get("pm_ra_column"),
-            pm_dec_column=overrides.get("pm_dec_column") or cfg.get("pm_dec_column"),
-            parallax_column=overrides.get("parallax_column") or cfg.get("parallax_column"),
-            radial_velocity_column=overrides.get("radial_velocity_column")
-            or cfg.get("radial_velocity_column"),
             access_method=access_method,
             archive=cfg.get("_archive_name"),
             access_identifier=access_identifier,
             tap_url=cfg.get("access_url") or cfg.get("tap_url"),
             default_columns=cfg.get("default_columns"),
+            **metadata,
         )
         raw_local = cfg.get("local_paths")
         if isinstance(raw_local, str):
