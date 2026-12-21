@@ -462,13 +462,14 @@ Six layers each report PASS, WARN or FAIL:
 
 1. Structure: `hats.properties` or `properties`, NESTED ordering, and the
    partition index (`partition_info.parquet` or `.csv`) against the Parquet
-   files: the same partitions, and each row's `Dir`, `Nfiles` and `count`
-   matching the files. When a tree has more than one index, they must agree.
-   Also one schema across all files (with the exact number of files that
-   differ; string-typed photometry is flagged), the row count against
-   `hats_nrows`, and whether polars, xmatcher, `hats` and `lsdb` can open the
-   tree. A reader error is a warning; only a legacy tree with no
-   `hats.properties`, which `hats` 0.12 and later cannot open, is skipped.
+   files: the same partitions, and each row's `Dir`, `Nfiles`, `count`,
+   `file_size` and `file_loc` matching the files. When a tree has more than
+   one index, they must agree. Also one schema across all files (with the
+   exact number of files that differ; string-typed photometry is flagged),
+   the row count against `hats_nrows`, and whether polars, xmatcher, `hats`
+   and `lsdb` can open the tree. A reader error fails the layer; only a legacy
+   tree with no `hats.properties`, which `hats` 0.12 and later cannot open,
+   is skipped.
 2. Coordinates and HEALPix: finite RA/Dec in range, `_healpix_29` against
    `cdshealpix`, rows outside their partition, and the footprint.
 3. Identifiers: the `--id-cols` key is non-null and unique within and across

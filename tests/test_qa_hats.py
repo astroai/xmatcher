@@ -522,6 +522,13 @@ def test_qa_hats_ra_zero_wrap_pm_sign_and_cross_partition_dup_ids(tmp_path: Path
     assert report["layers"]["layer6_usability_acl"]["cone_search"]["status"] == "ok"
 
 
+def _refresh_file_sizes(tree: Path) -> None:
+    """Record the sizes of rewritten partition files, as a writer would."""
+    info = pl.read_csv(tree / "partition_info.csv")
+    sizes = [(tree / "dataset" / f"{loc}.parquet").stat().st_size for loc in info["file_loc"]]
+    info.with_columns(pl.Series("file_size", sizes)).write_csv(tree / "partition_info.csv")
+
+
 def test_qa_hats_unknown_epoch_warns_and_cli_epoch_override_passes(tmp_path: Path) -> None:
     """Missing epoch emits L4 WARN (unknown_epoch, not FAIL); ``--epoch`` enables PM-sign PASS."""
     gaia_dir, target_dir = _make_gaia_and_target(tmp_path, flip_pm_sign=False)
@@ -538,6 +545,7 @@ def test_qa_hats_unknown_epoch_warns_and_cli_epoch_override_passes(tmp_path: Pat
     )
     for _, _, pfile in hats_native.list_hats_pixels(target_dir):
         pl.read_parquet(pfile).drop("epochMean").write_parquet(pfile)
+    _refresh_file_sizes(target_dir)
 
     # Without --epoch: L4 must WARN with diagnosis == unknown_epoch (never FAIL by assuming J2000).
     rep_warn = qa_hats(
@@ -676,7 +684,8 @@ def test_qa_hats_reports_other_reader_errors(tmp_path: Path, monkeypatch) -> Non
     for tree in (_legacy_tree(tmp_path / "legacy"), _write_hats_v1(tmp_path / "v1", _SMALL)):
         l1 = qa_hats(tree, tmp_path / f"qa_{tree.name}")["layers"]["layer1_structure"]
         assert l1["interop"]["hats_read_hats"]["status"] == "fail"
-        assert any("partition_info names a pixel twice" in w for w in l1["warnings"])
+        assert l1["verdict"] == "FAIL"
+        assert any("partition_info names a pixel twice" in i for i in l1["issues"])
 
 
 def test_reference_columns_are_not_taken_for_magnitudes():
@@ -716,16 +725,22 @@ def test_partition_info_fields_are_checked_against_the_files(tmp_path: Path) -> 
     assert qa_hats(tree, tmp_path / "qa0")["layers"]["layer1_structure"]["verdict"] == "PASS"
     info = pl.read_csv(tree / "partition_info.csv")
     good = info.clone()
+    row = pl.int_range(pl.len())
+    loc = pl.col("file_loc")
     info = info.with_columns(
-        pl.when(pl.int_range(pl.len()) == 0).then(pl.col("count") + 1).otherwise(pl.col("count")),
-        pl.when(pl.int_range(pl.len()) == 1).then(pl.col("Nfiles") + 1).otherwise(pl.col("Nfiles")),
-        pl.when(pl.int_range(pl.len()) == 2).then(pl.col("Dir") + 1).otherwise(pl.col("Dir")),
+        pl.when(row == 0).then(pl.col("count") + 1).otherwise(pl.col("count")),
+        pl.when(row == 1).then(pl.col("Nfiles") + 1).otherwise(pl.col("Nfiles")),
+        pl.when(row == 2).then(pl.col("Dir") + 1).otherwise(pl.col("Dir")),
+        pl.when(row == 3).then(pl.col("file_size") - 1).otherwise(pl.col("file_size")),
+        pl.when(row == 4).then(loc.shift(1)).otherwise(loc),
     )
     info.write_csv(tree / "partition_info.csv")
     issues = qa_hats(tree, tmp_path / "qa1")["layers"]["layer1_structure"]["issues"]
     assert any("have count != the rows" in i for i in issues), issues
     assert any("have Nfiles != the files" in i for i in issues), issues
     assert any("have Dir != Npix" in i for i in issues), issues
+    assert any("1 row(s) of partition_info.csv have file_size" in i for i in issues), issues
+    assert any("1 row(s) of partition_info.csv have a file_loc" in i for i in issues), issues
 
     # A second index that disagrees with the first (a stale parquet copy) is a failure.
     good.write_csv(tree / "partition_info.csv")

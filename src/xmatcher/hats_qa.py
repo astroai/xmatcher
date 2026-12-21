@@ -8,12 +8,12 @@ Layers
 ------
 1. **Structure & interop**: ``hats.properties`` / ``properties``, ``NESTED``
    ordering, 1:1 ``partition_info`` vs Parquet files (zero overlaps/orphans;
-   every ``Dir``, ``Nfiles`` and ``count`` field checked against the files;
-   every partition index present agreeing with the others),
-   uniform Parquet schema across *all* partitions (explicitly flagging
-   string-typed photometric columns such as J-PLUS/J-PAS), exact
-   ``sum(rows) == hats_nrows``, and live open tests with Polars, xmatcher,
-   and LSDB (when installed).
+   every ``Dir``, ``Nfiles``, ``count``, ``file_size`` and ``file_loc``
+   field checked against the files; every partition index present agreeing
+   with the others), uniform Parquet schema across *all* partitions
+   (explicitly flagging string-typed photometric columns such as
+   J-PLUS/J-PAS), exact ``sum(rows) == hats_nrows``, and live open tests with
+   Polars, xmatcher, hats and LSDB (when installed); a reader error fails.
 2. **Coordinates, HEALPix & footprint**: zero NaN/Inf RA/Dec, strict
    ``[0, 360)`` / ``[-90, 90]`` bounds (distinguishing RA-wrap edge cases),
    bit-exact ``_healpix_29`` vs ``cdshealpix`` ``ang2pix``, zero
@@ -395,6 +395,8 @@ _INDEX_NAMES = {
     "dir": "Dir",
     "nfiles": "Nfiles",
     "count": "count",
+    "file_size": "file_size",
+    "file_loc": "file_loc",
 }
 
 
@@ -402,7 +404,8 @@ def _read_partition_info(root: Path) -> tuple[str | None, pl.DataFrame | None, l
     """The preferred partition index, its rows, and problems with every index.
 
     The rows carry ``Norder`` and ``Npix`` and, when the index has them,
-    ``Dir``, ``Nfiles`` and ``count`` (any case in the file). Every other
+    ``Dir``, ``Nfiles``, ``count``, ``file_size`` and ``file_loc`` (any case
+    in the file). Every other
     index present must list the same partitions and counts: a reader that
     prefers the other one would otherwise see a different tree.
     """
@@ -421,10 +424,13 @@ def _read_partition_info(root: Path) -> tuple[str | None, pl.DataFrame | None, l
         if "norder" not in cols or "npix" not in cols:
             problems.append(f"{rel} has no Norder/Npix columns")
             continue
-        wanted = [k for k in ("norder", "npix", "dir", "nfiles", "count") if k in cols]
+        wanted = [k for k in _INDEX_NAMES if k in cols]
         try:
             table = raw.select(
-                pl.col(cols[k]).cast(pl.Int64, strict=True).alias(_INDEX_NAMES[k]) for k in wanted
+                pl.col(cols[k])
+                .cast(pl.String if k == "file_loc" else pl.Int64, strict=True)
+                .alias(_INDEX_NAMES[k])
+                for k in wanted
             )
         except Exception as exc:  # noqa: BLE001
             problems.append(f"{rel} holds non-integer partition fields: {exc}")
@@ -440,34 +446,51 @@ def _read_partition_info(root: Path) -> tuple[str | None, pl.DataFrame | None, l
     return rel, table, problems
 
 
-def _partition_info_problems(
-    info: pl.DataFrame, disk: dict[tuple[int, int], tuple[int, int | None]], rel: str
-) -> list[str]:
-    """Rows of ``info`` whose ``Dir``, ``Nfiles`` or ``count`` disagree with the files.
+@dataclass(frozen=True)
+class _DiskPartition:
+    """What the files of one partition hold (``rows`` is ``None`` if a footer is unreadable)."""
 
-    ``disk`` maps ``(Norder, Npix)`` to ``(files, rows)`` (``rows`` is ``None``
-    when a footer could not be read).
-    """
-    bad_dir = bad_nfiles = bad_count = 0
+    path: Path
+    files: int
+    rows: int | None
+    size: int
+
+
+def _file_loc_matches(root: Path, loc: str, path: Path) -> bool:
+    """True when ``file_loc`` names ``path`` (relative to ``dataset/`` or the root)."""
+    loc = loc.strip().strip("/")
+    return any(
+        base / name == path for base in (root / "dataset", root) for name in (loc, f"{loc}.parquet")
+    )
+
+
+def _partition_info_problems(
+    info: pl.DataFrame, disk: dict[tuple[int, int], _DiskPartition], rel: str, root: Path
+) -> list[str]:
+    """Rows of ``info`` whose fields disagree with the files of their partition."""
+    bad = dict.fromkeys(("Dir", "Nfiles", "count", "file_size", "file_loc"), 0)
     for row in info.iter_rows(named=True):
-        key = (row["Norder"], row["Npix"])
         if "Dir" in row and row["Dir"] != (row["Npix"] // 10000) * 10000:
-            bad_dir += 1
-        if key not in disk:
+            bad["Dir"] += 1
+        part = disk.get((row["Norder"], row["Npix"]))
+        if part is None:
             continue  # reported as missing on disk
-        n_files, n_rows = disk[key]
-        if "Nfiles" in row and row["Nfiles"] != n_files:
-            bad_nfiles += 1
-        if "count" in row and n_rows is not None and row["count"] != n_rows:
-            bad_count += 1
-    problems = []
-    if bad_dir:
-        problems.append(f"{bad_dir} row(s) of {rel} have Dir != Npix // 10000 * 10000")
-    if bad_nfiles:
-        problems.append(f"{bad_nfiles} row(s) of {rel} have Nfiles != the files on disk")
-    if bad_count:
-        problems.append(f"{bad_count} row(s) of {rel} have count != the rows in their files")
-    return problems
+        if "Nfiles" in row and row["Nfiles"] != part.files:
+            bad["Nfiles"] += 1
+        if "count" in row and part.rows is not None and row["count"] != part.rows:
+            bad["count"] += 1
+        if "file_size" in row and row["file_size"] != part.size:
+            bad["file_size"] += 1
+        if "file_loc" in row and not _file_loc_matches(root, row["file_loc"] or "", part.path):
+            bad["file_loc"] += 1
+    what = {
+        "Dir": "Dir != Npix // 10000 * 10000",
+        "Nfiles": "Nfiles != the files on disk",
+        "count": "count != the rows in their files",
+        "file_size": "file_size != the bytes of their files",
+        "file_loc": "a file_loc that does not name their partition",
+    }
+    return [f"{n} row(s) of {rel} have {what[k]}" for k, n in bad.items() if n]
 
 
 def _find_healpix_overlaps(cells: Sequence[tuple[int, int]]) -> list[dict[str, Any]]:
@@ -676,7 +699,7 @@ def _run_layer1(
     unreadable_files: list[str] = []
     total_rows = 0
     total_parquet_files = 0
-    on_disk: dict[tuple[int, int], tuple[int, int | None]] = {}
+    on_disk: dict[tuple[int, int], _DiskPartition] = {}
     for order, pix, ppath in disk_parts:
         files = _pixel_parquet_files(ppath)
         if not files:
@@ -707,9 +730,10 @@ def _run_layer1(
                             "differences": _diff_arrow_schemas(ref_schema, sch),
                         }
                     )
-        on_disk[(order, pix)] = (len(files), part_rows)
+        size = sum(f.stat().st_size for f in files)
+        on_disk[(order, pix)] = _DiskPartition(ppath, len(files), part_rows, size)
     if info is not None and info_rel is not None:
-        issues.extend(_partition_info_problems(info, on_disk, info_rel))
+        issues.extend(_partition_info_problems(info, on_disk, info_rel, root))
 
     if unreadable_files:
         issues.append(f"{len(unreadable_files)} unreadable Parquet partition file(s)")
@@ -830,7 +854,7 @@ def _run_layer1(
                     "lsdb_version": lsdb_ver,
                     "error": str(exc),
                 }
-                warnings.append(f"lsdb.open_catalog raised: {exc}")
+                issues.append(f"lsdb.open_catalog raised: {exc}")
     except ImportError:
         interop["lsdb_open_catalog"] = {"status": "skipped", "reason": "lsdb not installed"}
 
@@ -862,7 +886,7 @@ def _run_layer1(
                     "hats_version": hats_ver,
                     "error": str(exc),
                 }
-                warnings.append(f"hats.read_hats raised: {exc}")
+                issues.append(f"hats.read_hats raised: {exc}")
     except ImportError:
         interop["hats_read_hats"] = {"status": "skipped", "reason": "hats not installed"}
 
