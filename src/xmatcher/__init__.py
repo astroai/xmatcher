@@ -54,8 +54,8 @@ _EXPORTS = {
     "project_hats": "hats_project",
     "export_hats": "hats_export",
     "scan_hats": "hats_export",
-    "qa_hats": "qa_hats",
-    "QAConfig": "qa_hats",
+    "qa_hats": "hats_qa",
+    "QAConfig": "hats_qa",
     "repair_string_photometry_tree": "repair_hats",
     "deduplicate_hats_tree": "repair_hats",
     "fix_acl_public": "repair_hats",
@@ -149,6 +149,7 @@ if TYPE_CHECKING:
     )
     from .hats_export import export_hats, scan_hats
     from .hats_project import project_hats
+    from .hats_qa import QAConfig, qa_hats
     from .io_utils import (
         FrameLike,
         astropy_table_to_polars,
@@ -169,7 +170,6 @@ if TYPE_CHECKING:
         verify_observation_release,
         write_observation_release,
     )
-    from .qa_hats import QAConfig, qa_hats
     from .repair_hats import (
         deduplicate_hats_tree,
         fix_acl_public,

@@ -49,11 +49,10 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from .exceptions import InputError
+from .healpix import HEALPIX29, healpix29
 from .io_utils import FITS_SUFFIXES
 
 logger = logging.getLogger(__name__)
-
-HEALPIX29 = "_healpix_29"
 _CSV_SUFFIXES = (".csv", ".tsv", ".tab")
 _RA_NAMES = ("ra", "RA", "ra_deg", "RAJ2000", "RA_ICRS", "raMean", "ALPHA_J2000", "ra_pm")
 _DEC_NAMES = (
@@ -437,16 +436,6 @@ class _FitsTableWriter:
 # ------------------------------------------------------------ HATS writer
 
 
-def _healpix29(ra: np.ndarray, dec: np.ndarray) -> np.ndarray:
-    import torch
-    from torchsky.catalogs import healpix29
-
-    def tensor(a: np.ndarray) -> torch.Tensor:
-        return torch.from_numpy(a if a.flags.writeable else a.copy())
-
-    return healpix29(tensor(ra), tensor(dec)).numpy()
-
-
 def _radec(batch: pa.RecordBatch, ra: str, dec: str) -> tuple[np.ndarray, np.ndarray]:
     r = batch.column(ra).cast(pa.float64()).to_numpy(zero_copy_only=False)
     d = batch.column(dec).cast(pa.float64()).to_numpy(zero_copy_only=False)
@@ -510,7 +499,7 @@ def _write_hats(
     for batch in source.batches():
         if batch.num_rows == 0:
             continue
-        h = _healpix29(*_radec(batch, ra, dec)) >> shift29
+        h = healpix29(*_radec(batch, ra, dec)) >> shift29
         cells, n = np.unique(h, return_counts=True)
         for c, k in zip(cells.tolist(), n.tolist(), strict=True):
             counts[c] = counts.get(c, 0) + k
@@ -543,7 +532,7 @@ def _write_hats(
             if batch.num_rows == 0:
                 continue
             batch = _conform(batch, source.schema)
-            h29 = _healpix29(*_radec(batch, ra, dec))
+            h29 = healpix29(*_radec(batch, ra, dec))
             leaf = np.searchsorted(starts, h29 >> shift29, side="right") - 1
             full = pa.RecordBatch.from_arrays(
                 [*batch.columns, pa.array(h29, pa.int64())], schema=out_schema
@@ -585,17 +574,14 @@ def _write_hats(
             total += table.num_rows
     finally:
         shutil.rmtree(spill, ignore_errors=True)
-    props = {
-        "obs_collection": name,
-        "dataproduct_type": "object",
-        "hats_col_ra": ra,
-        "hats_col_dec": dec,
-        "hats_ordering": "NESTED",
-        "hats_max_rows": str(max_rows),
-        "hats_order": str(max((o for o, _ in leaves), default=0)),
-    }
+    from .hats_properties import hats_properties
     from .ray_union import _write_hats_tree
 
+    # The input carries no coordinate epoch, so none is recorded.
+    props = hats_properties(
+        name=name, ra_column=ra, dec_column=dec, epoch=None, healpix_column=HEALPIX29
+    )
+    props["hats_max_rows"] = str(max_rows)
     _write_hats_tree(out, info, props)
     if not info:
         pq.write_metadata(out_schema, dataset / "_common_metadata")

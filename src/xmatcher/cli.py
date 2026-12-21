@@ -3261,7 +3261,7 @@ def _run_qa_hats(argv: Sequence[str]) -> int:
         return [c.strip() for c in val.split(",") if c.strip()]
 
     try:
-        from .qa_hats import qa_hats
+        from .hats_qa import qa_hats
 
         report = qa_hats(
             args.hats_path,

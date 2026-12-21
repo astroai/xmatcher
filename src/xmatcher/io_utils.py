@@ -365,22 +365,7 @@ def write_hats(
         Declination column name in ``frame``.
     threshold:
         Maximum rows per HEALPix pixel (default 100 000).
-
-    Raises
-    ------
-    CrossMatchError
-        If ``cdshealpix`` is not installed.
     """
-    try:
-        import cdshealpix  # noqa: F401
-    except ImportError as exc:
-        from .exceptions import CrossMatchError
-
-        raise CrossMatchError(
-            "HATS output requires the optional 'cdshealpix' package. "
-            "Install it with `pip install xmatcher[hats]`."
-        ) from exc
-
     if isinstance(frame, pl.LazyFrame):
         frame = frame.collect()
 
@@ -583,7 +568,7 @@ def write_frame(
     file atomically: an interrupted write leaves the previous file in place.
 
     When the suffix is ``.hats`` the result is written as a HATS catalogue
-    directory (requires ``cdshealpix``).  ``ra_column`` and ``dec_column`` identify
+    directory.  ``ra_column`` and ``dec_column`` identify
     the spatial columns for partitioning; ``hats_threshold`` controls the
     maximum rows per HEALPix pixel. ``fallback_positions`` lists the other
     catalogues' ``(ra, dec)`` columns of an outer-join result: a HATS output

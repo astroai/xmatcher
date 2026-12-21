@@ -7,17 +7,20 @@ plus a human-readable Markdown summary (``QA_REPORT.md``).
 Layers
 ------
 1. **Structure & interop**: ``hats.properties`` / ``properties``, ``NESTED``
-   ordering, 1:1 ``partition_info`` vs Parquet files (zero overlaps/orphans),
-   uniform Parquet schema across *all* partitions (explicitly flagging
-   string-typed photometric columns such as J-PLUS/J-PAS), exact
-   ``sum(rows) == hats_nrows``, and live open tests with Polars, xmatcher,
-   and LSDB (when installed).
+   ordering, 1:1 ``partition_info`` vs Parquet files (zero overlaps/orphans;
+   every ``Dir``, ``Nfiles``, ``count``, ``file_size`` and ``file_loc``
+   field checked against the files; every partition index present agreeing
+   with the others), uniform Parquet schema across *all* partitions
+   (explicitly flagging string-typed photometric columns such as
+   J-PLUS/J-PAS), exact ``sum(rows) == hats_nrows``, and live open tests with
+   Polars, xmatcher, hats and LSDB (when installed); a reader error fails.
 2. **Coordinates, HEALPix & footprint**: zero NaN/Inf RA/Dec, strict
    ``[0, 360)`` / ``[-90, 90]`` bounds (distinguishing RA-wrap edge cases),
    bit-exact ``_healpix_29`` vs ``cdshealpix`` ``ang2pix``, zero
    out-of-partition points, MOC sky fraction, and observed Dec/RA range.
 3. **Native key uniqueness**: non-null, non-empty, unique single or composite
-   native IDs (exact per-partition + bounded-memory cross-partition check).
+   native IDs (exact per-partition + bounded-memory cross-partition check,
+   which warns when it has to sample).
 4. **Astrometry, epochs & PM-sign physics**: epoch range (``1990-2030``) and
    sentinel detection (``0``, ``-999``, ``99.9``), positional error quantiles
    and extreme-tail rates (``> 10"``), 2x2 / 5x5 covariance positive-definite
@@ -30,8 +33,10 @@ Layers
    (``nDetections`` / ``nStackDetections`` finite-photometry matrix), and
    (with ``--gaia-ref``) bright-star (``15 < G < 18``) colour-locus median/MAD
    sanity check.
-6. **End-user usability & ACL**: sample cone search smoke test, column
-   projection smoke test, and POSIX mode/ACL check (``public`` -> ``o+rX``;
+6. **End-user usability & ACL**: a 60" cone search through the partition
+   index (the partitions the cone overlaps, neighbours included, must return
+   the row at its centre), column projection smoke test, and POSIX mode/ACL
+   check of every sampled partition and file (``public`` -> ``o+rX``;
    ``private`` -> ``o-rwx``).
 """
 
@@ -48,7 +53,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import polars as pl
@@ -59,7 +64,10 @@ from .community import PROPERTIES_NAMES, read_properties
 from .exceptions import CrossMatchError
 from .hats_export import scan_hats
 from .hats_native import list_hats_pixels
+from .hats_properties import properties_epoch
+from .healpix import HEALPIX29, ORDER29, healpix29
 from .io_utils import is_hats_dir
+from .storage import assert_writable
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +75,8 @@ logger = logging.getLogger(__name__)
 _BATCH_SIZE = 262_144
 _RESERVOIR_SIZE = 100_000
 _MAX_CROSS_PART_HASHES = 4_000_000
+#: Detail entries kept in a report list; the counts are always exact.
+_MAX_LISTED = 20
 _MAS_TO_RAD = math.pi / (180.0 * 3600.0 * 1000.0)
 _RAD_TO_ARCSEC = 180.0 * 3600.0 / math.pi
 
@@ -157,14 +167,38 @@ _PHOT_EXCLUDE_RE = re.compile(
 _PS1_MAG_COL_RE = re.compile(r"^[grizy]Mean(?:PSF|Kron|Ap)Mag$")
 _ERR_NAME_RE = re.compile(r"(?:err|sig|ivar)", re.IGNORECASE)
 _ERR_EXCLUDE_RE = re.compile(r"(?:over_error)", re.IGNORECASE)
-_STRING_PHOT_SUSPECT_RE = re.compile(
-    r"(?:^|_)(?:mag|flux|psfmag|kronmag|apermag|cmodel|class_star)(?:$|_)",
-    re.IGNORECASE,
-)
-_STRING_PHOT_ALLOW_RE = re.compile(
-    r"(?:flag|qual|sys|name|id|type|band|filter|comment|note)",
-    re.IGNORECASE,
-)
+#: Words that mark a photometric quantity; a word ending in ``mag`` (``gmag``) does too.
+_PHOT_TOKENS = ("flux", "fluxerr", "magerr", "cmodel")
+#: Words of a column name that mark descriptive text (``MAG_NAME``, ``FLUX_UNIT``,
+#: ``PHOT_ID``, ``MAG_BAND``), never a number stored as text.
+_TEXT_TOKENS = ("name", "id", "type", "band", "filter", "comment", "note", "unit", "desc")
+_STRING_PHOT_ALLOW_TOKENS = ("flag", "qual", "sys", *_TEXT_TOKENS)
+
+
+def _name_tokens(name: str) -> list[str]:
+    """Lower-case words of a column name, split at non-letters and camelCase humps.
+
+    ``FLUX_IVAR_G`` and ``psfFluxIvar`` both hold the word ``ivar``;
+    ``DERIVATIVE`` does not.
+    """
+    return [t.lower() for t in re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+", name)]
+
+
+def _is_ivar(name: str) -> bool:
+    """True when ``name`` is an inverse variance (the word ``ivar``)."""
+    return "ivar" in _name_tokens(name)
+
+
+def _is_string_photometry(name: str) -> bool:
+    """True when a string column named ``name`` looks like photometry stored as text.
+
+    Layer 1 flags these columns, and ``repair_string_photometry_tree`` casts them.
+    """
+    tokens = _name_tokens(name)
+    phot = "class_star" in name.lower() or any(
+        t.endswith("mag") or t in _PHOT_TOKENS for t in tokens
+    )
+    return phot and not any(t.startswith(_STRING_PHOT_ALLOW_TOKENS) for t in tokens)
 
 
 def _is_mag_column(name: str) -> bool:
@@ -348,35 +382,115 @@ def _pixel_parquet_files(path: Path) -> list[Path]:
     return [path] if path.is_file() else sorted(path.glob("*.parquet"))
 
 
-def _read_partition_info(root: Path) -> tuple[str | None, list[tuple[int, int]]]:
-    """Read ``(Norder, Npix)`` pairs from partition_info.parquet or partition_info.csv."""
-    for rel in ("dataset/partition_info.parquet", "partition_info.parquet"):
-        p = root / rel
-        if p.is_file():
-            df = pl.read_parquet(p)
-            cols = {c.lower(): c for c in df.columns}
-            if "norder" in cols and "npix" in cols:
-                pairs = [
-                    (int(o), int(px))
-                    for o, px in zip(
-                        df[cols["norder"]].to_list(), df[cols["npix"]].to_list(), strict=True
-                    )
-                ]
-                return rel, pairs
-    for rel in ("dataset/partition_info.csv", "partition_info.csv"):
-        p = root / rel
-        if p.is_file():
-            df = pl.read_csv(p)
-            cols = {c.lower(): c for c in df.columns}
-            if "norder" in cols and "npix" in cols:
-                pairs = [
-                    (int(o), int(px))
-                    for o, px in zip(
-                        df[cols["norder"]].to_list(), df[cols["npix"]].to_list(), strict=True
-                    )
-                ]
-                return rel, pairs
-    return None, []
+#: Partition indexes in the order readers prefer them.
+_PARTITION_INDEXES = (
+    "dataset/partition_info.parquet",
+    "partition_info.parquet",
+    "dataset/partition_info.csv",
+    "partition_info.csv",
+)
+_INDEX_NAMES = {
+    "norder": "Norder",
+    "npix": "Npix",
+    "dir": "Dir",
+    "nfiles": "Nfiles",
+    "count": "count",
+    "file_size": "file_size",
+    "file_loc": "file_loc",
+}
+
+
+def _read_partition_info(root: Path) -> tuple[str | None, pl.DataFrame | None, list[str]]:
+    """The preferred partition index, its rows, and problems with every index.
+
+    The rows carry ``Norder`` and ``Npix`` and, when the index has them,
+    ``Dir``, ``Nfiles``, ``count``, ``file_size`` and ``file_loc`` (any case
+    in the file). Every other
+    index present must list the same partitions and counts: a reader that
+    prefers the other one would otherwise see a different tree.
+    """
+    found: list[tuple[str, pl.DataFrame]] = []
+    problems: list[str] = []
+    for rel in _PARTITION_INDEXES:
+        path = root / rel
+        if not path.is_file():
+            continue
+        try:
+            raw = pl.read_parquet(path) if path.suffix == ".parquet" else pl.read_csv(path)
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"Unreadable {rel}: {exc}")
+            continue
+        cols = {c.lower(): c for c in raw.columns}
+        if "norder" not in cols or "npix" not in cols:
+            problems.append(f"{rel} has no Norder/Npix columns")
+            continue
+        wanted = [k for k in _INDEX_NAMES if k in cols]
+        try:
+            table = raw.select(
+                pl.col(cols[k])
+                .cast(pl.String if k == "file_loc" else pl.Int64, strict=True)
+                .alias(_INDEX_NAMES[k])
+                for k in wanted
+            )
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"{rel} holds non-integer partition fields: {exc}")
+            continue
+        found.append((rel, table))
+    if not found:
+        return None, None, problems
+    rel, table = found[0]
+    for other_rel, other in found[1:]:
+        keys = [c for c in ("Norder", "Npix", "count") if c in table.columns and c in other.columns]
+        if sorted(table.select(keys).rows()) != sorted(other.select(keys).rows()):
+            problems.append(f"{other_rel} disagrees with {rel} ({', '.join(keys)})")
+    return rel, table, problems
+
+
+@dataclass(frozen=True)
+class _DiskPartition:
+    """What the files of one partition hold (``rows`` is ``None`` if a footer is unreadable)."""
+
+    path: Path
+    files: int
+    rows: int | None
+    size: int
+
+
+def _file_loc_matches(root: Path, loc: str, path: Path) -> bool:
+    """True when ``file_loc`` names ``path`` (relative to ``dataset/`` or the root)."""
+    loc = loc.strip().strip("/")
+    return any(
+        base / name == path for base in (root / "dataset", root) for name in (loc, f"{loc}.parquet")
+    )
+
+
+def _partition_info_problems(
+    info: pl.DataFrame, disk: dict[tuple[int, int], _DiskPartition], rel: str, root: Path
+) -> list[str]:
+    """Rows of ``info`` whose fields disagree with the files of their partition."""
+    bad = dict.fromkeys(("Dir", "Nfiles", "count", "file_size", "file_loc"), 0)
+    for row in info.iter_rows(named=True):
+        if "Dir" in row and row["Dir"] != (row["Npix"] // 10000) * 10000:
+            bad["Dir"] += 1
+        part = disk.get((row["Norder"], row["Npix"]))
+        if part is None:
+            continue  # reported as missing on disk
+        if "Nfiles" in row and row["Nfiles"] != part.files:
+            bad["Nfiles"] += 1
+        if "count" in row and part.rows is not None and row["count"] != part.rows:
+            bad["count"] += 1
+        if "file_size" in row and row["file_size"] != part.size:
+            bad["file_size"] += 1
+        if "file_loc" in row and not _file_loc_matches(root, row["file_loc"] or "", part.path):
+            bad["file_loc"] += 1
+    what = {
+        "Dir": "Dir != Npix // 10000 * 10000",
+        "Nfiles": "Nfiles != the files on disk",
+        "count": "count != the rows in their files",
+        "file_size": "file_size != the bytes of their files",
+        "file_loc": "a file_loc that does not name their partition",
+    }
+    return [f"{n} row(s) of {rel} have {what[k]}" for k, n in bad.items() if n]
 
 
 def _find_healpix_overlaps(cells: Sequence[tuple[int, int]]) -> list[dict[str, Any]]:
@@ -414,40 +528,50 @@ def _moc_sky_fraction(cells: Sequence[tuple[int, int]]) -> float:
 
 def _epoch_to_jyear(
     values: np.ndarray, *, epoch_format: str | None, col_name: str | None
-) -> tuple[np.ndarray, str]:
-    """Convert raw epoch values to Julian years (ignoring sentinels/non-finite)."""
-    fmt = (epoch_format or "").strip().lower()
+) -> tuple[np.ndarray, str | None]:
+    """Convert raw epoch values to Julian years; return them and the format used.
+
+    The format is ``epoch_format`` when given, else read from the column
+    name (``mjd``, ``jd``), else from the median of the finite non-zero
+    values. With nothing to judge from (every value null, NaN or zero) the
+    format is ``None``: the values are returned as they are and a caller
+    must not adopt a format for later batches.
+    """
+    fmt: str | None = (epoch_format or "").strip().lower()
     if fmt not in ("jyear", "mjd", "jd"):
         cname = (col_name or "").lower()
+        fin = values[np.isfinite(values) & (values != 0.0)]
         if "mjd" in cname:
             fmt = "mjd"
         elif "jd" in cname:
             fmt = "jd"
+        elif not fin.size:
+            fmt = None
         else:
-            fin = values[np.isfinite(values) & (values != 0.0)]
-            if fin.size:
-                med = float(np.median(fin))
-                if 2_400_000.0 <= med <= 2_500_000.0:
-                    fmt = "jd"
-                elif 30_000.0 <= med <= 80_000.0:
-                    fmt = "mjd"
-                else:
-                    fmt = "jyear"
+            med = float(np.median(fin))
+            if 2_400_000.0 <= med <= 2_500_000.0:
+                fmt = "jd"
+            elif 30_000.0 <= med <= 80_000.0:
+                fmt = "mjd"
             else:
                 fmt = "jyear"
     if fmt == "mjd":
         return 2000.0 + (values - 51544.5) / 365.25, "mjd"
     if fmt == "jd":
         return 2000.0 + (values - 2451545.0) / 365.25, "jd"
-    return values.astype(np.float64, copy=False), "jyear"
+    return values.astype(np.float64, copy=False), fmt
+
+
+_NO_GAIA_EPOCH = (
+    "--gaia-ref declares no Julian-year hats_coordinate_epoch and has no ref_epoch column; "
+    "check skipped"
+)
 
 
 def _parse_static_epoch(props: dict[str, str]) -> float | None:
-    raw = props.get("hats_coordinate_epoch") or props.get("hats_epoch")
-    if not raw:
-        return None
+    """The declared coordinate epoch, or ``None`` when absent or not a Julian year."""
     try:
-        return float(raw.strip().lstrip("JjBb"))
+        return properties_epoch(props)
     except ValueError:
         return None
 
@@ -542,9 +666,15 @@ def _run_layer1(
     ra_col = cfg.ra_col or props.get("hats_col_ra") or "ra"
     dec_col = cfg.dec_col or props.get("hats_col_dec") or "dec"
 
-    info_rel, declared_cells = _read_partition_info(root)
-    if info_rel is None:
+    info_rel, info, info_problems = _read_partition_info(root)
+    issues.extend(info_problems)
+    if info_rel is None and not info_problems:
         issues.append("Missing partition_info.csv and partition_info.parquet")
+    declared_cells = (
+        [(int(o), int(px)) for o, px in info.select("Norder", "Npix").rows()]
+        if info is not None
+        else []
+    )
 
     disk_parts = list_hats_pixels(root)
     disk_cells = [(o, p) for o, p, _ in disk_parts]
@@ -565,41 +695,54 @@ def _run_layer1(
     ref_schema: pa.Schema | None = None
     ref_schema_part: str | None = None
     schema_mismatches: list[dict[str, Any]] = []
+    n_schema_mismatches = 0
     unreadable_files: list[str] = []
     total_rows = 0
     total_parquet_files = 0
+    on_disk: dict[tuple[int, int], _DiskPartition] = {}
     for order, pix, ppath in disk_parts:
         files = _pixel_parquet_files(ppath)
         if not files:
             issues.append(f"Partition Norder={order}/Npix={pix} contains no Parquet files")
-            continue
+        part_rows: int | None = 0
         for f in files:
             total_parquet_files += 1
             try:
                 pf = pq.ParquetFile(f)
-                total_rows += int(pf.metadata.num_rows)
+                n = int(pf.metadata.num_rows)
                 sch = pf.schema_arrow
             except Exception as exc:  # noqa: BLE001
                 unreadable_files.append(f"{f.relative_to(root)}: {exc}")
+                part_rows = None
                 continue
+            total_rows += n
+            part_rows = None if part_rows is None else part_rows + n
             if ref_schema is None:
                 ref_schema = sch
                 ref_schema_part = str(f.relative_to(root))
             elif not sch.equals(ref_schema, check_metadata=False):
-                diffs = _diff_arrow_schemas(ref_schema, sch)
-                if len(schema_mismatches) < 20:
+                n_schema_mismatches += 1
+                if len(schema_mismatches) < _MAX_LISTED:
                     schema_mismatches.append(
                         {
                             "file": str(f.relative_to(root)),
                             "reference": ref_schema_part,
-                            "differences": diffs,
+                            "differences": _diff_arrow_schemas(ref_schema, sch),
                         }
                     )
+        size = sum(f.stat().st_size for f in files)
+        on_disk[(order, pix)] = _DiskPartition(ppath, len(files), part_rows, size)
+    if info is not None and info_rel is not None:
+        issues.extend(_partition_info_problems(info, on_disk, info_rel, root))
 
     if unreadable_files:
         issues.append(f"{len(unreadable_files)} unreadable Parquet partition file(s)")
-    if schema_mismatches:
-        issues.append(f"Non-uniform Parquet schema across {len(schema_mismatches)} partition(s)")
+    if n_schema_mismatches:
+        listed = f" (first {_MAX_LISTED} listed)" if n_schema_mismatches > _MAX_LISTED else ""
+        issues.append(
+            f"Non-uniform Parquet schema: {n_schema_mismatches} file(s) differ from "
+            f"{ref_schema_part}{listed}"
+        )
 
     # String-typed photometric column check (explicitly catches J-PLUS / J-PAS style bugs).
     string_phot_cols: list[dict[str, str]] = []
@@ -608,12 +751,7 @@ def _run_layer1(
         for fld in ref_schema:
             if not _is_arrow_string_or_binary(fld.type):
                 continue
-            is_explicit = fld.name in explicit_phot
-            is_auto_phot = bool(
-                _STRING_PHOT_SUSPECT_RE.search(fld.name)
-                and not _STRING_PHOT_ALLOW_RE.search(fld.name)
-            )
-            if is_explicit or is_auto_phot:
+            if fld.name in explicit_phot or _is_string_photometry(fld.name):
                 string_phot_cols.append({"column": fld.name, "arrow_type": str(fld.type)})
     if string_phot_cols:
         names = ", ".join(item["column"] for item in string_phot_cols[:10])
@@ -679,12 +817,16 @@ def _run_layer1(
         interop["xmatcher"] = {"status": "fail", "error": str(exc)}
         issues.append(f"xmatcher.scan_hats failed: {exc}")
 
-    # 3. lsdb.open_catalog (optional)
+    # 3. lsdb.open_catalog (optional). A legacy tree with only ``properties``
+    # is skipped, not failed, when the reader's one complaint is that it finds
+    # no ``hats.properties`` (hats >= 0.12 reads no other name) and polars and
+    # xmatcher open the tree; any other error is reported.
     is_legacy_props_only = props_file == "properties" and not (root / "hats.properties").exists()
     polars_and_xmatcher_ok = (
         interop.get("polars_scan_parquet", {}).get("status") == "ok"
         and interop.get("xmatcher", {}).get("status") == "ok"
     )
+    legacy_skip = is_legacy_props_only and polars_and_xmatcher_ok
     try:
         import lsdb  # type: ignore[import-not-found]  # noqa: PLC0415
 
@@ -697,7 +839,7 @@ def _run_layer1(
                 "n_partitions": len(getattr(cat, "get_healpix_pixels", lambda: [])()),
             }
         except Exception as exc:  # noqa: BLE001
-            if is_legacy_props_only and polars_and_xmatcher_ok:
+            if legacy_skip and _missing_hats_properties(exc):
                 interop["lsdb_open_catalog"] = {
                     "status": "skipped_legacy_properties",
                     "lsdb_version": lsdb_ver,
@@ -712,7 +854,7 @@ def _run_layer1(
                     "lsdb_version": lsdb_ver,
                     "error": str(exc),
                 }
-                warnings.append(f"lsdb.open_catalog raised: {exc}")
+                issues.append(f"lsdb.open_catalog raised: {exc}")
     except ImportError:
         interop["lsdb_open_catalog"] = {"status": "skipped", "reason": "lsdb not installed"}
 
@@ -729,16 +871,7 @@ def _run_layer1(
                 "n_partitions": len(hcat.get_healpix_pixels()),
             }
         except Exception as exc:  # noqa: BLE001
-            if props_file == "hats.properties" and not (root / "properties").exists():
-                interop["hats_read_hats"] = {
-                    "status": "skipped_version",
-                    "hats_version": hats_ver,
-                    "reason": (
-                        f"installed hats {hats_ver} cannot read HATS v1.0 hats.properties "
-                        f"without properties ({exc})"
-                    ),
-                }
-            elif is_legacy_props_only and polars_and_xmatcher_ok:
+            if legacy_skip and _missing_hats_properties(exc):
                 interop["hats_read_hats"] = {
                     "status": "skipped_legacy_properties",
                     "hats_version": hats_ver,
@@ -753,7 +886,7 @@ def _run_layer1(
                     "hats_version": hats_ver,
                     "error": str(exc),
                 }
-                warnings.append(f"hats.read_hats raised: {exc}")
+                issues.append(f"hats.read_hats raised: {exc}")
     except ImportError:
         interop["hats_read_hats"] = {"status": "skipped", "reason": "hats not installed"}
 
@@ -772,9 +905,10 @@ def _run_layer1(
         "total_parquet_files": total_parquet_files,
         "missing_on_disk": len(missing_on_disk),
         "orphan_on_disk": len(orphan_on_disk),
-        "overlaps": overlaps[:20],
+        "overlaps": overlaps[:_MAX_LISTED],
         "n_overlaps": len(overlaps),
-        "uniform_schema": len(schema_mismatches) == 0 and len(unreadable_files) == 0,
+        "uniform_schema": n_schema_mismatches == 0 and len(unreadable_files) == 0,
+        "n_schema_mismatches": n_schema_mismatches,
         "schema_mismatches": schema_mismatches,
         "n_columns": len(ref_schema.names) if ref_schema is not None else 0,
         "string_phot_columns": string_phot_cols,
@@ -786,6 +920,23 @@ def _run_layer1(
         "warnings": warnings,
     }
     return result, props, disk_parts, ref_schema, ra_col, dec_col
+
+
+def _missing_hats_properties(exc: BaseException) -> bool:
+    """True when a reader failed only because it found no properties file it reads.
+
+    hats >= 0.12 (and lsdb) raise ``FileNotFoundError`` when a tree has no
+    ``hats.properties``; any other exception, chained ones included, is a
+    real failure to report.
+    """
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, FileNotFoundError):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 def _diff_arrow_schemas(ref: pa.Schema, other: pa.Schema) -> list[str]:
@@ -813,9 +964,6 @@ def _run_layer2(
     ra_col: str,
     dec_col: str,
 ) -> dict[str, Any]:
-    import cdshealpix  # noqa: PLC0415
-    from astropy.coordinates import Latitude, Longitude  # noqa: PLC0415
-
     issues: list[str] = []
     warnings: list[str] = []
 
@@ -826,12 +974,13 @@ def _run_layer2(
             "warnings": [],
         }
 
-    hp_col = props.get("hats_col_healpix") or "_healpix_29"
-    has_hp_col = hp_col in schema.names
-    try:
-        hp_order = int(props.get("hats_col_healpix_order") or 29)
-    except ValueError:
-        hp_order = 29
+    hp_col = props.get("hats_col_healpix") or HEALPIX29
+    raw_order = props.get("hats_col_healpix_order") or str(ORDER29)
+    hp_order = int(raw_order) if raw_order.strip().isdigit() else -1
+    if not 0 <= hp_order <= ORDER29:
+        issues.append(f"Invalid hats_col_healpix_order={raw_order!r}")
+        hp_order = ORDER29
+    has_hp_col = hp_col in schema.names and not issues
 
     cols = [ra_col, dec_col] + ([hp_col] if has_hp_col else [])
 
@@ -909,14 +1058,11 @@ def _run_layer2(
                 ra_wrap_near_zero += int(np.sum(ra_v < 1e-4))
                 ra_wrap_near_360 += int(np.sum(ra_v > 360.0 - 1e-4))
 
-                lon = Longitude(ra_v, unit="deg")
-                lat = Latitude(dec_v, unit="deg")
-
-                # Partition containment check via cdshealpix at partition Norder.
-                computed_part = cdshealpix.nested.lonlat_to_healpix(
-                    lon, lat, np.full(ra_v.size, order, dtype=np.uint64)
-                )
-                out_of_partition += int(np.sum(computed_part != np.uint64(pix)))
+                # The one HEALPix rule of every writer (cdshealpix, as HATS uses):
+                # the partition cell and the spatial index both derive from it.
+                index29 = healpix29(ra_v, dec_v)
+                computed_part = index29 >> (2 * (ORDER29 - order))
+                out_of_partition += int(np.sum(computed_part != pix))
 
                 # Bit-exact _healpix_29 check.
                 if has_hp_col:
@@ -929,16 +1075,14 @@ def _run_layer2(
                         if hp_s.null_count() > 0
                         else np.zeros(ra_v.size, dtype=bool)
                     )
-                    expected_hp = cdshealpix.nested.lonlat_to_healpix(
-                        lon, lat, np.full(ra_v.size, hp_order, dtype=np.uint64)
-                    )
+                    expected_hp = index29 >> (2 * (ORDER29 - hp_order))
                     hp29_checked += int(ra_v.size)
                     if np.any(hp_null_mask):
                         hp29_mismatches += int(np.sum(hp_null_mask))
                     non_null = ~hp_null_mask
                     if np.any(non_null):
                         hp29_mismatches += int(
-                            np.sum(hp_valid[non_null].astype(np.uint64) != expected_hp[non_null])
+                            np.sum(hp_valid[non_null].astype(np.int64) != expected_hp[non_null])
                         )
 
     if nan_ra or inf_ra or nan_dec or inf_dec:
@@ -959,7 +1103,7 @@ def _run_layer2(
         issues.append(
             f"{hp29_mismatches} row(s) have {hp_col} not bit-exact vs cdshealpix order {hp_order}"
         )
-    if not has_hp_col:
+    if hp_col not in schema.names:
         warnings.append(f"Column {hp_col!r} not present; skipped bit-exact HEALPix index check")
 
     all_cells = [(o, p) for o, p, _ in all_parts]
@@ -1069,6 +1213,12 @@ def _run_layer3(
     cross_stride = 1
     if est_rows > _MAX_CROSS_PART_HASHES:
         cross_stride = max(2, int(math.ceil(est_rows / _MAX_CROSS_PART_HASHES)))
+        warnings.append(
+            f"Cross-partition duplicate check sampled 1 in {cross_stride} IDs "
+            f"({est_rows} rows exceed {_MAX_CROSS_PART_HASHES}); duplicates across "
+            "partitions may be missed"
+        )
+    cross_hashes_dropped = 0
 
     rows_checked = 0
     null_rows = 0
@@ -1124,6 +1274,8 @@ def _run_layer3(
                 cross_partition_dups += 1
             elif len(seen_cross) < _MAX_CROSS_PART_HASHES:
                 seen_cross.add(h_val)
+            else:
+                cross_hashes_dropped += 1
 
     if null_rows:
         issues.append(f"{null_rows} row(s) have NULL native ID")
@@ -1133,19 +1285,26 @@ def _run_layer3(
         issues.append(f"{within_partition_dups} duplicate native ID(s) within partitions")
     if cross_partition_dups:
         issues.append(f"{cross_partition_dups} duplicate native ID(s) across partitions")
+    if cross_hashes_dropped:
+        warnings.append(
+            f"Cross-partition duplicate check reached its {_MAX_CROSS_PART_HASHES}-ID budget; "
+            f"{cross_hashes_dropped} later ID(s) were not compared across partitions"
+        )
 
     verdict = "FAIL" if issues else ("WARN" if warnings else "PASS")
     return {
         "verdict": verdict,
         "id_columns": id_cols,
+        "partitions_checked": len(sample_parts),
         "rows_checked": rows_checked,
         "null_rows": null_rows,
         "empty_string_rows": empty_string_rows,
         "within_partition_duplicates": within_partition_dups,
         "cross_partition_duplicates": cross_partition_dups,
         "cross_partition_mode": "exact"
-        if cross_stride == 1
+        if cross_stride == 1 and not cross_hashes_dropped
         else f"hash_sampled_1_in_{cross_stride}",
+        "cross_partition_ids_not_compared": cross_hashes_dropped,
         "issues": issues,
         "warnings": warnings,
     }
@@ -1162,8 +1321,7 @@ def _detect_pos_err_cols(cfg: QAConfig, schema: pa.Schema) -> list[tuple[str, st
         for c in cfg.err_cols:
             if c not in col_set:
                 continue
-            cl = c.lower()
-            if "ivar" in cl:
+            if _is_ivar(c):
                 unit = "ivar_deg2"
             elif c in ("ra_error", "dec_error", "e_raj2000", "e_dej2000"):
                 unit = "mas"
@@ -1205,7 +1363,7 @@ def _run_gaia_pm_check(
     gaia_props = read_properties(gaia_root) or {}
     gaia_ra_col = gaia_props.get("hats_col_ra") or "ra"
     gaia_dec_col = gaia_props.get("hats_col_dec") or "dec"
-    gaia_epoch = _parse_static_epoch(gaia_props) or 2017.5
+    gaia_epoch = _parse_static_epoch(gaia_props)
     gaia_parts = list_hats_pixels(gaia_root)
     if not gaia_parts:
         return {"status": "warn", "reason": "no partitions in --gaia-ref"}
@@ -1221,6 +1379,8 @@ def _run_gaia_pm_check(
     g_epoch_col = "ref_epoch" if "ref_epoch" in g_names else None
     if not (pmra_col and pmdec_col and gaia_ra_col in g_names and gaia_dec_col in g_names):
         return {"status": "warn", "reason": "Gaia ref missing ra/dec/pmra/pmdec columns"}
+    if gaia_epoch is None and g_epoch_col is None:
+        return {"status": "warn", "reason": _NO_GAIA_EPOCH}
 
     sep_unprop_all: list[np.ndarray] = []
     sep_prop_all: list[np.ndarray] = []
@@ -1275,9 +1435,18 @@ def _run_gaia_pm_check(
         g_pmra = gdf_all[pmra_col].cast(pl.Float64).to_numpy()
         g_pmdec = gdf_all[pmdec_col].cast(pl.Float64).to_numpy()
         if g_epoch_col:
-            g_ep = gdf_all[g_epoch_col].cast(pl.Float64).to_numpy()
-            g_ep = np.where(np.isfinite(g_ep) & (g_ep > 1990.0), g_ep, gaia_epoch)
+            g_ep = gdf_all[g_epoch_col].cast(pl.Float64).fill_null(np.nan).to_numpy()
+            good_ep = np.isfinite(g_ep) & (g_ep > 1990.0)
+            if gaia_epoch is not None:
+                g_ep = np.where(good_ep, g_ep, gaia_epoch)
+            else:  # no declared epoch to fall back on: drop rows without one
+                g_ra, g_dec, g_pmra, g_pmdec, g_ep = (
+                    a[good_ep] for a in (g_ra, g_dec, g_pmra, g_pmdec, g_ep)
+                )
+                if not g_ra.size:
+                    continue
         else:
+            assert gaia_epoch is not None
             g_ep = np.full(g_ra.size, gaia_epoch, dtype=np.float64)
 
         # Load target coordinates in this partition (streamed per file, bounded).
@@ -1471,7 +1640,12 @@ def _run_layer4(
         return {"verdict": "FAIL", "issues": ["No readable Parquet schema"], "warnings": []}
 
     col_set = set(schema.names)
-    static_epoch = cfg.epoch if cfg.epoch is not None else _parse_static_epoch(props)
+    static_epoch = cfg.epoch
+    if static_epoch is None:
+        try:
+            static_epoch = properties_epoch(props)
+        except ValueError as exc:
+            warnings.append(f"{exc}; no static epoch is used")
 
     epoch_col = cfg.epoch_col
     if epoch_col is None:
@@ -1533,7 +1707,7 @@ def _run_layer4(
                         continue
 
                     if epoch_col:
-                        raw_ep = df[epoch_col].cast(pl.Float64).to_numpy()
+                        raw_ep = df[epoch_col].cast(pl.Float64).fill_null(np.nan).to_numpy()
                         sent_mask = np.zeros(raw_ep.size, dtype=bool)
                         for s in _EPOCH_SENTINELS:
                             hit = np.isfinite(raw_ep) & np.isclose(raw_ep, s, rtol=0.0, atol=1e-6)
@@ -1542,11 +1716,15 @@ def _run_layer4(
                                 key = f"{s:g}"
                                 epoch_raw_sentinels[key] = epoch_raw_sentinels.get(key, 0) + cnt
                                 sent_mask |= hit
-                        ep_jy, detected_epoch_fmt = _epoch_to_jyear(
-                            raw_ep,
+                        # Sentinels say nothing about the format; a batch with no
+                        # real value leaves it undecided for the next one.
+                        ep_jy, batch_fmt = _epoch_to_jyear(
+                            np.where(sent_mask, np.nan, raw_ep),
                             epoch_format=detected_epoch_fmt,
                             col_name=epoch_col,
                         )
+                        if batch_fmt is not None:
+                            detected_epoch_fmt = batch_fmt
                         valid_ep = ep_jy[~sent_mask]
                         fin_valid = valid_ep[np.isfinite(valid_ep)]
                         if fin_valid.size:
@@ -1723,7 +1901,6 @@ def _select_phot_and_err_cols(
                     phot_cols.append(name)
                 elif _is_arrow_string_or_binary(fld.type):
                     str_phot.append(name)
-        phot_cols = phot_cols[:24]
 
     if cfg.err_cols:
         for c in cfg.err_cols:
@@ -1742,7 +1919,6 @@ def _select_phot_and_err_cols(
                 )
             ):
                 err_cols.append(name)
-        err_cols = err_cols[:24]
 
     return phot_cols, err_cols, str_phot
 
@@ -1778,7 +1954,7 @@ def _run_gaia_colour_locus(
     gaia_props = read_properties(gaia_root) or {}
     g_ra_col = gaia_props.get("hats_col_ra") or "ra"
     g_dec_col = gaia_props.get("hats_col_dec") or "dec"
-    gaia_epoch = _parse_static_epoch(gaia_props) or 2017.5
+    gaia_epoch = _parse_static_epoch(gaia_props)
     gaia_parts = list_hats_pixels(gaia_root)
     if not gaia_parts:
         return {"status": "warn", "reason": "no partitions in --gaia-ref"}
@@ -1806,7 +1982,13 @@ def _run_gaia_colour_locus(
     color_samples: dict[str, list[np.ndarray]] = {b: [] for b in bands}
     max_matches = 50_000
     n_matched_total = 0
-    dt_static = (target_static_epoch - gaia_epoch) if target_static_epoch is not None else 0.0
+    # Gaia is moved to the target epoch only when both epochs are declared;
+    # otherwise positions are compared as they are, and the report says so.
+    dt_static = (
+        target_static_epoch - gaia_epoch
+        if target_static_epoch is not None and gaia_epoch is not None
+        else 0.0
+    )
     aperture_chord = 2.0 * math.sin(0.5 * math.radians(1.0 / 3600.0))
 
     for order, pix, ppath in target_parts:
@@ -1910,6 +2092,8 @@ def _run_gaia_colour_locus(
     return {
         "status": "warn" if locus_warnings else "pass",
         "n_matched": n_matched_total,
+        "gaia_epoch": gaia_epoch,
+        "proper_motion_applied_yr": round(dt_static, 3) if pmra_col and pmdec_col else 0.0,
         "bands": band_reports,
         "warnings": locus_warnings,
     }
@@ -2047,7 +2231,7 @@ def _run_layer5(
         err_report[c] = s
         # An inverse variance of 0 is the usual "no measurement" (SDSS, DESI, Legacy Surveys);
         # only a negative one is invalid. An error must be positive.
-        bad, rel = (st.le_zero - st.zero, "< 0") if "ivar" in c.lower() else (st.le_zero, "<= 0")
+        bad, rel = (st.le_zero - st.zero, "< 0") if _is_ivar(c) else (st.le_zero, "<= 0")
         if bad > 0:
             warnings.append(
                 f"Error/ivar column {c!r} has {bad} values {rel} ({bad / max(1, st.finite):.2%})"
@@ -2115,15 +2299,14 @@ def _check_acl_paths(
     root: Path, sample_parts: list[tuple[int, int, Path]], expect_acl: str | None
 ) -> dict[str, Any]:
     paths: list[Path] = [root]
-    for rel in (*PROPERTIES_NAMES, "partition_info.csv", "partition_info.parquet", "dataset"):
+    for rel in (*PROPERTIES_NAMES, *_PARTITION_INDEXES, "dataset"):
         p = root / rel
         if p.exists():
             paths.append(p)
-    for _, _, ppath in sample_parts[:20]:
+    for _, _, ppath in sample_parts:
         if ppath.exists():
             paths.append(ppath)
-        for f in _pixel_parquet_files(ppath)[:2]:
-            paths.append(f)
+        paths.extend(_pixel_parquet_files(ppath))
 
     # Deduplicate while preserving order.
     uniq_paths: list[Path] = []
@@ -2167,8 +2350,98 @@ def _check_acl_paths(
     }
 
 
+_CONE_RADIUS_ARCSEC = 60.0
+#: HEALPix order of the cone's cells; a partition at any order maps onto them.
+_CONE_DEPTH = 14
+
+
+def _valid_radec(r: np.ndarray, d: np.ndarray) -> np.ndarray:
+    return np.isfinite(r) & np.isfinite(d) & (r >= 0.0) & (r < 360.0) & (np.abs(d) <= 90.0)
+
+
+def _first_valid_position(
+    parts: list[tuple[int, int, Path]], ra_col: str, dec_col: str
+) -> tuple[float, float] | None:
+    """The first finite, in-range position of ``parts``."""
+    for _, _, ppath in parts:
+        for f in _pixel_parquet_files(ppath):
+            for batch in pq.ParquetFile(f).iter_batches(batch_size=1024, columns=[ra_col, dec_col]):
+                df = cast(pl.DataFrame, pl.from_arrow(batch))
+                r = df[ra_col].cast(pl.Float64).fill_null(np.nan).to_numpy()
+                d = df[dec_col].cast(pl.Float64).fill_null(np.nan).to_numpy()
+                ok = np.flatnonzero(_valid_radec(r, d))
+                if ok.size:
+                    return float(r[ok[0]]), float(d[ok[0]])
+    return None
+
+
+def _cone_query(
+    all_parts: list[tuple[int, int, Path]],
+    center: tuple[float, float],
+    ra_col: str,
+    dec_col: str,
+    radius_arcsec: float,
+) -> dict[str, Any]:
+    """Rows within ``radius_arcsec`` of ``center``, read only from the partitions it overlaps."""
+    import astropy.units as u  # noqa: PLC0415
+    import cdshealpix  # noqa: PLC0415
+    from astropy.coordinates import Angle, Latitude, Longitude  # noqa: PLC0415
+
+    t0 = time.perf_counter()
+    ra0, dec0 = center
+    cells, _, _ = cdshealpix.nested.cone_search(
+        Longitude(ra0 * u.deg),
+        Latitude(dec0 * u.deg),
+        Angle(radius_arcsec * u.arcsec),
+        depth=_CONE_DEPTH,
+        flat=True,
+    )
+    cell_set = {int(c) for c in cells}
+    by_order: dict[int, set[int]] = {}
+    queried: list[tuple[int, int, Path]] = []
+    for order, pix, ppath in all_parts:
+        if order <= _CONE_DEPTH:
+            hit = pix in by_order.setdefault(
+                order, {c >> (2 * (_CONE_DEPTH - order)) for c in cell_set}
+            )
+        else:
+            hit = (pix >> (2 * (order - _CONE_DEPTH))) in cell_set
+        if hit:
+            queried.append((order, pix, ppath))
+    center_vec = _radec_to_unit_vec(np.array([ra0]), np.array([dec0]))
+    n_hits = 0
+    max_sep = 0.0
+    for _, _, ppath in queried:
+        for f in _pixel_parquet_files(ppath):
+            for batch in pq.ParquetFile(f).iter_batches(
+                batch_size=_BATCH_SIZE, columns=[ra_col, dec_col]
+            ):
+                df = cast(pl.DataFrame, pl.from_arrow(batch))
+                r = df[ra_col].cast(pl.Float64).fill_null(np.nan).to_numpy()
+                d = df[dec_col].cast(pl.Float64).fill_null(np.nan).to_numpy()
+                ok = _valid_radec(r, d)
+                if not np.any(ok):
+                    continue
+                vecs = _radec_to_unit_vec(r[ok], d[ok])
+                seps = _angsep_arcsec_vecs(vecs, np.broadcast_to(center_vec, vecs.shape))
+                within = seps <= radius_arcsec
+                if np.any(within):
+                    n_hits += int(np.sum(within))
+                    max_sep = max(max_sep, float(np.max(seps[within])))
+    return {
+        "status": "ok",
+        "center_deg": [round(ra0, 6), round(dec0, 6)],
+        "radius_arcsec": radius_arcsec,
+        "partitions_queried": [[o, p] for o, p, _ in queried],
+        "n_matches": n_hits,
+        "max_sep_arcsec": round(max_sep, 4),
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
 def _run_layer6(
     cfg: QAConfig,
+    all_parts: list[tuple[int, int, Path]],
     sample_parts: list[tuple[int, int, Path]],
     schema: pa.Schema | None,
     ra_col: str,
@@ -2178,87 +2451,25 @@ def _run_layer6(
     warnings: list[str] = []
     root = cfg.hats_path
 
-    # 1. Sample cone search smoke test (60 arcsec around a real catalog source).
+    # 1. Cone search through the partition index: the partitions a 60" cone
+    # around a real row overlaps (the row's own and any neighbour the cone
+    # reaches, at any order) are found from the HEALPix cells, read, and must
+    # return that row; a row stored in the wrong partition is not found.
     cone_report: dict[str, Any] = {"status": "skipped"}
     if schema is not None and ra_col in schema.names and dec_col in schema.names and sample_parts:
-        ra0: float | None = None
-        dec0: float | None = None
-        src_part: tuple[int, int, Path] | None = None
-        for part in sample_parts:
-            for f in _pixel_parquet_files(part[2]):
-                pf = pq.ParquetFile(f)
-                if pf.metadata.num_rows == 0:
-                    continue
-                for batch in pf.iter_batches(batch_size=1024, columns=[ra_col, dec_col]):
-                    df = pl.from_arrow(batch)
-                    assert isinstance(df, pl.DataFrame)
-                    r = df[ra_col].cast(pl.Float64).to_numpy()
-                    d = df[dec_col].cast(pl.Float64).to_numpy()
-                    ok = (
-                        np.isfinite(r)
-                        & np.isfinite(d)
-                        & (r >= 0.0)
-                        & (r < 360.0)
-                        & (np.abs(d) <= 90.0)
-                    )
-                    if np.any(ok):
-                        idx0 = int(np.where(ok)[0][0])
-                        ra0, dec0 = float(r[idx0]), float(d[idx0])
-                        src_part = part
-                        break
-                if ra0 is not None:
-                    break
-            if ra0 is not None:
-                break
-
-        if ra0 is not None and dec0 is not None and src_part is not None:
-            radius_arcsec = 60.0
+        seed = _first_valid_position(sample_parts, ra_col, dec_col)
+        if seed is not None:
             try:
-                t0 = time.perf_counter()
-                center_vec = _radec_to_unit_vec(np.array([ra0]), np.array([dec0]))
-                # Scan the source partition in bounded batches to verify cone search returns >= 1 match.
-                n_hits = 0
-                max_sep = 0.0
-                for f in _pixel_parquet_files(src_part[2]):
-                    for batch in pq.ParquetFile(f).iter_batches(
-                        batch_size=_BATCH_SIZE, columns=[ra_col, dec_col]
-                    ):
-                        df = pl.from_arrow(batch)
-                        assert isinstance(df, pl.DataFrame)
-                        r = df[ra_col].cast(pl.Float64).to_numpy()
-                        d = df[dec_col].cast(pl.Float64).to_numpy()
-                        ok = (
-                            np.isfinite(r)
-                            & np.isfinite(d)
-                            & (r >= 0.0)
-                            & (r < 360.0)
-                            & (np.abs(d) <= 90.0)
-                        )
-                        if not np.any(ok):
-                            continue
-                        vecs = _radec_to_unit_vec(r[ok], d[ok])
-                        seps = _angsep_arcsec_vecs(vecs, np.broadcast_to(center_vec, vecs.shape))
-                        within = seps <= radius_arcsec
-                        cnt = int(np.sum(within))
-                        if cnt:
-                            n_hits += cnt
-                            max_sep = max(max_sep, float(np.max(seps[within])))
-                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                if n_hits >= 1 and max_sep <= radius_arcsec + 1e-6:
-                    cone_report = {
-                        "status": "ok",
-                        "center_deg": [round(ra0, 6), round(dec0, 6)],
-                        "radius_arcsec": radius_arcsec,
-                        "n_matches": n_hits,
-                        "max_sep_arcsec": round(max_sep, 4),
-                        "elapsed_ms": elapsed_ms,
-                    }
-                else:
-                    cone_report = {"status": "fail", "n_matches": n_hits}
-                    issues.append("Cone search smoke test returned 0 matches around a known row")
+                cone_report = _cone_query(all_parts, seed, ra_col, dec_col, _CONE_RADIUS_ARCSEC)
+                if cone_report["n_matches"] < 1:
+                    cone_report["status"] = "fail"
+                    issues.append(
+                        "Cone search through the partition index did not return the row "
+                        f"at {cone_report['center_deg']}"
+                    )
             except Exception as exc:  # noqa: BLE001
                 cone_report = {"status": "fail", "error": str(exc)}
-                issues.append(f"Cone search smoke test failed: {exc}")
+                issues.append(f"Cone search through the partition index failed: {exc}")
 
     # 2. Column projection smoke test.
     proj_report: dict[str, Any] = {"status": "skipped"}
@@ -2299,7 +2510,7 @@ def _run_layer6(
     verdict = "FAIL" if issues else ("WARN" if warnings else "PASS")
     return {
         "verdict": verdict,
-        "cone_search_smoke": cone_report,
+        "cone_search": cone_report,
         "column_projection_smoke": proj_report,
         "acl": acl_report,
         "issues": issues,
@@ -2422,7 +2633,7 @@ def _render_markdown(report: dict[str, Any]) -> str:
         [
             "",
             "## Layer 6 — End-User Usability & ACL",
-            f"- Cone search smoke: `{l6.get('cone_search_smoke')}`",
+            f"- Cone search: `{l6.get('cone_search')}`",
             f"- Column projection smoke: `{l6.get('column_projection_smoke')}`",
             f"- ACL (`expect={l6.get('acl', {}).get('expect_acl')}`): root mode `{l6.get('acl', {}).get('root_mode')}`, violations=`{len(l6.get('acl', {}).get('violations', []))}`",
         ]
@@ -2457,6 +2668,7 @@ def qa_hats(
     if not root.is_dir():
         raise CrossMatchError(f"HATS path does not exist or is not a directory: {root}")
     out_dir = Path(output_dir).expanduser()
+    assert_writable(out_dir, "qa-hats output directory")
     out_dir.mkdir(parents=True, exist_ok=True)
     if expect_acl is not None and expect_acl not in ("public", "private"):
         raise CrossMatchError(f"Invalid expect_acl={expect_acl!r}; expected 'public' or 'private'.")
@@ -2497,7 +2709,7 @@ def qa_hats(
     layer3 = _run_layer3(cfg, props, sampled, schema)
     layer4 = _run_layer4(cfg, props, sampled, schema, resolved_ra, resolved_dec)
     layer5 = _run_layer5(cfg, props, sampled, schema, resolved_ra, resolved_dec)
-    layer6 = _run_layer6(cfg, sampled, schema, resolved_ra, resolved_dec)
+    layer6 = _run_layer6(cfg, all_parts, sampled, schema, resolved_ra, resolved_dec)
 
     layers = {
         "layer1_structure": layer1,

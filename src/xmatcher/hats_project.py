@@ -19,13 +19,15 @@ import logging
 import shutil
 import tempfile
 import urllib.parse
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
 import polars as pl
 
 from .exceptions import CrossMatchError
+from .hats_properties import EPOCH_KEYS, hats_properties, properties_epoch
+from .healpix import HEALPIX29, ORDER29
 from .ray_union import (
     _atomic_write_parquet,
     _atomic_write_text,
@@ -77,6 +79,20 @@ def _validate_columns(schema: Collection[str], columns: Sequence[str], *, source
 _STATE_NAME = "project.state"
 
 
+def _check_resumed(dest: Path, expected: Mapping[str, Any]) -> None:
+    """Refuse a finished partition whose columns or types are not the projection's.
+
+    The row count alone would accept a file another projection, or a
+    changed source, left behind.
+    """
+    found = dict(pl.read_parquet_schema(dest))
+    if found != dict(expected):
+        raise CrossMatchError(
+            f"project-hats resume: {dest} holds {found} but the projection is "
+            f"{dict(expected)}; use a new output directory"
+        )
+
+
 def _prepare_output(out: Path, fingerprint: dict[str, Any], *, resume: bool) -> None:
     """Validate/initialize a projection directory for a new or resumed run."""
     if not out.exists():
@@ -110,26 +126,35 @@ def _projected_props(
 ) -> dict[str, str]:
     """Source properties made true for a projection of ``selected`` columns.
 
-    A copied ``properties`` file can name a coordinate column the projection
-    dropped (``hats_col_ra``/``hats_col_dec``); keeping it would advertise a
-    column the narrow tree does not have.  ``hats_nrows`` is recomputed by
-    :func:`_write_hats_tree`.
+    The projection keeps the source's name, epoch and description. A column
+    key survives only when its column does: a copied ``hats_col_ra`` or
+    ``hats_cols_survey_id`` naming a dropped column would advertise a column
+    the narrow tree does not have (a composite survey id needs every part).
+    Counts and other statistics are recomputed by :func:`_write_hats_tree`.
     """
-    out = dict(props)
-    out.setdefault("obs_collection", source.name)
-    out.setdefault("dataproduct_type", "object")
-    for key in ("hats_col_ra", "hats_col_dec"):
-        if key in out and out[key] not in selected:
-            del out[key]
-    if out.get("hats_col_healpix") not in selected:
-        out.pop("hats_col_healpix", None)
-        out.pop("hats_col_healpix_order", None)
-    out["hats_cols_default"] = " ".join(selected)
-    if source.ra_column and source.ra_column in selected:
-        out["hats_col_ra"] = source.ra_column
-    if source.dec_column and source.dec_column in selected:
-        out["hats_col_dec"] = source.dec_column
-    return out
+
+    def kept(column: str | None) -> str | None:
+        return column if column and column in selected else None
+
+    survey_id = (props.get("hats_cols_survey_id") or "").split()
+    try:
+        epoch = properties_epoch(props)
+        foreign_epoch: dict[str, str] = {}
+    except ValueError:  # not a Julian year (B1950): copied as the source wrote it
+        epoch = None
+        foreign_epoch = {k: props[k] for k in EPOCH_KEYS if props.get(k)}
+    out = hats_properties(
+        name=props.get("obs_collection") or source.name,
+        ra_column=kept(source.ra_column) or kept(props.get("hats_col_ra")),
+        dec_column=kept(source.dec_column) or kept(props.get("hats_col_dec")),
+        epoch=epoch if epoch is not None or foreign_epoch else source.epoch,
+        healpix_column=kept(props.get("hats_col_healpix") or HEALPIX29),
+        healpix_order=int(props.get("hats_col_healpix_order") or ORDER29),
+        survey_id=survey_id if survey_id and all(c in selected for c in survey_id) else (),
+        default_columns=selected,
+        inherited=props,
+    )
+    return {**out, **foreign_epoch}
 
 
 def _project_remote_http(
@@ -163,6 +188,10 @@ def _project_remote_http(
         first_body, _ = _http_request(f"{root}/{pixel_files[0]['rel']}", bucket)
         schema = pq.read_schema(io.BytesIO(first_body))
     selected = _validate_columns(schema.names, columns, source=source.name)
+    expected = cast(pl.DataFrame, pl.from_arrow(schema.empty_table())).select(selected).schema
+    # The resume state names the validated selection, written only once the
+    # columns are known to exist.
+    _prepare_output(output, {"source": root, "columns": selected}, resume=resume)
     # CDS accepts up to eight comma-separated column names on a partition URL;
     # other servers ignore the parameter, in which case the first response is
     # the full row group and we select locally.
@@ -180,6 +209,7 @@ def _project_remote_http(
         directory = int(parts[1].split("=", 1)[1])
         pix = int(parts[2].split("=", 1)[1])
         if resume and dest.exists():
+            _check_resumed(dest, expected)
             count = _parquet_row_count(dest)
         else:
             frames: list[pl.DataFrame] = []
@@ -271,11 +301,6 @@ def project_hats(
         and isinstance(source.access_identifier, str)
         and source.access_identifier.startswith(("http://", "https://"))
     ):
-        _prepare_output(
-            out,
-            {"source": source.access_identifier, "columns": list(columns)},
-            resume=resume,
-        )
         return _project_remote_http(
             source,
             out,
@@ -307,6 +332,7 @@ def project_hats(
     if not schema:
         raise CrossMatchError(f"catalogue '{source.name}': cannot read its HATS schema")
     selected = _validate_columns(schema, columns, source=source.name)
+    expected = {c: schema[c] for c in selected}
 
     input_path = Path(storage.root) / rel if isinstance(storage, LocalStorage) else None
     if input_path is not None:
@@ -326,6 +352,7 @@ def project_hats(
         rel_out = f"Norder={part.order}/Dir={_hats_dir(part.pix)}/Npix={part.pix}.parquet"
         dest = dataset / rel_out
         if resume and dest.exists():
+            _check_resumed(dest, expected)
             count = _parquet_row_count(dest)
             if part.est_rows is not None and count != part.est_rows:
                 raise CrossMatchError(f"project-hats resume row count differs from input: {dest}")

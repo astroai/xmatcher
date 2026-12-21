@@ -354,24 +354,6 @@ def test_write_frame_hats_custom_ra_dec(tmp_path):
         assert kwargs["dec_column"] == "delta"
 
 
-def test_write_hats_unavailable_raises():
-    """write_hats raises clean CrossMatchError when cdshealpix is missing."""
-    import builtins
-
-    sample = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
-    _original_import = builtins.__import__
-
-    def _raise_on_cdshealpix(name, *args, **kwargs):
-        if name == "cdshealpix":
-            raise ImportError("No module named 'cdshealpix'")
-        return _original_import(name, *args, **kwargs)
-
-    with mock.patch("builtins.__import__", side_effect=_raise_on_cdshealpix):
-        with pytest.raises(Exception) as exc_info:
-            io_utils.write_hats(sample, "/tmp/fake.hats")
-        assert "cdshealpix" in str(exc_info.value).lower()
-
-
 def test_supported_suffixes_includes_hats():
     """.hats is a recognized output format."""
     assert ".hats" in io_utils.SUPPORTED_SUFFIXES

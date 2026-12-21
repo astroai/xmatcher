@@ -30,6 +30,7 @@ from hats.pixel_math.spatial_index import compute_spatial_index  # noqa: E402
 from xmatcher import CatalogueSource, MatchSpec, hats_native  # noqa: E402
 from xmatcher.exceptions import CrossMatchError  # noqa: E402
 from xmatcher.hats_project import project_hats  # noqa: E402
+from xmatcher.hats_properties import hats_properties  # noqa: E402
 from xmatcher.ray_union import _write_hats_tree  # noqa: E402
 
 
@@ -195,7 +196,7 @@ def test_write_hats_tree_metadata_lists_every_partition(
                 "count": rows,
             }
         )
-    props = {"obs_collection": "t", "hats_col_ra": "ra", "hats_col_dec": "dec"}
+    props = hats_properties(name="t", ra_column="ra", dec_column="dec", epoch=None)
     assert _write_hats_tree(out, info, props) == {"rows": 5, "partitions": 3}
     _assert_conformant(out, 5, caplog)
 

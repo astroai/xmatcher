@@ -39,7 +39,7 @@ capped by ``max_tuples``.
 
 Output: ``<out>/dataset/Norder=…/Dir=…/Npix=….parquet`` — one disjoint NESTED tiling
 based on the hub footprint, plus
-root ``properties`` and ``partition_info.csv``, and
+root ``hats.properties`` and ``partition_info.csv``, and
 ``dataset/_metadata``/``_common_metadata``, readable via standard HATS
 readers.  Chunk outputs go to ``<out>/chunks/<key>.parquet`` and are skipped
 on resume when present.
@@ -72,6 +72,8 @@ import polars as pl
 from . import matchers, ray_cluster
 from .exceptions import CrossMatchError
 from .hats_native import _pixel_parquet_files
+from .hats_properties import hats_properties, named_columns, properties_epoch
+from .healpix import HEALPIX29, healpix29
 from .sources import CatalogueSource
 from .storage import LocalStorage, Storage, durable_replace, open_storage
 
@@ -84,8 +86,7 @@ DEFAULT_MAX_TUPLES = 10_000
 _BYTES_PER_ROW = 64.0
 _HUB_BLOCK = 50_000  # centre rows per distance batch
 _STATE_NAME = "resume.state"
-_HEALPIX_INDEX = "_healpix_29"
-_FIXED_COLS = {"sep_arcsec", "_src_cats", "_union_ra", "_union_dec", _HEALPIX_INDEX}
+_FIXED_COLS = {"sep_arcsec", "_src_cats", "_union_ra", "_union_dec", HEALPIX29}
 
 _LAST_PLAN: UnionPlan | None = None
 """Most recently built :class:`UnionPlan` (inspected by tests / ``doctor``)."""
@@ -1380,7 +1381,7 @@ def _empty_union(plan: UnionPlan) -> pl.DataFrame:
     schema.update(
         sep_arcsec=pl.Float64, _src_cats=pl.String, _union_ra=pl.Float64, _union_dec=pl.Float64
     )
-    schema[_HEALPIX_INDEX] = pl.Int64
+    schema[HEALPIX29] = pl.Int64
     return pl.DataFrame(schema=schema)
 
 
@@ -1730,44 +1731,32 @@ def _read_hats_properties(storage: Storage, rel: str) -> dict[str, str]:
     return props
 
 
-def _read_hub_props(plan: UnionPlan) -> dict[str, str]:
-    """The union tree's properties: the hub's, with the union's own columns.
+def _union_props(plan: UnionPlan, out: Path) -> dict[str, str]:
+    """The union tree's properties: its own name and columns, the hub's description.
 
-    ``hats_epoch`` follows the positions actually written: with a target
+    The hub's properties are read from any storage (``vos:`` included). The
+    coordinate epoch follows the positions actually written: with a target
     epoch every position was propagated there, so the hub's epoch would make
-    a reader apply the motion again.
+    a reader apply the motion again; without one the positions are the
+    hub's.
     """
     hub = plan.catalogues[0]
-    out: dict[str, str] = {}
     try:
-        storage = open_storage(hub.root)
-        if isinstance(storage, LocalStorage):
-            # HATS v1.0 names the file hats.properties; a tree carrying both
-            # keeps the legacy copy only for older readers.
-            for name in ("hats.properties", "properties"):
-                p = Path(storage.root) / hub.rel / name
-                if p.is_file():
-                    for line in p.read_text().splitlines():
-                        if "=" in line:
-                            k, _, v = line.partition("=")
-                            out[k.strip()] = v.strip()
-                    break
+        hub_props = _read_hats_properties(open_storage(hub.root), hub.rel)
     except OSError:
-        pass
-    out["hats_col_ra"] = "_union_ra"
-    out["hats_col_dec"] = "_union_dec"
-    out["hats_col_healpix"] = _HEALPIX_INDEX
-    out["hats_col_healpix_order"] = "29"
-    out["hats_ordering"] = "NESTED"
-    out.setdefault("hats_nested", "True")
-    out.setdefault("obs_collection", hub.name)
-    if plan.target_epoch is not None:
-        out["hats_epoch"] = f"J{float(plan.target_epoch):.3f}"
-    return out
+        hub_props = {}
+    epoch = plan.target_epoch if plan.target_epoch is not None else properties_epoch(hub_props)
+    return hats_properties(
+        name=out.name,
+        ra_column="_union_ra",
+        dec_column="_union_dec",
+        epoch=epoch,
+        healpix_column=HEALPIX29,
+        inherited=hub_props,
+    )
 
 
 def _props_text(props: dict[str, str]) -> str:
-    props.setdefault("dataproduct_type", "object")
     return "".join(f"{k}={props[k]}\n" for k in sorted(props))
 
 
@@ -1804,6 +1793,17 @@ def _atomic_write_text(text: str, dest: Path) -> None:
         tmp.unlink(missing_ok=True)
 
 
+#: Root metadata files of a tree: a rewrite or a fresh run replaces all of them.
+_TREE_METADATA = (
+    "hats.properties",
+    "properties",
+    "partition_info.csv",
+    "partition_info.parquet",
+    "dataset/partition_info.csv",
+    "dataset/partition_info.parquet",
+)
+
+
 def _write_hats_tree(
     out: Path,
     info_rows: Sequence[dict[str, Any]],
@@ -1820,9 +1820,16 @@ def _write_hats_tree(
     ``.parquet`` suffix.
 
     Layout follows the HATS spec (and ``hats.io.validation`` strict mode):
-    root ``properties`` and ``partition_info.csv``; ``dataset/`` holds only
-    the pixel files and ``_common_metadata``. By default it also writes
-    ``_metadata``, which carries every partition's row-group footers.
+    root ``hats.properties`` and ``partition_info.csv``; ``dataset/`` holds
+    only the pixel files and ``_common_metadata``. By default it also writes
+    ``_metadata``, which carries every partition's row-group footers. Older
+    metadata a previous run left (a legacy ``properties``, a
+    ``partition_info.parquet``) is removed, so no reader finds stale counts.
+
+    ``props`` come from :func:`xmatcher.hats_properties.hats_properties`;
+    this adds ``hats_nrows``, ``hats_max_depth``, ``hats_npix_suffix`` and
+    ``hats_version=v1.0``, and raises when a column they name is not in the
+    tree.
 
     Returns ``{"rows": total, "partitions": n}``.
     """
@@ -1871,14 +1878,23 @@ def _write_hats_tree(
             footer.set_file_path(rel)
             footers.append(footer)
         sizes.append(path.stat().st_size)
+    if arrow_schema is not None:
+        missing = [c for c in named_columns(props) if c not in arrow_schema.names]
+        if missing:
+            raise CrossMatchError(
+                f"HATS properties name column(s) {missing} that the tree at {out} does not have"
+            )
     info = info.with_columns(pl.Series("file_size", sizes, dtype=pl.Int64))
+    for name in _TREE_METADATA:
+        if name not in ("hats.properties", "partition_info.csv"):
+            (out / name).unlink(missing_ok=True)
     _atomic_write_csv(info, out / "partition_info.csv")
     total = int(info["count"].sum()) if info.height else 0
     tree_props = dict(props)
     tree_props["hats_nrows"] = str(total)
     tree_props["hats_npix_suffix"] = ".parquet"
-    if info.height:
-        tree_props["hats_max_depth"] = str(int(info["Norder"].max()))  # type: ignore[arg-type]
+    tree_props["hats_version"] = "v1.0"
+    tree_props["hats_max_depth"] = str(int(info["Norder"].max())) if info.height else "0"  # type: ignore[arg-type]
     # HATS v1.0 names the file hats.properties; hats 0.12 reads no other name.
     _atomic_write_text(_props_text(tree_props), out / "hats.properties")
     if arrow_schema is not None:
@@ -1938,7 +1954,6 @@ def _assemble(plan: UnionPlan) -> dict[str, Any]:
     )
     max_hub_order = max(p.order for p in hub_parts)
     route = _hub_router(hub_parts, max_hub_order)
-    healpix = _cdshealpix()
     for src in files:
         for frame in pl.scan_parquet(src).collect_batches(
             chunk_size=_HUB_BLOCK, engine="streaming"
@@ -1947,14 +1962,12 @@ def _assemble(plan: UnionPlan) -> dict[str, Any]:
             # Route all chunks (including moved sources and secondary-only rows)
             # through the hub tiling; copying each input's tile creates overlapping
             # parent/child output pixels and null advertised coordinate columns.
-            spatial_index = matchers._pixellate(
-                healpix,
+            spatial_index = healpix29(
                 frame["_union_ra"].cast(pl.Float64).to_numpy(),
                 frame["_union_dec"].cast(pl.Float64).to_numpy(),
-                29,
                 label="union output",
             )
-            frame = frame.with_columns(pl.Series(_HEALPIX_INDEX, spatial_index))
+            frame = frame.with_columns(pl.Series(HEALPIX29, spatial_index))
             hub_idx, outside_pix = route(spatial_index)
             for key, sub in (
                 frame.with_columns(pl.Series("_hub", hub_idx))
@@ -2009,7 +2022,7 @@ def _assemble(plan: UnionPlan) -> dict[str, Any]:
         )
     shutil.rmtree(staging)
     # the union's row count (set by the writer), never the hub's inherited one
-    stats = _write_hats_tree(out, info, _read_hub_props(plan))
+    stats = _write_hats_tree(out, info, _union_props(plan, out))
     # Repartitioning moves rows between files; it must neither drop nor
     # duplicate one.
     chunk_rows = sum(_parquet_row_count(path) for path in files)
@@ -2290,7 +2303,7 @@ def ray_union_match(
             for sub in ("chunks", "dataset"):
                 if (out / sub).exists():
                     shutil.rmtree(out / sub)
-            for name in ("properties", "hats.properties", "partition_info.csv"):
+            for name in _TREE_METADATA:
                 (out / name).unlink(missing_ok=True)
 
         if progress_cb:

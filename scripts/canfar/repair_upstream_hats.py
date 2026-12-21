@@ -38,7 +38,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from xmatcher.qa_hats import qa_hats
+from xmatcher.hats_qa import qa_hats
 from xmatcher.repair_hats import (
     deduplicate_hats_tree,
     fix_acl_public,

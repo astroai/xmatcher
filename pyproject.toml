@@ -34,6 +34,8 @@ dependencies = [
     "pyvo >= 1.8",
     # Matching, association statistics, epoch propagation and HEALPix.
     "torchsky >= 0.6.0",
+    # The HEALPix rule of HATS (_healpix_29, partitions): every writer, repair and QA check.
+    "cdshealpix >= 0.8",
     # FITS tables (torchsky depends on it as well).
     "torchfits >= 1.3.3",
 ]
@@ -42,17 +44,16 @@ dependencies = [
 # VizieR and CDS XMatch remote service backends.
 cds = ["astroquery>=0.4.11"]
 # HATS / HiPSCat catalogue support.
-hats = ["hats>=0.12", "cdshealpix>=0.8"]
+hats = ["hats>=0.12"]
 # Native HATS+Ray pixel matcher.
-hats-ray = ["hats>=0.12", "ray[default]==2.61.0", "cdshealpix>=0.8"]
+hats-ray = ["hats>=0.12", "ray[default]==2.61.0"]
 # Ray distributed engine (parallel HEALPix pixel-batch matching).
-ray = ["ray[default]==2.61.0", "cdshealpix>=0.8"]
+ray = ["ray[default]==2.61.0"]
 # matcher="ml" (Random Forest) and matcher="xgb" (XGBoost).
 ml = ["scikit-learn>=1.4", "xgboost>=2", "joblib"]
 # Convenience bundle containing all optional runtime features.
 all = [
     "astroquery>=0.4.11",
-    "cdshealpix>=0.8",
     "hats>=0.12",
     "ray[default]==2.61.0",
     "scikit-learn>=1.4",

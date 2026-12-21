@@ -318,7 +318,9 @@ def test_anchor_target_epoch_moves_coordinates_and_stamps_metadata(
         for line in (out / "hats.properties").read_text().splitlines()
         if "=" in line
     )
-    assert props["hats_epoch"] == "J2020.000"
+    assert props["hats_coordinate_epoch"] == "J2020.0"
+    assert "hats_epoch" not in props
+    assert props["hats_version"] == "v1.0"
     assert props["hats_nrows"] == "3"
     # 500-1000 mas/yr over eight years is several arcsec: a warning, not a match.
     assert result["survey_pm_warn"].to_list() == [True, True, True]

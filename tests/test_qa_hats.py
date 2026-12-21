@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
+from typing import Any
 
 import cdshealpix
 import numpy as np
@@ -14,7 +17,7 @@ import pyarrow.parquet as pq
 from astropy.coordinates import Latitude, Longitude
 
 from xmatcher import cli, hats_native, mirror
-from xmatcher.qa_hats import _propagate_unit_vec, qa_hats
+from xmatcher.hats_qa import _propagate_unit_vec, qa_hats
 
 
 def _hp29(ra: np.ndarray, dec: np.ndarray) -> np.ndarray:
@@ -516,7 +519,14 @@ def test_qa_hats_ra_zero_wrap_pm_sign_and_cross_partition_dup_ids(tmp_path: Path
     pm = report["layers"]["layer4_astrometry"]["gaia_pm_sign_check"]
     assert pm["status"] == "pass"
     assert pm["median_sep_propagated_arcsec"] < 0.05
-    assert report["layers"]["layer6_usability_acl"]["cone_search_smoke"]["status"] == "ok"
+    assert report["layers"]["layer6_usability_acl"]["cone_search"]["status"] == "ok"
+
+
+def _refresh_file_sizes(tree: Path) -> None:
+    """Record the sizes of rewritten partition files, as a writer would."""
+    info = pl.read_csv(tree / "partition_info.csv")
+    sizes = [(tree / "dataset" / f"{loc}.parquet").stat().st_size for loc in info["file_loc"]]
+    info.with_columns(pl.Series("file_size", sizes)).write_csv(tree / "partition_info.csv")
 
 
 def test_qa_hats_unknown_epoch_warns_and_cli_epoch_override_passes(tmp_path: Path) -> None:
@@ -535,6 +545,7 @@ def test_qa_hats_unknown_epoch_warns_and_cli_epoch_override_passes(tmp_path: Pat
     )
     for _, _, pfile in hats_native.list_hats_pixels(target_dir):
         pl.read_parquet(pfile).drop("epochMean").write_parquet(pfile)
+    _refresh_file_sizes(target_dir)
 
     # Without --epoch: L4 must WARN with diagnosis == unknown_epoch (never FAIL by assuming J2000).
     rep_warn = qa_hats(
@@ -633,32 +644,48 @@ def test_qa_hats_auto_phot_excludes_non_mag_and_ps1_ndet_ignores_npt(tmp_path: P
     assert ndet["nDetections"]["ge_3"]["with_finite_phot"] == 10
 
 
-def test_qa_hats_legacy_properties_skips_hats_012_warn(tmp_path: Path, monkeypatch) -> None:
-    """Legacy ``properties``-only trees stay L1 PASS when hats>=0.12 fails but polars+xmatcher succeed."""
-    import hats
+_SMALL = pl.DataFrame(
+    {
+        "source_id": [1, 2, 3, 4],
+        "ra": [20.0, 20.1, 20.2, 20.3],
+        "dec": [5.0, 5.1, 5.2, 5.3],
+        "gmag": [17.0, 17.5, 18.0, 18.5],
+    }
+)
 
-    df = pl.DataFrame(
-        {
-            "source_id": [1, 2, 3, 4],
-            "ra": [20.0, 20.1, 20.2, 20.3],
-            "dec": [5.0, 5.1, 5.2, 5.3],
-            "gmag": [17.0, 17.5, 18.0, 18.5],
-        }
-    )
+
+def _legacy_tree(tmp_path: Path) -> Path:
     tree = tmp_path / "legacy_props"
-    mirror._write_hats_native(df, tree, ra_column="ra", dec_column="dec", threshold=100)
+    mirror._write_hats_native(_SMALL, tree, ra_column="ra", dec_column="dec", threshold=100)
     # a legacy v0 tree: only the old ``properties`` name
     (tree / "hats.properties").rename(tree / "properties")
+    return tree
 
-    def _fail_hats_012(_path: str):
-        raise ValueError("Failed to read HATS at location (hats 0.12 requires hats.properties)")
 
-    monkeypatch.setattr(hats, "read_hats", _fail_hats_012)
-    rep = qa_hats(tree, tmp_path / "qa_legacy")
+def test_qa_hats_legacy_properties_skips_hats_012_warn(tmp_path: Path) -> None:
+    """Legacy ``properties``-only trees stay L1 PASS when hats>=0.12 finds no hats.properties
+    but polars+xmatcher succeed."""
+    rep = qa_hats(_legacy_tree(tmp_path), tmp_path / "qa_legacy")
     l1 = rep["layers"]["layer1_structure"]
     assert l1["verdict"] == "PASS"
     assert l1["interop"]["hats_read_hats"]["status"] == "skipped_legacy_properties"
     assert l1["warnings"] == []
+
+
+def test_qa_hats_reports_other_reader_errors(tmp_path: Path, monkeypatch) -> None:
+    """Audit 2026-12-21 Q6: only a missing hats.properties is skipped; other errors are not,
+    and a v1.0 tree is never skipped as a version problem."""
+    import hats
+
+    def _broken(_path: str):
+        raise ValueError("partition_info names a pixel twice")
+
+    monkeypatch.setattr(hats, "read_hats", _broken)
+    for tree in (_legacy_tree(tmp_path / "legacy"), _write_hats_v1(tmp_path / "v1", _SMALL)):
+        l1 = qa_hats(tree, tmp_path / f"qa_{tree.name}")["layers"]["layer1_structure"]
+        assert l1["interop"]["hats_read_hats"]["status"] == "fail"
+        assert l1["verdict"] == "FAIL"
+        assert any("partition_info names a pixel twice" in i for i in l1["issues"])
 
 
 def test_reference_columns_are_not_taken_for_magnitudes():
@@ -666,7 +693,7 @@ def test_reference_columns_are_not_taken_for_magnitudes():
     # start with a band letter and m are not magnitudes; 2MASS, Gaia and VizieR names are
     import pyarrow as pa
 
-    from xmatcher.qa_hats import QAConfig, _select_phot_and_err_cols
+    from xmatcher.hats_qa import QAConfig, _select_phot_and_err_cols
 
     numeric = ["j_m", "j_m_ext", "Gmag", "Vmag1", "phot_g_mean_mag", "r_Mass"]
     text = ["r_Mg1", "r_Mn1", "r_Mo1", "h_merge", "Hmag"]
@@ -676,3 +703,139 @@ def test_reference_columns_are_not_taken_for_magnitudes():
     )
     assert phot == ["j_m", "j_m_ext", "Gmag", "Vmag1", "phot_g_mean_mag"]
     assert str_phot == ["Hmag"]
+
+
+# --------------------------------------------------------------------------- #
+# Audit 2026-12-21 Q6: verdicts that were wrong
+# --------------------------------------------------------------------------- #
+def _spread_frame(n: int, seed: int = 1, **extra: Any) -> pl.DataFrame:
+    rng = np.random.default_rng(seed)
+    return pl.DataFrame(
+        {
+            "source_id": np.arange(n, dtype=np.int64),
+            "ra": rng.uniform(0, 360, n),
+            "dec": rng.uniform(-70, 70, n),
+            **extra,
+        }
+    )
+
+
+def test_partition_info_fields_are_checked_against_the_files(tmp_path: Path) -> None:
+    tree = _write_hats_v1(tmp_path / "t", _spread_frame(60), threshold=10)
+    assert qa_hats(tree, tmp_path / "qa0")["layers"]["layer1_structure"]["verdict"] == "PASS"
+    info = pl.read_csv(tree / "partition_info.csv")
+    good = info.clone()
+    row = pl.int_range(pl.len())
+    loc = pl.col("file_loc")
+    info = info.with_columns(
+        pl.when(row == 0).then(pl.col("count") + 1).otherwise(pl.col("count")),
+        pl.when(row == 1).then(pl.col("Nfiles") + 1).otherwise(pl.col("Nfiles")),
+        pl.when(row == 2).then(pl.col("Dir") + 1).otherwise(pl.col("Dir")),
+        pl.when(row == 3).then(pl.col("file_size") - 1).otherwise(pl.col("file_size")),
+        pl.when(row == 4).then(loc.shift(1)).otherwise(loc),
+    )
+    info.write_csv(tree / "partition_info.csv")
+    issues = qa_hats(tree, tmp_path / "qa1")["layers"]["layer1_structure"]["issues"]
+    assert any("have count != the rows" in i for i in issues), issues
+    assert any("have Nfiles != the files" in i for i in issues), issues
+    assert any("have Dir != Npix" in i for i in issues), issues
+    assert any("1 row(s) of partition_info.csv have file_size" in i for i in issues), issues
+    assert any("1 row(s) of partition_info.csv have a file_loc" in i for i in issues), issues
+
+    # A second index that disagrees with the first (a stale parquet copy) is a failure.
+    good.write_csv(tree / "partition_info.csv")
+    good.with_columns(pl.col("count") * 2).write_parquet(tree / "partition_info.parquet")
+    l1 = qa_hats(tree, tmp_path / "qa2")["layers"]["layer1_structure"]
+    assert any(
+        "partition_info.csv disagrees with partition_info.parquet" in i for i in l1["issues"]
+    )
+
+
+def test_schema_mismatch_count_is_exact(tmp_path: Path) -> None:
+    tree = _write_hats_v1(tmp_path / "t", _spread_frame(300, g=np.full(300, 18.0)), threshold=5)
+    parts = hats_native.list_hats_pixels(tree)
+    assert len(parts) > 23
+    for _, _, path in parts[1:23]:
+        pl.read_parquet(path).with_columns(pl.col("g").cast(pl.Float32)).write_parquet(path)
+    l1 = qa_hats(tree, tmp_path / "qa")["layers"]["layer1_structure"]
+    assert l1["n_schema_mismatches"] == 22
+    assert len(l1["schema_mismatches"]) == 20
+    assert any("22 file(s) differ" in i for i in l1["issues"])
+
+
+def test_epoch_format_is_not_fixed_by_a_batch_without_epochs(tmp_path: Path) -> None:
+    """A first partition holding only sentinels must not make later MJDs read as years."""
+    df = _spread_frame(40)
+    first_cell = df.with_columns(pl.lit(0.0).alias("obs_time"))
+    tree = _write_hats_v1(tmp_path / "t", first_cell, threshold=10)
+    parts = hats_native.list_hats_pixels(tree)
+    for i, (_, _, path) in enumerate(parts):
+        frame = pl.read_parquet(path)
+        if i:
+            frame = frame.with_columns(pl.lit(58000.0).alias("obs_time"))  # MJD 2017.8
+        frame.write_parquet(path)
+    l4 = qa_hats(tree, tmp_path / "qa", epoch_col="obs_time")["layers"]["layer4_astrometry"]
+    assert l4["epoch"]["epoch_format"] == "mjd"
+    assert l4["epoch"]["out_of_1990_2030"] == 0
+
+
+def test_every_photometric_column_is_audited(tmp_path: Path) -> None:
+    mags = {f"mag_{i}": np.full(20, 18.0) for i in range(30)}
+    tree = _write_hats_v1(tmp_path / "t", _spread_frame(20, **mags), threshold=100)
+    l5 = qa_hats(tree, tmp_path / "qa")["layers"]["layer5_photometry"]
+    assert len(l5["photometry"]) == 30
+
+
+def test_duplicate_check_warns_when_it_samples(tmp_path: Path, monkeypatch) -> None:
+    tree = _write_hats_v1(tmp_path / "t", _spread_frame(40), threshold=10)
+    monkeypatch.setattr(sys.modules[qa_hats.__module__], "_MAX_CROSS_PART_HASHES", 8)
+    l3 = qa_hats(tree, tmp_path / "qa")["layers"]["layer3_keys"]
+    assert l3["verdict"] == "WARN"
+    assert any("sampled 1 in" in w for w in l3["warnings"])
+    assert l3["cross_partition_mode"].startswith("hash_sampled")
+
+
+def test_ivar_is_a_word_of_the_column_name() -> None:
+    from xmatcher.hats_qa import _is_ivar
+
+    assert _is_ivar("FLUX_IVAR_G") and _is_ivar("psfFluxIvar") and _is_ivar("ivar_r")
+    assert not _is_ivar("RIVAR_FLAG") and not _is_ivar("DIVARIANT_ERR")
+
+
+def test_cone_search_reads_the_neighbour_partition(tmp_path: Path) -> None:
+    """Two rows 51" apart on either side of a base-cell vertex: the cone around one must
+    find both, reading two partitions."""
+    from xmatcher.healpix import healpix
+
+    ra = np.array([44.995, 45.005])
+    dec = np.array([-0.005, 0.005])
+    assert healpix(ra[:1], dec[:1], 0)[0] != healpix(ra[1:], dec[1:], 0)[0]
+    df = pl.DataFrame({"source_id": [1, 2], "ra": ra, "dec": dec})
+    tree = _write_hats_v1(tmp_path / "t", df, threshold=100)
+    assert len(hats_native.list_hats_pixels(tree)) == 2
+    cone = qa_hats(tree, tmp_path / "qa")["layers"]["layer6_usability_acl"]["cone_search"]
+    assert cone["status"] == "ok"
+    assert cone["n_matches"] == 2
+    assert len(cone["partitions_queried"]) == 2
+
+
+def test_acl_check_covers_every_sampled_file(tmp_path: Path) -> None:
+    tree = _write_hats_v1(tmp_path / "t", _spread_frame(300), threshold=5)
+    n_files = sum(1 for _ in (tree / "dataset").rglob("Npix=*.parquet"))
+    assert n_files > 25
+    acl = qa_hats(tree, tmp_path / "qa", expect_acl="public")["layers"]["layer6_usability_acl"]
+    assert acl["acl"]["paths_checked"] >= n_files
+
+
+def test_the_package_name_is_the_function_whatever_is_imported_first() -> None:
+    """PR #234 follow-up: the module is ``hats_qa``, so importing it (as repair_hats and the
+    CLI do) never replaces the package's ``qa_hats`` function with a module."""
+    code = (
+        "from xmatcher.hats_qa import QAConfig\n"
+        "import xmatcher.repair_hats\n"
+        "from xmatcher import qa_hats\n"
+        "assert callable(qa_hats), qa_hats\n"
+        "import xmatcher\n"
+        "assert xmatcher.qa_hats is qa_hats, xmatcher.qa_hats\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)

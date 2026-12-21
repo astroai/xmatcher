@@ -365,14 +365,16 @@ xmatcher adopt hats <path-or-url> [--name NAME] [--alias ALIAS] [--dry-run]
   serves gets a new archive block in the user configuration (named after the
   public short name, else `tap_<host>`).
 - `table`: table id (e.g. `II/349/ps1` or `ls_dr10.tractor`); with `hats`, a
-  local tree path or an `http(s)` HATS URL.
+  local tree path or a remote HATS tree (`http(s)://`, `vos:`, `s3://` or
+  `hf://`).
 
 With `hats`, the entry is drafted from the tree's `properties` (coordinate,
 id and epoch columns, `hats_nrows`, `obs_collection`) and, for a local tree,
 its `dataset/_common_metadata` schema (motion, parallax and positional-error
 columns). A local tree with a sync record gets the upstream URL as
 `access_identifier` and the path in `local_paths`; otherwise the path is the
-`access_identifier`. Fields that metadata cannot confirm (units, epochs) are
+`access_identifier`; a local tree whose sync record shows an unfinished
+re-sync is refused. Fields that metadata cannot confirm (units, epochs) are
 printed as `# unverified:` lines. Nothing is written to the tree.
 
 ### Options
@@ -495,25 +497,37 @@ Checks a local HATS v0 or v1.0 catalogue in bounded memory and writes
 `qa_report.json` and a Markdown summary, `QA_REPORT.md`, to `--output-dir`.
 Six layers each report PASS, WARN or FAIL:
 
-1. Structure: `hats.properties` or `properties`, NESTED ordering,
-   `partition_info` against the Parquet files, one schema across all
-   partitions (string-typed photometry is flagged), and the row count against
-   `hats_nrows`.
+1. Structure: `hats.properties` or `properties`, NESTED ordering, and the
+   partition index (`partition_info.parquet` or `.csv`) against the Parquet
+   files: the same partitions, and each row's `Dir`, `Nfiles`, `count`,
+   `file_size` and `file_loc` matching the files. When a tree has more than
+   one index, they must agree. Also one schema across all files (with the
+   exact number of files that differ; string-typed photometry is flagged),
+   the row count against `hats_nrows`, and whether polars, xmatcher, `hats`
+   and `lsdb` can open the tree. A reader error fails the layer; only a legacy
+   tree with no `hats.properties`, which `hats` 0.12 and later cannot open,
+   is skipped.
 2. Coordinates and HEALPix: finite RA/Dec in range, `_healpix_29` against
    `cdshealpix`, rows outside their partition, and the footprint.
 3. Identifiers: the `--id-cols` key is non-null and unique within and across
-   partitions.
+   partitions. Above 4 million rows the check across partitions samples the
+   identifiers, and the layer warns that it did.
 4. Astrometry and epochs: the epoch range and placeholder values, positional
    error quantiles, positive-definite covariances and, with `--gaia-ref`, the
-   sign of high proper motions.
-5. Photometry: finite fractions, quantiles and placeholder values per band,
-   and, with `--gaia-ref`, a bright-star colour check.
-6. Usability: a cone search, a column projection and, with `--expect-acl`, the
-   POSIX world-access policy.
+   sign of high proper motions. The format of `--epoch-col` is detected from
+   the first real values, never from placeholders.
+5. Photometry: finite fractions, quantiles and placeholder values for every
+   band, and, with `--gaia-ref`, a bright-star colour check.
+6. Usability: a 60-arcsecond cone search through the partition index (the
+   partitions the cone overlaps, neighbours included, must return the row at
+   its centre), a column projection and, with `--expect-acl`, the POSIX
+   world-access policy of every sampled partition and file.
 
 Layer 1 reads every partition; `--sample-parts` limits the row-level layers
-to a deterministic sample. The exit status is `0` for PASS or WARN and `1` when
-any layer fails. The same checks run from Python as `xmatcher.qa_hats` (see the
+to a deterministic sample. The exit status is `0` for PASS or WARN, `1` when
+any layer fails, and `2` when the check cannot run (a missing tree, an
+unreadable file, a read-only output directory or invalid options). The same
+checks run from Python as `xmatcher.qa_hats` (see the
 [API](api.md#hats-quality-checks-and-repair)).
 
 ```bash

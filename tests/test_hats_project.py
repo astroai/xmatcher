@@ -334,3 +334,76 @@ def test_project_hats_keeps_zero_row_partitions(wide_hats: Path, tmp_path: Path)
     assert projected.is_file()
     info = pl.read_csv(out / "partition_info.csv")
     assert info.filter(pl.col("file_loc") == "Norder=1/Dir=0/Npix=1")["count"].to_list() == [0]
+
+
+# --------------------------------------------------------------------------- #
+# Audit 2026-12-21 C11: validate before the resume state; check resumed schemas
+# --------------------------------------------------------------------------- #
+class _Served:
+    """Serve a local tree over HTTP for the duration of a ``with`` block."""
+
+    def __init__(self, root: Path) -> None:
+        handler = functools.partial(SimpleHTTPRequestHandler, directory=str(root))
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def __enter__(self) -> CatalogueSource:
+        self.thread.start()
+        return CatalogueSource(
+            name="remote",
+            is_local=False,
+            access_method="hats",
+            access_identifier=f"http://127.0.0.1:{self.server.server_port}/",
+            ra_column="ra",
+            dec_column="dec",
+            id_column="id",
+        )
+
+    def __exit__(self, *exc: object) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+
+def test_https_projection_writes_no_state_for_a_missing_column(
+    wide_hats: Path, tmp_path: Path
+) -> None:
+    out = tmp_path / "remote_narrow"
+    with (
+        _Served(wide_hats) as remote,
+        pytest.raises(CrossMatchError, match="not in the HATS schema"),
+    ):
+        project_hats(remote, out, ["id", "nope"], rate_limit_rps=0.0)
+    assert not (out / "project.state").exists()
+
+
+def test_https_resume_state_names_the_validated_columns(wide_hats: Path, tmp_path: Path) -> None:
+    out = tmp_path / "remote_narrow"
+    with _Served(wide_hats) as remote:
+        project_hats(remote, out, ["id", "ra", "id"], rate_limit_rps=0.0)
+        # The same projection asked without the repeated column resumes.
+        stats = project_hats(remote, out, ["id", "ra"], rate_limit_rps=0.0, resume=True)
+    assert stats["columns"] == ["id", "ra"]
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_resume_refuses_a_partition_with_another_schema(
+    wide_hats: Path, tmp_path: Path, remote: bool
+) -> None:
+    out = tmp_path / "narrow"
+    columns = ["id", "ra", "dec"]
+
+    def run(src: CatalogueSource, **kw: object) -> None:
+        if remote:
+            project_hats(src, out, columns, rate_limit_rps=0.0, **kw)  # type: ignore[arg-type]
+        else:
+            project_hats(src, out, columns, sync=False, **kw)  # type: ignore[arg-type]
+
+    with _Served(wide_hats) as served:
+        src = served if remote else _source(wide_hats)
+        run(src)
+        part = next((out / "dataset").glob("Norder=*/*/*.parquet"))
+        # Same rows, another type: a row count check alone would accept it.
+        pl.read_parquet(part).with_columns(pl.col("ra").cast(pl.Float32)).write_parquet(part)
+        with pytest.raises(CrossMatchError, match="project-hats resume"):
+            run(src, resume=True)
