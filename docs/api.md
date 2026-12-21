@@ -315,7 +315,6 @@ def nway_match(
     radius_arcsec: float = 1.0,
     prior_columns: list[str] | None = None,
     max_tuples_per_source: int = 10_000,
-    chunk_size: int = 50_000,
     hats_threshold: int = 100_000,
     progress_cb: Callable[[str], None] | None = None,
     **params: Any,
@@ -340,8 +339,6 @@ per-catalogue error floor), used in full. Candidates pass a $\chi^2_2$ gate
 - `max_tuples_per_source`: primaries with more hypotheses are enumerated
   best-first, with a certified bound on the omitted posterior mass; `0`
   enumerates every hypothesis.
-- `chunk_size`: validated (integer $\ge 1$) and otherwise unused; the
-  association runs in one pass.
 - `hats_threshold`: maximum rows per HEALPix pixel for `.hats` output.
 - `engine`: only `"auto"` and `"fast"` are meaningful. Any other value logs a
   warning and runs in process, or raises `CrossMatchError` under

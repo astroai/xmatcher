@@ -565,5 +565,4 @@ def test_nway_rejects_photometric_prior_missing_from_catalogue(gaia_csv, allwise
             radius_arcsec=2.0,
             prior_columns=["phot_g_mean_mag"],
             max_tuples_per_source=5_000,
-            chunk_size=10_000,
         )

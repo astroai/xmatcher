@@ -466,23 +466,6 @@ def test_native_hats_margin_honours_radii_larger_than_adjacent_pixels():
     assert distant in hats_native.margin_pixels(order, centre, 4 * 3600, [distant])
 
 
-def test_nway_photometric_score_is_independent_of_chunk_size():
-    from xmatcher import CrossMatch
-
-    left = pl.DataFrame(
-        {"ra": [0.0, 1.0, 2.0], "dec": [0.0] * 3, "mag": [0.0, 5.0, 10.0], "err": [10000.0] * 3}
-    )
-    right = left.with_columns(pl.Series("mag", [0.1, 5.2, 10.3]))
-    params = {f"{coord}_err_column_{side}": "err" for side in (1, 2) for coord in ("ra", "dec")}
-    scores = []
-    for chunk_size in (1, 3):
-        out = CrossMatch().nway_match(
-            [left, right], prior_columns=["mag"], chunk_size=chunk_size, **params
-        )
-        scores.append(out.sort("ra")["p_match"].to_numpy())
-    np.testing.assert_allclose(scores[0], scores[1], rtol=0.0, atol=1e-14)
-
-
 def test_nway_empty_result_retains_input_schema():
     from xmatcher import CrossMatch
 

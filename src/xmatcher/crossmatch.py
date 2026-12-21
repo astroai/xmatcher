@@ -2547,7 +2547,6 @@ class CrossMatch:
         radius_arcsec: float = 1.0,
         prior_columns: list[str] | None = None,
         max_tuples_per_source: int = 10_000,
-        chunk_size: int = 50_000,
         hats_threshold: int = 100_000,
         progress_cb: Callable[[str], None] | None = None,
         **params: Any,
@@ -2585,8 +2584,6 @@ class CrossMatch:
             Primaries with more hypotheses are enumerated best-first, with a
             certified bound on the posterior mass left out (no silent cut);
             0 enumerates every hypothesis.
-        chunk_size : int
-            Accepted for compatibility; the association runs in one pass.
         hats_threshold : int
             Max rows per HEALPix pixel for .hats output (default 100 000).
         **params
@@ -2621,17 +2618,9 @@ class CrossMatch:
             raise CrossMatchError(
                 "nway_match requires at least 2 catalogues, got %d" % len(catalogues)
             )
-        for name, value, minimum in (
-            ("chunk_size", chunk_size, 1),
-            ("max_tuples_per_source", max_tuples_per_source, 0),
-        ):
-            if (
-                isinstance(value, bool)
-                or not np.isfinite(value)
-                or int(value) != value
-                or value < minimum
-            ):
-                raise CrossMatchError(f"{name} must be an integer >= {minimum}")
+        value = max_tuples_per_source
+        if isinstance(value, bool) or not np.isfinite(value) or int(value) != value or value < 0:
+            raise CrossMatchError("max_tuples_per_source must be an integer >= 0")
         lr_q = params.get("lr_q")
         if lr_q is not None and not (np.isfinite(float(lr_q)) and 0.0 <= float(lr_q) <= 1.0):
             raise CrossMatchError("lr_q must be finite and in [0, 1]")
