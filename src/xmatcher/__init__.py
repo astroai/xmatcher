@@ -45,6 +45,8 @@ _EXPORTS = {
     "ConfigError": "exceptions",
     "ReadOnlyRootError": "exceptions",
     "InputError": "exceptions",
+    "OptionError": "exceptions",
+    "UnknownOptionError": "exceptions",
     "TapError": "exceptions",
     "StiltsError": "exceptions",
     "FrameLike": "io_utils",
@@ -89,6 +91,8 @@ __all__ = [
     "ConfigError",
     "ReadOnlyRootError",
     "InputError",
+    "OptionError",
+    "UnknownOptionError",
     "TapError",
     "StiltsError",
     "FrameLike",
@@ -137,9 +141,11 @@ if TYPE_CHECKING:
         ConfigError,
         CrossMatchError,
         InputError,
+        OptionError,
         ReadOnlyRootError,
         StiltsError,
         TapError,
+        UnknownOptionError,
     )
     from .hats_export import export_hats, scan_hats
     from .hats_project import project_hats

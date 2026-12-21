@@ -1023,18 +1023,19 @@ functions for component, component-delta and member-equivalence releases.
 `xmatcher` raises these public exceptions; all derive from `CrossMatchError`:
 
 ```text
-CrossMatchError     (base class; matching and request errors)
-├── ConfigError     (missing, malformed or invalid registry YAML)
-├── InputError      (unreadable or unsupported input or output)
-├── TapError        (failed TAP query or job)
-└── StiltsError     (STILTS subprocess failure or missing STILTS)
+CrossMatchError          (base class; matching and request errors)
+├── ConfigError          (missing, malformed or invalid registry YAML)
+│   └── ReadOnlyRootError (a write inside a read-only community root)
+├── InputError           (unreadable or unsupported input or output)
+├── OptionError          (invalid MatchSpec/MatchRequest value; also a ValueError)
+├── UnknownOptionError   (unknown **params keyword; also a TypeError)
+├── TapError             (failed TAP query or job)
+└── StiltsError          (STILTS subprocess failure or missing STILTS)
 ```
 
 `CrossMatchError.source`, when set, holds the user-supplied identifier that
-caused the error; `InputError(message, *, source=None)` sets it. Two
-validation errors are not `CrossMatchError` subclasses: invalid
-`MatchSpec`/`MatchRequest` field values raise `ValueError`, and unknown
-`**params` keywords raise `TypeError`.
+caused the error; `InputError(message, *, source=None)` sets it. One
+`except CrossMatchError` catches every xmatcher error.
 
 ---
 

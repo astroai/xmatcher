@@ -2769,6 +2769,9 @@ def _execute_match(args, cm: CrossMatch, console: Console) -> int:
     if getattr(args, "anchor_partitions", None) and args.engine != "ray-anchor":
         console.error("Error: --anchor-partitions applies only to --engine ray-anchor.")
         return 2
+    if args.fof_match and args.union_match:
+        console.error("Error: --fof and --union are different outputs; choose one.")
+        return 2
     params = _build_params(args)
     n = len(args.catalogues)
     label = f"Cross-matching {n} catalogue{'s' if n != 1 else ''}"

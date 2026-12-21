@@ -54,7 +54,7 @@ from .astro_utils import (
     validate_epoch_unit,
     validate_observer,
 )
-from .exceptions import CrossMatchError, InputError
+from .exceptions import CrossMatchError, InputError, OptionError
 from .sources import (
     ASTROMETRIC_COVARIANCE_KEYS,
     CatalogueSource,
@@ -201,67 +201,69 @@ class MatchSpec:
             if self.target_epoch is not None:
                 self.target_epoch = float(self.target_epoch)
         except (TypeError, ValueError) as exc:
-            raise ValueError(
+            raise OptionError(
                 "radius_arcsec, max_error, lr_q, and target_epoch must be numeric"
             ) from exc
         if not math.isfinite(self.radius_arcsec) or not 0.0 < self.radius_arcsec <= 648_000.0:
-            raise ValueError("radius_arcsec must be finite and in (0, 648000]")
+            raise OptionError("radius_arcsec must be finite and in (0, 648000]")
         if not math.isfinite(self.max_error) or self.max_error <= 0.0:
-            raise ValueError("max_error must be finite and positive")
+            raise OptionError("max_error must be finite and positive")
         if not math.isfinite(self.lr_q) or not 0.0 <= self.lr_q <= 1.0:
-            raise ValueError("lr_q must be finite and in [0, 1]")
+            raise OptionError("lr_q must be finite and in [0, 1]")
         if self.target_epoch is not None and not math.isfinite(self.target_epoch):
-            raise ValueError("target_epoch must be finite")
+            raise OptionError("target_epoch must be finite")
         try:
             self.extra_distance_cols = {
                 name: float(weight) for name, weight in self.extra_distance_cols.items()
             }
         except (AttributeError, TypeError, ValueError) as exc:
-            raise ValueError("extra_distance_cols must map column names to finite weights") from exc
+            raise OptionError(
+                "extra_distance_cols must map column names to finite weights"
+            ) from exc
         if any(
             not isinstance(name, str) or not name or not math.isfinite(weight) or weight < 0.0
             for name, weight in self.extra_distance_cols.items()
         ):
-            raise ValueError(
+            raise OptionError(
                 "extra_distance_cols must map nonempty names to finite nonnegative weights"
             )
         if self.fallback_policy not in ("warn", "error"):
-            raise ValueError("fallback_policy must be 'warn' or 'error'")
+            raise OptionError("fallback_policy must be 'warn' or 'error'")
         if self.matcher not in _MATCHER_KINDS:
-            raise ValueError(
+            raise OptionError(
                 f"matcher must be one of {sorted(_MATCHER_KINDS)}, got {self.matcher!r}"
             )
         if self.join_type not in _JOIN_TYPES:
-            raise ValueError(
+            raise OptionError(
                 f"join_type must be one of {sorted(_JOIN_TYPES)}, got {self.join_type!r}"
             )
         if self.find not in _FIND_MODES:
-            raise ValueError(f"find must be one of {sorted(_FIND_MODES)}, got {self.find!r}")
+            raise OptionError(f"find must be one of {sorted(_FIND_MODES)}, got {self.find!r}")
         if not isinstance(self.probabilistic, bool):
-            raise ValueError("probabilistic must be a boolean")
+            raise OptionError("probabilistic must be a boolean")
         if not isinstance(self.pairwise_epochs, bool):
-            raise ValueError("pairwise_epochs must be a boolean")
+            raise OptionError("pairwise_epochs must be a boolean")
         if self.pairwise_epochs:
             if self.target_epoch is not None:
-                raise ValueError(
+                raise OptionError(
                     "pairwise_epochs and target_epoch are exclusive: pairwise matching "
                     "moves each pair to its own row's epoch"
                 )
             if self.matcher != "sky":
-                raise ValueError("pairwise_epochs supports matcher='sky' only")
+                raise OptionError("pairwise_epochs supports matcher='sky' only")
             if self.extra_distance_cols:
-                raise ValueError("pairwise_epochs does not support extra_distance_cols")
+                raise OptionError("pairwise_epochs does not support extra_distance_cols")
             if self.pm_prior:
-                raise ValueError(
+                raise OptionError(
                     "pm_prior widens positional errors at target_epoch; "
                     "pairwise_epochs has no target epoch"
                 )
         if self.pm_prior and self.target_epoch is None:
-            raise ValueError(
+            raise OptionError(
                 "pm_prior widens positional errors at target_epoch and requires target_epoch"
             )
         if self.pm_prior_magnitude_column and not self.pm_prior:
-            raise ValueError("pm_prior_magnitude_column requires pm_prior")
+            raise OptionError("pm_prior_magnitude_column requires pm_prior")
 
 
 # --------------------------------------------------------------------------- #

@@ -696,7 +696,7 @@ class CrossMatch:
             # mirrored on demand by the ray-union pipeline and `xmatcher sync`.
             return self._remote_hats_source(text, overrides)
 
-        path = io_utils.resolve_local_hats_root(Path(text))
+        path = io_utils.resolve_local_hats_root(Path(text).expanduser())
         if io_utils.is_hats_dir(path):
             return self._hats_source(path, overrides)
         if path.is_file():
@@ -715,10 +715,11 @@ class CrossMatch:
             return self._remote_source(self.get_catalogue_config(by_access), overrides)
 
         if looks_like_table_id(text):
-            # Prefer the table-id heuristic (VizieR slash vs schema.table) over a
-            # global --endpoint meant for the other match operand.
+            # An explicit endpoint wins over the table-id heuristic (VizieR
+            # slash vs schema.table); ``tap:<endpoint>/<table>`` scopes an
+            # endpoint to one operand.
             endpoint: str | None = (
-                guess_endpoint(text) or overrides.get("endpoint") or self.default_endpoint
+                overrides.get("endpoint") or guess_endpoint(text) or self.default_endpoint
             )
             if endpoint:
                 return self.source_from_table_id(text, endpoint=endpoint, overrides=overrides)
@@ -1245,6 +1246,11 @@ class CrossMatch:
               original dtype.
         """
         check_match_params(params, method="fof_match", n_catalogues=len(catalogues))
+        if params.get("find") not in (None, "all"):
+            raise CrossMatchError(
+                f"fof_match links every pair within the radius; find={params['find']!r} "
+                "does not apply."
+            )
         if len(catalogues) < 2:
             raise CrossMatchError(
                 "fof_match requires at least 2 catalogues, got %d" % len(catalogues),

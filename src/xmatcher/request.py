@@ -30,7 +30,7 @@ from typing import Any
 
 import polars as pl
 
-from .exceptions import CrossMatchError
+from .exceptions import CrossMatchError, OptionError, UnknownOptionError
 from .matchers import MatchSpec
 from .side_options import SIDE_SOURCE_OPTIONS
 
@@ -129,7 +129,7 @@ def check_match_params(params: dict[str, Any], *, method: str, n_catalogues: int
     for key in unknown:
         close = difflib.get_close_matches(key, known, n=3)
         details.append(f"{key!r} (did you mean {', '.join(close)}?)" if close else repr(key))
-    raise TypeError(f"{method}() got unexpected keyword argument(s): {'; '.join(details)}")
+    raise UnknownOptionError(f"{method}() got unexpected keyword argument(s): {'; '.join(details)}")
 
 
 @dataclass
@@ -291,17 +291,17 @@ class MatchRequest:
     def __post_init__(self) -> None:
         region = (self.ra, self.dec, self.radius_deg)
         if any(value is not None for value in region) and None in region:
-            raise ValueError("ra, dec and radius_deg must be given together")
+            raise OptionError("ra, dec and radius_deg must be given together")
         if not isinstance(self.probabilistic, bool):
-            raise ValueError("probabilistic must be a boolean")
+            raise OptionError("probabilistic must be a boolean")
         if self.probabilistic or self.spec.probabilistic:
             if self.id_join:
-                raise ValueError("probabilistic scoring requires positional matching, not id_join")
+                raise OptionError("probabilistic scoring requires positional matching, not id_join")
             self.probabilistic = True
             if not self.spec.probabilistic:
                 self.spec = replace(self.spec, probabilistic=True)
         elif self.id_join and self.spec.prior_columns:
-            raise ValueError("prior_columns require positional matching, not id_join")
+            raise OptionError("prior_columns require positional matching, not id_join")
 
     # ----------------------------------------------------------------- factory
     @classmethod
@@ -379,7 +379,7 @@ def _parse_columns(value: Any, name: str = "columns") -> list[str] | None:
     elif isinstance(value, Iterable):
         items = list(value)
     else:
-        raise ValueError(f"{name} must be a comma-separated string or a list of column names")
+        raise OptionError(f"{name} must be a comma-separated string or a list of column names")
     if not all(isinstance(item, str) and item for item in items):
-        raise ValueError(f"{name} must name columns with nonempty strings")
+        raise OptionError(f"{name} must name columns with nonempty strings")
     return items or None

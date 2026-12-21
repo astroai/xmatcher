@@ -42,6 +42,20 @@ class InputError(CrossMatchError):
         self.source = source
 
 
+class OptionError(CrossMatchError, ValueError):
+    """Raised when a match option has an invalid value or combination.
+
+    Also a :class:`ValueError`, the conventional type for a bad argument value.
+    """
+
+
+class UnknownOptionError(CrossMatchError, TypeError):
+    """Raised when a match method receives a keyword parameter it does not read.
+
+    Also a :class:`TypeError`, as Python raises for an unexpected keyword.
+    """
+
+
 class TapError(CrossMatchError):
     """Raised when a TAP query (ADQL) or sync/async job fails."""
 

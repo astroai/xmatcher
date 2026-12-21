@@ -103,3 +103,52 @@ def test_declared_error_columns_absent_from_the_data_are_an_error(wide_pair):
                 ra_err_column_2="e_ra",
                 dec_err_column_2="e_dec",
             )
+
+
+def test_an_explicit_endpoint_wins_over_the_table_id_heuristic(monkeypatch):
+    cm = CrossMatch()
+    seen = []
+
+    def record(table_id, *, endpoint, overrides=None):
+        seen.append(endpoint)
+        raise InputError("stop")
+
+    monkeypatch.setattr(cm, "source_from_table_id", record)
+    for overrides in ({"endpoint": "noirlab"}, {}):
+        with pytest.raises(InputError, match="stop"):
+            cm.resolve_source("J/A+A/600/A1", overrides)
+    assert seen == ["noirlab", "vizier"]
+
+
+def test_a_home_relative_path_resolves(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    pl.DataFrame({"ra": [1.0], "dec": [2.0]}).write_parquet(tmp_path / "x.parquet")
+    src = CrossMatch().resolve_source("~/x.parquet", {})
+    assert src.is_local and src.path == tmp_path / "x.parquet"
+
+
+def test_fof_rejects_a_find_mode(wide_pair):
+    from xmatcher.exceptions import CrossMatchError
+
+    a, b = wide_pair
+    with pytest.raises(CrossMatchError, match="find='best' does not apply"):
+        CrossMatch().fof_match([str(a), str(b)], radius_arcsec=1.0, find="best")
+
+
+def test_cli_rejects_fof_with_union(wide_pair, capsys):
+    from xmatcher.cli import main
+
+    a, b = wide_pair
+    assert main([str(a), str(b), "--fof", "--union"]) == 2
+    assert "choose one" in capsys.readouterr().err
+
+
+def test_option_errors_are_one_family():
+    from xmatcher import CrossMatchError, MatchSpec, OptionError, UnknownOptionError
+
+    with pytest.raises(OptionError) as bad_value:
+        MatchSpec(radius_arcsec=-1.0)
+    assert isinstance(bad_value.value, (CrossMatchError, ValueError))
+    with pytest.raises(UnknownOptionError) as unknown:
+        MatchRequest.from_params("a", "b", radius=1.0)
+    assert isinstance(unknown.value, (CrossMatchError, TypeError))
