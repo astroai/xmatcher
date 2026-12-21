@@ -870,7 +870,9 @@ from xmatcher.storage import open_storage
 - **Rate limiting.** `TokenBucket(rps, burst=10)` is a thread-safe per-host
   token bucket (`rps=0` disables it). Mirror HTTP requests retry 429, 502,
   503 and 504 responses, truncated bodies and transient network errors,
-  waiting `Retry-After` (or 1 s) plus exponential backoff.
+  waiting `Retry-After` (or 1 s) plus exponential backoff, capped at 60 s
+  (a longer `Retry-After` is cut to the cap) and stretched by up to 10% at
+  random so parallel workers do not retry together.
 
 ---
 

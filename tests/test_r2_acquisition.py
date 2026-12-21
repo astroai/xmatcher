@@ -6,6 +6,7 @@ import email.utils
 import io
 import urllib.error
 import urllib.request
+from datetime import UTC
 
 import pytest
 
@@ -26,6 +27,38 @@ def test_retry_after_accepts_seconds_and_http_dates() -> None:
     assert http_retry.retry_after_seconds(past, now=now) == 0.0
     assert http_retry.retry_after_seconds(None) == http_retry.DEFAULT_DELAY_S
     assert http_retry.retry_after_seconds("soon") == http_retry.DEFAULT_DELAY_S
+
+
+@pytest.mark.parametrize("error", [OverflowError, OSError])
+def test_retry_after_dates_the_platform_cannot_convert_use_the_default(
+    monkeypatch, error: type[Exception]
+) -> None:
+    """``datetime.timestamp()`` raises these for dates out of the platform range."""
+
+    class Unconvertible:
+        tzinfo = UTC
+
+        def timestamp(self) -> float:
+            raise error("date out of range")
+
+    monkeypatch.setattr(http_retry.email.utils, "parsedate_to_datetime", lambda _t: Unconvertible())
+    assert http_retry.retry_after_seconds("Fri, 31 Dec 9999 23:59:59 GMT") == (
+        http_retry.DEFAULT_DELAY_S
+    )
+
+
+def test_backoff_is_capped_and_jittered_but_never_shorter(monkeypatch) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(http_retry.time, "sleep", sleeps.append)
+    for _ in range(50):
+        http_retry.backoff_sleep(2.0, 1)
+    top = 1 + http_retry.JITTER_FRACTION
+    assert all(4.1 <= s <= 4.1 * top for s in sleeps)
+    assert len(set(sleeps)) > 1  # parallel workers do not retry in lockstep
+    sleeps.clear()
+    http_retry.backoff_sleep(3600.0, 0)  # a server window above the cap
+    cap = http_retry.BACKOFF_CAP_S + 0.1
+    assert cap <= sleeps[0] <= cap * top
 
 
 class _Response(io.BytesIO):
@@ -67,7 +100,7 @@ def test_http_date_retry_after_is_honoured(monkeypatch, reader: str) -> None:
     else:
         HFRemote("hf://datasets/o/n")._open("https://huggingface.co/x").close()
     assert len(sleeps) == 1
-    assert 25.0 < sleeps[0] <= 31.0
+    assert 25.0 < sleeps[0] <= 30.1 * (1 + http_retry.JITTER_FRACTION)
 
 
 # --------------------------------------------------------------------------- #
