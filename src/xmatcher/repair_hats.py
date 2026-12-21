@@ -53,6 +53,7 @@ from .exceptions import CrossMatchError
 from .hats_native import list_hats_pixels
 from .healpix import healpix
 from .qa_hats import qa_hats
+from .storage import assert_writable
 
 logger = logging.getLogger(__name__)
 
@@ -277,6 +278,37 @@ def _copy_aux_files(src: Path, dst: Path) -> None:
             shutil.copy2(p, dst / name)
 
 
+def _overlap(a: Path, b: Path) -> bool:
+    """True when resolved paths ``a`` and ``b`` are equal or one contains the other."""
+    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def _prepare_staging(src: Path, dst: Path, label: str) -> None:
+    """Create an empty staging directory ``dst`` for a rebuild of ``src``.
+
+    Both paths are resolved. The staging directory may not be the source,
+    lie inside it or contain it: clearing it would delete the source tree.
+    An existing staging directory is replaced only when it is empty or a
+    HATS tree (an earlier staged rebuild), never an arbitrary directory.
+    """
+    if _overlap(src, dst):
+        raise CrossMatchError(
+            f"{label}: the staging directory {dst} must not be, lie inside or contain "
+            f"the source tree {src}"
+        )
+    assert_writable(dst, f"{label} staging directory")
+    if dst.exists():
+        if not dst.is_dir():
+            raise CrossMatchError(f"{label}: the staging path {dst} is not a directory")
+        if any(dst.iterdir()) and read_properties(dst) is None:
+            raise CrossMatchError(
+                f"{label}: the staging directory {dst} is not empty and holds no HATS tree; "
+                "choose a new directory"
+            )
+        shutil.rmtree(dst)
+    dst.mkdir(parents=True)
+
+
 # --------------------------------------------------------------------------- #
 # 1. String photometry / morphology numeric rebuild (J-PLUS, J-PAS, generic)
 # --------------------------------------------------------------------------- #
@@ -408,9 +440,7 @@ def repair_string_photometry_tree(
     parts = list_hats_pixels(src)
     if not parts:
         raise CrossMatchError(f"No HATS partitions found under {src}")
-    if dst.exists():
-        shutil.rmtree(dst)
-    dst.mkdir(parents=True, exist_ok=True)
+    _prepare_staging(src, dst, "repair_string_photometry_tree")
 
     f_dtype = pl.Float64 if float_precision == "float64" else pl.Float32
     first_file = _pixel_parquet_files(parts[0][2])[0]
@@ -599,9 +629,7 @@ def deduplicate_hats_tree(
     parts = list_hats_pixels(src)
     if not parts:
         raise CrossMatchError(f"No HATS partitions found under {src}")
-    if dst.exists():
-        shutil.rmtree(dst)
-    dst.mkdir(parents=True, exist_ok=True)
+    _prepare_staging(src, dst, "deduplicate_hats_tree")
 
     props = read_properties(src) or {}
     ra_col = props.get("hats_col_ra") or "ra"
@@ -739,6 +767,8 @@ def fix_acl_public(root_path: str | Path, *, dry_run: bool = False) -> dict[str,
     root = Path(root_path).expanduser().resolve()
     if not root.is_dir():
         raise CrossMatchError(f"Directory does not exist: {root}")
+    if not dry_run:
+        assert_writable(root, "fix_acl_public target")
     checked = 0
     changed = 0
     skipped_permission_denied = 0
@@ -821,6 +851,8 @@ def upgrade_hats_metadata_additive(
     root = Path(root_path).expanduser().resolve()
     if not root.is_dir():
         raise CrossMatchError(f"HATS directory does not exist: {root}")
+    if not dry_run:
+        assert_writable(root, "upgrade_hats_metadata_additive target")
     hats_props = root / "hats.properties"
     legacy_props = root / "properties"
     source_props = hats_props if hats_props.is_file() else legacy_props
@@ -930,6 +962,15 @@ def repair_partitions_surgical(
     exclude_score = {*id_list, ra_col, dec_col, hp_col}
 
     bdir: Path | None = Path(backup_dir).expanduser().resolve() if backup_dir else None
+    if not dry_run:
+        assert_writable(root, "repair_partitions_surgical target")
+        if bdir is not None:
+            if _overlap(root, bdir):
+                raise CrossMatchError(
+                    f"repair_partitions_surgical: the backup directory {bdir} must not be, "
+                    f"lie inside or contain the tree {root}"
+                )
+            assert_writable(bdir, "repair_partitions_surgical backup directory")
     t0 = time.perf_counter()
 
     touched_files: list[dict[str, Any]] = []
@@ -1208,6 +1249,25 @@ def verify_and_swap_staged_tree(
     target = Path(target_path).expanduser().resolve()
     if not staged.is_dir():
         raise CrossMatchError(f"Staged directory does not exist: {staged}")
+    if _overlap(staged, target):
+        raise CrossMatchError(
+            f"verify_and_swap_staged_tree: the staged tree {staged} must not be, lie inside "
+            f"or contain the target {target}"
+        )
+    backup = (
+        Path(backup_path).expanduser().resolve()
+        if backup_path is not None
+        else target.parent / f".{target.name}.bak-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+    )
+    if _overlap(backup, target) or _overlap(backup, staged):
+        raise CrossMatchError(
+            f"verify_and_swap_staged_tree: the backup {backup} must not be, lie inside or "
+            f"contain the target {target} or the staged tree {staged}"
+        )
+    assert_writable(staged, "verify_and_swap_staged_tree staged tree")
+    if not dry_run:
+        assert_writable(target, "verify_and_swap_staged_tree target")
+        assert_writable(backup, "verify_and_swap_staged_tree backup")
 
     if chmod_public:
         fix_acl_public(staged, dry_run=False)
@@ -1241,12 +1301,6 @@ def verify_and_swap_staged_tree(
         }
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    backup = (
-        Path(backup_path).expanduser().resolve()
-        if backup_path is not None
-        else target.parent / f".{target.name}.bak-{ts}"
-    )
 
     # Ensure the directory we rename into `target` can be atomically os.replace()'d
     # into `target.parent` (guards against CephFS cross-quota EXDEV even when st_dev matches).

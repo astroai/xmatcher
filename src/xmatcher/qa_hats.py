@@ -61,6 +61,7 @@ from .hats_export import scan_hats
 from .hats_native import list_hats_pixels
 from .healpix import HEALPIX29, ORDER29, healpix29
 from .io_utils import is_hats_dir
+from .storage import assert_writable
 
 logger = logging.getLogger(__name__)
 
@@ -2451,6 +2452,7 @@ def qa_hats(
     if not root.is_dir():
         raise CrossMatchError(f"HATS path does not exist or is not a directory: {root}")
     out_dir = Path(output_dir).expanduser()
+    assert_writable(out_dir, "qa-hats output directory")
     out_dir.mkdir(parents=True, exist_ok=True)
     if expect_acl is not None and expect_acl not in ("public", "private"):
         raise CrossMatchError(f"Invalid expect_acl={expect_acl!r}; expected 'public' or 'private'.")

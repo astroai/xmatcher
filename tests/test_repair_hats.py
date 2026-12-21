@@ -791,3 +791,88 @@ def test_repair_partitions_surgical_preserves_non_nullable_arrow_schema_and_reco
     assert pq.read_schema(p0).equals(p1_schema, check_metadata=True)
     assert pq.read_schema(p0).field("_healpix_29").nullable is False
     assert pq.ParquetFile(p0).schema.equals(pq.ParquetFile(p1).schema)
+
+
+# --------------------------------------------------------------------------- #
+# Audit 2026-12-21 Q2/Q3: staging overlap and read-only roots
+# --------------------------------------------------------------------------- #
+def _small_tree(root: Path) -> Path:
+    df = pl.DataFrame(
+        {
+            "source_id": np.arange(6, dtype=np.int64),
+            "ra": [10.0, 10.1, 10.2, 200.0, 200.1, 200.2],
+            "dec": [5.0, 5.1, 5.2, -30.0, -30.1, -30.2],
+            "mag": ["18.1", "18.2", "99", "17.0", "17.5", "-99"],
+        }
+    )
+    return _write_tree(root, df, threshold=100, survey_id="source_id")
+
+
+def _listing(root: Path) -> list[str]:
+    return sorted(p.relative_to(root).as_posix() for p in root.rglob("*"))
+
+
+@pytest.mark.parametrize("where", ["same", "inside", "parent"])
+def test_staging_that_overlaps_the_source_is_refused_before_deleting(
+    tmp_path: Path, where: str
+) -> None:
+    tree = _small_tree(tmp_path / "cats" / "tree")
+    before = _listing(tree)
+    staging = {
+        "same": tree,
+        "inside": tree / "dataset" / "staged",
+        "parent": tmp_path / "cats",
+    }[where]
+    with pytest.raises(CrossMatchError, match="must not be, lie inside or contain"):
+        repair_string_photometry_tree(tree, staging)
+    with pytest.raises(CrossMatchError, match="must not be, lie inside or contain"):
+        deduplicate_hats_tree(tree, staging, id_cols=["source_id"])
+    assert _listing(tree) == before
+
+
+def test_staging_replaces_only_an_earlier_staged_tree(tmp_path: Path) -> None:
+    tree = _small_tree(tmp_path / "tree")
+    staging = tmp_path / "staged"
+    repair_string_photometry_tree(tree, staging)
+    # A second run replaces the earlier staged HATS tree.
+    assert deduplicate_hats_tree(tree, staging, id_cols=["source_id"])["rows_after"] == 6
+    unrelated = tmp_path / "notes"
+    unrelated.mkdir()
+    (unrelated / "keep.txt").write_text("mine")
+    with pytest.raises(CrossMatchError, match="holds no HATS tree"):
+        repair_string_photometry_tree(tree, unrelated)
+    assert (unrelated / "keep.txt").read_text() == "mine"
+
+
+def test_repair_writes_refuse_a_read_only_root(tmp_path: Path, monkeypatch) -> None:
+    from xmatcher.exceptions import ReadOnlyRootError
+
+    community = tmp_path / "community"
+    tree = _small_tree(community / "survey" / "dr1")
+    outside = _small_tree(tmp_path / "work" / "tree")
+    monkeypatch.setenv("XMATCHER_COMMUNITY_ROOTS", str(community))
+    os.chmod(tree, 0o700)
+    before = {p: p.stat().st_mode for p in [tree, *tree.rglob("*")]}
+    listing = _listing(community)
+    for call in (
+        lambda: repair_partitions_surgical(tree, recompute_hp29=True, dedup_id_cols=["source_id"]),
+        lambda: repair_partitions_surgical(outside, backup_dir=community / "bak"),
+        lambda: fix_acl_public(tree),
+        lambda: upgrade_hats_metadata_additive(tree, epoch=2016.0),
+        lambda: repair_string_photometry_tree(outside, community / "staged"),
+        lambda: deduplicate_hats_tree(outside, community / "staged", id_cols=["source_id"]),
+        lambda: verify_and_swap_staged_tree(outside, tree, qa_output_dir=tmp_path / "qa"),
+        lambda: verify_and_swap_staged_tree(
+            outside, tmp_path / "work" / "new", qa_output_dir=tmp_path / "qa", backup_path=community
+        ),
+        lambda: qa_hats(outside, community / "qa"),
+    ):
+        with pytest.raises(ReadOnlyRootError):
+            call()
+    assert _listing(community) == listing
+    assert {p: p.stat().st_mode for p in before} == before
+    # Reading is fine: dry runs and QA of the read-only tree.
+    assert repair_partitions_surgical(tree, recompute_hp29=True, dry_run=True)["dry_run"]
+    assert fix_acl_public(tree, dry_run=True)["paths_changed"] > 0
+    assert qa_hats(tree, tmp_path / "qa_ro")["overall_verdict"] in ("PASS", "WARN", "FAIL")
+    assert _listing(community) == listing
