@@ -1251,16 +1251,38 @@ class CrossMatch:
         return src
 
     def _hats_source(self, path: Path, overrides) -> CatalogueSource:
-        from .community import assert_sync_complete  # noqa: PLC0415
+        """A local HATS tree, described by its ``hats.properties``.
+
+        Its position columns (``hats_col_ra``/``hats_col_dec``) and coordinate
+        epoch (``hats_coordinate_epoch``, or ``hats_epoch``) fill what
+        ``overrides`` leave unset. A declared epoch that is not a Julian year
+        is an error unless ``epoch`` is given.
+        """
+        from .community import assert_sync_complete, read_properties  # noqa: PLC0415
+        from .hats_properties import properties_epoch  # noqa: PLC0415
 
         assert_sync_complete(path)
+        declared: dict[str, Any] = {}
+        props = read_properties(path) or {}
+        for key, prop in (("ra_column", "hats_col_ra"), ("dec_column", "hats_col_dec")):
+            if props.get(prop):
+                declared[key] = props[prop]
+        if overrides.get("epoch") is None:
+            try:
+                epoch = properties_epoch(props)
+            except ValueError as exc:
+                raise InputError(
+                    f"HATS catalogue '{path}': {exc}; give its epoch as a Julian year (epoch_<n>)."
+                ) from exc
+            if epoch is not None:
+                declared["epoch"] = epoch
         return CatalogueSource(
             name=path.name,
             is_local=False,
             access_method="hats",
             access_identifier=str(path),
             path=path,
-            **_source_metadata(overrides),
+            **(declared | _source_metadata(overrides)),
         )
 
     # --------------------------------------------------------------- execution

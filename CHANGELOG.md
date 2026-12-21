@@ -249,6 +249,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A `.hats` match output at a `target_epoch` records it as
   `hats_coordinate_epoch`: its positions were moved there. Only the
   bounded-memory path recorded it before.
+- A local HATS tree given as a path takes its position columns
+  (`hats_col_ra`/`hats_col_dec`) and coordinate epoch (`hats_coordinate_epoch`)
+  from its `hats.properties` when they are not given. Its epoch was ignored,
+  so a dated tree matched at another `target_epoch` was taken to be at that
+  epoch without a word; now a tree without motion columns warns, as any dated
+  catalogue does. A declared epoch that is not a Julian year (`B1950`) is an
+  error until `epoch_<n>` is given.
 - `ray-union` and `ray-anchor` size their tasks from every partition's real
   row count, read from its Parquet footers on `vos:` roots as on local ones;
   they assumed `--hats-split-rows` rows for a partition whose footer they did
