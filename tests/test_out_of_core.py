@@ -325,7 +325,7 @@ def test_uncertainty_halo_matches_exact_astropy_path(tmp_path):
 
 
 @pytest.mark.parametrize("join_type", ["1and2", "1or2"])
-def test_spill_failure_is_atomic_and_cleans_scratch(tmp_path, monkeypatch, join_type):
+def test_spill_failure_is_atomic_and_keeps_resumable_work(tmp_path, monkeypatch, join_type):
     p1, p2 = _catalogues(tmp_path)
     output = tmp_path / "matches.parquet"
     output.write_bytes(b"original")
@@ -347,7 +347,8 @@ def test_spill_failure_is_atomic_and_cleans_scratch(tmp_path, monkeypatch, join_
             scratch_dir=scratch,
         )
     assert output.read_bytes() == b"original"
-    assert list(scratch.iterdir()) == []
+    (kept,) = scratch.iterdir()
+    assert kept.name.startswith("xmatcher-spill-")
 
 
 def test_large_fits_is_rejected_before_the_eager_reader(tmp_path, monkeypatch):
@@ -450,3 +451,78 @@ def test_spill_ranks_capped_skyerr_candidates_like_the_eager_path(tmp_path):
         )
     )
     assert pl.read_parquet(output)["id_2"].to_list() == [1]
+
+
+def _spill(cm, p1, p2, output, scratch, **kwargs):
+    return cm.crossmatch(
+        p1,
+        p2,
+        output_file=output,
+        radius_arcsec=1.0,
+        engine="fast",
+        memory_budget_bytes=4096,
+        scratch_dir=scratch,
+        partition_order=2,
+        **kwargs,
+    )
+
+
+def test_spill_reports_progress_per_zone(tmp_path):
+    p1, p2 = _catalogues(tmp_path)
+    messages: list[str] = []
+    _spill(CrossMatch(), p1, p2, tmp_path / "out.parquet", None, progress_cb=messages.append)
+    zones = [m for m in messages if "zone" in m]
+    assert zones and zones[-1].endswith("2/2")
+    assert messages[0].endswith("partitioning the inputs")
+    assert messages[-1].endswith("writing the output")
+
+
+def test_interrupted_spill_resumes_from_its_checkpoints(tmp_path, monkeypatch):
+    from xmatcher import out_of_core
+
+    p1, p2 = _catalogues(tmp_path)
+    cm = CrossMatch()
+    expected = cm.crossmatch(p1, p2, radius_arcsec=1.0, engine="fast")
+    output, scratch = tmp_path / "out.parquet", tmp_path / "scratch"
+    real = out_of_core._match_partition_pair
+    calls = []
+
+    def fail_in_second_zone(left_path, *args, **kwargs):
+        calls.append(left_path)
+        if len({str(path) for path in calls}) == 2:
+            raise KeyboardInterrupt
+        return real(left_path, *args, **kwargs)
+
+    monkeypatch.setattr(out_of_core, "_match_partition_pair", fail_in_second_zone)
+    with pytest.raises(KeyboardInterrupt):
+        _spill(cm, p1, p2, output, scratch)
+    assert not output.exists()
+    (kept,) = scratch.iterdir()
+    assert (kept / "left.done").exists() and (kept / "right.done").exists()
+
+    monkeypatch.setattr(out_of_core, "_match_partition_pair", real)
+    _spill(cm, p1, p2, output, scratch)
+    assert pl.read_parquet(output).equals(expected)
+    assert cm.last_spill_stats is not None
+    assert cm.last_spill_stats["partitions_resumed"] == 1
+    assert cm.last_spill_stats["partitions_matched"] == 1
+    assert list(scratch.iterdir()) == []
+
+
+def test_spill_does_not_resume_work_for_a_changed_input(tmp_path, monkeypatch):
+    from xmatcher import out_of_core
+
+    p1, p2 = _catalogues(tmp_path)
+    output, scratch = tmp_path / "out.parquet", tmp_path / "scratch"
+    monkeypatch.setattr(
+        out_of_core, "_match_partition_pair", lambda *a, **k: (_ for _ in ()).throw(OSError)
+    )
+    with pytest.raises(OSError):
+        _spill(CrossMatch(), p1, p2, output, scratch)
+    monkeypatch.undo()
+    pl.read_parquet(p2).head(10).write_parquet(p2)  # a different right catalogue
+    cm = CrossMatch()
+    _spill(cm, p1, p2, output, scratch)
+    assert cm.last_spill_stats is not None
+    assert cm.last_spill_stats["partitions_resumed"] == 0
+    assert len(list(scratch.iterdir())) == 1  # only the abandoned spill remains

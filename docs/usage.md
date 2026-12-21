@@ -926,7 +926,16 @@ post-filters, Bayesian priors and probabilistic scoring, extra-distance
 columns, and the missing-motion prior. Convert FITS inputs to Parquet first
 (`xmatcher convert`). The budget bounds an internal batch-memory proxy, not all
 Python, Polars or OS memory, and scratch disk space is required.
-`--partition-order` (`auto`, or 0–12) sets the sky-zone partitioning.
+`--partition-order` (`auto`, or 0–12) sets the sky-zone partitioning. The
+progress line names the zone being matched (`zone 12/40`).
+
+With `--scratch-dir`, the work lives in `xmatcher-spill-<key>` there, where
+the key names the inputs (path, size, modification time) and every match
+setting. The partitioned inputs and each matched zone are checkpointed, so
+rerunning an interrupted command resumes it; the directory is removed once
+the output is written. A changed input or option starts afresh, leaving
+the old directory to delete by hand. Without `--scratch-dir` the work goes to
+a temporary directory and an interrupted match starts over.
 
 ### Ray pairwise matching
 

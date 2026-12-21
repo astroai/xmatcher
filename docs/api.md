@@ -446,7 +446,7 @@ member's value with its dtype kept. See
 | `output_file` | `str \| Path \| None` | `None` | Write the result here and return `None`. |
 | `lazy` | `bool` | `False` | Return an uncollected `pl.LazyFrame`. |
 | `memory_budget_bytes` | `int \| None` | `None` | Use the spill path for local CSV/Parquet inputs whose projected size exceeds this budget. |
-| `scratch_dir` | `str \| Path \| None` | `None` | Parent directory for spill partitions. |
+| `scratch_dir` | `str \| Path \| None` | `None` | Parent directory for spill partitions; a spill there is checkpointed and resumes when the same request is rerun. |
 | `partition_order` | `str \| int` | `"auto"` | Sky-zone order of the spill path. |
 | `engine` | `str` | `"auto"` | Engine name (see [Execution engines](#execution-engines)). |
 | `id_join` | `bool` | `False` | Relational join on ID columns instead of a positional match. |

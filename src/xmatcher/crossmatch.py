@@ -2290,7 +2290,7 @@ class CrossMatch:
                 if left.is_local and right.is_local and spill_required(req, left, right):
                     spill_req = replace(req, output_file=output_file, lazy=False)
                     self.last_spill_stats = match_to_output(
-                        spill_req, left, right, source_tags=True
+                        spill_req, left, right, source_tags=True, progress_cb=progress_cb
                     )
                     return None
             elif len(catalogues) > 2:
@@ -2856,7 +2856,7 @@ class CrossMatch:
             from .out_of_core import match_to_output, spill_required
 
             if spill_required(req, src1, src2):
-                self.last_spill_stats = match_to_output(req, src1, src2)
+                self.last_spill_stats = match_to_output(req, src1, src2, progress_cb=progress_cb)
                 return None
 
         result_lf = self._dispatch(src1, src2, req, progress_cb=progress_cb)

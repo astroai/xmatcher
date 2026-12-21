@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import json
 import logging
 import math
 import os
+import shutil
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import numpy as np
@@ -115,6 +118,33 @@ def spill_required(req: MatchRequest, src1: CatalogueSource, src2: CatalogueSour
     return True
 
 
+def _spill_key(req: MatchRequest, src1: CatalogueSource, src2: CatalogueSource, *extra) -> str:
+    """Identity of a spill: the inputs' paths, sizes and mtimes, and every match setting."""
+
+    def described(src: CatalogueSource) -> dict[str, str]:
+        assert src.path is not None
+        stat = src.path.stat()
+        fields = {
+            f.name: repr(getattr(src, f.name))
+            for f in dataclasses.fields(src)
+            if not isinstance(getattr(src, f.name), (pl.DataFrame, pl.LazyFrame))
+        }
+        return {**fields, "file": f"{src.path.resolve()}:{stat.st_size}:{stat.st_mtime_ns}"}
+
+    payload = [described(src1), described(src2), repr(req.spec), repr(req.side1)]
+    payload += [repr(req.side2), *map(repr, extra)]
+    return hashlib.sha256(json.dumps(payload).encode()).hexdigest()[:16]
+
+
+def _checkpointed(done: Path, work: Callable[[], None]) -> bool:
+    """Run ``work`` unless ``done`` exists, then create it; return whether it ran."""
+    if done.exists():
+        return False
+    work()
+    done.touch()
+    return True
+
+
 def match_to_output(
     req: MatchRequest,
     src1: CatalogueSource,
@@ -122,8 +152,16 @@ def match_to_output(
     *,
     right_suffix: str = "_2",
     source_tags: bool = False,
+    progress_cb: Callable[[str], None] | None = None,
 ) -> dict[str, int]:
-    """Partition, batch-match, canonicalize, and atomically stream one result."""
+    """Partition, batch-match, canonicalize, and atomically stream one result.
+
+    With ``req.scratch_dir`` the work is kept in a directory named after the
+    request and its inputs (:func:`_spill_key`): the staged inputs and each
+    matched zone are checkpointed, so rerunning an interrupted match resumes
+    it. The directory is removed once the output is written. Without
+    ``scratch_dir`` the work goes to a temporary directory.
+    """
     if req.output_file is None:
         raise CrossMatchError(
             "A bounded-memory match requires output_file so results can be streamed without "
@@ -147,8 +185,11 @@ def match_to_output(
     n_ra = 1 << (order + 1)
 
     scratch_parent = Path(req.scratch_dir) if req.scratch_dir else None
+    resume_root = None
     if scratch_parent is not None:
         scratch_parent.mkdir(parents=True, exist_ok=True)
+        key = _spill_key(req, src1, src2, order, right_suffix, source_tags)
+        resume_root = scratch_parent / f"xmatcher-spill-{key}"
     out.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(
         prefix=f".{out.stem}.xmatcher-", suffix=out.suffix, dir=out.parent
@@ -166,91 +207,137 @@ def match_to_output(
         "peak_proxy_bytes": 0,
         "observed_batch_bytes": 0,
         "minimum_batch_proxy_bytes": 0,
+        "partitions_resumed": 0,
     }
+
+    def report(message: str) -> None:
+        if progress_cb is not None:
+            progress_cb(message)
+
+    temporary = None
+    if resume_root is None:
+        temporary = tempfile.TemporaryDirectory(prefix="xmatcher-spill-", dir=scratch_parent)
+        root = Path(temporary.name)
+    else:
+        root = resume_root
+        if root.exists():
+            logger.info("Resuming the bounded-memory match kept in %s.", root)
+        root.mkdir(exist_ok=True)
+    finished = False
     try:
-        with tempfile.TemporaryDirectory(prefix="xmatcher-spill-", dir=scratch_parent) as td:
-            root = Path(td)
-            left_dir = root / "left"
-            right_dir = root / "right"
-            candidates_dir = root / "candidates"
-            candidates_dir.mkdir()
+        left_dir = root / "left"
+        right_dir = root / "right"
+        candidates_dir = root / "candidates"
+        candidates_dir.mkdir(exist_ok=True)
 
-            effective_spec, left_lf, right_lf, max_halo_arcsec = _prepare_inputs(req, src1, src2)
-            fragment = 0
-            left_count = left_lf.select(pl.len()).collect(engine="streaming").item()
-            right_count = right_lf.select(pl.len()).collect(engine="streaming").item()
-            if left_count and (right_count or req.spec.join_type in {"1or2", "all"}):
-                _stage(left_lf, left_dir, src1, _LEFT_ROW, n_dec, n_ra)
-            if right_count and (left_count or req.spec.join_type in {"1or2", "all"}):
-                _stage(right_lf, right_dir, src2, _RIGHT_ROW, n_dec, n_ra)
+        effective_spec, left_lf, right_lf, max_halo_arcsec = _prepare_inputs(req, src1, src2)
+        left_count = left_lf.select(pl.len()).collect(engine="streaming").item()
+        right_count = right_lf.select(pl.len()).collect(engine="streaming").item()
+        report("Bounded-memory match: partitioning the inputs")
+        outer = req.spec.join_type in {"1or2", "all"}
+        for count, other, lf, target, src, row in (
+            (left_count, right_count, left_lf, left_dir, src1, _LEFT_ROW),
+            (right_count, left_count, right_lf, right_dir, src2, _RIGHT_ROW),
+        ):
+            if count and (other or outer):
 
-            if left_count and right_count:
-                left_zones = _zone_paths(left_dir)
-                right_zones = _zone_paths(right_dir)
-                halo_bands = math.ceil((max_halo_arcsec / 3600.0) / (180.0 / n_dec))
-                for left_zone, left_path in left_zones.items():
-                    left_band = left_zone // n_ra
-                    # scan every occupied RA cell in the declination halo. This is
-                    # exact but can over-read dense bands; upgrade to HEALPix adjacency when
-                    # that profiling ceiling is reached.
-                    relevant = [
-                        (zone, path)
-                        for zone, path in right_zones.items()
-                        if abs(zone // n_ra - left_band) <= halo_bands + 1
-                    ]
-                    if not relevant:
-                        continue
-                    stats["partitions_matched"] += 1
-                    for _, right_path in relevant:
-                        fragment = _match_partition_pair(
-                            left_path,
-                            right_path,
-                            candidates_dir,
-                            fragment,
-                            req,
-                            effective_spec,
-                            src1,
-                            src2,
-                            max_halo_arcsec,
-                            budget,
-                            right_suffix,
-                            stats,
-                        )
+                def stage(lf=lf, target=target, src=src, row=row) -> None:
+                    shutil.rmtree(target, ignore_errors=True)
+                    _stage(lf, target, src, row, n_dec, n_ra)
 
-            if fragment == 0:
-                _write_empty_candidate(
-                    left_lf,
-                    right_lf,
-                    candidates_dir / "00000000.parquet",
-                    src1,
-                    src2,
-                    effective_spec,
-                    max_halo_arcsec,
-                    right_suffix,
-                )
+                _checkpointed(target.with_name(f"{target.name}.done"), stage)
 
-            canonical = _canonical_pairs(
-                pl.scan_parquet(candidates_dir / "*.parquet"), effective_spec
+        if left_count and right_count:
+            left_zones = _zone_paths(left_dir)
+            right_zones = _zone_paths(right_dir)
+            halo_bands = math.ceil((max_halo_arcsec / 3600.0) / (180.0 / n_dec))
+            for k, (left_zone, left_path) in enumerate(left_zones.items(), start=1):
+                report(f"Bounded-memory match: zone {k}/{len(left_zones)}")
+                left_band = left_zone // n_ra
+                # scan every occupied RA cell in the declination halo. This is
+                # exact but can over-read dense bands; upgrade to HEALPix adjacency when
+                # that profiling ceiling is reached.
+                relevant = [
+                    (zone, path)
+                    for zone, path in right_zones.items()
+                    if abs(zone // n_ra - left_band) <= halo_bands + 1
+                ]
+                if not relevant:
+                    continue
+                # A zone's candidates appear under their final name only
+                # once complete, so a resumed run redoes a partial zone.
+                zone_dir = candidates_dir / f"z{left_zone:09d}"
+                if zone_dir.is_dir():
+                    stats["partitions_resumed"] += 1
+                    continue
+                partial = candidates_dir / f"partial-z{left_zone:09d}"
+                shutil.rmtree(partial, ignore_errors=True)
+                partial.mkdir()
+                stats["partitions_matched"] += 1
+                fragment = 0
+                for _, right_path in relevant:
+                    fragment = _match_partition_pair(
+                        left_path,
+                        right_path,
+                        partial,
+                        fragment,
+                        req,
+                        effective_spec,
+                        src1,
+                        src2,
+                        max_halo_arcsec,
+                        budget,
+                        right_suffix,
+                        stats,
+                    )
+                partial.rename(zone_dir)
+
+        fragments = sorted(candidates_dir.glob("z*/*.parquet"))
+        if not fragments:
+            fragments = [candidates_dir / "empty.parquet"]
+            _write_empty_candidate(
+                left_lf,
+                right_lf,
+                fragments[0],
+                src1,
+                src2,
+                effective_spec,
+                max_halo_arcsec,
+                right_suffix,
             )
-            if effective_spec.join_type in {"1or2", "all"}:
-                canonical_path = root / "canonical.parquet"
-                canonical.sink_parquet(canonical_path, engine="streaming")
-                result_lf = _outer_result(
-                    pl.scan_parquet(canonical_path),
-                    left_lf,
-                    right_lf,
-                    left_dir,
-                    right_dir,
-                    root,
-                    right_suffix,
-                    source_tags=source_tags,
-                )
-            else:
-                result_lf = _public_result(canonical)
-            io_utils.write_frame(result_lf, temp_out)
-            os.replace(temp_out, out)
+
+        report("Bounded-memory match: writing the output")
+        canonical = _canonical_pairs(pl.scan_parquet(fragments), effective_spec)
+        if effective_spec.join_type in {"1or2", "all"}:
+            canonical_path = root / "canonical.parquet"
+            canonical.sink_parquet(canonical_path, engine="streaming")
+            result_lf = _outer_result(
+                pl.scan_parquet(canonical_path),
+                left_lf,
+                right_lf,
+                left_dir,
+                right_dir,
+                root,
+                right_suffix,
+                source_tags=source_tags,
+            )
+        else:
+            result_lf = _public_result(canonical)
+        io_utils.write_frame(result_lf, temp_out)
+        os.replace(temp_out, out)
+        finished = True
     finally:
         temp_out.unlink(missing_ok=True)
+        if temporary is not None:
+            temporary.cleanup()
+        elif finished:
+            shutil.rmtree(root, ignore_errors=True)
+        else:
+            logger.warning(
+                "Bounded-memory match interrupted; its work is kept in %s and the same "
+                "request resumes from it.",
+                root,
+            )
     logger.info(
         "Bounded-memory match wrote %s (order=%d, peak proxy=%d/%d bytes).",
         out,
