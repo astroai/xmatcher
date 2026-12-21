@@ -633,3 +633,86 @@ def test_cds_download_retries_transient_http_errors(monkeypatch):
     assert out["source_id"].to_list() == [1]
     assert len(calls) == 2
     assert created["timeout"] == tap.READ_TIMEOUT_S
+
+
+# ------------------------------------------------------- sharded remote cones
+def _cap_deg2(radius_deg):
+    return 2 * np.pi * (1 - np.cos(np.radians(radius_deg))) * (180 / np.pi) ** 2
+
+
+def test_remote_regions_keep_one_cone_for_a_compact_footprint():
+    from xmatcher.crossmatch import _remote_regions
+
+    rng = np.random.default_rng(0)
+    regions = _remote_regions(10 + rng.uniform(0, 0.2, 50), rng.uniform(0, 0.2, 50), 2.0)
+    assert len(regions) == 1
+    assert regions[0][2] < 0.2
+
+
+def test_remote_regions_shard_a_sparse_all_sky_list():
+    from xmatcher.crossmatch import _MAX_REMOTE_CONES, _remote_regions
+
+    rng = np.random.default_rng(1)
+    ra = rng.uniform(0, 360, 20)
+    dec = np.degrees(np.arcsin(rng.uniform(-1, 1, 20)))
+    regions = _remote_regions(ra, dec, 5.0)
+    assert 1 < len(regions) <= _MAX_REMOTE_CONES
+    # The single cone was the whole sky; the shards are a small fraction of it.
+    assert sum(_cap_deg2(r) for _, _, r in regions) < 0.1 * 41_253
+    # Every source is inside a cone, with the match radius to spare.
+    coords = SkyCoord(ra * u.deg, dec * u.deg)
+    for c in coords:
+        assert any(
+            c.separation(SkyCoord(r0 * u.deg, d0 * u.deg)).deg + 5.0 / 3600 <= rad
+            for r0, d0, rad in regions
+        )
+
+
+def test_sparse_local_targets_download_cones_and_match_once_each(cm, monkeypatch):
+    """Two far-apart target groups: two small cones, each remote row kept once."""
+    import xmatcher.remote_tap as rt
+
+    rng = np.random.default_rng(2)
+    remote = pl.DataFrame(
+        {
+            "ra": np.r_[10 + rng.uniform(-0.5, 0.5, 400), 200 + rng.uniform(-0.5, 0.5, 400)],
+            "dec": np.r_[rng.uniform(-0.5, 0.5, 400), 40 + rng.uniform(-0.5, 0.5, 400)],
+        }
+    ).with_row_index("source_id")
+    cones = []
+
+    def fake_download(src, *, ra, dec, radius_deg, columns=None, **kwargs):
+        cones.append(radius_deg)
+        c = SkyCoord(remote["ra"].to_numpy() * u.deg, remote["dec"].to_numpy() * u.deg)
+        inside = c.separation(SkyCoord(ra * u.deg, dec * u.deg)).deg <= radius_deg
+        return remote.filter(pl.Series(inside)).rename({"source_id": "SOURCE_ID"})
+
+    monkeypatch.setattr(rt, "download_from_tap", fake_download)
+    targets = remote.filter(pl.col("source_id") % 40 == 0).select(
+        pl.col("source_id").alias("my_id"), "ra", "dec"
+    )
+    out = cm.crossmatch(targets, "gaia_esa", radius_arcsec=1.0)
+    assert 2 <= len(cones) <= 4 and max(cones) < 1.0
+    assert out.height == targets.height
+    assert (out["my_id"] == out["SOURCE_ID"]).all()
+
+
+def test_unsynced_remote_hats_input_says_how_to_get_a_copy(cm):
+    remote = CatalogueSource(
+        name="far_hats",
+        is_local=False,
+        access_method="hats",
+        access_identifier="https://example.invalid/far_hats",
+        ra_column="ra",
+        dec_column="dec",
+    )
+    req = MatchRequest(cat1="a", cat2="b", spec=MatchSpec(radius_arcsec=1.0))
+    local = CatalogueSource(name="mine", is_local=True, ra_column="ra", dec_column="dec")
+    with pytest.raises(CrossMatchError, match="xmatcher sync far_hats.*ray-union"):
+        cm._download_remote(
+            remote,
+            req,
+            prefix="2",
+            region_from=pl.DataFrame({"ra": [10.0], "dec": [5.0]}),
+            local=local,
+        )

@@ -155,10 +155,15 @@ local file named like a catalogue needs a path prefix (`./gaia`).
 ### Matching against a remote TAP catalogue
 
 When one input is local and the other is a remote TAP or CDS catalogue,
-`xmatcher` computes a cone enclosing the local catalogue (its sky extent plus
-the match radius), downloads the remote rows in that cone, and matches
-locally. If the remote catalogue has been mirrored with `xmatcher sync` and the
-mirror holds every requested column, the cone is read from the mirror instead.
+`xmatcher` downloads the remote rows around the local sources and matches
+locally. The region is one cone enclosing the local catalogue plus the match
+radius; when that cone is wider than 1° and up to 32 cones around groups of
+local sources cover less than half its area, each group is downloaded
+separately and every remote row is kept once. A sparse all-sky target list
+therefore no longer downloads the whole sky. If the remote catalogue has been
+mirrored with `xmatcher sync` and the mirror holds every requested column, the
+cones are read from the mirror instead. A remote HATS catalogue without a
+local copy is an error that names `xmatcher sync` and `--engine ray-union`.
 
 ```bash
 # Gaia DR3 within the footprint of my_sources.csv

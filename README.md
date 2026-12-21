@@ -60,7 +60,8 @@ Each output row holds both sources' columns (clashing names from the second
 catalogue get a `_2` suffix) and their separation in `sep_arcsec`.
 
 Match a target list against Gaia DR3 and keep every target. xmatcher fetches
-the cone around your targets over TAP.
+the Gaia rows around your targets over TAP, in a few cones when the targets
+are spread over the sky.
 
 ```bash
 xmatcher match targets.csv gaia --match-radius-arcsec 1.0 \

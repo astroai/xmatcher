@@ -328,7 +328,7 @@ def test_resolve_source_explicit_tap_id_uses_configured_entry(cm):
 
 
 def test_resolve_source_explicit_tap_rejects_unknown_endpoint(cm):
-    with pytest.raises(InputError, match="known public endpoints"):
+    with pytest.raises(InputError, match="Unknown TAP endpoint"):
         cm.resolve_source("tap:not_an_endpoint/foo.bar", {})
 
 

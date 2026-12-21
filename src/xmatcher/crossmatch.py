@@ -18,6 +18,7 @@ Top-level operations:
 
 import difflib
 import logging
+import math
 import os
 import shutil
 import tempfile
@@ -36,7 +37,6 @@ from .astro_utils import (
     find_coord_columns,
     require_finite_coordinates,
     sky_extent,
-    sky_extent_from_frame,
     validate_epoch_unit,
     validate_observer,
 )
@@ -191,6 +191,94 @@ def _unhonoured_params(params: dict[str, Any], honoured: frozenset[str]) -> list
             continue
         out.append(key)
     return out
+
+
+# Remote downloads around a local catalogue: a footprint wider than
+# _SHARD_ABOVE_DEG is split into at most _MAX_REMOTE_CONES cones around groups
+# of nearby local sources, when they cover less than half the single cone.
+_SHARD_ABOVE_DEG = 1.0
+_MAX_REMOTE_CONES = 32
+# Each shard keeps the rows within its radius minus _CONE_PAD_DEG, and its
+# radius exceeds what its sources need by twice that, so a row on the server's
+# cone boundary is never the only copy of a row a match needs.
+_CONE_PAD_DEG = 1e-5
+
+
+def _cap_area(radius_deg: float) -> float:
+    return 2.0 * math.pi * (1.0 - math.cos(math.radians(min(radius_deg, 180.0))))
+
+
+def _remote_regions(
+    ra: np.ndarray, dec: np.ndarray, radius_arcsec: float
+) -> list[tuple[float, float, float]]:
+    """Cones ``(ra, dec, radius_deg)`` covering every local source plus the match radius.
+
+    One bounding cone, or up to :data:`_MAX_REMOTE_CONES` cones around
+    groups of sources: the cells of a 3-D grid on the unit sphere, refined
+    (cell size halved) as long as each refinement halves the area to
+    download. A sparse all-sky target list no longer downloads the whole sky,
+    and a few compact groups take one query each.
+    """
+    halo = radius_arcsec / 3600.0 + 2.0 * _CONE_PAD_DEG
+
+    def cone(rows: np.ndarray) -> tuple[float, float, float]:
+        extent = sky_extent(ra[rows], dec[rows])
+        assert extent is not None
+        return (
+            extent["ra_center_deg"],
+            extent["dec_center_deg"],
+            min(180.0, extent["radius_deg"] + halo),
+        )
+
+    best = [cone(np.arange(ra.size))]
+    if best[0][2] <= _SHARD_ABOVE_DEG:
+        return best
+    best_area = _cap_area(best[0][2])
+    phi, theta = np.radians(ra), np.radians(dec)
+    xyz = np.stack(
+        [np.cos(theta) * np.cos(phi), np.cos(theta) * np.sin(phi), np.sin(theta)], axis=1
+    )
+    for step in 2.0 ** -np.arange(-1, 12):
+        _, groups = np.unique(np.floor(xyz / step).astype(np.int64), axis=0, return_inverse=True)
+        n_groups = int(groups.max()) + 1
+        if n_groups > _MAX_REMOTE_CONES:
+            break
+        cones = [cone(np.flatnonzero(groups == g)) for g in range(n_groups)]
+        area = sum(_cap_area(r) for _, _, r in cones)
+        if area < 0.5 * best_area:
+            best, best_area = cones, area
+        elif len(best) > 1:
+            break
+    return best
+
+
+def _in_cone(
+    df: pl.DataFrame, src: CatalogueSource, region: tuple[float, float, float], pad: float
+):
+    """Rows of ``df`` within ``region``'s radius minus ``pad`` (boolean array)."""
+    ra0, dec0, radius = (math.radians(v) for v in region)
+    ra = np.radians(df[src.ra_column].cast(pl.Float64).to_numpy())
+    dec = np.radians(df[src.dec_column].cast(pl.Float64).to_numpy())
+    # Haversine: accurate at the small separations near a cone's edge.
+    h = (
+        np.sin((dec - dec0) / 2.0) ** 2
+        + np.cos(dec) * math.cos(dec0) * np.sin((ra - ra0) / 2.0) ** 2
+    )
+    sep = 2.0 * np.arcsin(np.sqrt(np.clip(h, 0.0, 1.0)))
+    return sep <= radius - math.radians(pad)
+
+
+def _merge_cones(
+    parts: list[pl.DataFrame], src: CatalogueSource, regions: list[tuple[float, float, float]]
+) -> pl.DataFrame:
+    """One copy of every row: each row belongs to the first cone whose core holds it."""
+    kept = []
+    for k, (part, region) in enumerate(zip(parts, regions, strict=True)):
+        keep = _in_cone(part, src, region, _CONE_PAD_DEG)
+        for earlier in regions[:k]:
+            keep &= ~_in_cone(part, src, earlier, _CONE_PAD_DEG)
+        kept.append(part.filter(pl.Series(keep)))
+    return pl.concat(kept, how="vertical_relaxed")
 
 
 # Joins that keep rows without a catalogue-1 match, whose catalogue-1
@@ -2948,97 +3036,98 @@ class CrossMatch:
         local=None,
         progress_cb: Callable[[str], None] | None = None,
     ) -> pl.DataFrame:
-        ra = req.ra
-        dec = req.dec
-        radius_deg = req.radius_deg
-        moves = req.spec.target_epoch is not None or req.spec.pairwise_epochs
-        if (req.spec.matcher in {"skyerr", "skyellipse"} or moves) and any(
-            value is None for value in (ra, dec, radius_deg)
-        ):
-            raise CrossMatchError(
-                "Remote uncertainty/epoch matching needs an explicit region (ra, dec, radius_deg); unknown remote errors or motion cannot define a safe automatic halo"
-            )
-        if region_from is not None and (ra is None or dec is None):
-            # Use the polars-native aggregate version when given a LazyFrame so
-            # the local table's RA/Dec columns never need to materialise.
-            import polars as pl
+        """Download what a match against ``src`` needs from its remote service.
 
-            if isinstance(region_from, pl.LazyFrame) and local.ra_column and local.dec_column:
-                extent = sky_extent_from_frame(region_from, local.ra_column, local.dec_column)
-            elif local.ra_column and local.dec_column:
-                ra_arr, dec_arr = coord_arrays(region_from, local.ra_column, local.dec_column)
-                extent = sky_extent(ra_arr, dec_arr)
-            else:
-                extent = None
-            if extent:
-                ra, dec = extent["ra_center_deg"], extent["dec_center_deg"]
-                radius_deg = min(180.0, extent["radius_deg"] + req.spec.radius_arcsec / 3600.0)
-        if ra is None or dec is None or radius_deg is None:
+        The region is ``req.ra``/``dec``/``radius_deg``, or, with
+        ``region_from`` (the local catalogue), cones around its sources plus
+        the match radius (:func:`_remote_regions`), each row kept once.
+        """
+        moves = req.spec.target_epoch is not None or req.spec.pairwise_epochs
+        explicit = (req.ra, req.dec, req.radius_deg)
+        if (req.spec.matcher in {"skyerr", "skyellipse"} or moves) and None in explicit:
+            raise CrossMatchError(
+                "Remote uncertainty/epoch matching needs an explicit region (ra, dec, "
+                "radius_deg): the remote errors and motions are unknown before the "
+                "download, so no automatic halo around the local sources is safe. Or "
+                f"store a local copy first (xmatcher sync {src.name})."
+            )
+        regions: list[tuple[float, float, float]]
+        if None not in explicit:
+            regions = [(float(req.ra), float(req.dec), float(req.radius_deg))]  # type: ignore[arg-type]
+        elif region_from is not None and local is not None and local.ra_column and local.dec_column:
+            ra_arr, dec_arr = coord_arrays(region_from, local.ra_column, local.dec_column)
+            if ra_arr.size == 0:
+                raise CrossMatchError(f"The local catalogue '{local.name}' has no rows.")
+            regions = _remote_regions(
+                np.asarray(ra_arr, dtype=float),
+                np.asarray(dec_arr, dtype=float),
+                req.spec.radius_arcsec,
+            )
+        else:
             raise CrossMatchError(
                 f"Downloading remote catalogue '{src.name}' needs a region "
                 f"(provide ra/dec and radius_deg)."
             )
-
-        require_finite_coordinates([ra], [dec], label="remote region")
-        if not np.isfinite(radius_deg) or not 0.0 < radius_deg <= 180.0:
-            raise CrossMatchError("remote region radius_deg must be finite and in (0, 180]")
+        for ra, dec, radius_deg in regions:
+            require_finite_coordinates([ra], [dec], label="remote region")
+            if not np.isfinite(radius_deg) or not 0.0 < radius_deg <= 180.0:
+                raise CrossMatchError("remote region radius_deg must be finite and in (0, 180]")
+        if src.access_method not in ("tap", "cds_xmatch", "hats"):
+            raise CrossMatchError(f"Cannot download from access method '{src.access_method}'.")
 
         columns = (
             req.side1.columns if prefix == "1" else req.side2.columns if prefix == "2" else None
         )
-        # A projection must retain geometry and all inputs needed by the scorer.
-        # With no requested/default projection, SELECT * already includes them.
+        # A projection keeps every column the match reads; with no requested
+        # or default projection, SELECT * already includes them.
         projection = columns if columns is not None else src.default_columns
-        required: list[str | None] = [src.ra_column, src.dec_column]
-        if req.id_join:
-            required.append(src.id_column)
-        if (
-            req.spec.matcher in {"skyerr", "skyellipse"}
-            or req.probabilistic
-            or req.spec.prior_columns
-        ):
-            required.extend((src.ra_err_column, src.dec_err_column, src.corr_column))
-            if src.astrometric_covariance_columns:
-                required.extend(src.astrometric_covariance_columns.values())
-        required.extend(req.spec.prior_columns)
-        required.extend(req.spec.extra_distance_cols)
-        if moves:
-            required.extend(
-                (
-                    src.pm_ra_column,
-                    src.pm_dec_column,
-                    src.epoch_column,
-                    src.parallax_column,
-                    src.radial_velocity_column,
-                )
-            )
         if projection is not None:
-            columns = list(dict.fromkeys([*projection, *filter(None, required)]))
-        mirrored = _try_mirrored_cone(src, columns, ra, dec, radius_deg)
-        if mirrored is not None:
-            return mirrored
+            from .matchers import match_columns
+
+            required = list(match_columns(src, req.spec, side=0 if prefix == "1" else 1))
+            if req.id_join and src.id_column:
+                required.append(src.id_column)
+            if src.astrometric_covariance_columns and (
+                req.spec.matcher in {"skyerr", "skyellipse"} or req.probabilistic
+            ):
+                required.extend(src.astrometric_covariance_columns.values())
+            columns = list(dict.fromkeys([*projection, *required]))
+        if len(regions) > 1:
+            logger.info(
+                "Downloading '%s' in %d cones around the local sources.", src.name, len(regions)
+            )
         auth_session = self.auth_config.get_auth_session(src.archive)
-        if src.access_method == "tap":
-            from .remote_tap import download_from_tap
+        parts = []
+        for ra, dec, radius_deg in regions:
+            part = _try_mirrored_cone(src, columns, ra, dec, radius_deg)
+            if part is None and src.access_method == "hats":
+                raise CrossMatchError(
+                    f"The remote HATS catalogue '{src.name}' has no usable local copy: "
+                    f"store one with `xmatcher sync {src.name}`, or match it in place "
+                    "with --engine ray-union."
+                )
+            if part is None and src.access_method == "tap":
+                from .remote_tap import download_from_tap
 
-            return download_from_tap(
-                src,
-                ra=ra,
-                dec=dec,
-                radius_deg=radius_deg,
-                columns=columns,
-                auth_session=auth_session,
-                progress_cb=progress_cb,
-            )
-        if src.access_method == "cds_xmatch":
-            from .remote_cds import download_from_cds
+                part = download_from_tap(
+                    src,
+                    ra=ra,
+                    dec=dec,
+                    radius_deg=radius_deg,
+                    columns=columns,
+                    auth_session=auth_session,
+                    progress_cb=progress_cb,
+                )
+            elif part is None:
+                from .remote_cds import download_from_cds
 
-            return download_from_cds(
-                src,
-                ra=ra,
-                dec=dec,
-                radius_arcsec=radius_deg * 3600.0,
-                columns=columns,
-                progress_cb=progress_cb,
-            )
-        raise CrossMatchError(f"Cannot download from access method '{src.access_method}'.")
+                part = download_from_cds(
+                    src,
+                    ra=ra,
+                    dec=dec,
+                    radius_arcsec=radius_deg * 3600.0,
+                    columns=columns,
+                    progress_cb=progress_cb,
+                )
+            parts.append(part)
+        return parts[0] if len(parts) == 1 else _merge_cones(parts, src, regions)

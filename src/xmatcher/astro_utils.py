@@ -7,7 +7,6 @@ independent of the surrounding dataframe container.
 from __future__ import annotations
 
 import logging
-import math
 from collections.abc import Sequence
 
 import numpy as np
@@ -456,86 +455,3 @@ def coord_arrays(frame, ra_col: str, dec_col: str) -> tuple[np.ndarray, np.ndarr
     sel = frame.select([ra_col, dec_col])
     df = sel.collect() if isinstance(sel, pl.LazyFrame) else sel
     return df[ra_col].to_numpy(), df[dec_col].to_numpy()
-
-
-def sky_extent_from_frame(
-    frame,
-    ra_col: str,
-    dec_col: str,
-) -> dict[str, float] | None:
-    """Compute the bounding cone of a polars frame without materialising RA/Dec.
-
-    Expresses the great-circle mean and max-separation entirely as polars
-    aggregations so a TB-scale local LazyFrame stays lazy; only the resulting
-    scalars (mean-x/y/z, max-cos-sep) are collected. Returns ``None`` for an
-    empty frame and the same dict shape as :func:`sky_extent`.
-    """
-    import polars as pl
-
-    lf = frame.lazy() if isinstance(frame, pl.DataFrame) else frame
-    schema = lf.collect_schema()
-    if ra_col not in schema or dec_col not in schema:
-        raise ValueError(f"Frame missing {ra_col} or {dec_col} (has: {schema.names()}).")
-
-    ra_expr = pl.col(ra_col).cast(pl.Float64, strict=False)
-    dec_expr = pl.col(dec_col).cast(pl.Float64, strict=False)
-    eps = 1e-9
-    validation = lf.select(
-        pl.len().alias("n_rows"),
-        (
-            ra_expr.is_null()
-            | ~ra_expr.is_finite()
-            | (ra_expr < -eps)
-            | (ra_expr > 360.0 + eps)
-            | dec_expr.is_null()
-            | ~dec_expr.is_finite()
-            | (dec_expr < -90.0 - eps)
-            | (dec_expr > 90.0 + eps)
-        )
-        .sum()
-        .alias("n_invalid"),
-    ).collect()
-    if validation["n_rows"][0] == 0:
-        return None
-    if validation["n_invalid"][0] > 0:
-        raise ValueError(
-            f"RA/Dec contain {validation['n_invalid'][0]} non-finite or out-of-range row(s)."
-        )
-
-    # Phase 1: mean-x/y/z unit-vector (handles RA=0/360 wrap and the poles).
-    means = lf.select(
-        (dec_expr.radians().cos() * ra_expr.radians().cos()).mean().alias("x"),
-        (dec_expr.radians().cos() * ra_expr.radians().sin()).mean().alias("y"),
-        dec_expr.radians().sin().mean().alias("z"),
-    ).collect()
-
-    mx, my, mz = float(means["x"][0]), float(means["y"][0]), float(means["z"][0])
-    norm = math.sqrt(mx * mx + my * my + mz * mz)
-    if norm < 1e-12:  # antipodal spread; fall back to whole-sky equator mean
-        ra_mean = lf.select(ra_expr.mean()).collect().item()
-        dec_mean = lf.select(dec_expr.mean()).collect().item()
-        return {
-            "ra_center_deg": float(ra_mean),
-            "dec_center_deg": float(dec_mean),
-            "radius_deg": 180.0,
-        }
-    mx, my, mz = mx / norm, my / norm, mz / norm
-
-    center_dec = math.degrees(math.asin(max(-1.0, min(1.0, mz))))
-    center_ra = math.degrees(math.atan2(my, mx)) % 360.0
-
-    # Phase 2: max great-circle separation from the centre, again all in polars.
-    sin_d = math.sin(math.radians(center_dec))
-    cos_d = math.cos(math.radians(center_dec))
-    ra0 = math.radians(center_ra)
-    cos_sep_expr = (
-        sin_d * dec_expr.radians().sin()
-        + cos_d * dec_expr.radians().cos() * (ra_expr.radians() - ra0).cos()
-    )
-    cos_sep_max = lf.select(cos_sep_expr.min()).collect().item()
-    radius_deg = math.degrees(math.acos(max(-1.0, min(1.0, float(cos_sep_max)))))
-    return {
-        "ra_center_deg": float(center_ra),
-        "dec_center_deg": float(center_dec),
-        "radius_deg": max(radius_deg, 1e-6),
-    }

@@ -1,6 +1,5 @@
 import astropy.units as u
 import numpy as np
-import polars as pl
 import pytest
 from astropy.coordinates import SkyCoord
 from astropy.time import Time
@@ -13,7 +12,6 @@ from xmatcher.astro_utils import (
     propagate_space_motion,
     propagate_space_motion_with_jacobian,
     sky_extent,
-    sky_extent_from_frame,
     validate_coordinates,
 )
 
@@ -59,44 +57,6 @@ def test_sky_extent_handles_ra_wrap():
     extent = sky_extent(ra, dec)
     # Center should be near 0/360, not ~180.
     assert extent["ra_center_deg"] > 350 or extent["ra_center_deg"] < 10
-
-
-def test_sky_extent_lazy_matches_eager_numpy():
-    """The lazy polars version must agree with the eager numpy version."""
-    ra = [10.0, 10.1, 9.9, 10.2, 10.0]
-    dec = [5.0, 5.05, 4.95, 5.1, 5.0]
-    frame = pl.DataFrame({"ra": ra, "dec": dec})
-    eager = sky_extent(np.asarray(ra), np.asarray(dec))
-    lazy = sky_extent_from_frame(frame, "ra", "dec")
-    assert lazy is not None and eager is not None
-    assert abs(lazy["ra_center_deg"] - eager["ra_center_deg"]) < 1e-9
-    assert abs(lazy["dec_center_deg"] - eager["dec_center_deg"]) < 1e-9
-    # Max-separation uses cos(sep).min() → arccos; stay within ~1 arcsec of numpy.
-    assert abs(lazy["radius_deg"] - eager["radius_deg"]) < 1e-3
-    assert 0.0 < eager["radius_deg"] < 2.0
-    assert 0.0 < lazy["radius_deg"] < 2.0
-
-
-def test_sky_extent_lazy_accepts_lazyframe():
-    frame = pl.LazyFrame({"ra": [1.0, 2.0, 3.0], "dec": [0.0, 0.1, -0.1]})
-    ext = sky_extent_from_frame(frame, "ra", "dec")
-    assert ext is not None
-    assert ext["radius_deg"] > 0
-
-
-def test_sky_extent_lazy_empty_frame():
-    frame = pl.DataFrame({"ra": [], "dec": []}, schema={"ra": pl.Float64, "dec": pl.Float64})
-    assert sky_extent_from_frame(frame, "ra", "dec") is None
-
-
-@pytest.mark.parametrize(
-    "ra, dec",
-    [([np.nan], [0.0]), ([np.inf], [0.0]), ([1.0], [np.nan]), ([1.0], [91.0])],
-)
-def test_sky_extent_lazy_rejects_invalid_coordinates(ra, dec):
-    frame = pl.DataFrame({"ra": ra, "dec": dec})
-    with pytest.raises(ValueError, match="non-finite or out-of-range"):
-        sky_extent_from_frame(frame.lazy(), "ra", "dec")
 
 
 def test_proper_motion_prefers_torchsky_and_preserves_nan_semantics(monkeypatch):
