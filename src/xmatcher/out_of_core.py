@@ -27,6 +27,7 @@ from .matchers import (
     _pos_sigma_arcsec,
     _right_column_renames,
     _validate_coordinate_frames,
+    match_columns,
     sky_match,
 )
 from .request import MatchRequest, SideOverrides
@@ -76,13 +77,15 @@ def projected_input_bytes(
     src: CatalogueSource,
     overrides: SideOverrides,
     spec: MatchSpec,
+    *,
+    side: int,
 ) -> int:
     """Conservative on-disk proxy for the lazily projected input size."""
     if src.path is None:
         return 0
     total = src.path.stat().st_size
     schema_names = src.lazy().collect_schema().names()
-    selected = _required_columns(schema_names, src, overrides, spec)
+    selected = _required_columns(schema_names, src, overrides, spec, side=side)
     return max(1, math.ceil(total * len(selected) / max(1, len(schema_names))))
 
 
@@ -98,8 +101,8 @@ def spill_required(req: MatchRequest, src1: CatalogueSource, src2: CatalogueSour
     paths = (src1.path, src2.path)
     if any(path is None for path in paths):
         return False
-    estimate = projected_input_bytes(src1, req.side1, req.spec) + projected_input_bytes(
-        src2, req.side2, req.spec
+    estimate = projected_input_bytes(src1, req.side1, req.spec, side=0) + projected_input_bytes(
+        src2, req.side2, req.spec, side=1
     )
     if estimate <= budget:
         return False
@@ -136,8 +139,8 @@ def match_to_output(
     _validate_semantics(req, src1, src2)
 
     budget = int(req.memory_budget_bytes or 0)
-    estimated = projected_input_bytes(src1, req.side1, req.spec) + projected_input_bytes(
-        src2, req.side2, req.spec
+    estimated = projected_input_bytes(src1, req.side1, req.spec, side=0) + projected_input_bytes(
+        src2, req.side2, req.spec, side=1
     )
     order = _resolve_order(req.partition_order, estimated, budget)
     n_dec = 1 << order
@@ -324,27 +327,15 @@ def _required_columns(
     src: CatalogueSource,
     overrides: SideOverrides,
     spec: MatchSpec,
+    *,
+    side: int,
 ) -> list[str]:
     requested = list(overrides.columns) if overrides.columns else list(schema_names)
-    required: list[str | None] = [src.ra_column, src.dec_column]
-    if spec.matcher == "skyerr":
-        required.extend((src.ra_err_column, src.dec_err_column))
-    if spec.target_epoch is not None:
-        # _align_epoch reads the epoch column unless a catalogue without
-        # motion columns or prior falls back to its nominal epoch.
-        dated = bool((src.pm_ra_column and src.pm_dec_column) or spec.pm_prior or src.epoch is None)
-        required.extend(
-            (
-                src.epoch_column if dated else None,
-                src.pm_ra_column,
-                src.pm_dec_column,
-                src.parallax_column,
-                src.radial_velocity_column,
-            )
-        )
-        if spec.matcher == "skyerr" and src.astrometric_covariance_columns:
-            required.extend(src.astrometric_covariance_columns.values())
-    selected_set = set(requested) | {name for name in required if name}
+    required = match_columns(src, spec, side=side)
+    if spec.target_epoch is not None and spec.matcher == "skyerr":
+        # The epoch-propagated covariance reads the five-parameter terms.
+        required.update(dict.fromkeys((src.astrometric_covariance_columns or {}).values(), ""))
+    selected_set = set(requested) | set(required)
     missing = selected_set - set(schema_names)
     if missing:
         raise CrossMatchError(f"Requested columns not found in '{src.name}': {sorted(missing)}")
@@ -398,8 +389,8 @@ def _prepare_inputs(
 
     names1 = src1.lazy().collect_schema().names()
     names2 = src2.lazy().collect_schema().names()
-    lf1 = src1.lazy().select(_required_columns(names1, src1, req.side1, spec))
-    lf2 = src2.lazy().select(_required_columns(names2, src2, req.side2, spec))
+    lf1 = src1.lazy().select(_required_columns(names1, src1, req.side1, spec, side=0))
+    lf2 = src2.lazy().select(_required_columns(names2, src2, req.side2, spec, side=1))
     _validate_coordinates(lf1, src1)
     _validate_coordinates(lf2, src2)
     if spec.target_epoch is not None:

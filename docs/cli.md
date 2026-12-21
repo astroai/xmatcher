@@ -155,8 +155,8 @@ to select the region to retrieve from a remote catalogue.
 
 | Option | Default | Description |
 |---|---|---|
-| `--columns-1 COLS` | all | Comma-separated columns to read from catalogue 1. |
-| `--columns-2 COLS` | all | Comma-separated columns to read from catalogue 2. |
+| `--columns-1 COLS` | all | Comma-separated columns to read from catalogue 1 and keep in the output. The columns the match reads are always kept; an unknown name is an error. Not yet supported for HATS inputs. |
+| `--columns-2 COLS` | all | The same for catalogue 2. |
 | `--catalogue-option N KEY=VALUE` | none | Set a column name, uncertainty unit, frame or epoch for catalogue `N`. Repeat the flag or supply comma-separated pairs. |
 
 Keys accepted by `--catalogue-option` are `ra_column`, `dec_column`,

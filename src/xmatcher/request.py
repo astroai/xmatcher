@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import difflib
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -31,34 +32,14 @@ import polars as pl
 
 from .exceptions import CrossMatchError
 from .matchers import MatchSpec
+from .side_options import SIDE_SOURCE_OPTIONS
 
 FrameInput = str | Path | pl.DataFrame | pl.LazyFrame
 
-# Per-catalogue keyword parameters, spelled ``<key>_<n>`` for catalogue n.
-_SIDE_PARAM_KEYS = frozenset(
-    {
-        "ra_column",
-        "dec_column",
-        "id_column",
-        "frame",
-        "ra_err_column",
-        "dec_err_column",
-        "corr_column",
-        "astrometric_covariance_columns",
-        "pos_err_units",
-        "default_pos_error_arcsec",
-        "epoch",
-        "epoch_column",
-        "epoch_unit",
-        "observer",
-        "pm_ra_column",
-        "pm_dec_column",
-        "parallax_column",
-        "radial_velocity_column",
-        # Secondary catalogue n's magnitude column for matcher="lr" / nway_match.
-        "lr_magnitude_column",
-    }
-)
+# Per-catalogue keyword parameters, spelled ``<key>_<n>`` for catalogue n:
+# the source options, plus secondary catalogue n's magnitude column for
+# matcher="lr" / nway_match.
+_SIDE_PARAM_KEYS = frozenset({*SIDE_SOURCE_OPTIONS, "lr_magnitude_column"})
 # Every other keyword the ``CrossMatch`` match methods read from ``**params``.
 _MATCH_PARAM_KEYS = frozenset(
     {
@@ -126,7 +107,8 @@ def check_match_params(params: dict[str, Any], *, method: str, n_catalogues: int
     an existing catalogue (``ra_column_3`` needs three inputs).
     """
     if params.get("pairwise_epochs") and (
-        method != "crossmatch" or str(params.get("engine") or "").lower().startswith("ray-")
+        method not in ("crossmatch", "MatchRequest.from_params")
+        or str(params.get("engine") or "").lower().startswith("ray-")
     ):
         raise CrossMatchError(
             "pairwise_epochs applies to two-catalogue crossmatch() with an in-memory engine; "
@@ -220,32 +202,20 @@ class SideOverrides:
 
     def as_dict(self) -> dict[str, Any]:
         """Return a dict suitable for ``resolve_source(…, overrides=…)``."""
-        d: dict[str, Any] = {}
-        for field_name in (
-            "ra_column",
-            "dec_column",
-            "id_column",
-            "ra_err_column",
-            "dec_err_column",
-            "corr_column",
-            "astrometric_covariance_columns",
-            "pos_err_units",
-            "default_pos_error_arcsec",
-            "epoch",
-            "epoch_column",
-            "epoch_unit",
-            "observer",
-            "pm_ra_column",
-            "pm_dec_column",
-            "parallax_column",
-            "radial_velocity_column",
-            "endpoint",
-            "frame",
-        ):
-            val = getattr(self, field_name)
-            if val is not None:
-                d[field_name] = val
-        return d
+        return {
+            name: getattr(self, name)
+            for name in (*SIDE_SOURCE_OPTIONS, "endpoint")
+            if getattr(self, name) is not None
+        }
+
+    @classmethod
+    def from_params(cls, params: dict[str, Any], side: int) -> SideOverrides:
+        """The ``<key>_<side>`` keyword parameters of one catalogue."""
+        return cls(
+            **{name: params.get(f"{name}_{side}") for name in SIDE_SOURCE_OPTIONS},
+            columns=_parse_columns(params.get(f"columns_{side}"), f"columns_{side}"),
+            endpoint=params.get("endpoint"),
+        )
 
 
 @dataclass
@@ -344,7 +314,11 @@ class MatchRequest:
         lazy: bool = False,
         **params: Any,
     ) -> MatchRequest:
-        """Build a ``MatchRequest`` from keyword arguments."""
+        """Build a ``MatchRequest`` from keyword arguments.
+
+        Unknown keywords raise ``TypeError``, as for :meth:`CrossMatch.crossmatch`.
+        """
+        check_match_params(params, method="MatchRequest.from_params", n_catalogues=2)
         prior: list[str] = list(params.get("prior_columns") or [])
         extra_distance: dict[str, float] = dict(params.get("extra_distance_cols") or {})
         # Normalise extra_distance_cols values to float (may arrive as str/int).
@@ -387,50 +361,8 @@ class MatchRequest:
             id_join=bool(params.get("id_join")),
             id_column_1=params.get("id_column_1"),
             id_column_2=params.get("id_column_2"),
-            side1=SideOverrides(
-                ra_column=params.get("ra_column_1"),
-                dec_column=params.get("dec_column_1"),
-                id_column=params.get("id_column_1"),
-                ra_err_column=params.get("ra_err_column_1"),
-                dec_err_column=params.get("dec_err_column_1"),
-                corr_column=params.get("corr_column_1"),
-                astrometric_covariance_columns=params.get("astrometric_covariance_columns_1"),
-                pos_err_units=params.get("pos_err_units_1"),
-                default_pos_error_arcsec=params.get("default_pos_error_arcsec_1"),
-                epoch=params.get("epoch_1"),
-                epoch_column=params.get("epoch_column_1"),
-                epoch_unit=params.get("epoch_unit_1"),
-                observer=params.get("observer_1"),
-                pm_ra_column=params.get("pm_ra_column_1"),
-                pm_dec_column=params.get("pm_dec_column_1"),
-                parallax_column=params.get("parallax_column_1"),
-                radial_velocity_column=params.get("radial_velocity_column_1"),
-                columns=_parse_columns(params.get("columns_1")),
-                endpoint=params.get("endpoint"),
-                frame=params.get("frame_1"),
-            ),
-            side2=SideOverrides(
-                ra_column=params.get("ra_column_2"),
-                dec_column=params.get("dec_column_2"),
-                id_column=params.get("id_column_2"),
-                ra_err_column=params.get("ra_err_column_2"),
-                dec_err_column=params.get("dec_err_column_2"),
-                corr_column=params.get("corr_column_2"),
-                astrometric_covariance_columns=params.get("astrometric_covariance_columns_2"),
-                pos_err_units=params.get("pos_err_units_2"),
-                default_pos_error_arcsec=params.get("default_pos_error_arcsec_2"),
-                epoch=params.get("epoch_2"),
-                epoch_column=params.get("epoch_column_2"),
-                epoch_unit=params.get("epoch_unit_2"),
-                observer=params.get("observer_2"),
-                pm_ra_column=params.get("pm_ra_column_2"),
-                pm_dec_column=params.get("pm_dec_column_2"),
-                parallax_column=params.get("parallax_column_2"),
-                radial_velocity_column=params.get("radial_velocity_column_2"),
-                columns=_parse_columns(params.get("columns_2")),
-                endpoint=params.get("endpoint"),
-                frame=params.get("frame_2"),
-            ),
+            side1=SideOverrides.from_params(params, 1),
+            side2=SideOverrides.from_params(params, 2),
             ra=params.get("ra"),
             dec=params.get("dec"),
             radius_deg=params.get("radius_deg"),
@@ -438,13 +370,16 @@ class MatchRequest:
         )
 
 
-def _parse_columns(value: Any) -> list[str] | None:
-    """Normalise a ``columns_*`` parameter into ``List[str] | None``."""
+def _parse_columns(value: Any, name: str = "columns") -> list[str] | None:
+    """Normalise a ``columns_*`` parameter: a comma-separated string or names."""
     if value is None:
         return None
-    if isinstance(value, list):
-        return value
     if isinstance(value, str):
         items = [c.strip() for c in value.split(",") if c.strip()]
-        return items or None
-    return None
+    elif isinstance(value, Iterable):
+        items = list(value)
+    else:
+        raise ValueError(f"{name} must be a comma-separated string or a list of column names")
+    if not all(isinstance(item, str) and item for item in items):
+        raise ValueError(f"{name} must name columns with nonempty strings")
+    return items or None

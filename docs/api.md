@@ -503,7 +503,7 @@ decides.
 | `epoch_unit` | `str \| None` | What `epoch_column` holds: `"jyear"` (default), `"jd"` or `"mjd"`. |
 | `observer` | `str \| None` | `"barycentric"` (default) or `"earth"`: positions seen from the Earth at each row's epoch, which `pairwise_epochs` corrects for annual parallax. |
 | `pm_ra_column`, `pm_dec_column`, `parallax_column`, `radial_velocity_column` | `str \| None` | Astrometry columns for epoch propagation. |
-| `columns` | `list[str] \| None` | Column projection. |
+| `columns` | `list[str] \| None` | Columns to read and return (`columns_1`/`columns_2`: a list or a comma-separated string). The columns the match reads (coordinates, the errors, epochs and motions it uses, scoring columns) are always kept; names absent from the input raise `InputError`. Applied lazily to local and downloaded inputs; not yet to HATS inputs, where it raises `CrossMatchError`. |
 | `endpoint` | `str \| None` | TAP endpoint for a bare table id. |
 | `frame` | `str \| None` | Declared coordinate frame (registry default `"icrs"`). |
 

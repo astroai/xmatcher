@@ -51,6 +51,7 @@ from .discovery import (
     get_table_schema,
 )
 from .exceptions import ConfigError, CrossMatchError
+from .side_options import SIDE_SOURCE_OPTIONS
 from .user_config import append_catalogue_to_user_config, format_catalogue_yaml, user_config_path
 
 logger = logging.getLogger(__name__)
@@ -733,28 +734,12 @@ def _parse_extra_distance_cols(raw):
     return result
 
 
-# Input catalogue settings accepted by ``--catalogue-option``. Column names and units
-# are strings; epoch and error floors are numeric. Dict-valued settings such as
-# ``astrometric_covariance_columns`` stay YAML/Python-only.
+# Input catalogue settings accepted by ``--catalogue-option``: the side options
+# with a command-line caster (dict-valued settings such as
+# ``astrometric_covariance_columns`` stay YAML/Python-only), plus the
+# secondary catalogue's magnitude column for --matcher lr.
 _SIDE_CLI_TYPES: dict[str, Callable[[str], object]] = {
-    "ra_column": str,
-    "dec_column": str,
-    "id_column": str,
-    "ra_err_column": str,
-    "dec_err_column": str,
-    "corr_column": str,
-    "pos_err_units": str,
-    "default_pos_error_arcsec": float,
-    "epoch": float,
-    "epoch_column": str,
-    "epoch_unit": str,
-    "observer": str,
-    "pm_ra_column": str,
-    "pm_dec_column": str,
-    "parallax_column": str,
-    "radial_velocity_column": str,
-    "frame": str,
-    # Secondary catalogue's magnitude column for --matcher lr.
+    **{name: cast for name, cast in SIDE_SOURCE_OPTIONS.items() if cast is not None},
     "lr_magnitude_column": str,
 }
 

@@ -440,6 +440,46 @@ def _motion_columns(src: CatalogueSource) -> list[str]:
     return [name for name in names if name]
 
 
+def match_columns(src: CatalogueSource, spec: MatchSpec, *, side: int) -> dict[str, str]:
+    """The columns of one catalogue a match with ``spec`` reads, with their roles.
+
+    ``side`` is 0 for the primary and 1 for the secondary catalogue.  Column
+    projection (``columns_1``/``columns_2``) always keeps these, and
+    :func:`sky_match` requires them to exist.  ``pm_prior_magnitude_column``
+    is checked separately: either catalogue may hold it.
+    """
+    needed: dict[str, str] = {}
+
+    def need(names: Iterable[str | None], role: str) -> None:
+        for name in names:
+            if name:
+                needed.setdefault(name, role)
+
+    uses_errors = (
+        spec.matcher in ("skyerr", "skyellipse", "lr")
+        or spec.probabilistic
+        or bool(spec.prior_columns)
+    )
+    moves = spec.pairwise_epochs or (
+        spec.target_epoch is not None
+        and bool(src.pm_ra_column or src.pm_dec_column or spec.pm_prior)
+    )
+    need([src.ra_column, src.dec_column], "coordinate")
+    if uses_errors:
+        need(_error_columns(src), "positional error")
+    if moves:
+        need(_motion_columns(src), "epoch/motion")
+    need(spec.prior_columns, "prior_columns")
+    need(spec.extra_distance_cols, "extra_distance_cols")
+    if spec.matcher in ("ml", "xgb"):
+        need(spec.ml_color_columns, "ml_color_columns")
+    if spec.matcher == "macauff":
+        need(spec.macauff_flux_columns, "macauff_flux_columns")
+    if spec.matcher == "lr":
+        need([spec.lr_magnitude_column if side == 1 else spec.lr_color_column], "lr")
+    return needed
+
+
 def _require_declared_columns(
     left_columns: Iterable[str],
     right_columns: Iterable[str],
@@ -455,36 +495,6 @@ def _require_declared_columns(
     read must be present.
     """
     available = (set(left_columns), set(right_columns))
-    sources = (left_src, right_src)
-    needed: tuple[dict[str, str], dict[str, str]] = ({}, {})
-
-    def need(side: int, names: Iterable[str | None], role: str) -> None:
-        for name in names:
-            if name:
-                needed[side].setdefault(name, role)
-
-    uses_errors = (
-        spec.matcher in ("skyerr", "skyellipse", "lr")
-        or spec.probabilistic
-        or bool(spec.prior_columns)
-        or (spec.target_epoch is not None and spec.matcher != "sky")
-    )
-    moves = spec.target_epoch is not None or spec.pairwise_epochs
-    for side, src in enumerate(sources):
-        need(side, [src.ra_column, src.dec_column], "coordinate")
-        if uses_errors:
-            need(side, _error_columns(src), "positional error")
-        if moves:
-            need(side, _motion_columns(src), "epoch/motion")
-        need(side, spec.prior_columns, "prior_columns")
-        need(side, spec.extra_distance_cols, "extra_distance_cols")
-        if spec.matcher in ("ml", "xgb"):
-            need(side, spec.ml_color_columns, "ml_color_columns")
-        if spec.matcher == "macauff":
-            need(side, spec.macauff_flux_columns, "macauff_flux_columns")
-    if spec.matcher == "lr":
-        need(1, [spec.lr_magnitude_column], "lr_magnitude_column")
-        need(0, [spec.lr_color_column], "lr_color_column")
     if spec.pm_prior_magnitude_column and not any(
         spec.pm_prior_magnitude_column in names for names in available
     ):
@@ -493,9 +503,11 @@ def _require_declared_columns(
             f"'{left_src.name}' nor '{right_src.name}'."
         )
     problems = []
-    for side, src in enumerate(sources):
+    for side, src in enumerate((left_src, right_src)):
         missing = [
-            f"{name} ({role})" for name, role in needed[side].items() if name not in available[side]
+            f"{name} ({role})"
+            for name, role in match_columns(src, spec, side=side).items()
+            if name not in available[side]
         ]
         if missing:
             problems.append(f"'{src.name}': {', '.join(missing)}")

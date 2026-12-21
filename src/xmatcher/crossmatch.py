@@ -22,7 +22,7 @@ import os
 import shutil
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -56,9 +56,11 @@ from .matchers import (
     _radec_to_xyz,
     _validate_coordinate_frames,
     id_join,
+    match_columns,
     sky_match,
 )
 from .request import MatchRequest, MatchSpec, check_match_params
+from .side_options import SIDE_SOURCE_OPTIONS
 from .sources import ASTROMETRIC_COVARIANCE_KEYS, CatalogueSource, is_remote_hats_uri
 from .user_config import bundled_config_path, load_merged_config
 
@@ -106,30 +108,9 @@ def _resolve_alias_chain(name: str, aliases: dict[str, str]) -> str:
     return current
 
 
-# Geometry/identity overrides the ray-union route honours per catalogue
-# (mirrors the MatchRequest.from_params side mapping; --columns-* filtering
-# is sequential-path output concern the union output does not implement).
-_SIDE_OVERRIDE_KEYS = (
-    "ra_column",
-    "dec_column",
-    "id_column",
-    "frame",
-    "ra_err_column",
-    "dec_err_column",
-    "corr_column",
-    "astrometric_covariance_columns",
-    "pos_err_units",
-    "default_pos_error_arcsec",
-    "epoch",
-    "epoch_column",
-    "epoch_unit",
-    "observer",
-    "pm_ra_column",
-    "pm_dec_column",
-    "parallax_column",
-    "radial_velocity_column",
-    "endpoint",
-)
+# Per-catalogue resolver overrides: the source options of the one side-option
+# table, plus the TAP endpoint for ad-hoc table ids.
+_SIDE_OVERRIDE_KEYS = (*SIDE_SOURCE_OPTIONS, "endpoint")
 _SOURCE_METADATA_KEYS = frozenset(_SIDE_OVERRIDE_KEYS) - {"endpoint"} | {
     "release_namespace",
     "release_metadata",
@@ -164,6 +145,35 @@ def _side_overrides(params: dict[str, Any], side: int) -> dict[str, Any]:
 # position is therefore null.
 _FULL_OUTER_JOINS = frozenset({"1or2", "all"})
 _JOINS_WITH_RIGHT_ONLY_ROWS = _FULL_OUTER_JOINS | {"all2", "2not1"}
+
+
+def _project(
+    lf: pl.LazyFrame,
+    src: CatalogueSource,
+    columns: list[str] | None,
+    spec: MatchSpec,
+    *,
+    side: int,
+    keep: Iterable[str] = (),
+) -> pl.LazyFrame:
+    """Select the requested ``columns`` and every column the match reads.
+
+    The selection is lazy, so a Parquet or CSV scan reads only those columns.
+    Requested names absent from the data are an error.
+    """
+    if not columns:
+        return lf
+    names = lf.collect_schema().names()
+    missing = [name for name in columns if name not in names]
+    if missing:
+        raise InputError(
+            f"columns_{side + 1} names columns not in '{src.name}': {', '.join(missing)}",
+            source=src.name,
+        )
+    wanted = {*columns, *match_columns(src, spec, side=side), *keep}
+    if spec.pm_prior_magnitude_column:
+        wanted.add(spec.pm_prior_magnitude_column)
+    return lf.select([name for name in names if name in wanted])
 
 
 def _position_columns(src: CatalogueSource) -> tuple[str, str]:
@@ -2252,7 +2262,15 @@ class CrossMatch:
                 path=None,
                 _frame=accum_lf,
             )
-            step_req = replace(req, id_column_2=right_src.id_column) if req.id_join else req
+            # columns_1/columns_2 project catalogues 1 and 2, already in the
+            # accumulator; later steps read the accumulator and catalogue i whole.
+            step_req = replace(
+                req,
+                side1=replace(req.side1, columns=None),
+                side2=replace(req.side2, columns=None),
+            )
+            if req.id_join:
+                step_req = replace(step_req, id_column_2=right_src.id_column)
             accum_lf = self._dispatch(
                 accum_src, right_src, step_req, right_suffix=suffix, progress_cb=progress_cb
             )
@@ -2679,6 +2697,11 @@ class CrossMatch:
         if src1.access_method == "hats" or src2.access_method == "hats":
             from . import hats_native
 
+            if req.side1.columns or req.side2.columns:
+                raise CrossMatchError(
+                    "columns_1/columns_2 do not apply to HATS inputs yet; select the "
+                    "columns of the result instead"
+                )
             lf1 = src1.lazy() if src1.is_local else None
             lf2 = src2.lazy() if src2.is_local else None
             return hats_native.hats_native_crossmatch(
@@ -2729,6 +2752,8 @@ class CrossMatch:
             pairwise_epochs=req.spec.pairwise_epochs,
         )
         ids = self._id_columns(src1, src2, req)
+        lf1 = _project(lf1, src1, req.side1.columns, req.spec, side=0, keep=ids[:1] if ids else ())
+        lf2 = _project(lf2, src2, req.side2.columns, req.spec, side=1, keep=ids[1:] if ids else ())
         if ids:
             return id_join(lf1, lf2, ids[0], ids[1], req.spec.join_type, suffix=right_suffix)
         return sky_match(

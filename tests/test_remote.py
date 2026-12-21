@@ -547,7 +547,8 @@ def test_mirrored_cone_falls_back_to_tap_when_column_missing(cm, monkeypatch, tm
 
     def fake_download(src, **kwargs):
         captured["columns"] = kwargs.get("columns")
-        return pl.DataFrame({"RA_ICRS": [10.00005], "DE_ICRS": [5.00005], "Source": [1]})
+        row = {"RA_ICRS": 10.00005, "DE_ICRS": 5.00005, "Source": 1, "ra": 1.0, "dec": 1.0}
+        return pl.DataFrame({name: [row.get(name, 0)] for name in captured["columns"]})
 
     monkeypatch.setattr(rt, "download_from_tap", fake_download)
     _write_fake_mirror(
