@@ -57,6 +57,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   invalid positions.
 - The Pixi environment includes scikit-learn and CPU XGBoost, so CI runs the
   `ml` and `xgb` matchers on their real classifiers.
+- `scripts/bench_engines.py` (`pixi run bench`) times identity,
+  displaced-counterpart, crowded and `skyerr` workloads on the chosen engines,
+  checking every run against the true pairs or `fast`'s, plus wide tables and
+  the CLI end to end; it writes JSON and compares against a baseline. CI keeps
+  each `pixi run bench-smoke` result.
 
 ### Fixed
 
