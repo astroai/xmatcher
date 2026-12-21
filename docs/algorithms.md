@@ -62,7 +62,7 @@ $R$ is `radius_arcsec` and $N_\sigma$ is `max_error` (default 3). `matcher="lr"`
 
 ## 3. Candidate search
 
-The engines and their limits are listed in the [API reference](api.md#execution-engines). The `fast` and `zone` engines, the Ray tasks of `engine="ray"` and `ray-anchor` all use torchsky's declination-zone index (`SkyIndex`); `astropy` uses `match_to_catalog_sky` for `sky` with `find="best"` and `search_around_sky` otherwise.
+The engines and their limits are listed in the [API reference](api.md#execution-engines). The `fast` engine, the Ray tasks of `engine="ray"` and `ray-anchor` all use torchsky's declination-zone index (`SkyIndex`); `astropy` uses `match_to_catalog_sky` for `sky` with `find="best"` and `search_around_sky` otherwise.
 
 ### Declination-zone index
 
@@ -98,7 +98,7 @@ The search chord is $2\sin(\theta_{\text{radius}}/2)$, with $\theta_{\text{radiu
 
 ### Multi-dimensional ranking (`extra_distance_cols`)
 
-With `find="best"` and `extra_distance_cols={"phot_g_mean_mag": 0.5}`, the `fast`, `zone` and `ray` engines collect every candidate that passes the matcher's spatial test and keep, per primary row, the one with the smallest
+With `find="best"` and `extra_distance_cols={"phot_g_mean_mag": 0.5}`, the `fast` and `ray` engines collect every candidate that passes the matcher's spatial test and keep, per primary row, the one with the smallest
 
 $$
 D^2 = \|\mathbf{r}_1 - \mathbf{r}_2\|^2 + \sum_k \left(w_k\,\frac{c_{1,k} - c_{2,k}}{s_k}\right)^2

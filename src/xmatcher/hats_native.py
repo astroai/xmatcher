@@ -1,7 +1,7 @@
 """HATS-native crossmatch via xmatcher matchers.
 
 One task per left HATS pixel; right side loads the same pixel plus HEALPix
-neighbours for boundary-safe matching. Engines ``fast``/``zone``/``ray``/…
+neighbours for boundary-safe matching. Engines ``fast``/``ray``/…
 and matchers ``sky``/``skyerr``/``skyellipse`` are honored. Outer joins
 (``1or2``, …) materialize both sides then call :func:`sky_match` once.
 """

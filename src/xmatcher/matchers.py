@@ -2,15 +2,13 @@
 
 Sky-match engines (drop-in alternatives):
 
-* ``stilts`` – shells out to STILTS ``tmatch2`` (``sky`` and ``skyerr`` only).
-  ``engine="auto"`` uses it when a STILTS command is available and the request
-  needs nothing STILTS cannot do; otherwise ``auto`` runs ``fast``.
+* ``stilts`` – shells out to STILTS ``tmatch2`` (``sky`` and ``skyerr`` only),
+  as an explicit reference engine; ``engine="auto"`` never selects it.
 * ``astropy`` – ``match_to_catalog_sky`` / ``search_around_sky`` from astropy.
-* ``fast``   – the in-memory engine: candidates from torchsky's exact
-  declination-zone index (``SkyIndex``, ``match_within``, ``match_nearest``),
-  then the matcher filters and rankings of this module.
-* ``zone``   – the same search as ``fast`` (it used to shard a cKDTree by
-  HEALPix pixel; torchsky's zone index is that algorithm, natively).
+* ``fast``   – the in-memory engine and what ``engine="auto"`` selects:
+  candidates from torchsky's exact declination-zone index (``SkyIndex``,
+  ``match_within``, ``match_nearest``), then the matcher filters and rankings
+  of this module.
 * ``torchsky`` – torchsky ``crossmatch_sky`` directly. Geometry only:
   ``matcher='sky'`` and ``matcher='skyerr'`` (per-row radii).
 
@@ -184,10 +182,6 @@ class MatchSpec:
     # bound; among candidates within that bound the nearest in N-d feature
     # space is chosen.
     extra_distance_cols: dict[str, float] = field(default_factory=dict)
-    # Validated and kept for compatibility, but no engine reads it since the
-    # zone engine moved to torchsky's index.  Memory is bounded with
-    # ``memory_budget_bytes`` (the spill path) instead.
-    batch_size: int | None = None
     # ``warn`` logs a warning and falls back; ``error`` raises when an engine
     # cannot honor the requested semantics.
     fallback_policy: str = "warn"
@@ -218,12 +212,6 @@ class MatchSpec:
             raise ValueError("lr_q must be finite and in [0, 1]")
         if self.target_epoch is not None and not math.isfinite(self.target_epoch):
             raise ValueError("target_epoch must be finite")
-        if self.batch_size is not None and (
-            isinstance(self.batch_size, bool)
-            or not isinstance(self.batch_size, int)
-            or self.batch_size <= 0
-        ):
-            raise ValueError("batch_size must be a positive integer")
         try:
             self.extra_distance_cols = {
                 name: float(weight) for name, weight in self.extra_distance_cols.items()
@@ -268,6 +256,12 @@ class MatchSpec:
                     "pm_prior widens positional errors at target_epoch; "
                     "pairwise_epochs has no target epoch"
                 )
+        if self.pm_prior and self.target_epoch is None:
+            raise ValueError(
+                "pm_prior widens positional errors at target_epoch and requires target_epoch"
+            )
+        if self.pm_prior_magnitude_column and not self.pm_prior:
+            raise ValueError("pm_prior_magnitude_column requires pm_prior")
 
 
 # --------------------------------------------------------------------------- #
@@ -1673,7 +1667,7 @@ def _rank_nd_candidates(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Select the N-dimensional nearest candidate per primary source.
 
-    Used by ``fast``, ``zone``, and ``ray`` whenever ``spec.extra_distance_cols``
+    Used by ``fast`` and ``ray`` whenever ``spec.extra_distance_cols``
     is set with ``find="best"``.  Evaluates N-d Euclidean distance in chunks of
     ``_ND_CHUNK_SIZE`` candidate pairs to bound memory.
     """
@@ -3574,22 +3568,6 @@ def _cone_search_pixels(
     return np.asarray(out, dtype=np.int64)
 
 
-def _zone_match(
-    left: pl.DataFrame,
-    right: pl.DataFrame,
-    left_src: CatalogueSource,
-    right_src: CatalogueSource,
-    spec: MatchSpec,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """``engine="zone"``: the exact torchsky zone search (as ``engine="fast"``).
-
-    Earlier releases sharded both sides by HEALPix pixel with a cKDTree per
-    pixel; torchsky's declination-zone index is that algorithm, exact and
-    native, so the two engines are now one.
-    """
-    return _local_match(left, right, left_src, right_src, spec)
-
-
 def _astropy_match(
     left: pl.DataFrame,
     right: pl.DataFrame,
@@ -4081,7 +4059,6 @@ _ENGINE_LABELS = {
     "astropy": "astropy",
     "fast": "fast (torchsky)",
     "torchsky": "torchsky",
-    "zone": "zone (torchsky)",
     "ray": "ray (distributed)",
 }
 
@@ -4103,8 +4080,6 @@ def _engine_pairs(
         return _local_match(left, right, left_src, right_src, spec, workers=tree_workers)
     if chosen == "torchsky":
         return _torchsky_match(left, right, left_src, right_src, spec)
-    if chosen == "zone":
-        return _zone_match(left, right, left_src, right_src, spec)
     if chosen == "ray":
         from .ray_engine import ray_zone_match
 
@@ -4185,13 +4160,9 @@ def sky_match(
     engine_spec = dataclasses.replace(spec, find="all") if one_to_one else spec
 
     unsupported = _stilts_unsupported(engine_spec)
-    chosen = engine
-    if chosen == "auto":
-        # STILTS only when it is installed and can honour the whole request;
-        # otherwise the in-memory torchsky path, without a fallback warning.
-        chosen = (
-            "stilts" if not unsupported and stilts.stilts_available(stilts_cmd_base) else "fast"
-        )
+    # ``auto`` is the in-memory torchsky engine on every machine: the result
+    # must not depend on whether a JVM and STILTS happen to be installed.
+    chosen = "fast" if engine == "auto" else engine
     if chosen == "stilts" and unsupported:
         message = "engine='stilts' cannot honor " + ", ".join(unsupported)
         if spec.fallback_policy == "error":

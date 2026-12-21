@@ -107,8 +107,10 @@ def _sky_pair(tmp_path: Path) -> tuple[Path, Path]:
     return left, right
 
 
-@pytest.mark.parametrize("matcher_kwargs", [{"extra_distance_cols": {"mag": 1.0}}, {}])
-def test_auto_does_not_pick_stilts_for_a_request_it_cannot_honour(
+@pytest.mark.parametrize(
+    "matcher_kwargs", [{"extra_distance_cols": {"mag": 1.0}}, {"filter_expr": "mag_2 > 0"}, {}]
+)
+def test_auto_never_picks_stilts_even_when_installed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, matcher_kwargs: dict
 ) -> None:
     left, right = _sky_pair(tmp_path)
@@ -117,12 +119,10 @@ def test_auto_does_not_pick_stilts_for_a_request_it_cannot_honour(
 
     def fake_stilts(*args, **kwargs):  # pragma: no cover - must not run here
         called.append(True)
-        raise AssertionError("STILTS must not run for an unsupported request")
+        raise AssertionError("engine='auto' must never run STILTS")
 
     monkeypatch.setattr(stilts_mod, "stilts_sky_match", fake_stilts)
     kwargs = {"radius_arcsec": 1.0, "fallback_policy": "error", **matcher_kwargs}
-    if not matcher_kwargs:
-        kwargs["filter_expr"] = "mag_2 > 0"
     result = CrossMatch().crossmatch(str(left), str(right), engine="auto", **kwargs)
     assert not called
     assert result.height == 1

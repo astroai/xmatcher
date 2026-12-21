@@ -8,7 +8,7 @@ from xmatcher import _torchsky
 from xmatcher.matchers import MatchSpec, sky_match
 from xmatcher.sources import CatalogueSource
 
-_ENGINES = ["fast", "zone", "astropy", "torchsky"]
+_ENGINES = ["fast", "astropy", "torchsky"]
 
 
 def _src(name):

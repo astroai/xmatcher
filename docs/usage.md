@@ -548,7 +548,8 @@ logged; without a catalogue `epoch` they are an error. `observer="earth"`
 matters only here: a match at one `target_epoch` applies no parallax. The output keeps catalogue positions, and `sep_arcsec` is the
 separation at each pair's date. Pairwise epochs work with `matcher="sky"`,
 every `find` mode and join type, and every in-memory engine (`fast`,
-`astropy`, `torchsky`, `zone`, `ray`; `engine="stilts"` falls back to `fast`).
+`astropy`, `torchsky`, `ray`; `engine="stilts"` falls back to `fast`, or raises
+under `fallback_policy="error"`).
 They exclude `target_epoch` and `pm_prior`, and are two-catalogue only: the
 bounded-memory path, `crossmatch_multi`, `union_match` and the Ray multi-catalogue
 engines reject them.
@@ -859,17 +860,12 @@ all inputs or outputs out-of-core.
 
 ### In-memory engines
 
-`engine="auto"` (the default) uses STILTS `tmatch2` when a STILTS command is
-available and the request is one STILTS supports (`sky` or `skyerr`, no target
-epoch for `skyerr`, no extra distance columns, priors, probabilistic scoring
-or filter), and otherwise `fast`,
-torchsky's exact declination-zone index, which supports every matcher. The
-other in-memory engines (`zone`, `torchsky`, `astropy`, `stilts`) and their
-limits are listed in the
-[engine table](api.md#execution-engines). All engines produce the same schema
-and, for `find="best"`, the same tie rule. `--batch-size`
-(`MatchSpec.batch_size`) is accepted and validated but no engine reads it; it
-does not limit memory.
+`engine="auto"` (the default) is `fast`, torchsky's exact declination-zone
+index, which supports every matcher. It never selects STILTS, so a request
+gives the same result on every machine. The other in-memory engines
+(`torchsky`, `astropy`, and `stilts` as an explicit reference engine) and their
+limits are listed in the [engine table](api.md#execution-engines). All engines
+produce the same schema and, for `find="best"`, the same tie rule.
 
 ### Pairwise spill matching on one machine
 

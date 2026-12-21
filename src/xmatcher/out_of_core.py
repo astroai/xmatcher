@@ -769,7 +769,6 @@ def _match_partition_pair(
         find=candidate_find,
         join_type="1and2",
         prior_columns=[],
-        batch_size=None,
         target_epoch=None,  # Positions were already aligned before spatial staging.
     )
     engine = "fast" if req.engine == "auto" else req.engine

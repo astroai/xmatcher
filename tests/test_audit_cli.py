@@ -52,7 +52,6 @@ def test_cli_explicit_join_still_wins_for_pairwise_match(pair, tmp_path):
         ["-r", "inf"],
         ["--max-error", "0"],
         ["--lr-q", "2"],
-        ["--batch-size", "0"],
         ["--ra", "10", "--dec", "95", "--radius-deg", "1"],
         ["--ra", "10", "--dec", "5", "--radius-deg", "0"],
         ["--ra", "10"],

@@ -193,7 +193,7 @@ plane (including the cosine of declination).
 
 | Option | Default | Description |
 |---|---|---|
-| `--engine ENGINE` | `auto` | `auto` selects a compatible backend. `fast` and `zone` use the in-memory spherical search. `torchsky` runs a direct angular or scaled-error search. `astropy` and `stilts` use their respective matchers. `ray` distributes pair matching, `ray-union` keeps sources across all inputs, and [`ray-anchor`](ray-anchor.md) emits one row per source in the first catalogue. |
+| `--engine ENGINE` | `auto` | `auto` is `fast`, the in-memory spherical search; it never selects STILTS. `torchsky` runs a direct angular or scaled-error search. `astropy` and `stilts` use their respective matchers. `ray` distributes pair matching, `ray-union` keeps sources across all inputs, and [`ray-anchor`](ray-anchor.md) emits one row per source in the first catalogue. |
 | `--fallback-policy POLICY` | `warn` | When the requested method or engine cannot run, `warn` reports and uses a supported path. `error` stops with an explanation. |
 
 ### HATS output and local memory
@@ -244,8 +244,7 @@ The parser accepts these names from existing scripts.
 | `--lr-primary-magnitude-column`, `--lr-counterpart-fraction`, `--macauff-magnitude-columns` | `--lr-color-column`, `--lr-q`, `--macauff-flux-cols` |
 | `--hats-split-rows`, `--max-combinations-per-source`, `--min-free-gib` | `--hats-threshold` (`--hats-max-rows` for `convert`), `--max-tuples`, `--min-free-gb` |
 
-`--batch-size` remains accepted for scripts. Use `--memory-budget-bytes`
-to control memory-limited matching.
+Use `--memory-budget-bytes` to control memory-limited matching.
 
 ---
 

@@ -369,12 +369,11 @@ def test_real_gaia_x_allwise_zone_matches_fast(gaia_csv, allwise_csv):
 
     spec = MatchSpec(radius_arcsec=5.0, find="best")
     fast = sky_match(left_src, right_src, lf_l, lf_r, spec, engine="fast").collect()
-    zone = sky_match(left_src, right_src, lf_l, lf_r, spec, engine="zone").collect()
+    zone = sky_match(left_src, right_src, lf_l, lf_r, spec, engine="astropy").collect()
     # The independent Top-500 fetches are not a complete crossmatch sample, so
     # compare engine outputs without assuming that every chosen sample overlaps.
     assert fast.height == zone.height, (
-        f"Tier 2 ({zone.height}) disagrees with Tier 1 ({fast.height}) — "
-        "the cdshealpix fallback or HEALPix dedup is broken."
+        f"astropy ({zone.height}) disagrees with fast ({fast.height})"
     )
     if fast.height:
         keys = ["source_id", "AllWISE"]

@@ -168,7 +168,7 @@ def main() -> int:
 
     import ray  # noqa: PLC0415
 
-    engines = ["fast", "zone", "ray"]
+    engines = ["fast", "ray"]
     started_ray = not ray.is_initialized()
     if started_ray:
         address = os.environ.get("RAY_ADDRESS")

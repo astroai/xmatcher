@@ -59,12 +59,6 @@ def _available_engines() -> list[str]:
         import scipy  # noqa: F401
 
         engines.append("fast")
-        try:
-            import cdshealpix  # noqa: F401
-
-            engines.append("zone")
-        except ImportError:
-            pass
     except ImportError:
         pass
     _known_engines[:] = engines

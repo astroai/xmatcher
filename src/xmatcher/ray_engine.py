@@ -1,9 +1,8 @@
 """Optional Ray-based distributed match engine.
 
 Requires ``ray`` (``pip install ray``).  When available, pixel-batch matching
-in the HEALPix zone engine is fanned out across Ray workers.  When Ray is
-unavailable, the engine falls back to the single-machine :func:`_zone_match`
-transparently.
+is fanned out across Ray workers.  When Ray is unavailable, the engine falls
+back to the single-machine ``fast`` engine unless ``fallback_policy="error"``.
 
 Usage
 -----
@@ -146,18 +145,18 @@ def ray_zone_match(
 
     Supports all matchers (``sky``, ``skyerr``, ``skyellipse``, ``lr``, ``ml``,
     ``xgb``, ``auf``, ``macauff``) and N-dimensional ``extra_distance_cols``.
-    Falls back to :func:`xmatcher.matchers._zone_match` when Ray is unavailable
+    Falls back to :func:`xmatcher.matchers._local_match` when Ray is unavailable
     (unless ``fallback_policy="error"``).
 
     Parameters are identical to :func:`xmatcher.matchers._local_match`.
     """
-    from .matchers import _zone_match
+    from .matchers import _local_match
 
     if not ray_available():
         if spec.fallback_policy == "error":
             raise CrossMatchError("engine='ray' requires Ray under fallback_policy='error'")
-        logger.info("Ray unavailable; using single-machine zone engine.")
-        return _zone_match(left, right, left_src, right_src, spec)
+        logger.info("Ray unavailable; using the single-machine fast engine.")
+        return _local_match(left, right, left_src, right_src, spec)
 
     import ray
 
@@ -172,8 +171,8 @@ def ray_zone_match(
             raise CrossMatchError(
                 "engine='ray' could not initialize Ray under fallback_policy='error'"
             ) from exc
-        logger.warning("Ray init failed (%s); using single-machine zone engine.", exc)
-        return _zone_match(left, right, left_src, right_src, spec)
+        logger.warning("Ray init failed (%s); using the single-machine fast engine.", exc)
+        return _local_match(left, right, left_src, right_src, spec)
 
     try:
         ray_cluster.preflight(ray, session, engine="ray")

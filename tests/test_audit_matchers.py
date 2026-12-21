@@ -38,7 +38,7 @@ def _region(rng, n, region):
 
 # ----------------------------------------------------------------- sky engines
 @pytest.mark.parametrize("region", ["plain", "wrap", "north_pole", "south_pole"])
-@pytest.mark.parametrize("engine", ["fast", "zone", "astropy"])
+@pytest.mark.parametrize("engine", ["fast", "astropy"])
 @pytest.mark.parametrize("find", ["all", "best"])
 def test_sky_match_agrees_with_astropy_search_around_sky(region, engine, find):
     rng = np.random.default_rng(20261117)
@@ -149,7 +149,7 @@ def test_skyellipse_d2_across_the_pole_rotates_both_ellipses():
     assert d2[0] == pytest.approx(1.0 / 1.01, rel=1e-6)
 
 
-@pytest.mark.parametrize("engine", ["fast", "zone", "astropy", "ray"])
+@pytest.mark.parametrize("engine", ["fast", "astropy", "ray"])
 def test_skyellipse_accepts_close_pair_straddling_the_pole(engine):
     # 0.72" apart across the pole with 0.5" per-axis errors: d2 = 1.04.
     dec = 90.0 - 0.36 / 3600.0
@@ -166,7 +166,7 @@ def test_skyellipse_accepts_close_pair_straddling_the_pole(engine):
     assert out["sep_arcsec"].to_list() == pytest.approx([0.72])
 
 
-@pytest.mark.parametrize("engine", ["fast", "zone", "astropy", "ray"])
+@pytest.mark.parametrize("engine", ["fast", "astropy", "ray"])
 @pytest.mark.parametrize("matcher", ["skyerr", "skyellipse"])
 def test_error_matchers_never_exceed_radius_ceiling(engine, matcher):
     left = pl.DataFrame({"ra": [10.0], "dec": [0.0], "e_ra": [10.0], "e_dec": [10.0], "rho": [0.0]})
@@ -182,7 +182,7 @@ def test_error_matchers_never_exceed_radius_ceiling(engine, matcher):
     assert out.height == 0
 
 
-@pytest.mark.parametrize("engine", ["fast", "zone", "astropy"])
+@pytest.mark.parametrize("engine", ["fast", "astropy"])
 def test_skyellipse_pair_set_matches_reference_d2(engine):
     rng = np.random.default_rng(11)
     n = 400

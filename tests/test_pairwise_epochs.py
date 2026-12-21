@@ -282,7 +282,7 @@ def test_pairwise_epochs_honour_find_modes(find):
         assert out["designation"].to_list() == [0]
 
 
-@pytest.mark.parametrize("engine", ["astropy", "torchsky", "zone"])
+@pytest.mark.parametrize("engine", ["astropy", "torchsky", "fast"])
 def test_pairwise_epochs_agree_across_engines(engine):
     gaia, twomass, _ = _survey(n=200, n_fast=10)
     spec = MatchSpec(radius_arcsec=0.3, find="all", pairwise_epochs=True)

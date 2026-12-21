@@ -154,7 +154,7 @@ pass a `MatchSpec` through `crossmatch_request`.
   - `matcher` (`str`): `"sky"`, `"skyerr"`, `"skyellipse"`, `"lr"`, `"ml"`,
     `"xgb"`, `"auf"`, `"macauff"`.
   - `engine` (`str`): `"auto"`, `"stilts"`, `"astropy"`, `"fast"`,
-    `"torchsky"`, `"zone"`, `"ray"`, `"ray-union"`, `"ray-anchor"`. See
+    `"torchsky"`, `"ray"`, `"ray-union"`, `"ray-anchor"`. See
     [Execution engines](#execution-engines).
   - `join_type` (`str`): `"1and2"` (inner), `"all1"` (left), `"all2"`
     (right), `"1or2"` or `"all"` (full outer), `"1not2"` (left anti),
@@ -477,7 +477,6 @@ non-finite or out-of-range numbers) raise `ValueError` at construction.
 | `pm_prior_magnitude_column` | `str \| None` | `None` | Magnitude column for the Wilson (2023) distance-proxy scaling. |
 | `filter_expr` | `str \| None` | `None` | Polars SQL `WHERE` clause applied after scoring and `find` selection; a rejected best match is not replaced. Uses input column names with the result suffixes. Malformed expressions and unknown columns raise `CrossMatchError`. |
 | `extra_distance_cols` | `dict[str, float]` | `{}` | Columns and nonnegative weights for $N$-dimensional `find="best"` ranking. Columns must exist on both sides with finite numeric values, or `CrossMatchError` is raised. |
-| `batch_size` | `int \| None` | `None` | Positive integer. Accepted and validated; no engine reads it in 0.7.0. |
 | `fallback_policy` | `str` | `"warn"` | `"warn"` logs and substitutes a supported engine or matcher; `"error"` raises `CrossMatchError` when the request cannot be honoured as given (CLI `--fallback-policy error`). |
 
 Result columns: every positional match adds `sep_arcsec` (great-circle
@@ -536,12 +535,11 @@ counterparts.
 
 | Engine | Candidate search | Execution | Supported matchers and limits |
 |---|---|---|---|
-| `auto` | Chosen per request | See below | See below. |
+| `auto` | Same as `fast` | Same as `fast` | The default. Never selects STILTS, so results do not depend on what is installed. |
 | `fast` | torchsky `SkyIndex` (`match_within`, `match_nearest`): exact declination-zone index | In process; both sides materialized as CPU tensors; torch intra-op threads | All matchers; `extra_distance_cols` ranking. |
-| `zone` | Same as `fast` | Same as `fast` | Same as `fast`. Before 0.7.0 this was a HEALPix-sharded `cKDTree`; the name is kept. |
 | `torchsky` | `torchsky.catalogs.crossmatch_sky` | In process | `sky` and `skyerr` only; `extra_distance_cols` or another matcher raises `CrossMatchError`. |
 | `astropy` | Astropy `match_to_catalog_sky` (`sky`, `find="best"`) or `search_around_sky` | In process | `sky`, `skyerr`, `skyellipse`, and candidates for the scoring matchers; `extra_distance_cols` ranking as `fast`. |
-| `stilts` | STILTS `tmatch2` | Java subprocess; needs a working `stilts` command | `sky` and `skyerr`. Other matchers, target-epoch `skyerr`, `extra_distance_cols`, `prior_columns`, probabilistic scoring and `filter_expr` fall back to `fast` (or raise under `fallback_policy="error"`); so does a failed STILTS run. |
+| `stilts` | STILTS `tmatch2` | Java subprocess; needs a working `stilts` command | Explicit reference engine. `sky` and `skyerr`. Other matchers, target-epoch `skyerr`, `extra_distance_cols`, `prior_columns`, probabilistic scoring and `filter_expr` fall back to `fast` (or raise under `fallback_policy="error"`); so does a failed STILTS run. |
 | `ray` | Depth-5 HEALPix pixel batches (cdshealpix); each Ray task queries a torchsky `SkyIndex` over its pixel's neighbours | Ray tasks; inputs materialized and results collected on the coordinator | All pairwise matchers and `extra_distance_cols`. Falls back to `fast` when Ray or cdshealpix is missing or a private local Ray cluster fails to start (raises under `fallback_policy="error"`). A remote cluster that cannot be joined always raises; see [Running on a Ray cluster](ray-cluster.md). |
 | `ray-union` | Mirrored HATS partitions; per-chunk neighbourhoods with SciPy `cKDTree` | Ray tasks; HATS output | `sky`, `skyerr`, `skyellipse`; full-outer joins only; handles mixed-order and RING inputs and uncertainty/epoch halos. |
 | `ray-anchor` | Mirrored HATS partitions; per anchor partition a torchsky `SkyIndex` (`match_nearest` with `k=2`, `count_within`) | One Ray task per anchor partition; resumable; HATS output | `sky` only; best counterpart per survey plus `sep_second`, `n_within`, `crowded`, `pm_warn`, `quality`. |
@@ -572,7 +570,7 @@ Paths outside the `engine` switch:
 
 ### Local search: torchsky zone index and Astropy
 
-`fast` (and `zone`) and `astropy` are alternative in-process candidate
+`fast` and `astropy` are alternative in-process candidate
 searches. Their relative speed depends on catalogue sizes, candidate density
 and hardware; measure on representative data with
 [`scripts/bench_engines.py`](../scripts/bench_engines.py). The zone index, the

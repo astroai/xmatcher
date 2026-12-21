@@ -12,7 +12,7 @@ from xmatcher.exceptions import CrossMatchError
 from xmatcher.matchers import MatchSpec, _one_to_one, build_nway_frame, sky_match
 from xmatcher.sources import CatalogueSource
 
-_ENGINES = ["fast", "zone", "astropy", "torchsky"]
+_ENGINES = ["fast", "astropy", "torchsky"]
 _ARCSEC = 1.0 / 3600.0
 
 
@@ -417,12 +417,11 @@ def test_nway_rejects_unique_before_resolving_catalogues(monkeypatch, find):
 
 
 # --------------------------------------------------------------------------- #
-# engine="stilts" (and "auto" when STILTS is installed)
+# engine="stilts"
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("find", ["unique", "mutual"])
-@pytest.mark.parametrize("engine", ["stilts", "auto"])
 @pytest.mark.parametrize("join_type", ["1and2", "all1"])
-def test_stilts_engine_supplies_candidates_and_unique_assigns(monkeypatch, engine, join_type, find):
+def test_stilts_engine_supplies_candidates_and_unique_assigns(monkeypatch, join_type, find):
     """STILTS returns every admitted pair; the assignment must still run.
 
     A stand-in returns STILTS's ``find=all`` inner join (computed here by the
@@ -440,7 +439,7 @@ def test_stilts_engine_supplies_candidates_and_unique_assigns(monkeypatch, engin
     monkeypatch.setattr(stilts, "stilts_available", lambda *a, **k: True)
     monkeypatch.setattr(stilts, "stilts_sky_match", fake_stilts)
     kwargs = {"radius_arcsec": 20.0, "find": find, "join_type": join_type}
-    got = _match(left, right, engine=engine, fallback_policy="error", **kwargs)
+    got = _match(left, right, engine="stilts", fallback_policy="error", **kwargs)
     monkeypatch.undo()
     expected = _match(left, right, engine="fast", **kwargs)
     assert requests == [("all", "1and2")]

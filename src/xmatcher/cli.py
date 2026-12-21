@@ -834,7 +834,6 @@ def _build_params(args) -> dict:
         pairwise_epochs=bool(getattr(args, "pairwise_epochs", False)),
         filter_expr=args.filter_expr,
         extra_distance_cols=extra_distance,
-        batch_size=args.batch_size,
         memory_budget_bytes=args.memory_budget_bytes,
         scratch_dir=args.scratch_dir,
         partition_order=args.partition_order,
@@ -977,12 +976,6 @@ def _build_match_subparser() -> argparse.ArgumentParser:
         "Also used to estimate leaf sizes when Ray cannot read row counts.",
     )
     g_storage.add_argument(
-        "--batch-size",
-        dest="batch_size",
-        type=_positive_int,
-        help=argparse.SUPPRESS,
-    )
-    g_storage.add_argument(
         "--memory-budget-bytes",
         type=int,
         help="Memory budget in bytes for matching two local CSV or Parquet catalogues. "
@@ -1119,7 +1112,6 @@ def _build_match_subparser() -> argparse.ArgumentParser:
             "astropy",
             "fast",
             "torchsky",
-            "zone",
             "ray",
             "ray-union",
             "ray-anchor",
@@ -1127,7 +1119,7 @@ def _build_match_subparser() -> argparse.ArgumentParser:
         default="auto",
         metavar="ENGINE",
         help=(
-            "auto: select a compatible backend; fast/zone: in-memory spherical search; "
+            "auto: the in-memory engine (fast); fast: in-memory spherical search; "
             "stilts/astropy: use their spherical matchers; "
             "torchsky: direct sky or scaled-error search; "
             "ray: distribute pair matching; ray-union: keep sources across all inputs; "

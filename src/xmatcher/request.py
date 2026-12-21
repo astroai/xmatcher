@@ -74,7 +74,6 @@ _MATCH_PARAM_KEYS = frozenset(
         "pairwise_epochs",
         "filter_expr",
         "extra_distance_cols",
-        "batch_size",
         "lr_magnitude_column",
         "lr_color_column",
         "lr_q",
@@ -285,9 +284,9 @@ class MatchRequest:
 
     # ---------------------------------------------------------------- matching
     engine: str = "auto"
-    """Sky-match engine: ``"auto"`` → STILTS if available else fast,
-    ``"astropy"``, ``"fast"`` (torchsky zone index), ``"torchsky"``
-    (``crossmatch_sky``), ``"zone"`` (same search as fast), or ``"stilts"``."""
+    """Sky-match engine: ``"auto"`` (always ``"fast"``), ``"fast"`` (torchsky
+    zone index), ``"torchsky"`` (``crossmatch_sky``), ``"astropy"``, or
+    ``"stilts"`` (explicit reference engine)."""
 
     id_join: bool = False
     """Switch from sky-matching to a pure polars relational ID join."""
@@ -363,7 +362,6 @@ class MatchRequest:
             pairwise_epochs=params.get("pairwise_epochs", False),
             filter_expr=params.get("filter_expr"),
             extra_distance_cols=extra_distance,
-            batch_size=params.get("batch_size"),
             lr_magnitude_column=params.get("lr_magnitude_column_2")
             or params.get("lr_magnitude_column"),
             lr_color_column=params.get("lr_color_column"),

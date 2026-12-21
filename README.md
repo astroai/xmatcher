@@ -92,11 +92,10 @@ line; see the [API reference](docs/api.md).
 
 | Engine | Where it runs | Use it for |
 |---|---|---|
-| `auto` (default) | One machine | `stilts` when STILTS is installed and supports the request, otherwise `fast` |
+| `auto` (default) | One machine | `fast` |
 | `fast` | In memory, one machine | Most pairwise matches |
-| `zone` | In memory, one machine | Same search as `fast` |
 | `torchsky` | In memory, one machine | torchsky's `crossmatch_sky` directly (`sky` and `skyerr` only) |
-| `astropy`, `stilts` | One machine | Astropy's or STILTS's own matching, for comparison |
+| `astropy`, `stilts` | One machine | Astropy's or STILTS's own matching, as reference engines |
 | `ray` | Ray cluster | Pairwise matches spread over a cluster's CPUs (both inputs must fit in the driver's memory) |
 | `ray-union` | Ray cluster, HATS inputs | Full outer join of many surveys |
 | `ray-anchor` | Ray cluster, HATS inputs | One row per anchor source (normally Gaia) with each survey's best counterpart |

@@ -46,7 +46,7 @@ Install only the backends you use:
 | `ml` | `scikit-learn`, `xgboost`, `lightgbm`, `joblib` | The `ml` and `xgb` matchers |
 | `all` | All of the above | Everything |
 
-Local matching (`fast`, `zone`), file conversion and remote TAP queries need no
+Local matching (`fast`), file conversion and remote TAP queries need no
 extra.
 
 ## Developer environment (Pixi)

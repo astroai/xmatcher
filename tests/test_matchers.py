@@ -127,7 +127,8 @@ def test_match_spec_rejects_invalid_spherical_radius(radius):
         ({"lr_q": 1.1}, "lr_q"),
         ({"target_epoch": np.inf}, "target_epoch"),
         ({"extra_distance_cols": {"mag": np.inf}}, "extra_distance_cols"),
-        ({"batch_size": 0}, "batch_size"),
+        ({"pm_prior": True}, "requires target_epoch"),
+        ({"pm_prior_magnitude_column": "g"}, "requires pm_prior"),
     ],
 )
 def test_match_spec_rejects_invalid_numeric_options(kwargs, message):
@@ -388,20 +389,6 @@ def test_sky_engine_fast_find_all():
         engine="fast",
     ).collect()
     assert out.height == 2
-
-
-def test_sky_engine_zone_matches_fast_within_tolerance():
-    """Tier 2 falls back to Tier 1 when cdshealpix is unavailable. Parity
-    must hold in either code path so this test exercises the dispatch."""
-    left = pl.DataFrame({"ra": [10.0, 20.0, 30.0], "dec": [5.0, 6.0, 7.0]})
-    right = pl.DataFrame({"ra": [10.00005, 20.5, 30.00002], "dec": [5.00005, 6.5, 7.00001]})
-    spec = MatchSpec(radius_arcsec=1.0)
-    fast = sky_match(_src("a"), _src("b"), left.lazy(), right.lazy(), spec, engine="fast").collect()
-    zone = sky_match(_src("a"), _src("b"), left.lazy(), right.lazy(), spec, engine="zone").collect()
-    assert fast.height == zone.height == 2
-    sep_fast = np.sort(fast["sep_arcsec"].to_numpy())
-    sep_zone = np.sort(zone["sep_arcsec"].to_numpy())
-    assert np.allclose(sep_fast, sep_zone, atol=1e-6)
 
 
 # ------------------------------------------------------------------- tier 3
@@ -1101,15 +1088,6 @@ def test_filter_expr_after_find_best_does_not_rematch():
     assert out.height == 0
 
 
-def test_filter_expr_engine_zone_supported():
-    """filter_expr should work with the zone engine."""
-    left = pl.DataFrame({"ra": [10.0, 10.0], "dec": [5.0, 5.0], "mag": [10.0, 14.0]})
-    right = pl.DataFrame({"ra": [10.00005], "dec": [5.00005], "mag": [10.1]})
-    spec = MatchSpec(radius_arcsec=1.0, filter_expr="abs(mag - mag_2) < 1.0", find="all")
-    out = sky_match(_src("a"), _src("b"), left.lazy(), right.lazy(), spec, engine="zone").collect()
-    assert out.height == 1
-
-
 # ------------------------------------------------------------------- N-dimensional cKDTree
 def test_nd_match_identical_photometry_same_as_spatial():
     """When extra columns are identical on both sides, N-d matching should
@@ -1345,125 +1323,15 @@ def test_nd_match_multiple_extra_columns():
     assert all(abs(out_nd["g_2"].to_numpy() - 10.1) < 0.01)
 
 
-# ------------------------------------------------------------------- batch_size / out-of-core
-def test_batch_size_parity_with_no_batching():
-    """batch_size must produce identical results to no-batching."""
-    rng = np.random.default_rng(42)
-    left = pl.DataFrame(
-        {
-            "ra": rng.uniform(10.0, 10.1, 200),
-            "dec": rng.uniform(5.0, 5.1, 200),
-        }
-    )
-    right = pl.DataFrame(
-        {
-            "ra": rng.uniform(10.0, 10.1, 300),
-            "dec": rng.uniform(5.0, 5.1, 300),
-        }
-    )
-
-    spec_full = MatchSpec(radius_arcsec=10.0, find="best")
-    spec_batch = MatchSpec(radius_arcsec=10.0, find="best", batch_size=5)
-
-    out_full = sky_match(
-        _src("a"), _src("b"), left.lazy(), right.lazy(), spec_full, engine="zone"
-    ).collect()
-    out_batch = sky_match(
-        _src("a"), _src("b"), left.lazy(), right.lazy(), spec_batch, engine="zone"
-    ).collect()
-
-    assert out_full.height == out_batch.height
-    assert np.allclose(
-        sorted(out_full["sep_arcsec"].to_list()),
-        sorted(out_batch["sep_arcsec"].to_list()),
-        atol=1e-6,
-    )
-
-
-def test_batch_size_one_pixel_per_batch():
-    """batch_size=1 should process one pixel group at a time and produce
-    correct results."""
-    rng = np.random.default_rng(123)
-    left = pl.DataFrame(
-        {
-            "ra": rng.uniform(10.0, 10.05, 100),
-            "dec": rng.uniform(5.0, 5.05, 100),
-        }
-    )
-    right = pl.DataFrame(
-        {
-            "ra": rng.uniform(10.0, 10.05, 150),
-            "dec": rng.uniform(5.0, 5.05, 150),
-        }
-    )
-
-    spec = MatchSpec(radius_arcsec=5.0, find="best", batch_size=1)
-    out = sky_match(_src("a"), _src("b"), left.lazy(), right.lazy(), spec, engine="zone").collect()
-    # Just verify it doesn't crash and returns valid results
-    assert out.height >= 1
-    assert "sep_arcsec" in out.columns
-
-
-def test_batch_size_larger_than_pixel_count():
-    """batch_size larger than available pixel groups should degrade
-    gracefully to all-at-once."""
-    rng = np.random.default_rng(99)
-    left = pl.DataFrame(
-        {
-            "ra": rng.uniform(10.0, 10.02, 50),
-            "dec": rng.uniform(5.0, 5.02, 50),
-        }
-    )
-    right = pl.DataFrame(
-        {
-            "ra": rng.uniform(10.0, 10.02, 60),
-            "dec": rng.uniform(5.0, 5.02, 60),
-        }
-    )
-
-    spec = MatchSpec(radius_arcsec=5.0, find="best", batch_size=10_000)
-    out = sky_match(_src("a"), _src("b"), left.lazy(), right.lazy(), spec, engine="zone").collect()
-    assert out.height >= 1
-
-
-def test_batch_size_find_all():
-    """batch_size should work with find='all'."""
-    rng = np.random.default_rng(42)
-    left = pl.DataFrame(
-        {
-            "ra": rng.uniform(10.0, 10.05, 80),
-            "dec": rng.uniform(5.0, 5.05, 80),
-        }
-    )
-    right = pl.DataFrame(
-        {
-            "ra": rng.uniform(10.0, 10.05, 100),
-            "dec": rng.uniform(5.0, 5.05, 100),
-        }
-    )
-
-    spec_full = MatchSpec(radius_arcsec=5.0, find="all")
-    spec_batch = MatchSpec(radius_arcsec=5.0, find="all", batch_size=3)
-
-    out_full = sky_match(
-        _src("a"), _src("b"), left.lazy(), right.lazy(), spec_full, engine="zone"
-    ).collect()
-    out_batch = sky_match(
-        _src("a"), _src("b"), left.lazy(), right.lazy(), spec_batch, engine="zone"
-    ).collect()
-
-    assert out_full.height == out_batch.height
-
-
 # ------------------------------------------------------------------- ray engine
 
 
-def test_ray_engine_parity_with_zone():
+def test_ray_engine_parity_with_fast():
     """Ray-parallelised zone engine must produce identical match results
-    to the single-machine zone engine on synthetic data.
+    to the single-machine fast engine on synthetic data.
 
     Spawns a local Ray cluster, matches a random catalogue with both
-    ``engine='zone'`` and ``engine='ray'``, and asserts:
+    ``engine='fast'`` and ``engine='ray'``, and asserts:
     * same number of matched pairs
     * identical left/right indices (sorted)
     * separations agree within floating-point tolerance
@@ -1488,14 +1356,14 @@ def test_ray_engine_parity_with_zone():
 
     spec = MatchSpec(radius_arcsec=15.0, find="best")
 
-    # Single-machine zone baseline.
+    # Single-machine fast baseline.
     out_zone = sky_match(
         _src("a"),
         _src("b"),
         left.lazy(),
         right.lazy(),
         spec,
-        engine="zone",
+        engine="fast",
     ).collect()
 
     # Start a local Ray cluster and run the distributed engine.
@@ -1539,7 +1407,7 @@ def test_ray_engine_parity_with_zone():
     )
 
 
-def test_ray_engine_find_all_parity_with_zone():
+def test_ray_engine_find_all_parity_with_fast():
     """Ray engine must also agree with zone when find='all'."""
     ray = pytest.importorskip("ray")
 
@@ -1565,7 +1433,7 @@ def test_ray_engine_find_all_parity_with_zone():
         left.lazy(),
         right.lazy(),
         spec,
-        engine="zone",
+        engine="fast",
     ).collect()
 
     ray.init(ignore_reinit_error=True, logging_level=40)
@@ -1723,7 +1591,7 @@ def test_margin_caching_correctness_vs_fast():
         _src("a"), _src("b"), left.lazy(), right.lazy(), spec, engine="fast"
     ).collect()
     out_zone = sky_match(
-        _src("a"), _src("b"), left.lazy(), right.lazy(), spec, engine="zone"
+        _src("a"), _src("b"), left.lazy(), right.lazy(), spec, engine="astropy"
     ).collect()
 
     assert out_fast.height == out_zone.height
@@ -1919,15 +1787,15 @@ def test_skyellipse_engine_parity():
     # Use a generous max_error so the spatial pre-filter returns many candidates.
     spec = MatchSpec(radius_arcsec=5.0, matcher="skyellipse", max_error=50.0)
 
-    # fast and zone should agree on count.
+    # fast and astropy should agree on count.
     out_fast = sky_match(a, b, left.lazy(), right.lazy(), spec, engine="fast").collect()
-    out_zone = sky_match(a, b, left.lazy(), right.lazy(), spec, engine="zone").collect()
+    out_zone = sky_match(a, b, left.lazy(), right.lazy(), spec, engine="astropy").collect()
     assert out_fast.height > 0, f"fast: expected matches, got {out_fast.height}"
     assert out_zone.height > 0, f"zone: expected matches, got {out_zone.height}"
     assert out_fast.height == out_zone.height
 
 
-@pytest.mark.parametrize("engine", ["fast", "astropy", "zone"])
+@pytest.mark.parametrize("engine", ["fast", "astropy"])
 @pytest.mark.parametrize("find", ["best", "all"])
 def test_skyellipse_wraps_ra_difference_across_zero(engine, find):
     from astropy import units as u
@@ -2953,7 +2821,7 @@ def test_skyerr_per_row_criterion_engine_parity():
     # Compare on-sky separations in arcsec: absolute degree tolerances are
     # always dominated by the ~10 deg coordinate magnitude.
     loose_sep = float(right["ra"][0] - left["ra"][0]) * 3600.0 * np.cos(np.radians(dec))
-    for eng in ("fast", "zone", "astropy"):
+    for eng in ("fast", "astropy"):
         out = sky_match(a, b, left.lazy(), right.lazy(), spec, engine=eng).collect()
         assert out.height == 1, f"{eng}: expected only the loose pair, got {out.height}"
         assert abs(out["sep_arcsec"][0] - loose_sep) < 1e-3, (
@@ -2984,7 +2852,7 @@ def test_skyerr_best_ranking_is_normalised_not_spatial():
     spec = MatchSpec(radius_arcsec=2.0, matcher="skyerr", max_error=0.5, find="best")
     # the farther (0.30"), but better-normalised, pair
     expected_sep = 0.30
-    for eng in ("fast", "zone", "astropy"):
+    for eng in ("fast", "astropy"):
         out = sky_match(a, b, left.lazy(), right.lazy(), spec, engine=eng).collect()
         assert out.height == 1, f"{eng}: expected one match, got {out.height}"
         assert abs(out["sep_arcsec"][0] - expected_sep) < 1e-3, (
@@ -3013,7 +2881,7 @@ def test_skyellipse_best_picks_mahalanobis_best_in_all_engines():
     a = _src("a", ra_err_column="rae", dec_err_column="dee", corr_column="corr")
     b = _src("b", ra_err_column="rae", dec_err_column="dee", corr_column="corr")
     spec = MatchSpec(radius_arcsec=1.0, matcher="skyellipse", max_error=5.0)
-    for eng in ("fast", "zone", "astropy"):
+    for eng in ("fast", "astropy"):
         out = sky_match(a, b, left.lazy(), right.lazy(), spec, engine=eng).collect()
         assert out.height == 1, f"{eng}: expected one Mahalanobis match, got {out.height}"
         assert abs(out["ra_2"][0] - 10.00004) < 1e-6, (
@@ -3021,7 +2889,7 @@ def test_skyellipse_best_picks_mahalanobis_best_in_all_engines():
         )
 
 
-@pytest.mark.parametrize("engine", ["fast", "zone", "astropy", "ray"])
+@pytest.mark.parametrize("engine", ["fast", "astropy", "ray"])
 def test_nonfinite_coordinates_raise_clean_error(engine):
     """A non-finite / out-of-range latitude must raise ``CrossMatchError``.
 
@@ -3102,7 +2970,7 @@ def test_skyellipse_anisotropic_search_radius_engine_parity():
     a = _src("a", ra_err_column="rae", dec_err_column="dee", corr_column="corr")
     b = _src("b", ra_err_column="rae", dec_err_column="dee", corr_column="corr")
     spec = MatchSpec(radius_arcsec=60.0, matcher="skyellipse", max_error=1.0)
-    for eng in ("fast", "zone", "astropy"):
+    for eng in ("fast", "astropy"):
         out = sky_match(a, b, left.lazy(), right.lazy(), spec, engine=eng).collect()
         assert out.height == 1, f'{eng}: expected the 18" major-axis pair to match'
         assert abs(out["sep_arcsec"][0] - 18.0) < 1e-3, f"{eng}: sep={out['sep_arcsec'][0]}"
@@ -3227,8 +3095,8 @@ def test_ray_and_zone_all_matchers_parity(_ray_cluster, matcher: str, find: str)
         .collect()
         .sort(["id", "id_2"])
     )
-    zone_df = (
-        sky_match(a, b, left.lazy(), right.lazy(), spec, engine="zone")
+    astropy_df = (
+        sky_match(a, b, left.lazy(), right.lazy(), spec, engine="astropy")
         .collect()
         .sort(["id", "id_2"])
     )
@@ -3238,7 +3106,7 @@ def test_ray_and_zone_all_matchers_parity(_ray_cluster, matcher: str, find: str)
         .sort(["id", "id_2"])
     )
     assert fast_df.height > 0
-    for label, other_df in (("zone", zone_df), ("ray", ray_df)):
+    for label, other_df in (("astropy", astropy_df), ("ray", ray_df)):
         assert other_df.height == fast_df.height, f"{matcher}/{find}/{label}"
         assert other_df["id"].to_list() == fast_df["id"].to_list()
         assert other_df["id_2"].to_list() == fast_df["id_2"].to_list()
@@ -3321,7 +3189,9 @@ def test_ray_and_zone_extra_distance_cols_and_probabilistic_parity(_ray_cluster)
     )
 
     fast_df = sky_match(a, b, left.lazy(), right.lazy(), spec, engine="fast").collect().sort("id")
-    zone_df = sky_match(a, b, left.lazy(), right.lazy(), spec, engine="zone").collect().sort("id")
+    zone_df = (
+        sky_match(a, b, left.lazy(), right.lazy(), spec, engine="astropy").collect().sort("id")
+    )
     ray_df = sky_match(a, b, left.lazy(), right.lazy(), spec, engine="ray").collect().sort("id")
     assert fast_df["id_2"].to_list() == [11, 21]
     assert zone_df["id_2"].to_list() == [11, 21]
@@ -3391,7 +3261,7 @@ def test_ray_nway_and_fof_match_parity(_ray_cluster):
     assert fof_ray.sort("bundle_id").equals(fof_local.sort("bundle_id"))
 
 
-@pytest.mark.parametrize("engine", ["fast", "astropy", "zone"])
+@pytest.mark.parametrize("engine", ["fast", "astropy"])
 @pytest.mark.parametrize("find", ["best", "all"])
 def test_skyellipse_rejects_singular_covariance(engine, find):
     left = pl.DataFrame({"ra": [10.0], "dec": [0.0], "rae": [1.0], "dee": [1.0], "rho": [1.0]})
@@ -3441,7 +3311,7 @@ def test_covariance_inflation_preserves_measured_cross_covariance(metadata, infl
     np.testing.assert_allclose(rho * np.sqrt(east * north), [0.9 * 0.5 * 0.5])
 
 
-@pytest.mark.parametrize("engine", ["fast", "astropy", "zone"])
+@pytest.mark.parametrize("engine", ["fast", "astropy"])
 @pytest.mark.parametrize("matcher", ["skyerr", "skyellipse"])
 def test_declared_five_parameter_covariance_is_used_by_public_matcher(engine, matcher):
     from xmatcher.sources import ASTROMETRIC_COVARIANCE_KEYS

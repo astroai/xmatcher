@@ -10,7 +10,7 @@ import polars as pl
 import pytest
 
 from xmatcher import CatalogueSource, CrossMatchError, MatchSpec
-from xmatcher.matchers import _torchsky_match, _zone_match, sky_match
+from xmatcher.matchers import _local_match, _torchsky_match, sky_match
 
 
 def _source(name: str, **kwargs) -> CatalogueSource:
@@ -45,10 +45,10 @@ def test_ray_strict_policy_fails_when_ray_is_unavailable(
         ).collect()
 
 
-def test_zone_needs_no_healpix_package(
+def test_fast_needs_no_healpix_package(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # engine="zone" is torchsky's zone index: no cdshealpix, no fallback.
+    # engine="fast" is torchsky's zone index: no cdshealpix, no fallback.
     original_import = builtins.__import__
 
     def no_healpix(name: str, *args: object, **kwargs: object):
@@ -59,7 +59,7 @@ def test_zone_needs_no_healpix_package(
     monkeypatch.setattr(builtins, "__import__", no_healpix)
     left = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
     right = pl.DataFrame({"ra": [10.00005], "dec": [5.00005]})
-    l_idx, r_idx, _ = _zone_match(
+    l_idx, r_idx, _ = _local_match(
         left,
         right,
         _source("left"),
@@ -69,7 +69,7 @@ def test_zone_needs_no_healpix_package(
     assert l_idx.tolist() == r_idx.tolist() == [0]
 
 
-def test_auto_stilts_falls_back_for_unsupported_match_semantics(
+def test_auto_never_runs_stilts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from xmatcher import stilts
