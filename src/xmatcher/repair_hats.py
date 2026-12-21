@@ -54,7 +54,12 @@ import pyarrow.parquet as pq
 from .community import read_properties
 from .exceptions import CrossMatchError
 from .hats_native import list_hats_pixels
-from .hats_properties import format_epoch
+from .hats_properties import (
+    format_epoch,
+    partition_info,
+    write_dataset_metadata,
+    write_text_atomic,
+)
 from .hats_qa import (
     _TEXT_TOKENS,
     _is_arrow_string_or_binary,
@@ -85,18 +90,6 @@ def _fsync_file(path: Path) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
-
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-    try:
-        tmp.write_text(text, encoding="utf-8")
-        _fsync_file(tmp)
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
 
 
 def _normalize_parquet_version(version: str | None) -> str:
@@ -168,69 +161,6 @@ def _render_properties(
     return "\n".join(rendered) + "\n"
 
 
-def _write_parquet_dataset_metadata(
-    root: Path, parts: list[tuple[int, int, Path]]
-) -> tuple[int, int]:
-    """Generate ``dataset/_common_metadata`` and ``dataset/_metadata`` atomically.
-
-    Reads only Parquet footers (metadata-only, O(1) data RAM). Every file must
-    have the first file's schema; a file that differs raises, naming both.
-    Returns ``(total_rows, n_files)``.
-    """
-    dataset_dir = root / "dataset"
-    base_dir = dataset_dir if dataset_dir.is_dir() else root
-    schema: pa.Schema | None = None
-    pq_schema: pq.ParquetSchema | None = None
-    first: Path | None = None
-    format_version: str | None = None
-    combined_meta: pq.FileMetaData | None = None
-    total_rows = 0
-    n_files = 0
-
-    for _, _, ppath in parts:
-        for f in _pixel_parquet_files(ppath):
-            pf = pq.ParquetFile(f)
-            meta = pf.metadata
-            if schema is None:
-                schema, pq_schema, first = pf.schema_arrow, pf.schema, f
-                format_version = meta.format_version
-            elif not (pf.schema_arrow.equals(schema) and pf.schema.equals(pq_schema)):
-                raise CrossMatchError(
-                    f"HATS partition file {f} has a different schema from {first}; a HATS "
-                    "catalogue needs one schema in every file"
-                )
-            rel_path = f.relative_to(base_dir).as_posix()
-            meta.set_file_path(rel_path)
-            if combined_meta is None:
-                combined_meta = meta
-            else:
-                combined_meta.append_row_groups(meta)
-            total_rows += int(meta.num_rows)
-            n_files += 1
-
-    if schema is None or combined_meta is None:
-        raise CrossMatchError(f"No readable Parquet partitions under {root}")
-
-    cm_target = base_dir / "_common_metadata"
-    cm_tmp = base_dir / f"._common_metadata.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-    md_target = base_dir / "_metadata"
-    md_tmp = base_dir / f"._metadata.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-    try:
-        pq.write_metadata(schema, cm_tmp, version=_normalize_parquet_version(format_version))
-        _fsync_file(cm_tmp)
-        os.replace(cm_tmp, cm_target)
-
-        combined_meta.write_metadata_file(md_tmp)
-        _fsync_file(md_tmp)
-        os.replace(md_tmp, md_target)
-    except BaseException:
-        cm_tmp.unlink(missing_ok=True)
-        md_tmp.unlink(missing_ok=True)
-        raise
-
-    return total_rows, n_files
-
-
 #: Partition indexes a tree may carry; repairs update each one that exists.
 _PARTITION_INDEXES = (
     "partition_info.csv",
@@ -238,40 +168,6 @@ _PARTITION_INDEXES = (
     "dataset/partition_info.csv",
     "dataset/partition_info.parquet",
 )
-
-
-def _partition_rows(root: Path, parts: list[tuple[int, int, Path]]) -> pl.DataFrame:
-    """The HATS ``partition_info`` rows of ``parts``, from their footers."""
-    dataset_dir = root / "dataset"
-    base_dir = dataset_dir if dataset_dir.is_dir() else root
-    rows: list[dict[str, Any]] = []
-    for order, pix, ppath in parts:
-        files = _pixel_parquet_files(ppath)
-        if not files:
-            continue
-        rows.append(
-            {
-                "Norder": int(order),
-                "Dir": int((pix // 10000) * 10000),
-                "Npix": int(pix),
-                "Nfiles": len(files),
-                "file_loc": ppath.relative_to(base_dir).as_posix().removesuffix(".parquet"),
-                "file_size": int(sum(f.stat().st_size for f in files)),
-                "count": int(sum(int(pq.ParquetFile(f).metadata.num_rows) for f in files)),
-            }
-        )
-    return pl.DataFrame(
-        rows,
-        schema={
-            "Norder": pl.Int64,
-            "Dir": pl.Int64,
-            "Npix": pl.Int64,
-            "Nfiles": pl.Int64,
-            "file_loc": pl.String,
-            "file_size": pl.Int64,
-            "count": pl.Int64,
-        },
-    )
 
 
 def _atomic_write_index(frame: pl.DataFrame, target: Path) -> None:
@@ -299,7 +195,7 @@ def _update_partition_indexes(root: Path, parts: list[tuple[int, int, Path]]) ->
     list exactly the partitions on disk raises. Returns the indexes written,
     relative to ``root``.
     """
-    stats = _partition_rows(root, parts)
+    stats = partition_info(root, parts)
     present = [rel for rel in _PARTITION_INDEXES if (root / rel).is_file()]
     if not present:
         _atomic_write_index(stats, root / "partition_info.csv")
@@ -694,7 +590,7 @@ def repair_string_photometry_tree(
 
     if (src / "dataset").is_dir():
         (dst / "dataset").mkdir(exist_ok=True)
-    footer_rows, n_files = _write_parquet_dataset_metadata(dst, dst_parts)
+    footer_rows, n_files = write_dataset_metadata(dst, dst_parts)
     if footer_rows != total_rows:
         raise CrossMatchError(
             f"Staged row mismatch during string repair: {footer_rows} != {total_rows}"
@@ -702,7 +598,8 @@ def repair_string_photometry_tree(
     _stage_partition_indexes(src, dst, dst_parts)
     _copy_aux_files(src, dst)
 
-    # Write HATS v1.0 hats.properties (+ keep properties mirror for hats<0.12 compat).
+    # The staged tree is new: HATS v1.0 names its properties hats.properties
+    # (hats >= 0.12 reads no other name), so no legacy copy is written.
     src_props_path = (
         src / "hats.properties" if (src / "hats.properties").is_file() else src / "properties"
     )
@@ -717,9 +614,7 @@ def repair_string_photometry_tree(
     if survey_id:
         updates["hats_cols_survey_id"] = " ".join(survey_id)
     props_text = _render_properties(base_lines, updates)
-    _atomic_write_text(dst / "hats.properties", props_text)
-    if (src / "properties").is_file():
-        _atomic_write_text(dst / "properties", props_text)
+    write_text_atomic(props_text, dst / "hats.properties")
 
     return {
         "action": "repair_string_photometry_tree",
@@ -912,7 +807,7 @@ def deduplicate_hats_tree(
             _stream_file(f, target, _drop_rows(losers.get((p_idx, f_idx), no_drop)))
         dst_parts.append((order, pix, out_path))
 
-    rows_after, n_files = _write_parquet_dataset_metadata(dst, dst_parts)
+    rows_after, n_files = write_dataset_metadata(dst, dst_parts)
     if rows_after != rows_before - dropped_within - dropped_cross:
         raise CrossMatchError(
             f"Dedup conservation violated: {rows_after} != {rows_before} - {dropped_within} - {dropped_cross}"
@@ -933,9 +828,7 @@ def deduplicate_hats_tree(
     if epoch is not None:
         updates["hats_coordinate_epoch"] = format_epoch(epoch)
     props_text = _render_properties(base_lines, updates)
-    _atomic_write_text(dst / "hats.properties", props_text)
-    if (src / "properties").is_file():
-        _atomic_write_text(dst / "properties", props_text)
+    write_text_atomic(props_text, dst / "hats.properties")
 
     return {
         "action": "deduplicate_hats_tree",
@@ -1076,7 +969,7 @@ def upgrade_hats_metadata_additive(
 
         need_write = (not hats_props.is_file()) or bool(updates)
         if need_write and not dry_run:
-            _atomic_write_text(hats_props, _render_properties(base_lines, updates))
+            write_text_atomic(_render_properties(base_lines, updates), hats_props)
             # Ensure public read bit matches parent policy if parent is world-readable.
             if stat.S_IMODE(os.stat(root).st_mode) & 0o004:
                 os.chmod(hats_props, stat.S_IMODE(os.stat(hats_props).st_mode) | 0o004)
@@ -1089,7 +982,7 @@ def upgrade_hats_metadata_additive(
                 (base_dir / "_common_metadata").is_file() and (base_dir / "_metadata").is_file()
             ):
                 parts = list_hats_pixels(root)
-                meta_rows, _ = _write_parquet_dataset_metadata(root, parts)
+                meta_rows, _ = write_dataset_metadata(root, parts)
                 if stat.S_IMODE(os.stat(root).st_mode) & 0o004:
                     for mf in ("_common_metadata", "_metadata"):
                         mp = base_dir / mf
@@ -1367,7 +1260,7 @@ def repair_partitions_surgical(
                 if mp.is_file() and not (bdir / mf).exists():
                     (bdir / mf).parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(mp, bdir / mf)
-        new_nrows, _ = _write_parquet_dataset_metadata(root, parts)
+        new_nrows, _ = write_dataset_metadata(root, parts)
         # Rewritten files change size (and counts, after a dedup): every index follows.
         _update_partition_indexes(root, parts)
 
@@ -1381,9 +1274,9 @@ def repair_partitions_surgical(
         if epoch is not None:
             updates["hats_coordinate_epoch"] = format_epoch(epoch)
         props_text = _render_properties(base_lines, updates)
-        _atomic_write_text(root / "hats.properties", props_text)
+        write_text_atomic(props_text, root / "hats.properties")
         if (root / "properties").is_file():
-            _atomic_write_text(root / "properties", props_text)
+            write_text_atomic(props_text, root / "properties")
 
     return {
         "action": "repair_partitions_surgical",

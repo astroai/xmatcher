@@ -127,7 +127,8 @@ jobs:
 
   release:
     name: Publish GitHub release
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    # Only the canonical repository publishes: a fork's v* tag must not.
+    if: github.repository == 'astroai/xmatcher' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [linux, linux-python]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -150,7 +151,8 @@ jobs:
 
   pypi:
     name: Publish package to PyPI
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    # Only the canonical repository publishes: a fork's v* tag must not.
+    if: github.repository == 'astroai/xmatcher' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [linux, linux-python, release]
     runs-on: ubuntu-24.04
     timeout-minutes: 10

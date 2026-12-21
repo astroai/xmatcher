@@ -8,6 +8,7 @@ import pytest
 
 from tests.test_ray_union import _pixeled_catalogue
 from xmatcher import hats_native, matchers, ray_union
+from xmatcher.hats_properties import hats_dir
 from xmatcher.healpix import healpix
 
 
@@ -971,7 +972,7 @@ def test_mirrored_cone_honours_ring_partition_ordering(tmp_path, monkeypatch):
         source.path
         / "dataset"
         / f"Norder={order}"
-        / f"Dir={ray_union._hats_dir(ring)}"
+        / f"Dir={hats_dir(ring)}"
         / f"Npix={ring}.parquet"
     )
     ring_file.parent.mkdir(parents=True, exist_ok=True)

@@ -91,5 +91,7 @@ flowchart LR
   torchsky migration plan.
 - [Documentation and CLI audit, 2026-10-21](archive/audit-2026-10-21.md)
 - [0.5.0 release audit, 2026-10-06](archive/release-audit-2026-10-06.md)
+- [Pull requests of the retired personal repository, 2026](archive/personal-repo-pull-requests-2026.md):
+  the descriptions of the 0.7.0, one-to-one/pairwise-epoch and 0.7.3 pull requests.
 
 The full history is in the [changelog](../CHANGELOG.md).

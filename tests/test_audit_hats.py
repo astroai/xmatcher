@@ -30,8 +30,11 @@ from hats.pixel_math.spatial_index import compute_spatial_index  # noqa: E402
 from xmatcher import CatalogueSource, MatchSpec, hats_native  # noqa: E402
 from xmatcher.exceptions import CrossMatchError  # noqa: E402
 from xmatcher.hats_project import project_hats  # noqa: E402
-from xmatcher.hats_properties import hats_properties  # noqa: E402
-from xmatcher.ray_union import _write_hats_tree  # noqa: E402
+from xmatcher.hats_properties import (  # noqa: E402
+    hats_properties,
+    partition_rel,
+    write_hats_metadata,
+)
 
 
 def _pixels(ra: np.ndarray, dec: np.ndarray, order: int) -> np.ndarray:
@@ -179,25 +182,14 @@ def test_write_hats_tree_metadata_lists_every_partition(
     out = tmp_path / "tree"
     info = []
     for pix, rows in ((0, 3), (1, 0), (44, 2)):
-        rel = f"Norder=1/Dir=0/Npix={pix}"
-        path = out / "dataset" / f"{rel}.parquet"
+        path = out / "dataset" / partition_rel(1, pix)
         path.parent.mkdir(parents=True, exist_ok=True)
         pl.DataFrame(
             {"ra": [1.0] * rows, "dec": [2.0] * rows}, schema={"ra": pl.Float64, "dec": pl.Float64}
         ).write_parquet(path)
-        info.append(
-            {
-                "Norder": 1,
-                "Dir": 0,
-                "Npix": pix,
-                "Nfiles": 1,
-                "file_loc": rel,
-                "file_size": path.stat().st_size,
-                "count": rows,
-            }
-        )
+        info.append((1, pix, rows))
     props = hats_properties(name="t", ra_column="ra", dec_column="dec", epoch=None)
-    assert _write_hats_tree(out, info, props) == {"rows": 5, "partitions": 3}
+    assert write_hats_metadata(out, info, props) == {"rows": 5, "partitions": 3}
     _assert_conformant(out, 5, caplog)
 
 
@@ -205,25 +197,14 @@ def test_write_hats_tree_rejects_partitions_with_different_schemas(tmp_path: Pat
     out = tmp_path / "tree"
     info = []
     for pix, dtype in ((0, pl.Float64), (1, pl.Float32)):
-        rel = f"Norder=1/Dir=0/Npix={pix}"
-        path = out / "dataset" / f"{rel}.parquet"
+        path = out / "dataset" / partition_rel(1, pix)
         path.parent.mkdir(parents=True, exist_ok=True)
         pl.DataFrame({"ra": [1.0], "dec": [2.0]}, schema={"ra": dtype, "dec": dtype}).write_parquet(
             path
         )
-        info.append(
-            {
-                "Norder": 1,
-                "Dir": 0,
-                "Npix": pix,
-                "Nfiles": 1,
-                "file_loc": rel,
-                "file_size": 1,
-                "count": 1,
-            }
-        )
+        info.append((1, pix, 1))
     with pytest.raises(CrossMatchError, match="different schema"):
-        _write_hats_tree(out, info, {"obs_collection": "t"})
+        write_hats_metadata(out, info, {"obs_collection": "t"})
 
 
 # --------------------------------------------------------------------------- #

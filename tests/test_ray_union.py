@@ -19,6 +19,7 @@ import pytest
 
 from xmatcher import hats_native, mirror, ray_union
 from xmatcher.exceptions import CrossMatchError
+from xmatcher.hats_properties import hats_dir
 from xmatcher.healpix import healpix29
 from xmatcher.sources import CatalogueSource
 
@@ -1075,17 +1076,17 @@ def test_ray_init_without_address_starts_private_local_cluster(tmp_path: Path, m
 # --------------------------------------------------------------------------- #
 def test_hats_dir_follows_hats_convention() -> None:
     """`Dir=` must be ``(pix // 10000) * 10000`` — the value ``hats`` derives."""
-    assert ray_union._hats_dir(0) == 0
-    assert ray_union._hats_dir(9_999) == 0
-    assert ray_union._hats_dir(10_000) == 10_000
-    assert ray_union._hats_dir(12_345) == 10_000
-    assert ray_union._hats_dir(1_234_567) == 1_230_000
+    assert hats_dir(0) == 0
+    assert hats_dir(9_999) == 0
+    assert hats_dir(10_000) == 10_000
+    assert hats_dir(12_345) == 10_000
+    assert hats_dir(1_234_567) == 1_230_000
 
     pytest.importorskip("hats")
     from hats.pixel_math import HealpixPixel
 
     for pix in (0, 9_999, 10_000, 12_345, 1_234_567):
-        assert ray_union._hats_dir(pix) == HealpixPixel(0, pix).dir, pix
+        assert hats_dir(pix) == HealpixPixel(0, pix).dir, pix
 
 
 def _deep_pixel_catalogue(root: Path, name: str, df: pl.DataFrame, order: int) -> CatalogueSource:

@@ -664,8 +664,10 @@ Every reference source that comes within `radius` of each measurement during
 its epoch window, the measurement's epoch or the interval it was taken in
 (in `epoch_unit`; epochs that are no plausible Julian year, such as a JD read
 as `jyear`, are an error). The reference positions are at `reference_epoch` with proper
-motions in the `pm` columns (mas/yr, the first including $\cos\delta$; a null
-motion is zero). Only the partitions within reach are read, each once
+motions in the `pm` columns (mas/yr, the first including $\cos\delta$). A
+row whose motion is missing (either component null or NaN) has no motion and
+stays at its reference-epoch position; how many of the rows read have none is
+logged once, as a warning. Only the partitions within reach are read, each once
 ([algorithms, 5D](algorithms.md#d-epoch-windows-against-a-hats-reference-epoch_candidates)).
 
 One row per candidate, sorted by `row` and `rank`:
@@ -728,6 +730,7 @@ def convert(
     batch_rows: int = 262_144,
     spill_rows: int = 4_000_000,
     overwrite: bool = False,
+    epoch: float | None = None,
 ) -> ConvertReport
 ```
 
@@ -751,6 +754,14 @@ def convert(
   write each partition sorted by `_healpix_29` with spec-conformant metadata.
   `ra_column`/`dec_column` default to the source's HATS columns or one
   unambiguous common name.
+- `epoch` (a Julian year, e.g. `2016.0`) is the coordinate epoch of the
+  positions, recorded in the HATS output as `hats_coordinate_epoch`, which
+  the engines, `epoch_candidates` and `qa_hats` read. Without it a HATS
+  source's declared epoch is kept (one that is not a Julian year, such as
+  `B1950`, is copied as written) and other sources record none. convert does
+  not move positions: an `epoch` that differs from the epoch a HATS source
+  declares, an `epoch` with a non-HATS output, and a value that is not a
+  finite Julian year (a JD, say) raise an error before anything is written.
 - `columns` selects and orders columns; `hdu` names the FITS table HDU
   (default 1).
 - Reading a HATS tree drops `_healpix_29` unless `keep_healpix29=True`;
@@ -793,9 +804,16 @@ def project_hats(
   the full tree. Other remote sources are mirrored first; with `sync=False`
   a cached mirror must already exist.
 - Unknown columns, an empty column list, and an output that overlaps its
-  input raise `CrossMatchError`. A non-empty output is rejected unless
-  `resume=True`, which requires a matching `project.state` fingerprint and
+  input raise `CrossMatchError` before anything is written. A non-empty
+  output is rejected unless `resume=True`, which requires a matching
+  `project.state` fingerprint (the source, the columns, and every input
+  partition file with its size or, for a local tree, its fingerprint) and
   reuses finished partitions.
+- The output's properties keep the source's name, epoch and description,
+  and a column key (`hats_col_ra`, `hats_cols_survey_id`, ...) only when its
+  columns are selected. A projection without the position columns (an ID
+  sidecar) is written, but `hats` and the spatial engines cannot open it as
+  an object catalogue.
 - Returns a dict with `rows`, `columns` and `partitions`.
 
 ### `export_hats` and `scan_hats`
@@ -860,11 +878,37 @@ def qa_hats(
     ps1_ndet_audit: bool = False,
     ra_col: str | None = None,
     dec_col: str | None = None,
+    column_kinds: Mapping[str, str] | None = None,
+    gaia_checks: GaiaChecks | None = None,
 ) -> dict[str, Any]
 ```
 
 `report["overall_verdict"]` is `"PASS"`, `"WARN"` or `"FAIL"`, and the report
 holds each layer's checks. `QAConfig` is the same settings as a dataclass.
+
+- `err_cols` are photometric error or inverse-variance columns (layer 5).
+  Positional errors (layer 4) are the first known RA/Dec error pair
+  (`ra_error`/`dec_error`, `raMeanErr`/`decMeanErr`, ...) or the columns
+  `column_kinds` gives a positional kind.
+- `column_kinds` maps a column to what it is, overriding name detection,
+  `phot_cols` and `err_cols` for that column: `mag` or `flux` (photometry;
+  a `mag` column is also in the Gaia colour locus), `phot_error` (must be
+  positive), `phot_ivar` (0 is no measurement), `pos_error_mas`,
+  `pos_error_arcsec`, `pos_error_deg`, `pos_ivar_deg2`, or `ignore`
+  (`xmatcher.hats_qa.COLUMN_KINDS`). Another kind raises `CrossMatchError`.
+- `gaia_checks` (`xmatcher.hats_qa.GaiaChecks`, a frozen dataclass) holds the
+  thresholds of the `gaia_ref` checks: `pm_min_mas_yr=50`,
+  `pm_radius_arcsec=1.5`, `pm_unknown_epoch_radius_arcsec=5`,
+  `locus_radius_arcsec=1`, `locus_g_min=15`, `locus_g_max=18`,
+  `locus_max_abs_median=10` and `locus_max_mad=5` (magnitudes), and
+  `max_matches=50_000` stars per check (the report says `capped` when it is
+  reached). The colour locus moves each Gaia star to the epoch of the row it
+  is compared with (the epoch column, else the catalogue's epoch); a star
+  without proper motion stays where it is.
+- `sample_parts` limits the row-level checks of layers 2 to 6, not the
+  structure checks of layer 1 or the access check of layer 6, which walks
+  every directory and file and reports the exact number of violations
+  (`acl.n_violations`; the first 20 are listed).
 
 `xmatcher.repair_hats` repairs a HATS tree without exposing a half-written
 one: each function writes to a staging directory, or rewrites only the files
@@ -898,7 +942,11 @@ from xmatcher.storage import open_storage
   `CatalogueSource`; `ensure_mirrored(src, ...) -> CatalogueSource` mirrors
   when needed and returns a source pointing at the local copy.
   `open_storage(root)` returns a storage backend for a POSIX path or a `vos:`
-  URI.
+  URI. Its `parquet_footers(rel)`, `parquet_row_count(rel)` and
+  `parquet_schema(rel)` read only the Parquet footers of a file or an
+  `Npix=N/` partition: on `vos:` through HTTP range requests of the python
+  `vos` client (one or two per file), or, with the `vos` command-line tools,
+  which cannot read a range, by staging the file once.
 - **Cache root.** `XMATCHER_CACHE_ROOT`, then `cache.root`, then
   `~/.cache/xmatcher`. A catalogue is stored under
   `<cache>/<name>/<version>/`.

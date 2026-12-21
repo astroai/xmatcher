@@ -7,8 +7,9 @@ module writes a narrow HATS tree with the same partition layout, so
 ``ray-anchor`` and ``ray-union`` can mirror only the columns they use.
 
 The projection is deliberately structural: partition order/pixel, row counts,
-and the ``properties``/``partition_info`` metadata are preserved.  It does not
-re-tile or re-order the catalogue.
+and the ``hats.properties``/``partition_info`` metadata are preserved.  It does
+not re-tile or re-order the catalogue.  The selection and the source's
+properties are validated before a resume state is written.
 """
 
 from __future__ import annotations
@@ -26,20 +27,23 @@ from typing import Any, cast
 import polars as pl
 
 from .exceptions import CrossMatchError, InputError
-from .hats_properties import EPOCH_KEYS, hats_properties, properties_epoch
+from .hats_properties import (
+    declared_epoch,
+    hats_properties,
+    partition_rel,
+    write_hats_metadata,
+    write_text_atomic,
+)
 from .healpix import HEALPIX29, ORDER29
 from .ray_union import (
     _atomic_write_parquet,
-    _atomic_write_text,
     _catalogue_root,
     _catalogue_schema,
-    _hats_dir,
     _list_partitions,
     _local_partition_fingerprint,
     _parquet_row_count,
     _read_hats_properties,
     _validate_partition_inventory,
-    _write_hats_tree,
 )
 from .sources import CatalogueSource
 from .storage import LocalStorage, open_storage
@@ -118,7 +122,22 @@ def _prepare_output(out: Path, fingerprint: dict[str, Any], *, resume: bool) -> 
                 f"project-hats resume state in {out} does not match this source/column "
                 "projection; use a new output directory"
             )
-    _atomic_write_text(json.dumps(fingerprint, indent=2, sort_keys=True), out / _STATE_NAME)
+    write_text_atomic(json.dumps(fingerprint, indent=2, sort_keys=True), out / _STATE_NAME)
+
+
+def _remote_properties(
+    root: str, files: Sequence[Mapping[str, Any]], bucket: Any
+) -> dict[str, str]:
+    """The properties of a remote tree (``hats.properties`` before a legacy ``properties``)."""
+    from .community import _parse_properties_text  # noqa: PLC0415
+    from .mirror import _http_request  # noqa: PLC0415
+
+    listed = {entry["rel"] for entry in files}
+    for name in ("hats.properties", "properties"):
+        if name in listed:
+            body, _ = _http_request(f"{root}/{name}", bucket)
+            return _parse_properties_text(body.decode("utf-8", "replace"))
+    return {}
 
 
 def _projected_props(
@@ -130,19 +149,16 @@ def _projected_props(
     key survives only when its column does: a copied ``hats_col_ra`` or
     ``hats_cols_survey_id`` naming a dropped column would advertise a column
     the narrow tree does not have (a composite survey id needs every part).
-    Counts and other statistics are recomputed by :func:`_write_hats_tree`.
+    Counts and other statistics are recomputed by
+    :func:`xmatcher.hats_properties.write_hats_metadata`.
     """
 
     def kept(column: str | None) -> str | None:
         return column if column and column in selected else None
 
     survey_id = (props.get("hats_cols_survey_id") or "").split()
-    try:
-        epoch = properties_epoch(props)
-        foreign_epoch: dict[str, str] = {}
-    except ValueError:  # not a Julian year (B1950): copied as the source wrote it
-        epoch = None
-        foreign_epoch = {k: props[k] for k in EPOCH_KEYS if props.get(k)}
+    # An epoch that is not a Julian year (B1950) is copied as the source wrote it.
+    epoch, foreign_epoch = declared_epoch(props)
     out = hats_properties(
         name=props.get("obs_collection") or source.name,
         ra_column=kept(source.ra_column) or kept(props.get("hats_col_ra")),
@@ -188,26 +204,29 @@ def _project_remote_http(
         first_body, _ = _http_request(f"{root}/{pixel_files[0]['rel']}", bucket)
         schema = pq.read_schema(io.BytesIO(first_body))
     selected = _validate_columns(schema.names, columns, source=source.name)
+    props = _remote_properties(root, files, bucket)
+    narrow_props = _projected_props(props, selected, source=source)
     expected = cast(pl.DataFrame, pl.from_arrow(schema.empty_table())).select(selected).schema
-    # The resume state names the validated selection, written only once the
-    # columns are known to exist.
-    _prepare_output(output, {"source": root, "columns": selected}, resume=resume)
+    # The resume state is written once everything is validated. It names the
+    # validated selection and the remote files, so a tree that changed since
+    # (a new release) is never resumed into a mix of both.
+    fingerprint = {
+        "source": root,
+        "columns": selected,
+        "input_files": sorted([e["rel"], e.get("size")] for e in pixel_files),
+    }
+    _prepare_output(output, fingerprint, resume=resume)
     # CDS accepts up to eight comma-separated column names on a partition URL;
     # other servers ignore the parameter, in which case the first response is
     # the full row group and we select locally.
     chunks = [selected[i : i + 8] for i in range(0, len(selected), 8)]
     out = output
-    info_rows: list[dict[str, Any]] = []
+    info_rows: list[tuple[int, int, int]] = []
     for i, entry in enumerate(pixel_files):
-        rel = entry["rel"]
-        if not rel.startswith("dataset/"):
-            rel = f"dataset/{rel}"
-        dest = out / rel
-        file_loc = rel.removeprefix("dataset/").removesuffix(".parquet")
-        parts = file_loc.split("/")
+        parts = entry["rel"].removeprefix("dataset/").removesuffix(".parquet").split("/")
         order = int(parts[0].split("=", 1)[1])
-        directory = int(parts[1].split("=", 1)[1])
         pix = int(parts[2].split("=", 1)[1])
+        dest = out / "dataset" / partition_rel(order, pix)
         if resume and dest.exists():
             _check_resumed(dest, expected)
             count = _parquet_row_count(dest)
@@ -241,30 +260,11 @@ def _project_remote_http(
             dest.parent.mkdir(parents=True, exist_ok=True)
             _atomic_write_parquet(frame, dest)
             count = frame.height
-        info_rows.append(
-            {
-                "Norder": order,
-                "Dir": directory,
-                "Npix": pix,
-                "Nfiles": 1,
-                "file_loc": file_loc,
-                "file_size": int(dest.stat().st_size),
-                "count": int(count),
-            }
-        )
+        info_rows.append((order, pix, count))
         if progress_cb and (i + 1 == len(pixel_files) or (i + 1) % 100 == 0):
             progress_cb(f"project-hats: {i + 1}/{len(pixel_files)} remote partitions")
 
-    props: dict[str, str] = {}
-    for entry in files:
-        if entry["rel"] in ("properties", "hats.properties"):
-            body, _ = _http_request(f"{root}/{entry['rel']}", bucket)
-            for line in body.decode("utf-8", "replace").splitlines():
-                if "=" in line:
-                    key, _, value = line.partition("=")
-                    props[key.strip()] = value.strip()
-            break
-    stats = _write_hats_tree(out, info_rows, _projected_props(props, selected, source=source))
+    stats = write_hats_metadata(out, info_rows, narrow_props)
     return {"rows": stats["rows"], "columns": selected, "partitions": stats["partitions"]}
 
 
@@ -338,6 +338,7 @@ def project_hats(
     if not schema:
         raise CrossMatchError(f"catalogue '{source.name}': cannot read its HATS schema")
     selected = _validate_columns(schema, columns, source=source.name)
+    narrow_props = _projected_props(props, selected, source=source)
     expected = {c: schema[c] for c in selected}
 
     input_path = Path(storage.root) / rel if isinstance(storage, LocalStorage) else None
@@ -353,10 +354,9 @@ def project_hats(
     dataset = out / "dataset"
     dataset.mkdir(parents=True, exist_ok=True)
 
-    info_rows: list[dict[str, Any]] = []
+    info_rows: list[tuple[int, int, int]] = []
     for i, part in enumerate(parts):
-        rel_out = f"Norder={part.order}/Dir={_hats_dir(part.pix)}/Npix={part.pix}.parquet"
-        dest = dataset / rel_out
+        dest = dataset / partition_rel(part.order, part.pix)
         if resume and dest.exists():
             _check_resumed(dest, expected)
             count = _parquet_row_count(dest)
@@ -367,21 +367,11 @@ def project_hats(
             dest.parent.mkdir(parents=True, exist_ok=True)
             _atomic_write_parquet(frame, dest)
             count = frame.height
-        info_rows.append(
-            {
-                "Norder": int(part.order),
-                "Dir": int(_hats_dir(part.pix)),
-                "Npix": int(part.pix),
-                "Nfiles": 1,
-                "file_loc": rel_out.removesuffix(".parquet"),
-                "file_size": int(dest.stat().st_size),
-                "count": int(count),
-            }
-        )
+        info_rows.append((part.order, part.pix, count))
         if progress_cb and (i + 1 == len(parts) or (i + 1) % 100 == 0):
             progress_cb(f"project-hats: {i + 1}/{len(parts)} partitions")
 
-    stats = _write_hats_tree(out, info_rows, _projected_props(props, selected, source=source))
+    stats = write_hats_metadata(out, info_rows, narrow_props)
     logger.info("project-hats: wrote %d rows x %d columns to %s", stats["rows"], len(selected), out)
     return {"rows": stats["rows"], "columns": selected, "partitions": stats["partitions"]}
 

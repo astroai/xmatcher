@@ -13,7 +13,8 @@ atomic (same-directory temp file, ``fsync``, ``os.replace``).
 is missing, and raises :class:`ConfigError` when neither is available. A
 missing node reads as absent; any other failure (authentication, network,
 timeout) raises :class:`OSError`. Uploads go to a temporary name beside the
-target and are renamed into place. CLI flags remain unverified against a
+target and are renamed into place. Footer reads (row counts, schemas) use
+HTTP range requests through the python client. CLI flags remain unverified against a
 live endpoint, so their argv is kept in one place
 (:meth:`VOSpaceStorage._argv`).
 """
@@ -22,14 +23,19 @@ from __future__ import annotations
 
 import builtins
 import errno
+import io
 import logging
 import os
 import secrets
 import shutil
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import polars as pl
+
+if TYPE_CHECKING:
+    import pyarrow.parquet as pq
 
 from .exceptions import ConfigError, ReadOnlyRootError
 
@@ -71,6 +77,18 @@ class Storage:
         local ``Path``).
         """
         raise NotImplementedError
+
+    def parquet_footers(self, rel: str) -> builtins.list[pq.FileMetaData]:  # pragma: no cover
+        """Footer metadata of the Parquet file at ``rel``.
+
+        For an ``Npix=N/`` partition directory, the footer of each of its
+        Parquet files, in name order. Only the footers are read.
+        """
+        raise NotImplementedError
+
+    def parquet_row_count(self, rel: str) -> int:
+        """Rows in the Parquet file or partition directory at ``rel``, from its footers."""
+        return int(sum(footer.num_rows for footer in self.parquet_footers(rel)))
 
     def write_parquet(self, df: pl.DataFrame, rel: str) -> None:  # pragma: no cover
         raise NotImplementedError
@@ -203,6 +221,11 @@ class LocalStorage(Storage):
     def parquet_schema(self, rel: str) -> dict[str, object]:
         return dict(pl.read_parquet_schema(self._path(rel)))
 
+    def parquet_footers(self, rel: str) -> builtins.list[pq.FileMetaData]:
+        import pyarrow.parquet as pq  # noqa: PLC0415
+
+        return [pq.read_metadata(f) for f in _parquet_files(self._path(rel))]
+
     def write_parquet(self, df: pl.DataFrame, rel: str) -> None:
         self._check_writable()
         target = self._path(rel)
@@ -274,6 +297,78 @@ def _parquet_files(local: Path) -> builtins.list[Path]:
     if not files:
         raise FileNotFoundError(f"no Parquet files in the staged partition {local}")
     return files
+
+
+def _footer_schema(footer: pq.FileMetaData) -> dict[str, object]:
+    """Column name -> polars dtype of a Parquet footer's Arrow schema."""
+    frame = pl.from_arrow(footer.schema.to_arrow_schema().empty_table())
+    assert isinstance(frame, pl.DataFrame)
+    return dict(frame.schema)
+
+
+class _RangedVOSFile(io.RawIOBase):
+    """A seekable, read-only view of one VOSpace file through HTTP range requests.
+
+    pyarrow reads a footer as the file's last bytes (64 KiB in one read,
+    then the rest of a larger footer), so a footer costs one or two
+    requests instead of the whole file. A server that answers a range with
+    the whole file (HTTP 200) is an error, not a silent full download.
+    """
+
+    def __init__(self, client: Any, uri: str, size: int) -> None:
+        super().__init__()
+        self._client = client
+        self._uri = uri
+        self._size = size
+        self._pos = 0
+        #: Range requests made, and bytes they returned.
+        self.requests = 0
+        self.bytes_read = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        base = {io.SEEK_SET: 0, io.SEEK_CUR: self._pos, io.SEEK_END: self._size}[whence]
+        self._pos = max(0, base + offset)
+        return self._pos
+
+    def readinto(self, buffer: Any) -> int:
+        n = min(len(buffer), self._size - self._pos)
+        if n <= 0:
+            return 0
+        start, end = self._pos, self._pos + n - 1
+        handle = self._client.open(self._uri, view="data", byte_range=f"bytes={start}-{end}")
+        try:
+            chunks: builtins.list[bytes] = []
+            got = 0
+            while got < n:
+                chunk = handle.read(n - got)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                got += len(chunk)
+            status = getattr(getattr(handle, "resp", None), "status_code", None)
+        finally:
+            handle.close()
+        if status == 200 and not (start == 0 and n == self._size):
+            raise OSError(f"VOSpace ignored the byte range {start}-{end} of {self._uri}")
+        data = b"".join(chunks)
+        if len(data) != n:
+            raise OSError(
+                f"VOSpace returned {len(data)} of the {n} bytes {start}-{end} of {self._uri}"
+            )
+        buffer[:n] = data
+        self._pos += n
+        self.requests += 1
+        self.bytes_read += n
+        return n
 
 
 class VOSpaceStorage(Storage):
@@ -498,18 +593,51 @@ class VOSpaceStorage(Storage):
             shutil.rmtree(tmpdir, ignore_errors=True)
 
     def parquet_schema(self, rel: str) -> dict[str, object]:
-        """Stage the partition in and read its footer (one transfer, not two)."""
-        import tempfile
+        """The schema of the first file's footer (see :meth:`parquet_footers`)."""
+        return _footer_schema(self.parquet_footers(rel)[0])
 
-        tmpdir = tempfile.mkdtemp(prefix="xmatcher-vos-schema-")
-        local = Path(tmpdir) / "part.parquet"
+    def parquet_footers(self, rel: str) -> builtins.list[pq.FileMetaData]:
+        """Footers of the file or ``Npix=N/`` partition at ``rel``.
+
+        The python client reads only each footer, through HTTP range
+        requests. The ``vos`` CLI has no ranged read, so with it the whole
+        file or partition is staged in once.
+        """
+        import pyarrow.parquet as pq  # noqa: PLC0415
+
+        if self._binary is not None:
+            import tempfile  # noqa: PLC0415
+
+            tmpdir = tempfile.mkdtemp(prefix="xmatcher-vos-footer-")
+            local = Path(tmpdir) / "part.parquet"
+            try:
+                self.stage_in(rel, local)
+                if not local.exists():
+                    raise FileNotFoundError(rel)
+                return [pq.read_metadata(f) for f in _parquet_files(local)]
+            finally:
+                shutil.rmtree(tmpdir, ignore_errors=True)
+        uri = self._uri(rel)
         try:
-            self.stage_in(rel, local)
-            if not local.exists():
-                raise FileNotFoundError(rel)
-            return dict(pl.read_parquet_schema(_parquet_files(local)[0]))
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
+            is_dir = self._client.isdir(uri)  # type: ignore[union-attr]
+        except Exception as exc:
+            if _vos_missing(exc):
+                raise FileNotFoundError(uri) from exc
+            raise OSError(f"vos isdir failed for {uri}: {exc}") from exc
+        if is_dir:
+            files = [f"{rel.rstrip('/')}/{n}" for n in self.list(rel) if n.endswith(".parquet")]
+            if not files:
+                raise FileNotFoundError(f"no Parquet files in the partition {uri}")
+        else:
+            files = [rel]
+        footers = []
+        for file_rel in files:
+            size = self.size(file_rel)
+            if size < 0:
+                raise FileNotFoundError(self._uri(file_rel))
+            with _RangedVOSFile(self._client, self._uri(file_rel), size) as handle:
+                footers.append(pq.read_metadata(handle))
+        return footers
 
     def write_parquet(self, df: pl.DataFrame, rel: str) -> None:
         self._check_writable()
