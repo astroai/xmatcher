@@ -412,7 +412,7 @@ catalogue suffix, e.g. `ra_err_column_3="e_ra"`.
 
 `xmatcher` never replaces the matcher or engine you asked for, and never
 ignores an option: `scaled-positional-errors` without positional errors, `engine="ray"` without
-Ray, `lr_magnitude_column` with `match_method="angular-separation"` and `threads` without a Ray
+Ray, `lr_magnitude_column` with `match_method="angular-separation"` and `sync_workers` without a Ray
 engine are all errors that say what is missing.
 
 What each execution path honours is one table, `xmatcher.capabilities.PATHS`,

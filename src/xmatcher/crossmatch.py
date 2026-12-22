@@ -51,7 +51,14 @@ from .matchers import (
     sky_match,
 )
 from .options import SIDE_SOURCE_OPTIONS
-from .request import MatchRequest, MatchSpec, _parse_columns, check_match_params
+from .request import (
+    MATCH_OPTIONS,
+    MatchRequest,
+    MatchSpec,
+    _parse_columns,
+    check_match_params,
+    takes_match_options,
+)
 from .resolver import CatalogueResolver, FrameInput
 from .results import (
     PMATCH_COLUMN,
@@ -227,13 +234,28 @@ _FOF_PARAMS = frozenset(
         "diagnostics",
     }
 )
-_PARAM_DEFAULTS: dict[str, Any] = {
-    "match_method": "angular-separation",
-    "max_normalized_offset": 3.0,
-    "anchor_id_name": "source_id",
-    "partition_order": "auto",
-    "retries": 0,
-}
+
+# Keywords the anchored match reads besides the per-catalogue ones.
+_ANCHOR_PARAMS = frozenset(
+    {
+        "radius_arcsec",
+        "target_epoch",
+        "require_motion",
+        "no_sync",
+        "force_sync",
+        "sync_workers",
+        "rate_limit_rps",
+        "fresh_after",
+        "cache_root",
+        "min_free_gib",
+        "task_rows",
+        "chunk_memory_gib",
+        "anchor_id_name",
+        "anchor_partitions",
+        "read_threads",
+        "task_memory_scale",
+    }
+)
 
 
 def _unhonoured_params(params: dict[str, Any], honoured: frozenset[str]) -> list[str]:
@@ -250,7 +272,7 @@ def _unhonoured_params(params: dict[str, Any], honoured: frozenset[str]) -> list
             or (isinstance(value, (str, list, tuple, dict)) and not value)
         ):
             continue
-        if key in _PARAM_DEFAULTS and value == _PARAM_DEFAULTS[key]:
+        if key in MATCH_OPTIONS and value == MATCH_OPTIONS[key][1]:
             continue
         out.append(key)
     return out
@@ -736,6 +758,7 @@ class CrossMatch:
         **params: Any,
     ) -> None: ...
 
+    @takes_match_options()
     def crossmatch(
         self,
         catalogue_1: FrameInput,
@@ -745,13 +768,44 @@ class CrossMatch:
         progress_cb: Callable[[str], None] | None = None,
         **params: Any,
     ) -> pl.DataFrame | None:
-        """Run a two-catalogue crossmatch.
+        """Match two catalogues on the sky, or by identifier.
 
-        For typed request objects see :meth:`crossmatch_request` with
-        :class:`~xmatcher.request.MatchRequest`.
+        Each catalogue is a file (Parquet, CSV, FITS or a HATS directory), a
+        Polars, pandas or astropy table, the name of a configured catalogue
+        (``"gaia"``) or an identifier (``"vizier:II/349/ps1"``). A remote
+        catalogue is downloaded around the sources of the other one, or over
+        the cone ``cone_ra_deg``, ``cone_dec_deg``, ``cone_radius_deg``.
 
-        ``progress_cb``, when supplied, is forwarded to :meth:`_download_remote`
-        so the CLI can render a spinner during TAP/CDS downloads.
+        Returns the matched rows, or ``None`` once they are written to
+        ``output_file``. The rows hold the columns of both catalogues (those of
+        catalogue 2 that repeat a name get ``_2``) and ``sep_arcsec``.
+
+        The options are those of ``xmatcher match``, with underscores. The
+        main ones:
+
+        ``radius_arcsec``
+            Largest separation of a pair, in arcseconds.
+        ``match_method``
+            ``"angular-separation"``, ``"scaled-positional-errors"``,
+            ``"error-ellipse"``, ``"likelihood-ratio"``, ``"ml"``, ``"xgb"``,
+            ``"auf"`` or ``"macauff"``.
+        ``matches``
+            ``"best"`` counterpart of each source of catalogue 1, ``"all"``
+            within the radius, ``"unique"`` (one to one) or ``"mutual"``.
+        ``keep_rows``
+            ``"matched"``, ``"all-sources"``, ``"all-from-1"``,
+            ``"all-from-2"``, ``"unmatched-1"`` or ``"unmatched-2"``.
+        ``target_epoch``
+            Julian year to move sources with proper motions to.
+        ``id_join``
+            Match equal identifiers, not positions.
+
+        Settings of one catalogue end in its number: ``ra_column_1``,
+        ``id_column_2``, ``epoch_2``, ``columns_1``.
+
+        ``progress_cb`` is called with a line of text as the match goes on.
+
+        >>> pairs = CrossMatch().crossmatch("targets.csv", "gaia", radius_arcsec=1.0)
         """
         check_match_params(params, method="crossmatch", n_catalogues=2)
         engine_choice = (params.get("engine") or "auto").lower()
@@ -804,6 +858,7 @@ class CrossMatch:
         **params: Any,
     ) -> None: ...
 
+    @takes_match_options()
     def crossmatch_multi(
         self,
         catalogues: list[FrameInput],
@@ -850,6 +905,7 @@ class CrossMatch:
         **params: Any,
     ) -> None: ...
 
+    @takes_match_options(keep_rows="all-sources")
     def union_match(
         self,
         catalogues: list[FrameInput],
@@ -959,6 +1015,7 @@ class CrossMatch:
             **union_params,
         )
 
+    @takes_match_options(_ANCHOR_PARAMS)
     def anchor_match(
         self,
         catalogues: list[FrameInput],
@@ -1006,6 +1063,7 @@ class CrossMatch:
         **params: Any,
     ) -> None: ...
 
+    @takes_match_options(_FOF_PARAMS, matches="all")
     def fof_match(
         self,
         catalogues: list[FrameInput],
@@ -1346,8 +1404,8 @@ class CrossMatch:
             if rate_limit_rps is not None
             else (cache_cfg.get("rate_limit_rps") or DEFAULT_SYNC_RATE_LIMIT)
         )
-        threads = params.get("threads")
-        workers = int(threads if threads is not None else DEFAULT_SYNC_WORKERS)
+        sync_workers = params.get("sync_workers")
+        workers = int(sync_workers if sync_workers is not None else DEFAULT_SYNC_WORKERS)
         min_free = float(
             params.get("min_free_gib")
             or os.environ.get("XMATCHER_MIN_FREE_GIB")
@@ -1575,8 +1633,8 @@ class CrossMatch:
             if rate_limit_rps is not None
             else (cache_cfg.get("rate_limit_rps") or DEFAULT_SYNC_RATE_LIMIT)
         )
-        threads = params.get("threads")
-        workers = int(threads if threads is not None else DEFAULT_SYNC_WORKERS)
+        sync_workers = params.get("sync_workers")
+        workers = int(sync_workers if sync_workers is not None else DEFAULT_SYNC_WORKERS)
         min_free = float(
             params.get("min_free_gib")
             or os.environ.get("XMATCHER_MIN_FREE_GIB")
@@ -1873,6 +1931,7 @@ class CrossMatch:
         **params: Any,
     ) -> None: ...
 
+    @takes_match_options(_NWAY_PARAMS, matches="all")
     def nway_match(
         self,
         catalogues: list[FrameInput],

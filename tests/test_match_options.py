@@ -282,7 +282,7 @@ def test_fof_keeps_a_source_without_a_position_and_the_input_columns():
         ("fof_match", {"match_method": "auf"}, "whatever its score"),
         ("fof_match", {"engine": "stilts"}, "does not use engine='stilts'"),
         ("nway_match", {"engine": "astropy"}, "cannot run an N-way association"),
-        ("crossmatch_multi", {"threads": 4}, "threads has no effect here.*'ray-union'"),
+        ("crossmatch_multi", {"sync_workers": 4}, "sync_workers has no effect here.*'ray-union'"),
         ("union_match", {"anchor_partitions": 3}, "an option of engine='ray-anchor'"),
     ],
 )

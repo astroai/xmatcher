@@ -27,7 +27,7 @@ from typing import Any, cast
 
 import polars as pl
 
-from .exceptions import CrossMatchError, InputError
+from .exceptions import CrossMatchError, InputError, OptionError
 from .hats_properties import (
     declared_epoch,
     hats_properties,
@@ -36,6 +36,7 @@ from .hats_properties import (
     write_text_atomic,
 )
 from .healpix import HEALPIX29, ORDER29
+from .io_utils import is_hats_dir
 from .ray_union import (
     _atomic_write_parquet,
     _catalogue_root,
@@ -46,6 +47,7 @@ from .ray_union import (
     _read_hats_properties,
     _validate_partition_inventory,
 )
+from .resolver import CatalogueResolver
 from .sources import CatalogueSource
 from .storage import LocalStorage, open_storage
 
@@ -98,8 +100,18 @@ def _check_resumed(dest: Path, expected: Mapping[str, Any]) -> None:
         )
 
 
-def _prepare_output(out: Path, fingerprint: dict[str, Any], *, resume: bool) -> None:
+def _prepare_output(
+    out: Path, fingerprint: dict[str, Any], *, resume: bool, overwrite: bool
+) -> None:
     """Validate/initialize a projection directory for a new or resumed run."""
+    if overwrite and out.is_dir():
+        entries = {path.name for path in out.iterdir()}
+        if entries and not (is_hats_dir(out) or _STATE_NAME in entries):
+            raise InputError(
+                f"project-hats output {out} is not a HATS tree, so it is not replaced; "
+                "write to a new directory"
+            )
+        shutil.rmtree(out)
     if not out.exists():
         out.mkdir(parents=True, exist_ok=True)
     elif not out.is_dir():
@@ -108,7 +120,8 @@ def _prepare_output(out: Path, fingerprint: dict[str, Any], *, resume: bool) -> 
         if not resume:
             raise CrossMatchError(
                 f"project-hats output {out} already exists and is not empty; write to a "
-                "new directory, remove the old tree, or pass --resume"
+                "new directory, or pass overwrite=True (--overwrite) to replace it or "
+                "resume=True (--resume) to finish it"
             )
         state_path = out / _STATE_NAME
         try:
@@ -192,6 +205,7 @@ def _project_remote_http(
     *,
     rate_limit_rps: float,
     resume: bool,
+    overwrite: bool,
     progress_cb: Callable[[str], None] | None,
 ) -> dict[str, Any]:
     """Project an HTTPS HATS tree without mirroring every column first."""
@@ -228,7 +242,7 @@ def _project_remote_http(
         "columns": selected,
         "input_files": sorted([e["rel"], e.get("size")] for e in pixel_files),
     }
-    _prepare_output(output, fingerprint, resume=resume)
+    _prepare_output(output, fingerprint, resume=resume, overwrite=overwrite)
     # CDS accepts up to eight comma-separated column names on a partition URL;
     # other servers ignore the parameter, in which case the first response is
     # the full row group and we select locally.
@@ -290,28 +304,36 @@ def _project_remote_http(
 
 
 def project_hats(
-    source: CatalogueSource,
+    source: CatalogueSource | str | Path,
     output: str | Path,
     columns: Sequence[str],
     *,
     cache_root: str | None = None,
     hats_split_rows: int = 100_000,
-    sync: bool = True,
+    no_sync: bool = False,
     rate_limit_rps: float = 1.0,
     resume: bool = False,
+    overwrite: bool = False,
     progress_cb: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Write a narrow HATS tree at ``output`` with only ``columns``.
 
-    ``source`` may be a local HATS tree or a remote HATS/TAP catalogue.  An
-    HTTPS HATS tree is projected partition-by-partition without mirroring the
-    full tree first.  Other remote sources are mirrored unless ``sync=False``,
-    in which case a cached copy must already exist.
+    ``source`` is a local HATS tree, or the name, identifier or URL of a
+    remote HATS or TAP catalogue.  An HTTPS HATS tree is projected
+    partition-by-partition without mirroring the full tree first.  Other
+    remote sources are mirrored unless ``no_sync``, when a cached copy must
+    already exist.  ``resume`` finishes an interrupted projection, and
+    ``overwrite`` replaces a HATS tree at ``output``: it is removed once the
+    source and the columns are checked.
     """
+    if resume and overwrite:
+        raise OptionError("resume finishes an output and overwrite replaces it: use one of them.")
     from .community import resolve_in_place
     from .mirror import _mirrored_source, ensure_mirrored, locate_mirrored
     from .storage import assert_writable
 
+    if not isinstance(source, CatalogueSource):
+        source = CatalogueResolver().resolve_source(source)
     if source.is_local and source.access_method != "hats":
         raise InputError(
             f"project-hats reads a HATS catalogue; '{source.name}' is a plain file. Convert "
@@ -323,7 +345,7 @@ def project_hats(
     # A verified read-only community/local copy is projected in place.
     source = resolve_in_place(source, cache_root=cache_root) or source
     if (
-        sync
+        not no_sync
         and source.access_method == "hats"
         and isinstance(source.access_identifier, str)
         and source.access_identifier.startswith(("http://", "https://"))
@@ -334,10 +356,11 @@ def project_hats(
             columns,
             rate_limit_rps=rate_limit_rps,
             resume=resume,
+            overwrite=overwrite,
             progress_cb=progress_cb,
         )
 
-    if sync:
+    if not no_sync:
         mirrored = ensure_mirrored(
             source,
             cache_root=cache_root,
@@ -371,7 +394,7 @@ def project_hats(
     fingerprint: dict[str, Any] = {"source": str(input_path or root), "columns": selected}
     if isinstance(storage, LocalStorage):
         fingerprint["input_files"] = _local_partition_fingerprint(storage.root, parts)
-    _prepare_output(out, fingerprint, resume=resume)
+    _prepare_output(out, fingerprint, resume=resume, overwrite=overwrite)
     dataset = out / "dataset"
     dataset.mkdir(parents=True, exist_ok=True)
 

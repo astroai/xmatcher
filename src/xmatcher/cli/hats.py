@@ -153,6 +153,7 @@ def build_project_hats_parser():
         action="store_true",
         help="Resume a partial projection; requires a matching project.state.",
     )
+    parser.add_argument("--overwrite", action="store_true", help="Replace an existing HATS output.")
     parser.add_argument(
         "--cache-root",
         dest="cache_root",
@@ -475,9 +476,10 @@ def run_project_hats(argv: Sequence[str]) -> int:
                 split_csv(args.columns),
                 cache_root=args.cache_root,
                 hats_split_rows=int(args.hats_split_rows),
-                sync=not args.no_sync,
+                no_sync=bool(args.no_sync),
                 rate_limit_rps=float(args.rate_limit_rps),
                 resume=bool(args.resume),
+                overwrite=bool(args.overwrite),
                 progress_cb=progress.update,
             )
         console.info(

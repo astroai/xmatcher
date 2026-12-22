@@ -357,7 +357,7 @@ _OPTION_PATHS: dict[str, frozenset[str]] = {
             "no_sync",
             "force_sync",
             "rate_limit_rps",
-            "threads",
+            "sync_workers",
             "cache_root",
             "fresh_after",
             "min_free_gib",

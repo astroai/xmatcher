@@ -308,17 +308,26 @@ def make_console(no_color: bool = False) -> Console:
     return Console()
 
 
-def setup_logging(verbose: int) -> None:
+class _RewordedFormatter(logging.Formatter):
+    """Log lines in the command's words."""
+
+    def __init__(self, fmt: str, reword: Callable[[str], str]) -> None:
+        super().__init__(fmt)
+        self._reword = reword
+
+    def format(self, record: logging.LogRecord) -> str:
+        return self._reword(super().format(record))
+
+
+def setup_logging(verbose: int, *, reword: Callable[[str], str] = str) -> None:
     level = logging.WARNING
     if verbose == 1:
         level = logging.INFO
     elif verbose >= 2:
         level = logging.DEBUG
-    logging.basicConfig(
-        level=level,
-        format="%(levelname)s %(name)s: %(message)s",
-        handlers=[logging.StreamHandler(sys.stderr)],
-    )
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(_RewordedFormatter("%(levelname)s %(name)s: %(message)s", reword))
+    logging.basicConfig(level=level, handlers=[handler])
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -480,7 +489,13 @@ def pipe_closed() -> int:
     return EXIT_PIPE_CLOSED
 
 
-def guarded(resolver: CatalogueResolver | None, console: Console, body: Callable[[], int]) -> int:
+def guarded(
+    resolver: CatalogueResolver | None,
+    console: Console,
+    body: Callable[[], int],
+    *,
+    reword: Callable[[str], str] = str,
+) -> int:
     """Run ``body()`` with the CLI's standard exception handlers and exit statuses.
 
     An invalid option value or combination that the library detects
@@ -489,15 +504,16 @@ def guarded(resolver: CatalogueResolver | None, console: Console, body: Callable
     I/O error or an unexpected exception is a failure (1); an interrupt is
     130.  argparse's ``SystemExit`` (``-h``, ``--version``, usage errors) and a
     closed output pipe pass through. An error naming an unknown source gets a "did you
-    mean" hint from ``resolver``'s catalogue names.
+    mean" hint from ``resolver``'s catalogue names. ``reword`` turns the
+    library's messages into the command's words.
     """
     try:
         return body()
     except (OptionError, UnknownOptionError) as exc:
-        console.error(f"Error: {exc}")
+        console.error(f"Error: {reword(str(exc))}")
         return EXIT_USAGE
     except CrossMatchError as exc:
-        console.error(f"Error: {exc}")
+        console.error(f"Error: {reword(str(exc))}")
         source = getattr(exc, "source", None)
         hint = suggest(resolver, source) if resolver is not None and source else ""
         if hint:

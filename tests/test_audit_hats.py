@@ -127,7 +127,7 @@ def test_project_hats_output_is_a_strictly_valid_hats_catalogue(
 ) -> None:
     source = _reference_tree(tmp_path / "src", _sky(500, 1), {b: 1 + b % 2 for b in range(12)})
     out = tmp_path / "narrow"
-    stats = project_hats(_hats_source("src", source), out, ["id", "ra", "dec"], sync=False)
+    stats = project_hats(_hats_source("src", source), out, ["id", "ra", "dec"], no_sync=True)
 
     assert stats["rows"] == 500
     _assert_conformant(out, 500, caplog)
@@ -166,7 +166,7 @@ def test_project_hats_of_npix_directory_tree_keeps_hats_paths_valid(
     _properties(root, frame.height, npix_suffix="/")
 
     out = tmp_path / "narrow"
-    project_hats(_hats_source("dirs", root), out, ["id", "ra", "dec"], sync=False)
+    project_hats(_hats_source("dirs", root), out, ["id", "ra", "dec"], no_sync=True)
 
     _assert_conformant(out, frame.height, caplog)
     info = hats.read_hats(out).catalog_info

@@ -37,6 +37,7 @@ from .common import (
     load_crossmatch,
     make_console,
     new_parser,
+    positive_int,
     setup_logging,
     split_csv,
 )
@@ -571,6 +572,17 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
         help=more("Skip auto-mirroring of remote inputs; require cached HATS copies."),
     )
     g_ray.add_argument(
+        "--force-sync",
+        action="store_true",
+        help=more("Mirror the remote inputs again, whatever the cache holds."),
+    )
+    g_ray.add_argument(
+        "--sync-workers",
+        type=positive_int,
+        metavar="COUNT",
+        help=more("Parallel downloads while mirroring (default 8)."),
+    )
+    g_ray.add_argument(
         "--rate-limit-rps",
         type=float,
         help=more("Requests/sec rate limit for mirroring remote catalogues (default 1.0)."),
@@ -698,6 +710,35 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
 
     add_global_options(parser)
     return parser
+
+
+_KEYWORD_RE = re.compile(
+    r"(?<![\w./\-])(?P<name>[a-z][a-z_]*[a-z])(?:_(?P<n>[1-9]\d*|N|<n>))?"
+    r"(?:=(?P<value>'[^']*'|\"[^\"]*\"|[\w.]*\w))?(?![\w(/]|\.\w)"
+)
+
+
+def as_options(message: str) -> str:
+    """``message`` from the library with its keywords written as command-line options.
+
+    ``ra_column_2='RA'`` becomes ``--ra-column-2 RA``. A keyword that is also
+    a word (``matches``) is one only with a value.
+    """
+    options = {a.dest: a.option_strings[-1] for a in build_parser()._actions if a.option_strings}
+
+    def option(found: re.Match[str]) -> str:
+        name, n, value = found["name"], found["n"], found["value"]
+        if n and name in CATALOGUE_OPTIONS:
+            text = f"--{name.replace('_', '-')}-{'N' if n == '<n>' else n}"
+        elif not n and name in options and ("_" in name or value):
+            text = options[name]
+        else:
+            return found[0]
+        if value is None or value == "True":
+            return text
+        return f"{text} {value.strip(chr(39) + chr(34))}"
+
+    return _KEYWORD_RE.sub(option, message)
 
 
 def resolve_output_path(output_file: str | None) -> str | None:
@@ -971,9 +1012,14 @@ def run(argv: Sequence[str]) -> int:
     """``xmatcher match`` (and ``xmatcher CAT1 CAT2 ...``)."""
     args, catalogue_options = parse_args(argv)
     args.output_file = resolve_output_path(args.output_file)
-    setup_logging(args.verbose)
+    setup_logging(args.verbose, reword=as_options)
     console = make_console(no_color=bool(args.no_color))
     cm = load_crossmatch(args.config_file, console)
     if cm is None:
         return EXIT_USAGE
-    return guarded(cm.catalogues, console, lambda: _execute(args, catalogue_options, cm, console))
+    return guarded(
+        cm.catalogues,
+        console,
+        lambda: _execute(args, catalogue_options, cm, console),
+        reword=as_options,
+    )

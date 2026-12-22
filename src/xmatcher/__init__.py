@@ -39,8 +39,6 @@ _EXPORTS = {
     "UnknownOptionError": "exceptions",
     "TapError": "exceptions",
     "StiltsError": "exceptions",
-    "FrameLike": "io_utils",
-    "is_hats_dir": "io_utils",
     "project_hats": "hats_project",
     "export_hats": "hats_export",
     "scan_hats": "hats_export",
@@ -69,8 +67,6 @@ __all__ = [
     "UnknownOptionError",
     "TapError",
     "StiltsError",
-    "FrameLike",
-    "is_hats_dir",
     "export_hats",
     "project_hats",
     "scan_hats",
@@ -114,9 +110,7 @@ if TYPE_CHECKING:
     from .hats_project import project_hats
     from .hats_qa import GaiaChecks, qa_hats
     from .io_utils import (
-        FrameLike,
         astropy_table_to_polars,
-        is_hats_dir,
         polars_to_astropy,
         scan_frame,
         write_frame,

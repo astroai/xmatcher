@@ -22,11 +22,12 @@ dict twice.
 from __future__ import annotations
 
 import difflib
+import inspect
 import re
-from collections.abc import Iterable
-from dataclasses import dataclass, field, fields, replace
+from collections.abc import Callable, Collection, Iterable, Sequence
+from dataclasses import MISSING, dataclass, field, fields, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar, get_type_hints
 
 from . import capabilities
 from .exceptions import OptionError, UnknownOptionError
@@ -35,47 +36,87 @@ from .matchers import MatchSpec, require_used_options
 from .options import SIDE_SOURCE_OPTIONS
 from .resolver import FrameInput
 
+_Method = TypeVar("_Method", bound=Callable[..., Any])
+
 # Per-catalogue keyword parameters, spelled ``<key>_<n>`` for catalogue n:
 # the source options, plus secondary catalogue n's magnitude column for
 # match_method="likelihood-ratio" / nway_match.
 _SIDE_PARAM_KEYS = frozenset({*SIDE_SOURCE_OPTIONS, "lr_magnitude_column"})
-# Every other keyword the ``CrossMatch`` match methods read from ``**params``:
-# every MatchSpec field, and the request and engine options below.
-_MATCH_PARAM_KEYS = frozenset(
-    {f.name for f in fields(MatchSpec)}
-    | {
-        # MatchRequest
-        "engine",
-        "id_join",
-        "columns_1",
-        "columns_2",
-        "endpoint",
-        "cone_ra_deg",
-        "cone_dec_deg",
-        "cone_radius_deg",
-        "memory_budget_bytes",
-        "scratch_dir",
-        "partition_order",
-        "hats_split_rows",
-        # ray-union / ray-anchor and their mirrors
-        "no_sync",
-        "force_sync",
-        "rate_limit_rps",
-        "threads",
-        "task_rows",
-        "cache_root",
-        "max_combinations_per_source",
-        "chunk_memory_gib",
-        "anchor_id_name",
-        "anchor_partitions",
-        "read_threads",
-        "task_memory_scale",
-        "retries",
-        "fresh_after",
-        "min_free_gib",
-    }
-)
+_SPEC_TYPES = get_type_hints(MatchSpec)
+#: Every other keyword of the ``CrossMatch`` match methods, with its type and
+#: default: the :class:`MatchSpec` fields, then the options of the run.
+MATCH_OPTIONS: dict[str, tuple[Any, Any]] = {
+    **{
+        f.name: (
+            _SPEC_TYPES[f.name],
+            f.default if f.default_factory is MISSING else f.default_factory(),
+        )
+        for f in fields(MatchSpec)
+    },
+    "engine": (str, "auto"),
+    "id_join": (bool, False),
+    "endpoint": (str | None, None),
+    "cone_ra_deg": (float | None, None),
+    "cone_dec_deg": (float | None, None),
+    "cone_radius_deg": (float | None, None),
+    "hats_split_rows": (int, 100_000),
+    # bounded-memory matching
+    "memory_budget_bytes": (int | None, None),
+    "scratch_dir": (str | Path | None, None),
+    "partition_order": (str | int, "auto"),
+    # ray-union and ray-anchor, and the mirrors they read
+    "no_sync": (bool, False),
+    "force_sync": (bool, False),
+    "sync_workers": (int | None, None),
+    "rate_limit_rps": (float | None, None),
+    "fresh_after": (float | None, None),
+    "cache_root": (str | Path | None, None),
+    "min_free_gib": (float | None, None),
+    "task_rows": (int | None, None),
+    "chunk_memory_gib": (float | None, None),
+    "max_combinations_per_source": (int | None, None),
+    "retries": (int, 0),
+    "anchor_id_name": (str, "source_id"),
+    "anchor_partitions": (str | Sequence[str | tuple[int, int]] | None, None),
+    "read_threads": (int | None, None),
+    "task_memory_scale": (float | None, None),
+}
+_PAIR_COLUMNS = ("columns_1", "columns_2")
 _SIDE_PARAM_RE = re.compile(r"^(?P<key>[a-z_]+)_(?P<side>[1-9][0-9]*)$")
+
+
+def takes_match_options(
+    only: Collection[str] = MATCH_OPTIONS, **defaults: Any
+) -> Callable[[_Method], _Method]:
+    """Give a match method that reads ``**params`` the signature of the options it takes.
+
+    ``only`` are the options the method reads and ``defaults`` those whose
+    default is its own. ``help()`` and completion then show them all;
+    ``catalogue_options`` stands for the ``<key>_<n>`` keywords.
+    """
+
+    def decorate(method: _Method) -> _Method:
+        signature = inspect.signature(method)
+        shown = [
+            p for p in signature.parameters.values() if p.kind is not inspect.Parameter.VAR_KEYWORD
+        ]
+        shown += [
+            inspect.Parameter(
+                name,
+                inspect.Parameter.KEYWORD_ONLY,
+                default=defaults.get(name, default),
+                annotation=annotation,
+            )
+            for name, (annotation, default) in MATCH_OPTIONS.items()
+            if name in only and name not in signature.parameters
+        ]
+        shown.append(
+            inspect.Parameter("catalogue_options", inspect.Parameter.VAR_KEYWORD, annotation=Any)
+        )
+        method.__signature__ = signature.replace(parameters=shown)  # type: ignore[attr-defined]
+        return method
+
+    return decorate
 
 
 def check_match_params(params: dict[str, Any], *, method: str, n_catalogues: int) -> None:
@@ -91,7 +132,7 @@ def check_match_params(params: dict[str, Any], *, method: str, n_catalogues: int
     )
     unknown = []
     for key in params:
-        if key in _MATCH_PARAM_KEYS:
+        if key in MATCH_OPTIONS or key in _PAIR_COLUMNS:
             continue
         side = _SIDE_PARAM_RE.match(key)
         if side and side["key"] in _SIDE_PARAM_KEYS and int(side["side"]) <= n_catalogues:
@@ -99,7 +140,11 @@ def check_match_params(params: dict[str, Any], *, method: str, n_catalogues: int
         unknown.append(key)
     if not unknown:
         return
-    known = [*_MATCH_PARAM_KEYS, *(f"{k}_{n}" for k in _SIDE_PARAM_KEYS for n in (1, 2))]
+    known = [
+        *MATCH_OPTIONS,
+        *_PAIR_COLUMNS,
+        *(f"{k}_{n}" for k in _SIDE_PARAM_KEYS for n in (1, 2)),
+    ]
     details = []
     for key in unknown:
         close = difflib.get_close_matches(key, known, n=3)

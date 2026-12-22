@@ -71,7 +71,7 @@ and `fof_match` take matching options as `**params`:
   position (`ra_column_1`, `pos_err_units_3`); `n` may not exceed the number
   of catalogues;
 - options of the distributed `ray-union` and `ray-anchor` routes
-  (`no_sync`, `force_sync`, `rate_limit_rps`, `threads`, `task_rows`,
+  (`no_sync`, `force_sync`, `rate_limit_rps`, `sync_workers`, `task_rows`,
   `cache_root`, `max_combinations_per_source`, `chunk_memory_gib`, `anchor_id_name`, `retries`,
   `fresh_after`, `min_free_gib`).
 
@@ -674,11 +674,9 @@ from xmatcher import (
 
 | Name | Signature | Description |
 |---|---|---|
-| `FrameLike` | type alias | `pl.DataFrame \| pl.LazyFrame`. |
 | `scan_frame` | `(path: str \| Path) -> pl.LazyFrame` | Lazy scan of `.parquet`, `.csv`, `.tsv` and `.tab`. `.fits`/`.fit`/`.fts` files are read eagerly through `xmatcher.io_utils.read_fits_batches` (torchfits; Astropy for Astropy-serialized masks or a table torchfits rejects), with NaN floats and blank strings read as nulls as Astropy does, and returned as a lazy frame; a file with several tables is refused. CSV and FITS files may be gzip-compressed (`.csv.gz`, `.fits.gz`). Other suffixes, including HATS directories, raise `InputError`; use `scan_hats` for HATS. |
 | `check_output` | `(path: str \| Path, schema: pl.Schema \| None = None) -> None` | Raises `InputError` when `write_frame` could not write `path`: an unknown or `.gz` suffix, a destination it would not replace, or (with `schema`) a column the format cannot hold. Call it before a long computation; `write_frame` calls it first. In `xmatcher.io_utils`. |
 | `write_frame` | `(frame: FrameLike, output_file: str \| Path, *, ra_column: str = "ra", dec_column: str = "dec", hats_split_rows: int = 100_000, fallback_positions: Sequence[tuple[str, str]] = ()) -> None` | Format by suffix. `.parquet` and `.csv` use Polars streaming sinks; `.tsv`/`.tab` are tab-separated; `.fits`/`.fit`/`.fts` are standard binary tables streamed by the `convert` writer (`TNULL` integer nulls, NaN float nulls, blank string nulls) from a staged Parquet copy. A single-file output goes to a temporary file beside it and is renamed into place, so an interrupted write leaves the previous file. `.hats` writes a HATS tree partitioned on `ra_column`/`dec_column` with at most `hats_split_rows` rows per pixel. With `fallback_positions` (other catalogues' `(ra, dec)` columns), a `.hats` output adds `_union_ra`/`_union_dec`, the first non-null position per row, and partitions on them. A `vos:` output is staged locally and uploaded. |
-| `is_hats_dir` | `(path: str \| Path) -> bool` | `True` when `path` is a directory containing a `properties` (or `hats.properties`) file. A bare `_metadata` file does not count. |
 | `astropy_table_to_polars` | `(table) -> pl.DataFrame` | Converts through Arrow/NumPy buffers. Array columns become `pl.Array` columns, byte-string columns decoded as UTF-8, masked values become nulls. |
 | `polars_to_astropy` | `(frame: FrameLike) -> astropy.table.Table` | Collects a lazy frame; nullable columns become `MaskedColumn`. |
 
@@ -857,26 +855,29 @@ HATS tree with only the requested columns, preserving the partition layout
 
 ```python
 def project_hats(
-    source: CatalogueSource,
+    source: CatalogueSource | str | Path,
     output: str | Path,
     columns: Sequence[str],
     *,
     cache_root: str | None = None,
     hats_split_rows: int = 100_000,
-    sync: bool = True,
+    no_sync: bool = False,
     rate_limit_rps: float = 1.0,
     resume: bool = False,
+    overwrite: bool = False,
     progress_cb: Callable[[str], None] | None = None,
 ) -> dict[str, Any]
 ```
 
-- `source` may be a local HATS tree or a remote HATS or TAP catalogue. An
+- `source` is a local HATS tree, or the name, identifier or URL of a remote
+  HATS or TAP catalogue. An
   HTTP(S) HATS tree is projected partition by partition without mirroring
-  the full tree. Other remote sources are mirrored first; with `sync=False`
+  the full tree. Other remote sources are mirrored first; with `no_sync=True`
   a cached mirror must already exist.
 - Unknown columns, an empty column list, and an output that overlaps its
   input raise `CrossMatchError` before anything is written. A non-empty
-  output is rejected unless `resume=True`, which requires a matching
+  output is rejected unless `overwrite=True`, which replaces a HATS tree, or
+  `resume=True`, which requires a matching
   `project.state` fingerprint (the source, the columns, and every input
   partition file with its size or, for a local tree, its fingerprint) and
   reuses finished partitions.

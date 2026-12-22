@@ -1057,7 +1057,7 @@ def _run_layer1(cfg: QAConfig) -> tuple[dict[str, Any], _Tree]:
         xm_head = scan_hats(root).head(5).collect() if detected and disk_parts else None
         if not detected:
             interop["xmatcher"] = {"status": "fail", "error": "is_hats_dir returned False"}
-            issues.append("xmatcher.is_hats_dir returned False")
+            issues.append("no properties file: not a HATS directory")
         else:
             interop["xmatcher"] = {
                 "status": "ok",

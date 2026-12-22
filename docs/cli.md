@@ -489,6 +489,7 @@ CSV) is refused: convert it with
 | `--columns COLS` | required | Comma-separated columns to retain. |
 | `--no-sync` | off | Do not mirror a remote source; require an existing cached copy. |
 | `--resume` | off | Resume an interrupted projection; requires a matching `project.state`. |
+| `--overwrite` | off | Replace an existing HATS output, once the source and the columns are checked. |
 | `--cache-root PATH` | as for `match` | Durable cache root for mirrored HATS catalogues. |
 | `--hats-split-rows INT` | `100000` | Subdivide a HEALPix cell above this row count when a TAP source is mirrored to HATS. |
 | `--rate-limit-rps FLOAT` | `1.0` | Requests/sec when projecting an HTTPS HATS tree directly; `0` disables throttling. |
