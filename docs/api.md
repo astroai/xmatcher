@@ -838,7 +838,7 @@ def convert(
   declares, an `epoch` with a non-HATS output, and a value that is not a
   finite Julian year (a JD, say) raise an error before anything is written.
 - `columns` selects and orders columns; `hdu` names the FITS table HDU
-  (default 1).
+  (default: the file's only table).
 - Reading a HATS tree drops `_healpix_29` unless `keep_healpix29=True`;
   writing one adds it. Row order follows the source, except that HATS output
   is ordered spatially.

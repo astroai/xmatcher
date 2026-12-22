@@ -552,3 +552,41 @@ def test_compressed_inputs_are_read(tmp_path: Path, name: str) -> None:
     (tmp_path / f"cut.{name}.gz").write_bytes((tmp_path / f"{name}.gz").read_bytes()[:60])
     with pytest.raises(InputError, match="Could not read"):
         scan_frame(tmp_path / f"cut.{name}.gz").collect()
+
+
+def test_parquet_directory_keeps_the_columns_of_every_file_and_level(tmp_path: Path) -> None:
+    root = tmp_path / "ds"
+    for survey, table in {
+        "des": {"id": pa.array([1], pa.int32()), "mag": pa.array([20], pa.int64())},
+        "ps1": {"id": pa.array([2**40], pa.int64()), "mag": [21.5], "flag": ["ok"]},
+    }.items():
+        (root / f"survey={survey}").mkdir(parents=True)
+        pq.write_table(pa.table(table), root / f"survey={survey}" / "part0.parquet")
+    (root / "README.txt").write_text("two surveys")
+    (root / "_temporary").mkdir()
+    pq.write_table(pa.table({"id": [9]}), root / "_temporary" / "part0.parquet")
+    convert(root, tmp_path / "a.parquet")
+    assert pq.read_table(tmp_path / "a.parquet").to_pylist() == [
+        {"id": 1, "mag": 20.0, "flag": None, "survey": "des"},
+        {"id": 2**40, "mag": 21.5, "flag": "ok", "survey": "ps1"},
+    ]
+    convert(root, tmp_path / "b.parquet", columns=["survey", "id"])
+    assert pq.read_table(tmp_path / "b.parquet")["survey"].to_pylist() == ["des", "ps1"]
+    pq.write_table(pa.table({"id": ["text"]}), root / "part1.parquet")
+    with pytest.raises(InputError, match="do not agree on their column types"):
+        convert(root, tmp_path / "c.parquet")
+
+
+def test_convert_picks_one_of_several_fits_tables(tmp_path: Path) -> None:
+    from astropy.io import fits
+
+    tables = [
+        fits.BinTableHDU.from_columns([fits.Column("id", "K", array=[i])], name=name)
+        for i, name in enumerate(["STARS", "GALAXIES"])
+    ]
+    fits.HDUList([fits.PrimaryHDU(), *tables]).writeto(tmp_path / "a.fits")
+    with pytest.raises(InputError, match=r"2 tables, in HDUs 1 \(STARS\), 2 \(GALAXIES\)"):
+        convert(tmp_path / "a.fits", tmp_path / "a.parquet")
+    for hdu, expected in ((2, 1), ("STARS", 0)):
+        convert(tmp_path / "a.fits", tmp_path / "a.parquet", hdu=hdu, overwrite=True)
+        assert pq.read_table(tmp_path / "a.parquet")["id"].to_pylist() == [expected]

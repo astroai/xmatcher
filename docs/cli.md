@@ -693,7 +693,7 @@ xmatcher convert survey.hats survey.fits --overwrite
 | Option | Default | Description |
 |---|---|---|
 | `--columns COLS` | all | Comma-separated columns to keep, in this order. |
-| `--hdu HDU` | `1` | FITS table HDU (number or EXTNAME). |
+| `--hdu HDU` | the only table | FITS table HDU (number or EXTNAME), needed when the file holds several tables. |
 | `--ra-col COL`, `--dec-col COL` | auto | Position columns of a HATS output. Defaults to the source's HATS position columns, else the single matching common name (`ra`, `RA_ICRS`, ...); an ambiguous or missing match is an error. |
 | `--hats-split-rows INT` | `1000000` | Subdivide a HEALPix cell above this row count, up to `--hats-max-order`. |
 | `--hats-max-order INT` | `10` | Deepest HEALPix order of a HATS output (0 to 29). |
@@ -716,7 +716,13 @@ xmatcher convert survey.hats survey.fits --overwrite
 - **Reading a HATS tree.** Partitions are read in (order, pixel) order, from
   `Npix=N.parquet` files or `Npix=N/` directories of Parquet files. The
   `_healpix_29` column is dropped unless `--keep-healpix29` is given.
-- **Reading FITS.** Torchfits streams the table; `TNULL` integers become
+- **Reading a Parquet directory.** The columns are those of every file: a
+  column a file lacks is null for its rows, a column stored in different
+  numeric types takes the wider, and the keys of a hive layout
+  (`survey=ps1/part0.parquet`) are columns too.
+- **Reading FITS.** The file's only table is read, whatever HDU it is in; a
+  file with several tables needs `--hdu` (`match` refuses it and lists them).
+  Torchfits streams the table; `TNULL` integers become
   nulls. A table Astropy wrote with serialized masks (`<name>.mask` columns),
   one with arrays of strings, or one Torchfits cannot read, is read by Astropy
   instead, whole, with a warning. Complex columns are left out with a warning.

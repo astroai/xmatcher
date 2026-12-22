@@ -120,6 +120,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `convert` of a directory of Parquet files keeps the columns that only some
+  files have and the keys of a hive layout (`survey=ps1/`); they were dropped
+  without a word. Files whose column types cannot be combined are an error.
+- A FITS table is read from whichever HDU holds it. A file with several tables
+  is refused with their list, instead of reading the first: name one with
+  `convert --hdu`.
 - `xmatcher sync` uses the archive's credentials, as the other commands do, and
   credentials are sent only to the host of the service they belong to: a TAP
   service could direct them to another host, or to plain `http`. VizieR's TAP

@@ -153,7 +153,7 @@ def test_fits_read_rejects_a_non_table_hdu(tmp_path):
     from astropy.io import fits
 
     fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU([[1, 2]])]).writeto(path)
-    with pytest.raises(InputError, match="Could not read a table"):
+    with pytest.raises(InputError, match="holds no table"):
         io_utils.scan_frame(path)
 
 
@@ -442,3 +442,20 @@ def test_hats_output_replaces_a_directory_the_finder_visited(tmp_path):
         (tmp_path / "out.hats" / ".DS_Store").write_text("")
     io_utils.write_frame(frame, tmp_path / "out.hats")
     assert not (tmp_path / "out.hats" / ".DS_Store").exists()
+
+
+def test_the_only_fits_table_is_read_wherever_it_is(tmp_path):
+    import numpy as np
+    from astropy.io import fits
+
+    from xmatcher.cli.plan import _rows
+    from xmatcher.sources import CatalogueSource
+
+    path = tmp_path / "a.fits"
+    table = fits.BinTableHDU.from_columns([fits.Column("id", "K", array=[4, 5])])
+    image = fits.CompImageHDU(np.zeros((8, 8), dtype=np.int16))
+    fits.HDUList([fits.PrimaryHDU(), image, fits.ImageHDU([[1]]), table]).writeto(path)
+    assert io_utils.scan_frame(path).collect()["id"].to_list() == [4, 5]
+    assert _rows(CatalogueSource(name="a", is_local=True, path=path)) == 2
+    with pytest.raises(InputError, match="HDU 2 of FITS file .* is not a table; its tables: 3"):
+        io_utils.read_fits_batches(path, hdu=2)

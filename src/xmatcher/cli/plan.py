@@ -47,13 +47,11 @@ def _rows(src: CatalogueSource) -> int | None:
     """The input's row count, from metadata where the format has it."""
     import polars as pl  # noqa: PLC0415
 
-    from ..io_utils import FITS_SUFFIXES, file_suffix  # noqa: PLC0415
+    from ..io_utils import FITS_SUFFIXES, file_suffix, fits_table_header  # noqa: PLC0415
 
     if src.is_local and src.path is not None:
         if file_suffix(src.path) in FITS_SUFFIXES:
-            from astropy.io import fits  # noqa: PLC0415
-
-            return int(fits.getheader(src.path, 1).get("NAXIS2", 0))
+            return int(fits_table_header(src.path)[1].get("NAXIS2", 0))
         return int(src.lazy().select(pl.len()).collect().item())
     if src.access_method == "hats":
         nrows = _hats_properties(src).get("hats_nrows")

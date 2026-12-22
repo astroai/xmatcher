@@ -23,6 +23,7 @@ import shutil
 import tempfile
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import polars as pl
@@ -229,27 +230,54 @@ _ASTROPY_SERIALIZED = "--BEGIN-ASTROPY-SERIALIZED-COLUMNS--"
 FitsBatches = Callable[..., Iterator[pa.RecordBatch]]
 
 
-def _astropy_serialized(path: Path, hdu: int | str) -> bool:
-    """True when Astropy wrote the table HDU with serialized columns.
+def _is_table(header: Any) -> bool:
+    """True for a FITS table (a tile-compressed image is stored as one)."""
+    return header.get("XTENSION") in ("BINTABLE", "TABLE") and not header.get("ZIMAGE", False)
 
-    ``serialize_method="data_mask"`` stores each mask as a ``<name>.mask``
-    column described in ``COMMENT`` YAML; only Astropy rebuilds the masks.
-    An HDU that is missing or not a table is an :class:`InputError`.
+
+def fits_table_header(path: str | Path, hdu: int | str | None = None) -> tuple[int | str, Any]:
+    """The table HDU of a FITS file and its header.
+
+    Without ``hdu`` (a number or ``EXTNAME``), the file's only table, whatever
+    images come before it; a file with several tables, or none, is an
+    :class:`InputError`, as is an ``hdu`` that is missing or not a table.
     """
     from astropy.io import fits
 
     try:
         with fits.open(path, memmap=True) as hdus:
-            header = hdus[hdu].header
-    except (OSError, IndexError, KeyError) as exc:
+            if hdu is not None:
+                header = hdus[hdu].header
+            tables = {i: item.header for i, item in enumerate(hdus) if _is_table(item.header)}
+    except (OSError, IndexError, KeyError, ValueError) as exc:
+        where = "" if hdu is None else f" (HDU {hdu})"
+        raise InputError(f"Could not read a table from FITS file {path}{where}: {exc}") from exc
+    names = ", ".join(
+        f"{i} ({header['EXTNAME']})" if header.get("EXTNAME") else str(i)
+        for i, header in tables.items()
+    )
+    if hdu is not None:
+        if _is_table(header):
+            return hdu, header
         raise InputError(
-            f"Could not read a table from FITS file {path} (HDU {hdu}): {exc}"
-        ) from exc
-    if header.get("XTENSION") not in ("BINTABLE", "TABLE"):
-        raise InputError(
-            f"Could not read a table from FITS file {path}: HDU {hdu} is not a table "
-            "(pass the table HDU)."
+            f"HDU {hdu} of FITS file {path} is not a table; its tables: {names or 'none'}."
         )
+    if not tables:
+        raise InputError(f"FITS file {path} holds no table.")
+    if len(tables) > 1:
+        raise InputError(
+            f"FITS file {path} holds {len(tables)} tables, in HDUs {names}; extract one with "
+            "'xmatcher convert --hdu HDU' first."
+        )
+    return next(iter(tables.items()))
+
+
+def _astropy_serialized(header: Any) -> bool:
+    """True when Astropy wrote a FITS table with serialized columns.
+
+    ``serialize_method="data_mask"`` stores each mask as a ``<name>.mask``
+    column described in ``COMMENT`` YAML; only Astropy rebuilds the masks.
+    """
     return any(
         card.keyword == "COMMENT" and str(card.value).strip() == _ASTROPY_SERIALIZED
         for card in header.cards
@@ -273,13 +301,15 @@ def _mask_invalid(batch: pa.RecordBatch) -> pa.RecordBatch:
 def read_fits_batches(
     path: str | Path,
     *,
-    hdu: int | str = 1,
+    hdu: int | str | None = None,
     columns: Sequence[str] | None = None,
     batch_rows: int = FITS_BATCH_ROWS,
     mask_invalid: bool = False,
 ) -> tuple[pa.Schema, FitsBatches]:
     """Arrow schema and a re-iterable batch reader for one FITS table HDU.
 
+    ``hdu`` is a number or ``EXTNAME``; without it the file's only table is
+    read (:func:`fits_table_header`).
     The returned ``batches(names=None)`` restarts from the first row on every
     call, reading only ``names`` when given. Torchfits streams the table
     (``TNULL`` integers become nulls). Astropy reads it instead, whole, when
@@ -291,7 +321,8 @@ def read_fits_batches(
     """
     path = Path(path)
     cols = list(columns) if columns else None
-    if _astropy_serialized(path, hdu):
+    hdu, header = fits_table_header(path, hdu)
+    if _astropy_serialized(header):
         reason = "it has Astropy-serialized columns"
     else:
         from torchfits import table as fits_table

@@ -51,6 +51,7 @@ import numpy as np
 import polars as pl
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 from .astro_utils import JYEAR_PLAUSIBLE_RANGE
@@ -134,6 +135,8 @@ def detect_format(path: str | Path, *, output: bool = False) -> str:
 
 # ---------------------------------------------------------------- readers
 
+_Batches = Callable[..., Iterator[pa.RecordBatch]]
+
 
 @dataclass
 class _Source:
@@ -145,7 +148,7 @@ class _Source:
 
     fmt: str
     schema: pa.Schema
-    batches: Callable[..., Iterator[pa.RecordBatch]]
+    batches: _Batches
     #: The properties of a HATS source (empty for the other formats).
     props: Mapping[str, str] = dataclasses.field(default_factory=dict)
 
@@ -155,6 +158,47 @@ def _hats_partition_files(root: Path) -> list[Path]:
     from .hats_native import _pixel_parquet_files, list_hats_pixels
 
     return [f for _, _, path in sorted(list_hats_pixels(root)) for f in _pixel_parquet_files(path)]
+
+
+def _parquet_directory(src: Path, batch_rows: int) -> tuple[pa.Schema, _Batches]:
+    """The schema and rows of a directory of Parquet files, with every column any file has.
+
+    A column a file lacks is null for its rows, and one the files store in
+    different numeric types takes the wider.  The keys of a hive layout
+    (``survey=ps1/part0.parquet``) are columns too, except a HATS tree's.
+    """
+    files = [
+        str(file)
+        for file in sorted(src.rglob("*.parquet"))
+        if not any(part.startswith((".", "_")) for part in file.relative_to(src).parts)
+    ]
+    dataset = ds.dataset(files, format="parquet", partitioning="hive", partition_base_dir=str(src))
+    fragments = list(dataset.get_fragments())
+    schemas = [fragment.physical_schema for fragment in fragments]
+    own = {name for schema in schemas for name in schema.names}
+    keys = [f for f in dataset.schema if f.name not in own | {"Norder", "Dir", "Npix"}]
+    try:
+        unified = pa.unify_schemas([*schemas, pa.schema(keys)], promote_options="permissive")
+    except pa.ArrowException as exc:
+        raise InputError(
+            f"The Parquet files of {src} do not agree on their column types: {exc}"
+        ) from exc
+
+    def batches(names: Sequence[str] | None = None) -> Iterator[pa.RecordBatch]:
+        wanted = pa.schema([unified.field(name) for name in names or unified.names])
+        for fragment, schema in zip(fragments, schemas, strict=True):
+            values = ds.get_partition_keys(fragment.partition_expression)
+            present = [name for name in wanted.names if name in schema.names]
+            for batch in fragment.to_batches(schema=schema, columns=present, batch_size=batch_rows):
+                arrays = [
+                    batch.column(f.name).cast(f.type)
+                    if f.name in present
+                    else pa.repeat(pa.scalar(values.get(f.name), f.type), batch.num_rows)
+                    for f in wanted
+                ]
+                yield pa.RecordBatch.from_arrays(arrays, schema=wanted)
+
+    return unified, batches
 
 
 def _open_source(
@@ -170,25 +214,25 @@ def _open_source(
     if fmt == "fits":
         from .io_utils import read_fits_batches
 
-        schema, fits_batches = read_fits_batches(
-            src, hdu=1 if hdu is None else hdu, columns=cols, batch_rows=batch_rows
-        )
+        schema, fits_batches = read_fits_batches(src, hdu=hdu, columns=cols, batch_rows=batch_rows)
         return _Source("fits", schema, fits_batches)
     if fmt == "parquet":
-        import pyarrow.dataset as ds
+        if src.is_dir():
+            full, read = _parquet_directory(src, batch_rows)
+        else:
+            dataset = ds.dataset(str(src), format="parquet")
+            full = dataset.schema
 
-        dataset = ds.dataset(str(src), format="parquet")
-        missing = [c for c in cols or [] if c not in dataset.schema.names]
+            def read(names: Sequence[str] | None = None) -> Iterator[pa.RecordBatch]:
+                yield from dataset.to_batches(columns=names, batch_size=batch_rows)
+
+        missing = [c for c in cols or [] if c not in full.names]
         if missing:
             raise InputError(f"Columns {missing} are not in the Parquet input {src}.")
-        schema = (
-            dataset.schema if cols is None else pa.schema([dataset.schema.field(c) for c in cols])
-        )
+        schema = full if cols is None else pa.schema([full.field(c) for c in cols])
 
         def parquet_batches(names: Sequence[str] | None = None) -> Iterator[pa.RecordBatch]:
-            yield from dataset.to_batches(
-                columns=list(names or schema.names), batch_size=batch_rows
-            )
+            yield from read(list(names or schema.names))
 
         return _Source("parquet", schema, parquet_batches)
     if fmt == "hats":
@@ -853,7 +897,7 @@ def convert(
     """Convert a catalogue between FITS, Parquet, HATS and CSV (see module docs).
 
     ``columns`` selects (and orders) the columns; ``hdu`` names the FITS
-    table HDU (default 1). For a HATS output, ``ra_column``/``dec_column``
+    table HDU (default: the file's only table). For a HATS output, ``ra_column``/``dec_column``
     default to the source's HATS columns or the one obvious name, and
     ``epoch`` (a Julian year) is the coordinate epoch of the positions,
     recorded as ``hats_coordinate_epoch``; without it a HATS source's
