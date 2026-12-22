@@ -121,7 +121,7 @@ at their published coordinates; `pm_warn` still flags the anchor's motion over
 the anchor-survey epoch baseline. Without `--target-epoch`, `hats_coordinate_epoch`
 records the anchor epoch when one is configured, and is left out otherwise. For a
 reproducible run, set `--target-epoch` to the anchor epoch (2016.0 for Gaia
-DR3) and use `--fallback-policy error`.
+DR3) and use `--require-motion`.
 
 Each anchor cone reads survey candidates out to the cell radius plus the match
 radius plus a motion halo (`motion_halo_arcsec`, 600 arcsec by default with
@@ -196,7 +196,7 @@ Each anchor partition is one output partition under
 `<out>/dataset/Norder=…/Dir=…/Npix=…parquet`. A completed partition is skipped
 on a rerun. The fingerprint in `<out>/resume.state` covers the inputs (roots,
 partitions and input files), selected and output columns, radius, target and
-anchor epochs, the epoch and proper-motion metadata, the fallback policy, and
+anchor epochs, the epoch and proper-motion metadata, `--require-motion`, and
 the anchor ID name; changing any of them into the same output directory wipes
 the old dataset first. An output directory that already holds a dataset but no
 valid `resume.state` is refused.

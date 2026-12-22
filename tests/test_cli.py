@@ -1,4 +1,7 @@
 import json
+import re
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -51,11 +54,10 @@ def test_cli_version(capsys):
     assert out == f"xmatcher {project['version']}"
 
 
-def test_cli_requires_two_catalogues(capsys):
-    with pytest.raises(SystemExit) as exc:
-        main([])
-    assert exc.value.code == 2
-    assert "two catalogues" in capsys.readouterr().err
+def test_bare_xmatcher_lists_the_commands(capsys):
+    assert main([]) == 0
+    out = capsys.readouterr().out
+    assert "Commands:" in out and "xmatcher CAT1 CAT2" in out
 
 
 def test_cli_list(capsys):
@@ -362,7 +364,7 @@ def test_cli_nway_fits_completeness_unless_a_counterpart_fraction_is_given():
     assert given["lr_q"] == 0.6
 
 
-def test_cli_pairwise_likelihood_ratio_keeps_the_default_counterpart_fraction():
+def test_cli_likelihood_ratio_fits_the_counterpart_fraction_unless_it_is_given():
     from xmatcher.request import MatchRequest
 
     args, options = parse_args(
@@ -377,7 +379,7 @@ def test_cli_pairwise_likelihood_ratio_keeps_the_default_counterpart_fraction():
     )
     params = build_params(args, options)
     request = MatchRequest.from_params("a.parquet", "b.parquet", **params)
-    assert request.spec.lr_q == 0.8
+    assert request.spec.lr_q is None
 
 
 def test_cli_match_union_keeps_its_own_join_default():
@@ -1077,13 +1079,54 @@ def test_cli_completion_dispatches_through_main(capsys):
     assert "gaia" in out
 
 
-def test_bare_xmatcher_prints_a_usage_synopsis(capsys):
-    """No positional arguments should show the shape of a command, not only a hint."""
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["only-one"], "at least two catalogues: xmatcher CATALOGUE1 CATALOGUE2 [options]"),
+        (["lst"], "did you mean `xmatcher list`?"),
+        (
+            ["a", "b", "--radius", "2"],
+            "unknown option --radius; did you mean --match-radius-arcsec",
+        ),
+        (["a", "b", "--ra-colum-1", "x"], "unknown option --ra-colum-1"),
+        (["sync", "gaia", "--worker", "2"], "unknown option --worker; did you mean --workers"),
+        (["describe", "gaia", "allwise"], "unexpected argument 'allwise'"),
+    ],
+)
+def test_a_usage_error_says_what_was_probably_meant(capsys, argv, message):
     with pytest.raises(SystemExit) as exc:
-        main(["only-one"])
+        main(argv)
     assert exc.value.code == 2
     err = capsys.readouterr().err
-    assert "usage: xmatcher match CATALOGUE1 CATALOGUE2" in err
+    assert message in err
+    assert len(err.splitlines()) == 2 and "--help" in err.splitlines()[1]
+
+
+def test_describe_a_local_file(local_files, capsys):
+    a, _ = local_files
+    assert main(["describe", str(a)]) == 0
+    out = capsys.readouterr().out
+    schema = pl.read_csv(a).schema
+    assert f"Columns ({len(schema)}):" in out
+    assert all(name in out for name in schema)
+    assert re.search(r"RA column:\s+ra\n", out) and re.search(r"Format:\s+CSV\n", out)
+
+
+def test_a_closed_output_pipe_ends_quietly(tmp_path):
+    """`xmatcher ... | head` must not report the pipe that head closed."""
+    rows = 200_000
+    table = pl.DataFrame({"id": range(rows), "note": ["x" * 20] * rows})
+    table.write_csv(tmp_path / "a.csv")
+    command = [sys.executable, "-m", "xmatcher", "a.csv", "a.csv", "--id-join"]
+    command += ["--id-column-1", "id", "--id-column-2", "id", "-q"]
+    process = subprocess.Popen(
+        command, cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    assert process.stdout is not None and process.stderr is not None
+    assert process.stdout.readline().startswith("id,")
+    process.stdout.close()
+    assert process.stderr.read() == ""
+    assert process.wait(timeout=60) == 141
 
 
 def test_guarded_reports_io_errors_without_a_traceback(capsys):

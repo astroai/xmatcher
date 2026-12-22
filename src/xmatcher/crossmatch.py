@@ -40,6 +40,7 @@ from .astro_utils import (
     sky_extent,
 )
 from .exceptions import CrossMatchError, InputError, OptionError
+from .inputs import number
 from .matchers import (
     _local_match,
     _positioned,
@@ -156,6 +157,28 @@ _NWAY_PARAMS = frozenset(
         "radius_deg",
         "endpoint",
         "hats_threshold",
+    }
+)
+# Keywords friends-of-friends matching reads besides the per-catalogue ones.
+_FOF_PARAMS = frozenset(
+    {
+        "radius_arcsec",
+        "matcher",
+        "max_error",
+        "engine",
+        "find",
+        "require_motion",
+        "target_epoch",
+        "pm_prior",
+        "pm_prior_magnitude_column",
+        "ra",
+        "dec",
+        "radius_deg",
+        "endpoint",
+        "hats_threshold",
+        # Refused with their reason by the capability table.
+        "pairwise_epochs",
+        "diagnostics",
     }
 )
 _PARAM_DEFAULTS: dict[str, Any] = {
@@ -659,8 +682,7 @@ class CrossMatch:
         """
         check_match_params(params, method="crossmatch", n_catalogues=2)
         engine_choice = (params.get("engine") or "auto").lower()
-        if params.get("anchor_partitions") and engine_choice != "ray-anchor":
-            raise OptionError("anchor_partitions applies only to engine='ray-anchor'.")
+        capabilities.require_read(engine_choice, params)
         if engine_choice == "ray-union":
             # the distributed N-way join *is* the union engine: two inputs go
             # through the same full-outer-join pipeline as any N
@@ -797,7 +819,7 @@ class CrossMatch:
             try:
                 all_remote = capabilities.remote_union(
                     (
-                        self.catalogues.resolve_source(cat, _side_overrides(params, i))
+                        self.catalogues.resolve_source(cat, _side_overrides(params, i), side=i)
                         for i, cat in enumerate(catalogues, start=1)
                     ),
                     params,
@@ -911,7 +933,19 @@ class CrossMatch:
               original dtype.
         """
         check_match_params(params, method="fof_match", n_catalogues=len(catalogues))
-        capabilities.require("fof", {"find": params.get("find") or "all"})
+        engine_choice = (params.get("engine") or "auto").lower()
+        capabilities.require(
+            "fof",
+            {"find": params.get("find") or "all", "matcher": params.get("matcher") or "sky"},
+        )
+        unused = _unhonoured_params(params, _FOF_PARAMS)
+        if unused or engine_choice not in ("auto", "fast", "ray"):
+            unused = unused or [f"engine={engine_choice!r}"]
+            raise OptionError(
+                f"fof_match does not use {', '.join(sorted(unused))}: it links every pair of "
+                "sources within the radius (or error ellipses) of engine 'fast' or 'ray', and "
+                "returns one row for each group that holds a source of catalogue 1"
+            )
         if len(catalogues) < 2:
             raise CrossMatchError(
                 "fof_match requires at least 2 catalogues, got %d" % len(catalogues),
@@ -929,10 +963,12 @@ class CrossMatch:
         )
 
         sources: list[CatalogueSource] = []
-        sources.append(self.catalogues.resolve_source(req.cat1, req.side1.as_dict()))
-        sources.append(self.catalogues.resolve_source(req.cat2, req.side2.as_dict()))
+        sources.append(self.catalogues.resolve_source(req.cat1, req.side1.as_dict(), side=1))
+        sources.append(self.catalogues.resolve_source(req.cat2, req.side2.as_dict(), side=2))
         for i, cat_input in enumerate(catalogues[2:], start=3):
-            sources.append(self.catalogues.resolve_source(cat_input, _side_overrides(params, i)))
+            sources.append(
+                self.catalogues.resolve_source(cat_input, _side_overrides(params, i), side=i)
+            )
 
         _validate_coordinate_frames(
             sources, target_epoch=req.spec.target_epoch, id_join=req.id_join
@@ -970,7 +1006,6 @@ class CrossMatch:
         p_ra_col = sources[0].ra_column or "ra"
         p_dec_col = sources[0].dec_column or "dec"
 
-        engine_choice = (req.engine or "auto").lower()
         edge_from: list[np.ndarray] = []
         edge_to: list[np.ndarray] = []
         for i in range(n_total - 1):
@@ -1133,7 +1168,7 @@ class CrossMatch:
         matcher = features["matcher"]
         if params.get("target_epoch") is not None:
             pre_sources = [
-                self.catalogues.resolve_source(cat, _side_overrides(params, i))
+                self.catalogues.resolve_source(cat, _side_overrides(params, i), side=i)
                 for i, cat in enumerate(catalogues, start=1)
             ]
             has_motion = any(
@@ -1262,7 +1297,7 @@ class CrossMatch:
                 sources: list[CatalogueSource] = []
                 for i, cat in enumerate(catalogues, start=1):
                     overrides = _side_overrides(params, i)
-                    sources.append(self.catalogues.resolve_source(cat, overrides))
+                    sources.append(self.catalogues.resolve_source(cat, overrides, side=i))
                 _validate_coordinate_frames(sources, target_epoch=params.get("target_epoch"))
                 if params.get("target_epoch") is not None:
                     has_motion = any(
@@ -1315,7 +1350,11 @@ class CrossMatch:
                 _append_run("mirror_done", attempt=attempt, sources=[s.name for s in sources])
                 ray_union.ray_union_match(
                     sources,
-                    sep_arcsec=float(params.get("radius_arcsec", DEFAULT_RADIUS_ARCSEC)),
+                    sep_arcsec=number(
+                        params.get("radius_arcsec", DEFAULT_RADIUS_ARCSEC),
+                        "radius_arcsec",
+                        "arcsec",
+                    ),
                     output_file=engine_output,
                     task_rows=params.get("task_rows"),
                     chunk_memory_gb=params.get("chunk_memory_gb"),
@@ -1418,7 +1457,7 @@ class CrossMatch:
 
         sources: list[CatalogueSource] = []
         for i, cat in enumerate(catalogues, start=1):
-            sources.append(self.catalogues.resolve_source(cat, _side_overrides(params, i)))
+            sources.append(self.catalogues.resolve_source(cat, _side_overrides(params, i), side=i))
         _validate_coordinate_frames(sources, target_epoch=params.get("target_epoch"))
 
         if not params.get("no_sync"):
@@ -1455,7 +1494,9 @@ class CrossMatch:
         ray_anchor.ray_anchor_match(
             sources[0],
             sources[1:],
-            sep_arcsec=float(params.get("radius_arcsec", DEFAULT_RADIUS_ARCSEC)),
+            sep_arcsec=number(
+                params.get("radius_arcsec", DEFAULT_RADIUS_ARCSEC), "radius_arcsec", "arcsec"
+            ),
             output_file=str(out_dir),
             task_rows=params.get("task_rows"),
             chunk_memory_gb=params.get("chunk_memory_gb"),
@@ -1486,9 +1527,8 @@ class CrossMatch:
             raise CrossMatchError("At least two catalogues are required for crossmatching.")
 
         engine_choice = (params.get("engine") or "auto").lower()
-        if params.get("anchor_partitions") and not (engine_choice == "ray-anchor" or anchor_match):
-            raise OptionError("anchor_partitions applies only to engine='ray-anchor'.")
         if engine_choice == "ray-anchor" or anchor_match:
+            capabilities.require_read("ray-anchor", params)
             self._ray_anchor_multi(
                 catalogues,
                 output_file,
@@ -1497,6 +1537,7 @@ class CrossMatch:
             )
             return None
         if engine_choice == "ray-union":
+            capabilities.require_read("ray-union", params)
             # the distributed N-way join *is* the union engine: route
             # unconditionally (README's `--engine ray-union` examples never
             # pass --union), regardless of the default join_type.
@@ -1510,6 +1551,7 @@ class CrossMatch:
         if engine_choice == "ray" and _ray_union_takes(
             catalogues, output_file, params, union_match=union_match
         ):
+            capabilities.require_read("ray-union", params)
             self._ray_union_multi(
                 catalogues,
                 output_file,
@@ -1518,6 +1560,7 @@ class CrossMatch:
             )
             return None
 
+        capabilities.require_read(engine_choice, params)
         req = MatchRequest._from_checked_params(
             catalogues[0],
             catalogues[1],
@@ -1537,8 +1580,8 @@ class CrossMatch:
 
                 self.last_spill_stats = None
                 preflight_request(req)
-                left = self.catalogues.resolve_source(req.cat1, req.side1.as_dict())
-                right = self.catalogues.resolve_source(req.cat2, req.side2.as_dict())
+                left = self.catalogues.resolve_source(req.cat1, req.side1.as_dict(), side=1)
+                right = self.catalogues.resolve_source(req.cat2, req.side2.as_dict(), side=2)
                 _validate_coordinate_frames(
                     [left, right], target_epoch=req.spec.target_epoch, id_join=req.id_join
                 )
@@ -1585,10 +1628,12 @@ class CrossMatch:
 
         # Resolve ALL sources up front.
         sources: list[CatalogueSource] = []
-        sources.append(self.catalogues.resolve_source(req.cat1, req.side1.as_dict()))
-        sources.append(self.catalogues.resolve_source(req.cat2, req.side2.as_dict()))
+        sources.append(self.catalogues.resolve_source(req.cat1, req.side1.as_dict(), side=1))
+        sources.append(self.catalogues.resolve_source(req.cat2, req.side2.as_dict(), side=2))
         for i, cat_input in enumerate(catalogues[2:], start=3):
-            sources.append(self.catalogues.resolve_source(cat_input, _side_overrides(params, i)))
+            sources.append(
+                self.catalogues.resolve_source(cat_input, _side_overrides(params, i), side=i)
+            )
 
         _validate_coordinate_frames(
             sources, target_epoch=req.spec.target_epoch, id_join=req.id_join
@@ -1799,8 +1844,9 @@ class CrossMatch:
         """Resolve, localise and epoch-align the inputs, then associate them N-way."""
         from . import nway as _nway
 
-        if not np.isfinite(radius_arcsec) or radius_arcsec <= 0:
-            raise CrossMatchError("nway_match radius_arcsec must be positive and finite")
+        radius_arcsec = number(radius_arcsec, "radius_arcsec", "arcsec")
+        if radius_arcsec <= 0:
+            raise OptionError("radius_arcsec must be positive")
         if find not in _nway._NWAY_FIND_MODES:
             # Checked before the association, which build_nway_frame also checks.
             raise CrossMatchError(
@@ -1829,7 +1875,7 @@ class CrossMatch:
 
         # Resolve all sources and ensure they are local (download if remote).
         sources = [
-            self.catalogues.resolve_source(cat_input, _side_overrides(params, i))
+            self.catalogues.resolve_source(cat_input, _side_overrides(params, i), side=i)
             for i, cat_input in enumerate(catalogues, start=1)
         ]
         # Hypotheses are scored with full covariances, which the alignment for
@@ -1932,8 +1978,8 @@ class CrossMatch:
 
             preflight_request(req)
         self.last_spill_stats = None
-        src1 = self.catalogues.resolve_source(req.cat1, req.side1.as_dict())
-        src2 = self.catalogues.resolve_source(req.cat2, req.side2.as_dict())
+        src1 = self.catalogues.resolve_source(req.cat1, req.side1.as_dict(), side=1)
+        src2 = self.catalogues.resolve_source(req.cat2, req.side2.as_dict(), side=2)
         _validate_coordinate_frames(
             [src1, src2],
             target_epoch=req.spec.target_epoch,

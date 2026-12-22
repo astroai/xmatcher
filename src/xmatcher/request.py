@@ -30,6 +30,7 @@ from typing import Any
 
 from . import capabilities
 from .exceptions import OptionError, UnknownOptionError
+from .inputs import number
 from .matchers import MatchSpec, require_used_options
 from .resolver import FrameInput
 from .side_options import SIDE_SOURCE_OPTIONS
@@ -266,6 +267,10 @@ class MatchRequest:
         region = (self.ra, self.dec, self.radius_deg)
         if any(value is not None for value in region) and None in region:
             raise OptionError("ra, dec and radius_deg must be given together")
+        if self.ra is not None:
+            self.ra = number(self.ra, "ra", "deg")
+            self.dec = number(self.dec, "dec", "deg")
+            self.radius_deg = number(self.radius_deg, "radius_deg", "deg")
         if not isinstance(self.probabilistic, bool):
             raise OptionError("probabilistic must be a boolean")
         if self.probabilistic or self.spec.probabilistic:
@@ -311,9 +316,9 @@ class MatchRequest:
         if extra_distance:
             extra_distance = {str(k): float(v) for k, v in extra_distance.items()}
         spec = MatchSpec(
-            radius_arcsec=float(params.get("radius_arcsec", 1.0)),
+            radius_arcsec=params.get("radius_arcsec", 1.0),
             matcher=params.get("matcher") or "sky",
-            max_error=float(params.get("max_error", 3.0)),
+            max_error=params.get("max_error", 3.0),
             join_type=params.get("join_type", "1and2"),
             find=params.get("find", "best"),
             prior_columns=prior,

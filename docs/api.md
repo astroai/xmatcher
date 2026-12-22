@@ -165,10 +165,9 @@ files, a pairwise match whose projected inputs exceed the budget runs on the
 bounded-memory spill path (partitioned by sky zone under `scratch_dir`) and
 writes `output_file` (`.parquet`, `.csv` or `.hats`) directly. It estimates
 its candidate pairs first: more than the free disk is an error, more than
-the budget a warning (an error under `fallback_policy="error"`); see the
-[user guide](usage.md#pairwise-spill-matching-on-one-machine). With HATS or
-remote inputs the budget does not apply: a warning (an `OptionError` under
-`fallback_policy="error"`), and the match runs without it.
+the budget a warning; see the
+[user guide](usage.md#pairwise-spill-matching-on-one-machine). A budget with
+HATS or remote inputs is an `OptionError`.
 
 ---
 
@@ -337,9 +336,8 @@ per-catalogue error floor), used in full. Candidates pass a $\chi^2_2$ gate
   best-first, with a certified bound on the omitted posterior mass; `0`
   enumerates every hypothesis.
 - `hats_threshold`: maximum rows per HEALPix pixel for `.hats` output.
-- `engine`: only `"auto"` and `"fast"` are meaningful. Any other value logs a
-  warning and runs in process, or raises `CrossMatchError` under
-  `fallback_policy="error"`.
+- `engine`: `"auto"` or `"fast"`; the association runs in process, and any
+  other engine is an `OptionError`.
 
 Photometric terms are learnt by EM, as for `matcher="lr"`:
 `lr_magnitude_column` (every secondary) or `lr_magnitude_column_<n>`
@@ -372,7 +370,6 @@ on collision; null for absent members):
 **`crossmatch_multi(..., matcher="lr")` with three or more catalogues** runs
 the same association with these differences:
 
-- `lr_q` (default `0.8`) is every secondary's completeness;
 - a magnitude column (`lr_magnitude_column` or `lr_magnitude_column_<n>`) is
   required for every secondary;
 - the posterior column is `reliability` instead of `p_match`; `sep_arcsec_<k>`,
@@ -495,7 +492,7 @@ Invalid field values raise `ValueError` at construction.
 ### `MatchSpec`
 
 `xmatcher.MatchSpec` (defined in `xmatcher.matchers`): the matching criteria.
-Invalid values (unknown `matcher`, `join_type`, `find` or `fallback_policy`,
+Invalid values (unknown `matcher`, `join_type` or `find`,
 non-finite or out-of-range numbers) raise `ValueError` at construction.
 
 | Field | Type | Default | Description |
@@ -505,7 +502,7 @@ non-finite or out-of-range numbers) raise `ValueError` at construction.
 | `max_error` | `float` | `3.0` | $N$-$\sigma$ cap for `skyerr`; cap on the Mahalanobis distance for `skyellipse` ($d_{\text{M}}^2 \le$ `max_error`²). |
 | `lr_magnitude_column` | `str \| None` | `None` | Secondary magnitude column for `matcher="lr"` (required there); `lr_magnitude_column_<n>` names catalogue `n`'s column in $N$-way matches. |
 | `lr_color_column` | `str \| None` | `None` | Primary magnitude column; the LR photometric term becomes the colour secondary magnitude − this column (e.g. W1 − G). |
-| `lr_q` | `float` | `0.8` | Prior completeness $Q$ of the secondary catalogue, in $[0, 1]$. |
+| `lr_q` | `float \| None` | `None` | Completeness $Q$ of the secondary catalogue, in $[0, 1]$; `None` fits it by EM. |
 | `ml_color_columns` | `list[str]` | `[]` | Magnitude/colour features of `ml` and `xgb`, which require them; a missing value is a missing feature, not a perfect match. |
 | `ml_model_path` | `str \| None` | `None` | Random Forest model file: loaded when it exists (it must be an xmatcher model for the same features), else written atomically after training. A pickle: load only files you trust. |
 | `xgb_model_path` | `str \| None` | `None` | As `ml_model_path`, for the XGBoost model. |
@@ -521,7 +518,7 @@ non-finite or out-of-range numbers) raise `ValueError` at construction.
 | `filter_expr` | `str \| None` | `None` | Polars SQL `WHERE` clause applied after scoring and `find` selection; a rejected best match is not replaced. Uses input column names with the result suffixes. Malformed expressions and unknown columns raise `CrossMatchError`. |
 | `extra_distance_cols` | `dict[str, float]` | `{}` | Columns and nonnegative weights for $N$-dimensional `find="best"` ranking. Columns must exist on both sides with finite numeric values, or `CrossMatchError` is raised. |
 | `diagnostics` | `bool` | `False` | Add `n_within`, `second_sep_arcsec`, `shared_right_count` and `chance_match_prob` to each pair, counted over every admitted candidate ([algorithms §4](algorithms.md#4-score-columns)). Two-catalogue in-memory matches only (`crossmatch`, `crossmatch_request`). |
-| `fallback_policy` | `str` | `"warn"` | `"warn"` logs and substitutes a supported engine or matcher; `"error"` raises (an `OptionError` for an engine fallback) when the request cannot be honoured as given (CLI `--fallback-policy error`). See [capabilities](#engine-capabilities). |
+| `require_motion` | `bool` | `False` | Fail when a row cannot be moved to `target_epoch` (no proper motion or no epoch), instead of matching it at its catalogue position with a warning. |
 
 Result columns: every positional match adds `sep_arcsec` (great-circle
 separation). Scoring adds `p_match` (`probabilistic` or `prior_columns`),
@@ -587,8 +584,8 @@ counterparts.
 | `fast` | torchsky `SkyIndex` (`match_within`, `match_nearest`): exact declination-zone index | In process; both sides materialized as CPU tensors; torch intra-op threads | All matchers; `extra_distance_cols` ranking. |
 | `torchsky` | `torchsky.catalogs.crossmatch_sky` | In process | `sky` and `skyerr` only; `extra_distance_cols` or another matcher raises `CrossMatchError`. |
 | `astropy` | Astropy `match_to_catalog_sky` (`sky`, `find="best"`) or `search_around_sky` | In process | `sky`, `skyerr`, `skyellipse`, and candidates for the scoring matchers; `extra_distance_cols` ranking as `fast`. |
-| `stilts` | STILTS `tmatch2` | Java subprocess; needs a working `stilts` command | Explicit reference engine. `sky` and `skyerr`. Other matchers, target-epoch `skyerr`, `extra_distance_cols`, `prior_columns`, probabilistic scoring and `filter_expr` fall back to `fast` (or raise under `fallback_policy="error"`); so does a failed STILTS run. |
-| `ray` | Depth-5 HEALPix pixel batches (cdshealpix); each Ray task queries a torchsky `SkyIndex` over its pixel's neighbours | Ray tasks; inputs materialized and results collected on the coordinator | All pairwise matchers and `extra_distance_cols`. Falls back to `fast` when Ray is missing or a private local Ray cluster fails to start (raises under `fallback_policy="error"`). A remote cluster that cannot be joined always raises; see [Running on a Ray cluster](ray-cluster.md). |
+| `stilts` | STILTS `tmatch2` | Java subprocess; needs a working `stilts` command | Explicit reference engine. `sky` and `skyerr`. Other matchers, `pairwise_epochs` and `extra_distance_cols` raise `OptionError`; a failed STILTS run is an error. |
+| `ray` | Depth-5 HEALPix pixel batches (cdshealpix); each Ray task queries a torchsky `SkyIndex` over its pixel's neighbours | Ray tasks; inputs materialized and results collected on the coordinator | All pairwise matchers and `extra_distance_cols`. An error when Ray is missing or no cluster can be started or joined; see [Running on a Ray cluster](ray-cluster.md). |
 | `ray-union` | Mirrored HATS partitions; per-chunk neighbourhoods with torchsky's sky index | Ray tasks; HATS output | `sky`, `skyerr`, `skyellipse`; full-outer joins only; handles mixed-order and RING inputs and uncertainty/epoch halos. |
 | `ray-anchor` | Mirrored HATS partitions; per anchor partition a torchsky `SkyIndex` (`match_nearest` with `k=2`, `count_within`) | One Ray task per anchor partition; resumable; HATS output | `sky` only; best counterpart per survey plus `sep_second`, `n_within`, `crowded`, `pm_warn`, `quality`. |
 
@@ -622,27 +619,27 @@ the request features it limits, each with the allowed values and the reason:
 | Path | On a gap | Limits |
 |---|---|---|
 | `fast`, `torchsky` | — | none (`torchsky` checks its matchers itself) |
-| `astropy`, `ray` | fallback to torchsky's association | `matcher="lr"` |
-| `stilts` | fallback to `fast` | `sky`/`skyerr` only; no target-epoch `skyerr`, `pairwise_epochs`, `extra_distance_cols`, priors, probabilistic scoring, `filter_expr` |
+| `astropy`, `ray` | `OptionError` | no `matcher="lr"` |
+| `stilts` | `OptionError` | `sky`/`skyerr` only; no `pairwise_epochs`, `extra_distance_cols` |
 | `spill` (bounded memory) | `OptionError` | no ID join; joins `1and2`/`1or2`/`all`; `sky`/`skyerr`; `find` `best`/`all`; no `pairwise_epochs`, priors, probabilistic scoring, `extra_distance_cols`, `filter_expr`, diagnostics |
-| `non-local` (HATS or remote inputs) | fallback to no budget | no `memory_budget_bytes` |
+| `non-local` (HATS or remote inputs) | `OptionError` | no `memory_budget_bytes` |
 | `hats-input` | `OptionError` | no `columns_N` |
 | `hats-native` (pixel tasks) | reroute to one global match | `sky`/`skyerr`/`skyellipse`; no priors, probabilistic scoring, `extra_distance_cols`, diagnostics, `pairwise_epochs` |
 | `ray-union` | `OptionError` | no ID join; `sky`/`skyerr`/`skyellipse`; `find="all"`; joins `1or2`/`all`; no `pairwise_epochs`, priors, probabilistic scoring, `extra_distance_cols`, `filter_expr`, diagnostics, `columns_N`, region, `memory_budget_bytes` |
 | `ray-anchor` | `OptionError` | no ID join; `sky`; `find="best"`; join `all1`; no `pm_prior`, `pairwise_epochs`, priors, probabilistic scoring, `extra_distance_cols`, `filter_expr`, diagnostics, `columns_N`, region, `memory_budget_bytes` |
 | `sequential` (`crossmatch_multi`, `union_match`) | `OptionError` | no `pairwise_epochs`, diagnostics, target-epoch uncertainties (`skyerr`/`skyellipse` or `pm_prior` at a `target_epoch`), `memory_budget_bytes` (beyond a two-catalogue union) |
 | `lr-association` ($N \ge 3$, `matcher="lr"`) | `OptionError` | joins `1and2`/`all1`; no priors, probabilistic scoring, `extra_distance_cols`, `filter_expr` |
-| `fof`, `nway` | `OptionError` | `fof`: `find="all"`; both: no `pairwise_epochs`, diagnostics |
+| `fof`, `nway` | `OptionError` | `fof`: `find="all"`, `sky`/`skyerr`/`skyellipse`; both: no `pairwise_epochs`, diagnostics |
 | `cds-server`, `tap-server` | reroute to a download | `sky`, `find="all"`, `1and2`; no ID join, epoch options, priors, scoring, extra columns, filter, diagnostics, `columns_N`, region |
 
-A **fallback** obeys `fallback_policy` (a warning, or an `OptionError` under
-`"error"`); a **reroute** is logged and never an error. The functions:
+A **reroute** gives an internal shortcut up for a general path that honours the
+request in full; it is logged and never an error. The functions:
 
 - `first_gap(path, features)`: the first feature `path` cannot honour (a
   `Gap` with its `message()`), or `None`;
 - `require(path, features)`: raise `OptionError` on a gap;
-- `fall_back(path, features, fallback_policy)`: whether the path gives way,
-  warning, logging or raising as its gap kind says;
+- `require_read(path, params)`: raise `OptionError` when `params` sets an
+  option that only other paths read;
 - `spec_features(spec)` and `request_features(req)`: the features of a
   `MatchSpec` or `MatchRequest`;
 - `remote_union(sources, params)`: whether `union_match` sends a full-sky

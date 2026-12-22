@@ -13,6 +13,7 @@ resolves its inputs through one, as ``CrossMatch.catalogues``.
 import difflib
 import logging
 import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,7 @@ from .discovery import (
 )
 from .exceptions import ConfigError, CrossMatchError, InputError
 from .hats_registry import resolve_hats_short_name
+from .inputs import ACCEPTED, read_table, use_units
 from .side_options import SIDE_SOURCE_OPTIONS
 from .sources import ASTROMETRIC_COVARIANCE_KEYS, CatalogueSource, is_remote_hats_uri
 from .user_config import bundled_config_path, load_merged_config
@@ -37,8 +39,9 @@ from .user_config import bundled_config_path, load_merged_config
 logger = logging.getLogger(__name__)
 
 #: What :meth:`CatalogueResolver.resolve_source` accepts: a path, a name or
-#: identifier, or a frame.
-FrameInput = str | Path | pl.DataFrame | pl.LazyFrame
+#: identifier, or a table (:func:`~xmatcher.inputs.read_table`; the types
+#: beyond polars come from packages that need not be installed).
+FrameInput = str | Path | pl.DataFrame | pl.LazyFrame | Mapping[str, Any] | Any
 
 
 def _find_default_config_path() -> Path | None:
@@ -368,17 +371,27 @@ class CatalogueResolver:
         return [lower_to_orig[m] for m in matches]
 
     # ----------------------------------------------------------------- sources
-    def resolve_source(self, value: FrameInput, overrides: dict[str, Any]) -> CatalogueSource:
-        """Build a CatalogueSource from a path/name/frame plus per-side overrides.
+    def resolve_source(
+        self, value: FrameInput, overrides: dict[str, Any], *, side: int | None = None
+    ) -> CatalogueSource:
+        """Build a CatalogueSource from a path/name/table plus per-side overrides.
+
+        ``side``, the catalogue's number in a match, names a table in messages.
 
         Unknown strings that look like TAP/VizieR table ids (e.g. ``II/349/ps1``
         or ``ls_dr10.tractor``) are resolved on the fly via TAP_SCHEMA when an
         endpoint can be guessed or is passed as ``overrides['endpoint']`` /
         ``CatalogueResolver(endpoint=…)``.
         """
-        if isinstance(value, (pl.DataFrame, pl.LazyFrame)):
-            lf = value.lazy() if isinstance(value, pl.DataFrame) else value
-            return self._local_source("frame", lf=lf, overrides=overrides)
+        table = read_table(value)
+        if table is not None:
+            frame, units = table
+            name = "table" if side is None else f"catalogue {side}"
+            return self._local_source(name, lf=frame, units=units, overrides=overrides)
+        if not isinstance(value, (str, os.PathLike)):
+            raise InputError(
+                f"Cannot read a {type(value).__name__} as a catalogue; pass {ACCEPTED}."
+            )
 
         text = str(value)
         prefix, sep, rest = text.partition(":")
@@ -577,19 +590,35 @@ class CatalogueResolver:
         cfg["_archive_name"] = archive_name
         return self._remote_source(cfg, overrides)
 
-    def _local_source(self, name, *, path=None, lf=None, overrides) -> CatalogueSource:
+    def _local_source(
+        self,
+        name: str,
+        *,
+        path: Path | None = None,
+        lf: pl.LazyFrame | None = None,
+        units: dict[str, str] | None = None,
+        overrides: dict[str, Any],
+    ) -> CatalogueSource:
         src = CatalogueSource(
-            name=name, is_local=True, path=path, _frame=lf, **_source_metadata(overrides)
+            name=name,
+            is_local=True,
+            path=path,
+            _frame=lf,
+            column_units=units or {},
+            **_source_metadata(overrides),
         )
+        use_units(src, _source_metadata(overrides))
         # Apply explicit overrides first; fall back to auto-detection. Note that
         # we no longer raise on missing RA/Dec here so ``id_join`` flows can
         # operate on tables without spatial columns; the hard error is now
         # emitted from :func:`xmatcher.matchers.sky_match`.
         if src.ra_column is None or src.dec_column is None:
-            try:
-                detected_ra, detected_dec = find_coord_columns(src.columns())
-            except Exception:
-                detected_ra, detected_dec = None, None
+            schema = src.lazy().collect_schema()
+            # VizieR tables may hold sexagesimal text (RAJ2000) beside degrees (_RAJ2000).
+            numeric = [name for name, dtype in schema.items() if dtype.is_numeric()]
+            detected_ra, detected_dec = find_coord_columns(numeric)
+            if detected_ra is None:
+                detected_ra, detected_dec = find_coord_columns(schema.names())
             if src.ra_column is None:
                 src.ra_column = detected_ra
             if src.dec_column is None:

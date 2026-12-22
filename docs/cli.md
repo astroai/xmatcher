@@ -229,14 +229,13 @@ xmatcher match xray.fits optical.parquet --match-method scaled-positional-errors
 | Option | Default | Description |
 |---|---|---|
 | `--engine ENGINE` | `auto` | `auto` is `fast`, the in-memory spherical search; it never selects STILTS. `torchsky` runs a direct angular or scaled-error search. `astropy` and `stilts` use their respective matchers. `ray` distributes pair matching, `ray-union` keeps sources across all inputs, and [`ray-anchor`](ray-anchor.md) emits one row per source in the first catalogue. |
-| `--fallback-policy POLICY` | `warn` | When the requested method or engine cannot run, `warn` reports and uses a supported path. `error` stops with an explanation. |
 
 ### HATS output and local memory
 
 | Option | Default | Description |
 |---|---|---|
 | `--hats-split-rows INT` | `100000` | Row count above which HATS writers subdivide a HEALPix cell: HATS outputs of the in-memory and bounded-memory paths, and TAP tables mirrored to HATS. `ray-union`/`ray-anchor` tasks follow the input trees' partitions (re-tile an input with `xmatcher convert --hats-split-rows`). |
-| `--memory-budget-bytes INT` | none | Memory budget for two local CSV or Parquet catalogues. Above this size the match uses temporary files. With HATS or remote inputs the budget is ignored with a warning (an error under `--fallback-policy error`); with three or more catalogues it is an error. |
+| `--memory-budget-bytes INT` | none | Memory budget for two local CSV or Parquet catalogues. Above this size the match uses temporary files. With HATS or remote inputs, or three or more catalogues, it is an error. |
 | `--scratch-dir PATH` | system temp | Parent directory for memory-limited matching. Its work there is checkpointed: rerunning an interrupted command resumes it. |
 | `--partition-order ORDER` | `auto` | Sky partition order for memory-limited matching, from 0 to 12 or `auto`. |
 

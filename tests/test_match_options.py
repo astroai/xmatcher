@@ -59,7 +59,7 @@ def test_an_option_the_match_would_ignore_is_an_error(field, options, message):
 
 def test_a_misspelt_column_is_named_with_its_likely_spelling(field):
     left, right = field
-    with pytest.raises(InputError, match=r"'frame' has no column 'MAG'.*did you mean mag\?"):
+    with pytest.raises(InputError, match=r"'catalogue \d' has no column 'MAG'.*did you mean mag\?"):
         CrossMatch().crossmatch(left, right, matcher="lr", lr_magnitude_column="MAG", **ERRORS)
 
 
@@ -120,7 +120,7 @@ def test_a_missing_magnitude_code_does_not_spoil_the_scores(field, matcher, code
 def test_fluxes_are_not_magnitudes(field):
     left, right = field
     flux = 10 ** (-0.4 * (pl.col("mag") - 25))
-    with pytest.raises(InputError, match="'mag' of 'frame' does not hold magnitudes"):
+    with pytest.raises(InputError, match="'mag' of 'catalogue 1' does not hold magnitudes"):
         CrossMatch().crossmatch(
             left.with_columns(mag=flux),
             right.with_columns(mag=flux),
@@ -215,7 +215,7 @@ def test_nway_leaves_a_source_without_a_position_unmatched(field):
 
 def test_nway_names_a_missing_error_column(field):
     left, right = field
-    with pytest.raises(InputError, match="'frame' has no column 'nope' .positional error"):
+    with pytest.raises(InputError, match=r"'catalogue \d' has no column 'nope' .positional error"):
         CrossMatch().nway_match(
             [left, right],
             ra_err_column_1="nope",
@@ -235,3 +235,22 @@ def test_fof_keeps_a_source_without_a_position_and_the_input_columns():
     assert out["n_cats"].to_list() == [2, 1]
     assert out["n_cats_2"].to_list() == [9, None]
     assert out["id_2"].to_list() == [5, None]
+
+
+@pytest.mark.parametrize(
+    ("method", "options", "message"),
+    [
+        ("fof_match", {"join_type": "all1"}, "fof_match does not use join_type"),
+        ("fof_match", {"filter_expr": "mag < 20"}, "fof_match does not use filter_expr"),
+        ("fof_match", {"columns_1": ["id"]}, "fof_match does not use columns_1"),
+        ("fof_match", {"matcher": "auf"}, "whatever its score"),
+        ("fof_match", {"engine": "stilts"}, "does not use engine='stilts'"),
+        ("nway_match", {"engine": "astropy"}, "cannot run an N-way association"),
+        ("crossmatch_multi", {"threads": 4}, "threads has no effect here.*'ray-union'"),
+        ("union_match", {"anchor_partitions": 3}, "an option of engine='ray-anchor'"),
+    ],
+)
+def test_a_multi_catalogue_method_refuses_what_it_does_not_read(field, method, options, message):
+    left, right = field
+    with pytest.raises(OptionError, match=message):
+        getattr(CrossMatch(), method)([left, right, right], **options)

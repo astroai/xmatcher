@@ -56,7 +56,7 @@ Publishing evaluated pairs as content-addressed records is a separate step ([sec
 | `epoch_candidates()` | RA, Dec and an epoch or epoch window per row (Julian years, JD or MJD: `epoch_unit`); a HATS reference with proper motions; rows without a finite position get no candidates | Closest approach over the window $\le R$ | `sep_arcsec`, `sep_max_arcsec`, `epoch_closest`, `rank` | Survey or literature rows against Gaia, each at its own epoch. |
 | `fof_match()` | RA, Dec, $\ge 2$ catalogues | Connected components of the match graph | `bundle_id`, `n_cats`, `_src_cats` | Grouping blends or multi-catalogue bundles. |
 
-$R$ is `radius_arcsec` and $N_\sigma$ is `max_error` (default 3). `matcher="lr"` (two catalogues) requires `lr_magnitude_column`; `skyerr` and `skyellipse` without error metadata on both sides fall back to `sky` with a warning, or fail under `fallback_policy="error"` (and always for target-epoch `skyerr`).
+$R$ is `radius_arcsec` and $N_\sigma$ is `max_error` (default 3). `matcher="lr"` (two catalogues) requires `lr_magnitude_column`; `skyerr` and `skyellipse` need error metadata, or `default_pos_error_arcsec`, on both sides.
 
 ---
 
@@ -78,7 +78,7 @@ The radius passed to the search depends on the matcher:
 - `skyerr`: $\min\left(R,\; N_\sigma(\max_i \sigma_{1,i} + \max_j \sigma_{2,j})\right)$, followed by the per-pair test in [section 4B](#b-sigma-adaptive-matching-matcherskyerr).
 - `skyellipse`: the covariance bound of [section 4C](#c-sky-ellipse--mahalanobis-distance-matcherskyellipse), capped at $R$.
 
-For `matcher="lr"` torchsky's `associate` runs its own gated search and no engine search runs; `engine="astropy"` or `"ray"` warns (or raises under `fallback_policy="error"`).
+For `matcher="lr"` torchsky's `associate` runs its own gated search and no engine search runs; `engine="astropy"`, `"ray"` or `"stilts"` is an error.
 
 ### Unit-vector chord search
 
@@ -254,7 +254,7 @@ Every path moves positions with one function, `xmatcher.alignment.align_to_epoch
 
 - A row moves when it has a finite proper motion and an epoch: its own (`epoch_column`) or, when that is null, the catalogue `epoch` (an information line counts these rows).
 - A catalogue that declares neither an epoch nor proper motions is taken to be at the target epoch (except for `skyerr`, whose uncertainty needs a date).
-- Any other row away from the target epoch that cannot move (no finite motion, a dated catalogue without motion columns, or no epoch at all) keeps its catalogue position: a warning that counts the rows, or an error under `fallback_policy="error"` and for target-epoch `skyerr`. `pm_prior` instead gives the dated ones the drift prior of §B (logged at information level).
+- Any other row away from the target epoch that cannot move (no finite motion, a dated catalogue without motion columns, or no epoch at all) keeps its catalogue position: a warning that counts the rows, or an error with `require_motion` and for target-epoch `skyerr`. `pm_prior` instead gives the dated ones the drift prior of §B (logged at information level).
 - A catalogue without proper-motion columns is at the target epoch when its nominal `epoch` is, even if an `epoch_column` dates each row (2MASS from the registry, at J2000.0); `pm_prior` measures each row's drift from its own date.
 - Epochs that are not plausible Julian years (1000–3000) are an error.
 
@@ -391,7 +391,7 @@ $$
 R_{ij} = \frac{\pi\,LR_{ij}}{(1 - \pi) + \pi\sum_k LR_{ik}}, \qquad \pi = Q\,(1 - 10^{-4})
 $$
 
-where $Q$ = `lr_q` (default 0.8) is the prior probability that a primary has a counterpart in the secondary catalogue. torchsky's default exclusive model also discounts $LR_{ij}$ by the probability that no other primary takes $j$ (belief propagation); this changes the result only where primaries share candidates. `find="best"` keeps each primary's highest-reliability candidate.
+where $Q$ is the prior probability that a primary has a counterpart in the secondary catalogue: `lr_q`, or fitted by EM when that is not given. torchsky's default exclusive model also discounts $LR_{ij}$ by the probability that no other primary takes $j$ (belief propagation); this changes the result only where primaries share candidates. `find="best"` keeps each primary's highest-reliability candidate.
 
 ---
 
@@ -440,7 +440,7 @@ w_h = \prod_{c \in S}\frac{\pi_c\,\rho_c}{\nu_c}\prod_{c \notin S}(1 - \pi_c)\; 
 $$
 
 - $M_S$ is the exact Gaussian marginal likelihood that all present positions (the primary's included) come from one true position with a flat prior, using each row's full $2\times 2$ covariance (Budavári & Szalay 2008, eq. 18, generalised from isotropic errors). Every catalogue needs positional errors or `default_pos_error_arcsec`.
-- $\pi_c$ is catalogue $c$'s completeness times the gate acceptance $1 - 10^{-4}$. With `matcher="lr"` the completeness is `lr_q` (default 0.8); `nway_match` fits it by EM unless `lr_q` is given.
+- $\pi_c$ is catalogue $c$'s completeness times the gate acceptance $1 - 10^{-4}$. The completeness is fitted by EM unless `lr_q` gives it.
 - $\nu_c$ is catalogue $c$'s background surface density over its footprint.
 - $\rho_c = q_c/b_c$ is the photometric ratio of the member (1 without terms): the secondary's magnitude (`lr_magnitude_column`, or `lr_magnitude_column_<n>` for catalogue $n$), the colour against `lr_color_column`, and, for `nway_match`, one colour term secondary − primary per `prior_columns` entry. Each is a histogram ratio learnt by EM, as in [section 6A](#a-sutherland--saunders-1992-likelihood-ratio-matcherlr).
 
@@ -490,7 +490,7 @@ No feature is rescaled per run, so a saved model applies to other data.
 - **Pseudo-labels**: per primary, the candidate with the smallest normalised separation is positive; every other candidate is negative. Up to 1000 random primary/secondary pairings separated by more than $10R$ (fixed seed) are added as further negatives.
 - **Out-of-fold scores**: the primaries are split into 5 folds (fixed seed), and each pair is scored by a model trained on the other four, never by one that saw its own label.
 - **Models**: `matcher="ml"` is scikit-learn's `RandomForestClassifier` (100 trees, depth 6, balanced class weights); `matcher="xgb"` is XGBoost's `XGBClassifier` (100 trees, depth 4).
-- **Too little to learn from**: with fewer than 10 primaries with candidates, or no negatives, the score is null and `find="best"` keeps the nearest candidate, with a warning; `fallback_policy="error"` raises instead.
+- **Too little to learn from**: fewer than 10 primaries with candidates, or no negatives, is an error: match more sources, or load a trained model.
 - **Model files**: `ml_model_path` / `xgb_model_path` (CLI `--ml-model-path` / `--xgb-model-path`). An existing file is loaded and scores every pair; it must be an xmatcher model for the same matcher and feature list, or the match fails. Otherwise a model trained on all pairs is written there atomically, with its matcher, feature list, radius and xmatcher version. Model files are pickles: load only files you trust.
 
 Because the positive labels are nearest neighbours, a trained model learns the nearest-neighbour choice, corrected by the photometry and density.

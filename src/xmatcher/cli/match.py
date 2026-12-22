@@ -10,6 +10,7 @@ every catalogue number); :data:`CATALOGUE_OPTIONS` lists the keys.
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import logging
 import math
@@ -917,6 +918,25 @@ def _output_frame(output_file: str) -> pl.LazyFrame | None:
     return None
 
 
+def _print_csv(frame: pl.DataFrame) -> None:
+    """Write ``frame`` to standard output as CSV.
+
+    In blocks through Python: polars reports a closed pipe as a plain
+    ``OSError``, which cannot be told from a failed write.
+    """
+    sys.stdout.write(frame.head(0).write_csv())
+    for block in frame.iter_slices(50_000):
+        sys.stdout.write(block.write_csv(include_header=False))
+
+
+def _output_rows(output_file: str) -> int | None:
+    """The rows of the written output (``None`` when it is not a local file or tree)."""
+    from ..io_utils import count_rows  # noqa: PLC0415 - keeps --help light
+
+    path = Path(output_file).expanduser()
+    return count_rows(path) if path.exists() else None
+
+
 def run_summary(
     result: pl.DataFrame | pl.LazyFrame | None,
     args: argparse.Namespace,
@@ -936,9 +956,7 @@ def run_summary(
         try:
             qa = summarize_match(frame, radius_arcsec=args.radius_arcsec)
         except InputError:  # no sep_arcsec: an id join, FoF bundles or N-way hypotheses
-            import polars as pl  # noqa: PLC0415
-
-            stats["rows"] = frame.lazy().select(pl.len()).collect().item()
+            stats["rows"] = _output_rows(args.output_file) if args.output_file else result.height
         else:
             stats.update(qa)
             stats["qa_status"] = stats.pop("status")
@@ -1010,12 +1028,13 @@ def _execute(
         package_logger.removeHandler(collected)
     elapsed = time.perf_counter() - start
 
-    if args.output_file is None and result is not None:
-        if not args.quiet:
-            print(f"Matched {result.height} rows in {elapsed:.1f} s.", file=sys.stderr)
-        result.write_csv(sys.stdout)
-    elif args.output_file and not args.quiet:
-        print(f"Results written to {args.output_file} in {elapsed:.1f} s.", file=sys.stderr)
+    if not args.quiet:
+        rows = _output_rows(args.output_file) if args.output_file else result.height
+        count = "Matches" if rows is None else f"{rows:,} row{'' if rows == 1 else 's'}"
+        target = f" written to {args.output_file}" if args.output_file else ""
+        print(f"{count}{target} in {elapsed:.1f} s.", file=sys.stderr)
+    if not args.output_file:
+        _print_csv(result)
     if args.summary_json:
         summary = run_summary(result, args, op, wall_seconds=elapsed, warnings=collected.messages)
         write_json(summary, args.summary_json)
@@ -1036,7 +1055,7 @@ def parse_args(
     if any(value is not None for value in region) and None in region:
         parser.error("--cone-ra-deg, --cone-dec-deg and --cone-radius-deg must be given together")
     if len(args.catalogues) < 2:
-        parser.error("at least two catalogues are required for a crossmatch")
+        parser.error(_too_few(args.catalogues))
     n = len(args.catalogues)
     for key, side in catalogue_options:
         if side > n:
@@ -1053,6 +1072,18 @@ def parse_args(
     if args.summary_json == "-" and not (args.output_file or args.plan):
         parser.error("--summary-json - needs -o or --plan: the matched rows go to standard output")
     return args, catalogue_options
+
+
+def _too_few(catalogues: Sequence[str]) -> str:
+    """Why one name is no match: the command it may be a misspelling of, or the usage."""
+    from . import COMMANDS  # noqa: PLC0415 - the table names this module
+
+    message = "a match needs at least two catalogues: xmatcher CATALOGUE1 CATALOGUE2 [options]"
+    if catalogues and not Path(catalogues[0]).expanduser().exists():
+        command = difflib.get_close_matches(catalogues[0], COMMANDS, n=1, cutoff=0.6)
+        if command:
+            message += f" (or did you mean `xmatcher {command[0]}`?)"
+    return message
 
 
 def run(argv: Sequence[str]) -> int:

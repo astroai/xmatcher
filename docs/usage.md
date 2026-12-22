@@ -391,27 +391,20 @@ catalogue only. In the Python multi-catalogue methods (`crossmatch_multi`,
 `union_match`, `fof_match`) the same keys are keyword arguments with a
 catalogue suffix, e.g. `ra_err_column_3="e_ra"`.
 
-### Fallback policy
+### A match does what was asked, or fails
 
-If a requested matcher or engine cannot honour the request, the default
-`--fallback-policy warn` (`MatchSpec(fallback_policy="warn")`) logs a warning
-and substitutes a supported path. This can change the selection criterion:
-for example, `skyerr` without positional errors on both sides falls back to a
-fixed-radius `sky` match. Use `--fallback-policy error` for reproducible
-science runs that must fail instead. Target-epoch `skyerr` without positional
-errors is an error under either policy.
+`xmatcher` never replaces the matcher or engine you asked for, and never
+ignores an option: `skyerr` without positional errors, `engine="ray"` without
+Ray, `lr_magnitude_column` with `matcher="sky"` and `threads` without a Ray
+engine are all errors that say what is missing.
 
 What each execution path honours is one table, `xmatcher.capabilities.PATHS`,
-read by every engine gate. A gap does one of three things:
+read by every engine gate. A gap does one of two things:
 
-- **an error** when no other path can stand in: an option combination that
-  the chosen path does not run (`engine="ray-union"` with `find="best"`, a
-  bounded-memory match with `filter_expr`, `columns_1` on a HATS input) is an
-  `OptionError`, a usage error (CLI exit status 2), whatever the policy;
-- **a fallback** when another engine honours the request but is not the one
-  asked for (`engine="stilts"` with `skyellipse` runs `fast`;
-  `matcher="lr"` on `engine="astropy"`/`"ray"` runs torchsky's association):
-  a warning under `"warn"`, an `OptionError` under `"error"`;
+- **an error** when the request asked for that path: an option combination it
+  does not run (`engine="ray-union"` with `find="best"`, a bounded-memory
+  match with `filter_expr`, `columns_1` on a HATS input) is an `OptionError`,
+  a usage error (CLI exit status 2);
 - **a reroute** when an internal optimisation gives way to a general path
   that honours the request in full (a CDS XMatch or TAP self-join to a
   download, HATS-native pixel tasks to one global match): logged at
@@ -537,7 +530,7 @@ Gaia DR3 two-parameter sources, or, in Gaia DR4, every source with an
 acceleration solution (`nss_acceleration_astro`) and some with a two-body
 orbit. Such a row cannot be moved, so it is matched at its catalogue position;
 `xmatcher` logs how many rows of each catalogue this affects, or refuses the
-match under `fallback_policy="error"`. The same holds for a dated catalogue
+match with `require_motion=True` (CLI `--require-motion`). The same holds for a dated catalogue
 without motion columns away from the target epoch, and for rows with no epoch
 at all; a row without its own epoch takes the catalogue `epoch`, and a
 catalogue declaring neither an epoch nor motion is taken to be at the target
@@ -610,8 +603,7 @@ logged; without a catalogue `epoch` they are an error. `observer="earth"`
 matters only here: a match at one `target_epoch` applies no parallax. The output keeps catalogue positions, and `sep_arcsec` is the
 separation at each pair's date. Pairwise epochs work with `matcher="sky"`,
 every `find` mode and join type, and every in-memory engine (`fast`,
-`astropy`, `torchsky`, `ray`; `engine="stilts"` falls back to `fast`, or raises
-under `fallback_policy="error"`).
+`astropy`, `torchsky`, `ray`).
 They exclude `target_epoch` and `pm_prior`, and are two-catalogue only: the
 bounded-memory path, `crossmatch_multi`, `union_match` and the Ray multi-catalogue
 engines reject them.
@@ -667,8 +659,8 @@ The Sutherland & Saunders (1992) method, for cross-identification between
 surveys of different resolution (e.g. radio to optical), computed by torchsky
 (`catalogs.associate`). The ratio combines a Gaussian offset density with the
 second catalogue's magnitude distribution of counterparts against background,
-learnt by EM; `lr_q` (default 0.8) is the prior probability that a source in
-the first catalogue has a counterpart. `lr_magnitude_column` (a column of the
+learnt by EM. So is the fraction of the first catalogue's sources that have a
+counterpart, unless `lr_q` (CLI `--lr-counterpart-fraction`) gives it. `lr_magnitude_column` (a column of the
 second catalogue) is required, and both catalogues need positional errors or
 `default_pos_error_arcsec`. Formulas, gate and defaults:
 [algorithms §6A](algorithms.md#a-sutherland--saunders-1992-likelihood-ratio-matcherlr).
@@ -678,7 +670,6 @@ spec = MatchSpec(
     radius_arcsec=2.5,
     matcher="lr",
     lr_magnitude_column="r_mag",
-    lr_q=0.8,
 )
 result = cm.crossmatch_request(
     MatchRequest(
@@ -713,7 +704,6 @@ result = cm.crossmatch_multi(
     lr_magnitude_column_2="W1mag",
     lr_magnitude_column_3="Jmag",
     lr_color_column="phot_g_mean_mag",  # W1 - G and J - G
-    lr_q=0.8,
     # every catalogue needs positional errors
     ra_err_column_1="ra_error",
     dec_err_column_1="dec_error",
@@ -750,8 +740,7 @@ on the fly with nearest-neighbour pseudo-labels and every pair is scored
 out-of-fold, by a model that did not see its label. The score is the
 nearest-neighbour choice corrected by the `ml_color_columns` photometry; it
 ranks candidates and is not a calibrated match probability. With fewer than
-10 primaries with candidates the score is null (or the match fails under
-`fallback_policy="error"`). Features and training:
+10 primaries with candidates there is nothing to train on, which is an error. Features and training:
 [algorithms §7](algorithms.md#7-machine-learning-matchers-matcherml-matcherxgb).
 
 ```python
@@ -917,8 +906,8 @@ test fields correctly, including every star faster than 100 mas/yr.
 `union_match` (CLI `--union`) runs the same chain with full outer joins at
 every step, so every source of every catalogue appears in the output. A
 `_src_cats` column records which catalogues contributed to each row
-(`"1+2"`, `"1+2+3"`, `"3"`), and `sep_arcsec` holds the latest pairwise
-separation. This runs in memory; for full-sky unions use
+(`"1+2"`, `"1+2+3"`, `"3"`). `sep_arcsec` is the separation of catalogue 2,
+`sep_arcsec_3` that of catalogue 3, and so on. This runs in memory; for full-sky unions use
 [`ray-union`](#distributed-full-sky-union-ray-union). For three or more
 inputs, sequential epoch alignment supports plain sky matching with measured
 motion. Use Ray union for uncertainty-aware matching at a common epoch.
@@ -981,9 +970,8 @@ probabilistic scoring, extra-distance columns, per-pair epochs and
 diagnostics (an `OptionError`). Convert FITS inputs to Parquet first
 (`xmatcher convert`). The budget bounds an internal batch-memory proxy, not all
 Python, Polars or OS memory, and scratch disk space is required. A budget
-given with HATS or remote inputs is dropped with a warning (an `OptionError`
-under `fallback_policy="error"`), and `crossmatch_multi` with three or more
-catalogues rejects it.
+with HATS or remote inputs, or with three or more catalogues, is an
+`OptionError`.
 `--partition-order` (`auto`, or 0–12) sets the sky-zone partitioning. The
 progress line names the zone being matched (`zone 12/40`).
 
@@ -992,8 +980,8 @@ zone's rows are counted on a grid twice the search radius on a side (coarser
 only where the counts would not fit the budget), so a dense field shows as
 many pairs. Candidates that would not fit the free disk of the scratch or
 output directory are an error. Candidates beyond the budget, which ordering
-them into the output may hold in memory, are a warning, or an error under
-`--fallback-policy error`: narrow the radius or match with `find="best"`. The
+them into the output may hold in memory, are a warning: narrow the radius or
+match with `find="best"`. The
 estimate is in `CrossMatch.last_spill_stats` (`estimated_candidate_rows`,
 `estimated_candidate_bytes`).
 
@@ -1070,8 +1058,8 @@ moving partition's propagation columns (as Ray tasks) to bound its largest
 move, which widens only that partition's reach. Rows that
 cannot move follow the alignment rules of
 [algorithms §5A](algorithms.md#a-epoch-propagation-target_epoch): they keep
-their position with a warning (an error under `fallback_policy="error"`, and
-for `skyerr` unless `pm_prior` is set). A row left non-finite by propagation
+their position with a warning (an error with `require_motion`, and for
+`skyerr` unless `pm_prior` is set). A row left non-finite by propagation
 stops the run.
 Valid zero-row HATS inputs retain their advertised schema. The first nonempty
 input supplies output tiling without changing catalogue order or column suffixes;

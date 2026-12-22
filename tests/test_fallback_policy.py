@@ -197,7 +197,7 @@ def test_torchsky_skyerr_nan_sigma_is_not_accepted(
     monkeypatch.setattr("xmatcher.matchers._load_torchsky_crossmatch", lambda: fake_crossmatch)
     left = pl.DataFrame({"ra": [10.0], "dec": [5.0], "rae": [np.nan], "dee": [np.nan]})
     right = pl.DataFrame({"ra": [10.0], "dec": [5.0], "rae": [0.1], "dee": [0.1]})
-    with pytest.raises(CrossMatchError, match="non-finite or negative RA position error"):
+    with pytest.raises(CrossMatchError, match="no usable positional error in rae/dee"):
         _torchsky_match(
             left,
             right,

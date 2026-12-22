@@ -1039,7 +1039,7 @@ def _fake_remote(name: str = "remote-survey"):
 def test_union_match_auto_routes_all_remote_full_sky(monkeypatch, tmp_path):
     """No region + every input remote -> union routes to engine='ray-union'."""
     cm = CrossMatch()
-    monkeypatch.setattr(cm.catalogues, "resolve_source", lambda value, overrides: _fake_remote())
+    monkeypatch.setattr(cm.catalogues, "resolve_source", lambda *_, **__: _fake_remote())
     seen = {}
 
     def spy_ray(*args, **kwargs):
@@ -1059,7 +1059,7 @@ def test_union_match_auto_routes_all_remote_full_sky(monkeypatch, tmp_path):
 
 def test_union_match_all_remote_without_output_gives_actionable_error(monkeypatch):
     cm = CrossMatch()
-    monkeypatch.setattr(cm.catalogues, "resolve_source", lambda value, overrides: _fake_remote())
+    monkeypatch.setattr(cm.catalogues, "resolve_source", lambda *_, **__: _fake_remote())
     with pytest.raises(CrossMatchError, match=r"-o/--output"):
         cm.union_match(["gaia", "desils"], radius_arcsec=1.5)
 
@@ -1067,7 +1067,7 @@ def test_union_match_all_remote_without_output_gives_actionable_error(monkeypatc
 def test_union_match_with_region_does_not_auto_route(monkeypatch):
     """An explicit region keeps the sequential path even for remote inputs."""
     cm = CrossMatch()
-    monkeypatch.setattr(cm.catalogues, "resolve_source", lambda value, overrides: _fake_remote())
+    monkeypatch.setattr(cm.catalogues, "resolve_source", lambda *_, **__: _fake_remote())
     seen = {}
 
     def spy_multi(*args, **kwargs):

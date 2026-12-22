@@ -24,6 +24,7 @@ from .matchers import (
     _validate_coordinate_frames,
     match_columns,
     require_error_columns,
+    require_positions,
     sky_match,
 )
 from .positions import _pos_sigma_values
@@ -395,8 +396,7 @@ def _validate_semantics(req: MatchRequest, src1: CatalogueSource, src2: Catalogu
     if req.spec.target_epoch is not None and req.spec.target_epoch <= 0:
         raise CrossMatchError("target_epoch must be a finite positive Julian year.")
     for src in (src1, src2):
-        if not src.ra_column or not src.dec_column:
-            raise CrossMatchError(f"RA/Dec columns unknown for '{src.name}'.")
+        require_positions(src, src.columns())
 
 
 def _resolve_order(value: str | int, estimated: int, budget: int) -> int:

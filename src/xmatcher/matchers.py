@@ -60,6 +60,7 @@ from .astro_utils import (
     validate_observer,
 )
 from .exceptions import CrossMatchError, InputError, OptionError
+from .inputs import check_units, number
 from .positions import (
     _MAX_RADIUS_ARCSEC,
     _arcsec_to_chord,
@@ -207,24 +208,18 @@ class MatchSpec:
     diagnostics: bool = False
 
     def __post_init__(self) -> None:
-        try:
-            self.radius_arcsec = float(self.radius_arcsec)
-            self.max_error = float(self.max_error)
-            self.lr_q = None if self.lr_q is None else float(self.lr_q)
-            if self.target_epoch is not None:
-                self.target_epoch = float(self.target_epoch)
-        except (TypeError, ValueError) as exc:
-            raise OptionError(
-                "radius_arcsec, max_error, lr_q, and target_epoch must be numeric"
-            ) from exc
-        if not math.isfinite(self.radius_arcsec) or not 0.0 < self.radius_arcsec <= 648_000.0:
-            raise OptionError("radius_arcsec must be finite and in (0, 648000]")
-        if not math.isfinite(self.max_error) or self.max_error <= 0.0:
-            raise OptionError("max_error must be finite and positive")
+        self.radius_arcsec = number(self.radius_arcsec, "radius_arcsec", "arcsec")
+        self.max_error = number(self.max_error, "max_error")
+        if self.lr_q is not None:
+            self.lr_q = number(self.lr_q, "lr_q")
+        if self.target_epoch is not None:
+            self.target_epoch = number(self.target_epoch, "target_epoch")
+        if not 0.0 < self.radius_arcsec <= 648_000.0:
+            raise OptionError("radius_arcsec must be in (0, 648000]")
+        if self.max_error <= 0.0:
+            raise OptionError("max_error must be positive")
         if self.lr_q is not None and not 0.0 <= self.lr_q <= 1.0:
-            raise OptionError("lr_q must be finite and in [0, 1]")
-        if self.target_epoch is not None and not math.isfinite(self.target_epoch):
-            raise OptionError("target_epoch must be finite")
+            raise OptionError("lr_q must be in [0, 1]")
         try:
             self.extra_distance_cols = {
                 name: float(weight) for name, weight in self.extra_distance_cols.items()
@@ -352,6 +347,7 @@ def _validate_coordinate_frames(
     if id_join:
         return
     for source in sources:
+        check_units(source)
         validate_epoch_unit(source.epoch_unit)
         validate_observer(source.observer)
     frames = set()
@@ -428,6 +424,19 @@ def _motion_columns(src: CatalogueSource) -> list[str]:
         src.radial_velocity_column,
     ]
     return [name for name in names if name]
+
+
+def require_positions(src: CatalogueSource, columns: Iterable[str]) -> None:
+    """Raise unless the RA and Dec columns of ``src``, which has ``columns``, are known."""
+    if src.ra_column and src.dec_column:
+        return
+    names = list(columns)
+    listed = ", ".join(names[:12]) + (", ..." if len(names) > 12 else "")
+    raise InputError(
+        f"Cannot tell the RA and Dec columns of '{src.name}' (columns: {listed}); "
+        "name them with ra_column and dec_column.",
+        source=src.name,
+    )
 
 
 def match_columns(src: CatalogueSource, spec: MatchSpec, *, side: int) -> dict[str, str]:
@@ -1791,10 +1800,8 @@ def sky_match(
         target_epoch=spec.target_epoch,
         pairwise_epochs=spec.pairwise_epochs,
     )
-    if not left_src.ra_column or not left_src.dec_column:
-        raise CrossMatchError(f"RA/Dec columns unknown for '{left_src.name}'.")
-    if not right_src.ra_column or not right_src.dec_column:
-        raise CrossMatchError(f"RA/Dec columns unknown for '{right_src.name}'.")
+    require_positions(left_src, left_lf.collect_schema().names())
+    require_positions(right_src, right_lf.collect_schema().names())
     _require_declared_columns(
         left_lf.collect_schema().names(),
         right_lf.collect_schema().names(),

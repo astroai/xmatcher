@@ -539,6 +539,11 @@ def align_to_epoch(
         lf = lf.with_columns(_sigma_expr(src, _EPOCH_SIGMA))
     has_motion = bool(src.pm_ra_column and src.pm_dec_column)
     if not (has_motion or pm_prior or strict or src.epoch is not None or src.epoch_column):
+        if require_motion:
+            raise CrossMatchError(
+                f"'{src.name}' declares no epoch and no proper motions, so its positions cannot "
+                "be moved to target_epoch: declare epoch, or epoch_column, and the motion columns."
+            )
         logger.warning(
             "'%s' declares no epoch and no proper motions: its positions are taken to be at %s.",
             src.name,

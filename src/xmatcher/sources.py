@@ -136,6 +136,9 @@ class CatalogueSource:
     # ("community" or "local_paths"); such a tree is never written.
     read_only_origin: str | None = None
 
+    # The units an in-memory table declares for its columns.
+    column_units: dict[str, str] = field(default_factory=dict, repr=False)
+
     # Where the configuration keeps mirrored copies (primary first) and
     # read-only community trees; empty: the default cache root.
     cache_roots: list[str] = field(default_factory=list, repr=False)

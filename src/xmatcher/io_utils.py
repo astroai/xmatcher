@@ -329,6 +329,25 @@ def scan_frame(path: str | Path) -> pl.LazyFrame:
     raise InputError(f"Unsupported file format '{suffix}'. Supported: {sorted(SUPPORTED_SUFFIXES)}")
 
 
+def count_rows(path: str | Path) -> int:
+    """The rows of a table file or HATS directory, from its metadata where the format has it."""
+    p = Path(path).expanduser()
+    if p.is_dir() and is_hats_dir(root := resolve_local_hats_root(p)):
+        from .community import read_properties
+
+        nrows = (read_properties(root) or {}).get("hats_nrows")
+        if nrows is not None:
+            return int(nrows)
+        from .hats_export import scan_hats
+
+        return scan_hats(root).select(pl.len()).collect().item()
+    if p.suffix.lower() in FITS_SUFFIXES:
+        from astropy.io import fits
+
+        return int(fits.getheader(p, 1).get("NAXIS2", 0))
+    return scan_frame(p).select(pl.len()).collect().item()
+
+
 def frame_columns(frame: FrameLike) -> list[str]:
     """Return column names without materialising data."""
     if isinstance(frame, pl.LazyFrame):

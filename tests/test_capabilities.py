@@ -127,7 +127,7 @@ def test_multi_catalogue_memory_budget_is_refused_by_the_matrix():
     with pytest.raises(
         CrossMatchError, match="sequential multi-catalogue matching cannot honor memory_budget"
     ):
-        CrossMatch().crossmatch_multi(["a.csv", "b.csv"], memory_budget_bytes=4096)
+        CrossMatch().crossmatch_multi(["a.csv", "b.csv", "c.csv"], memory_budget_bytes=4096)
 
 
 def _option_error_cases(tmp_path):
