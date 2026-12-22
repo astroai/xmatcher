@@ -73,7 +73,7 @@ def test_export_hats_column_projection(tiny_hats: Path, tmp_path: Path) -> None:
 
 
 def test_export_hats_rejects_missing_column(tiny_hats: Path, tmp_path: Path) -> None:
-    with pytest.raises(CrossMatchError, match="not in the HATS schema"):
+    with pytest.raises(CrossMatchError, match="has no column"):
         export_hats(_source(tiny_hats), tmp_path / "x.parquet", columns=["id", "nope"])
 
 

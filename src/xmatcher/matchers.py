@@ -38,7 +38,6 @@ target-epoch positions from :func:`xmatcher.alignment.align_to_epoch`.
 """
 
 import dataclasses
-import difflib
 import logging
 import math
 from collections.abc import Iterable, Mapping
@@ -61,6 +60,7 @@ from .astro_utils import (
 )
 from .exceptions import CrossMatchError, InputError, OptionError
 from .inputs import check_units, number
+from .io_utils import close_columns
 from .options import KEEP_ROWS, MATCH_METHODS, MATCHES
 from .positions import (
     _MAX_RADIUS_ARCSEC,
@@ -497,9 +497,7 @@ def require_columns(
         for column, role in columns.items():
             if column in names:
                 continue
-            close = difflib.get_close_matches(column, names, n=3) or [
-                name for name in sorted(names) if name.lower() == column.lower()
-            ]
+            close = close_columns(column, names)
             hint = f"; did you mean {', '.join(close)}?" if close else ""
             problems.append(f"'{src.name}' has no column '{column}' ({role}{hint})")
     if problems:

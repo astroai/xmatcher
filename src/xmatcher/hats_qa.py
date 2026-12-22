@@ -48,7 +48,6 @@ Gaia checks.
 
 from __future__ import annotations
 
-import difflib
 import json
 import logging
 import math
@@ -81,7 +80,7 @@ from .hats_native import (
 )
 from .hats_properties import _pixel_parquet_files, properties_epoch
 from .healpix import HEALPIX29, ORDER29, healpix29
-from .io_utils import is_hats_dir, resolve_local_hats_root
+from .io_utils import close_columns, is_hats_dir, resolve_local_hats_root
 from .storage import assert_writable
 
 logger = logging.getLogger(__name__)
@@ -3032,7 +3031,7 @@ def _check_column_names(cfg: QAConfig, tree: _Tree) -> None:
     ):
         columns = [c for c in wanted if c]
         if missing := [c for c in columns if c not in tree.names]:
-            close = difflib.get_close_matches(missing[0], sorted(tree.names), n=3)
+            close = close_columns(missing[0], tree.names)
             hint = f" Did you mean: {', '.join(close)}?" if close else ""
             raise OptionError(
                 f"{option} names column(s) that are not in {cfg.hats_path}: "

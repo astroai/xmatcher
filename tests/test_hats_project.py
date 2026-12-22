@@ -55,8 +55,10 @@ def test_project_hats_keeps_rows_and_selected_columns(wide_hats: Path, tmp_path:
 
 
 def test_project_hats_rejects_missing_column(wide_hats: Path, tmp_path: Path) -> None:
-    with pytest.raises(CrossMatchError, match="not in the HATS schema"):
+    with pytest.raises(InputError, match=r"has no column 'nope'\.$"):
         project_hats(_source(wide_hats), tmp_path / "narrow", ["id", "nope"], no_sync=True)
+    with pytest.raises(InputError, match=r"has no column 'RA', 'Dec'\. Did you mean ra, dec\?"):
+        project_hats(_source(wide_hats), tmp_path / "narrow", ["id", "RA", "Dec"], no_sync=True)
 
 
 def test_project_hats_rejects_output_overlap(wide_hats: Path) -> None:
@@ -367,7 +369,7 @@ def test_https_projection_writes_no_state_for_a_missing_column(
     out = tmp_path / "remote_narrow"
     with (
         _Served(wide_hats) as remote,
-        pytest.raises(CrossMatchError, match="not in the HATS schema"),
+        pytest.raises(CrossMatchError, match="has no column"),
     ):
         project_hats(remote, out, ["id", "nope"], rate_limit_rps=0.0)
     assert not (out / "project.state").exists()
@@ -494,7 +496,7 @@ def test_https_projection_joins_directory_partitions(wide_hats: Path, tmp_path: 
 def test_overwrite_replaces_a_projection_and_nothing_else(wide_hats: Path, tmp_path: Path) -> None:
     out = tmp_path / "narrow"
     project_hats(wide_hats, out, ["id", "ra", "dec"])
-    with pytest.raises(CrossMatchError, match="not in the HATS schema"):
+    with pytest.raises(CrossMatchError, match="has no column"):
         project_hats(wide_hats, out, ["ra", "dec", "nope"], overwrite=True)
     assert "id" in _columns(out)  # a refused projection leaves the old tree
     stats = project_hats(wide_hats, out, ["ra", "dec", "mag"], overwrite=True)

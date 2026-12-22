@@ -21,7 +21,7 @@ import pytest
 
 from xmatcher import CatalogueResolver
 from xmatcher.discovery import get_table_schema
-from xmatcher.exceptions import ConfigError, TapError
+from xmatcher.exceptions import ArchiveUnreachableError, ConfigError, TapError
 
 # Archive outages are not registry defects: Data Lab returns 502 for every
 # endpoint when it is down (observed 2026-10-22). Retry briefly, then skip
@@ -96,13 +96,21 @@ def _query_timeout(seconds: float = 90.0):
         socket.setdefaulttimeout(previous)
 
 
-@pytest.mark.parametrize("name,source", CASES, ids=[name for name, _ in CASES])
+#: The archives that accepted no connection: asked once, not once per catalogue.
+_UNREACHABLE: dict[str, str] = {}
+
+
 def _live_schema(name: str, source):
+    if source.tap_url in _UNREACHABLE:
+        pytest.skip(_UNREACHABLE[source.tap_url])
     last: TapError | None = None
     for attempt in range(_MAX_ATTEMPTS):
         try:
             with _query_timeout():
                 return get_table_schema(source.tap_url, source.access_identifier)
+        except ArchiveUnreachableError as exc:
+            _UNREACHABLE[source.tap_url] = str(exc)
+            pytest.skip(str(exc))
         except TapError as exc:
             last = exc
             if not _TRANSIENT.search(str(exc)):

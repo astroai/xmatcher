@@ -14,7 +14,7 @@ import pytest
 
 from xmatcher import CrossMatch
 from xmatcher.cli import main
-from xmatcher.exceptions import TapError
+from xmatcher.exceptions import ArchiveUnreachableError, TapError
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("XMATCHER_LIVE") != "1",
@@ -42,10 +42,22 @@ def live[T](call: Callable[[], T]) -> T:
     """The result of ``call``; an archive that is down skips the test."""
     try:
         return call()
+    except ArchiveUnreachableError as exc:
+        pytest.skip(str(exc))
     except TapError as exc:
         if any(text in str(exc) for text in ("timed out", "502", "503", "504", "Connection")):
             pytest.skip(f"archive unavailable: {exc}")
         raise
+
+
+def run(argv: list[str], capsys: pytest.CaptureFixture[str]) -> str:
+    """The output of a command that must succeed, unless its archive is down."""
+    status = main(argv)
+    captured = capsys.readouterr()
+    if status and "No connection to" in captured.err:
+        pytest.skip(captured.err.strip())
+    assert status == 0, captured.err
+    return captured.out
 
 
 @pytest.fixture(autouse=True)
@@ -55,7 +67,7 @@ def private_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[N
     yield
 
 
-@pytest.mark.parametrize("catalogue", ["gaia", "gaia_esa"])
+@pytest.mark.parametrize("catalogue", ["gaia", "gaia_esa", "gaia_noirlab"])
 def test_old_positions_of_fast_stars_find_their_gaia_sources(catalogue: str) -> None:
     def match() -> pl.DataFrame:
         with CrossMatch() as cm:
@@ -75,12 +87,15 @@ def test_old_positions_of_fast_stars_find_their_gaia_sources(catalogue: str) -> 
     assert result["ra"].sort().equals(STARS["ra"].sort())
 
 
-def test_a_target_list_is_matched_from_the_command_line(tmp_path: Path) -> None:
+@pytest.mark.parametrize("catalogue", ["twomass", "allwise"])
+def test_a_target_list_is_matched_from_the_command_line(
+    tmp_path: Path, catalogue: str, capsys: pytest.CaptureFixture[str]
+) -> None:
     # Three Hipparcos stars far apart: one small cone around each.
     targets, out = tmp_path / "targets.csv", tmp_path / "out.fits"
     targets.write_text("star,ra,dec\nVega,279.2347,38.7837\nM67,132.846,11.814\nPole,37.95,89.26\n")
-    argv = ["match", str(targets), "twomass", "--radius-arcsec", "20", "-o", str(out)]
-    assert main([*argv, "--keep-rows", "all-from-1"]) == 0
+    argv = ["match", str(targets), catalogue, "--radius-arcsec", "20", "-o", str(out)]
+    run([*argv, "--keep-rows", "all-from-1"], capsys)
     from xmatcher.io_utils import scan_frame
 
     result = scan_frame(out).collect()
@@ -88,12 +103,12 @@ def test_a_target_list_is_matched_from_the_command_line(tmp_path: Path) -> None:
     assert result["sep_arcsec"].count() >= 1
 
 
-def test_two_remote_catalogues_are_matched_over_a_cone() -> None:
+@pytest.mark.parametrize("pair", [("gaia", "twomass"), ("gaia_noirlab", "allwise")])
+def test_two_remote_catalogues_are_matched_over_a_cone(pair: tuple[str, str]) -> None:
     def match() -> pl.DataFrame:
         with CrossMatch() as cm:
             return cm.crossmatch(
-                "gaia",
-                "twomass",
+                *pair,
                 cone_ra_deg=132.846,
                 cone_dec_deg=11.814,
                 cone_radius_deg=0.1,
@@ -107,7 +122,7 @@ def test_two_remote_catalogues_are_matched_over_a_cone() -> None:
 
 def test_a_small_vizier_table_is_mirrored_and_matched(capsys: pytest.CaptureFixture[str]) -> None:
     table = "vizier:VII/118/ngc2000"
-    assert main(["sync", table]) == 0, capsys.readouterr().err
+    run(["sync", table], capsys)
     m31 = pl.DataFrame({"ra": [10.6847], "dec": [41.2690]})
     with CrossMatch() as cm:
         result = cm.crossmatch(m31, table, radius_arcsec=120.0)
@@ -115,10 +130,8 @@ def test_a_small_vizier_table_is_mirrored_and_matched(capsys: pytest.CaptureFixt
 
 
 @pytest.mark.parametrize(
-    "argv", [["search", "ngc2000"], ["describe", "gaia"], ["discover", "vizier", "--schema", "VII"]]
+    "argv",
+    [["search", "ngc2000"], ["describe", "gaia"], ["discover", "noirlab"], ["describe", "allwise"]],
 )
 def test_archives_can_be_browsed(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
-    status = main(argv)
-    captured = capsys.readouterr()
-    assert status == 0, captured.err
-    assert captured.out.strip()
+    assert run(argv, capsys).strip()

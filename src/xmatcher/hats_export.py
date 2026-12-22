@@ -29,7 +29,7 @@ import polars as pl
 
 from .exceptions import CrossMatchError, InputError
 from .hats_native import _empty_hats_frame, _hats_root, _pixel_parquet_files, list_hats_pixels
-from .io_utils import resolve_local_hats_root, write_frame
+from .io_utils import resolve_local_hats_root, select_columns, write_frame
 from .sources import CatalogueSource
 
 HEALPIX29 = "_healpix_29"
@@ -70,7 +70,7 @@ def scan_hats(
 
     lf = pl.scan_parquet(files)
     if columns is not None:
-        selected = _validate_columns(lf.collect_schema(), columns, source=source.name)
+        selected = select_columns(lf.collect_schema(), columns, source=source.name)
         lf = lf.select(selected)
     return lf
 
@@ -121,7 +121,7 @@ def export_hats(
 
     schema = pl.read_parquet_schema(files[0])
     selected = (
-        _validate_columns(schema, columns, source=source.name)
+        select_columns(schema, columns, source=source.name)
         if columns is not None
         else [name for name in schema if keep_healpix29 or name != HEALPIX29]
     )
@@ -174,31 +174,11 @@ def _as_hats_source(src: CatalogueSource | str | Path) -> CatalogueSource:
     )
 
 
-def _validate_columns(
-    schema: pl.Schema | dict[str, pl.DataType], columns: Sequence[str], *, source: str
-) -> list[str]:
-    ordered: list[str] = []
-    seen: set[str] = set()
-    for column in columns:
-        name = column.strip()
-        if not name or name in seen:
-            continue
-        if name not in schema:
-            raise CrossMatchError(
-                f"catalogue '{source}': column '{name}' is not in the HATS schema"
-            )
-        seen.add(name)
-        ordered.append(name)
-    if not ordered:
-        raise CrossMatchError("export-hats needs at least one column")
-    return ordered
-
-
 def _empty_hats_lazy(root: Path, *, columns: Sequence[str] | None) -> pl.LazyFrame:
     """Schema-only LazyFrame when a tree has no Npix data partitions."""
     frame = _empty_hats_frame(root).lazy()
     if columns is not None:
-        frame = frame.select(_validate_columns(frame.collect_schema(), columns, source=root.name))
+        frame = frame.select(select_columns(frame.collect_schema(), columns, source=root.name))
     return frame
 
 

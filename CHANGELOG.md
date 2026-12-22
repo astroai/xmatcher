@@ -33,7 +33,9 @@ Interface:
   holds the configuration: `resolve_source`, `source_from_table_id`,
   `get_catalogue_config`, `suggest`, `config` and the like are no longer
   methods of `CrossMatch`.
-- `union_match` does not run `ray-anchor`: use `anchor_match`.
+- `union_match` does not run `ray-anchor`: use `anchor_match`. With
+  `engine="ray"` it runs `ray-union` only when `matches="all"`, the rows that
+  engine writes; otherwise it keeps the best match, as on the other engines.
 - The CLI has one spelling of each option, and refuses abbreviated ones. A
   setting of catalogue `N` is `--KEY-N VALUE`, for any number of catalogues.
 - Exit statuses are 0 success, 1 failure, 2 usage error, 130 interrupted and
@@ -222,6 +224,9 @@ Remote catalogues:
 
 - Requests time out, and are repeated after a dropped connection or a busy
   answer. A truncated result is an error.
+- An archive that is down is an `ArchiveUnreachableError` within about half a
+  minute, which names the other archives that have the catalogue (`gaia` at
+  CDS, `gaia_esa` and `gaia_noirlab`). A match waited for minutes in silence.
 - A mirror is published only when it holds every row of its source.
 - `sync` works with services that accept only ADQL 2.0, such as the ESA Gaia
   archive, and with CADC.
@@ -238,6 +243,8 @@ Ray:
   the fastest stars.
 - `ray-union` ignored the `pm_prior_magnitude_column` of every catalogue but
   the first when both had that name.
+- `no_sync` with local files that are not HATS trees converts them. It failed
+  with "no HATS partitions".
 - A failed run cancels its pending tasks.
 
 Releases:

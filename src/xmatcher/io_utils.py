@@ -17,11 +17,12 @@ TVP fields) are decoded to UTF-8 so polars sees ``pl.String`` instead of
 Masked values become nulls automatically.
 """
 
+import difflib
 import logging
 import os
 import shutil
 import tempfile
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,29 @@ FITS_BATCH_ROWS = 262_144
 _HATS_MARKERS = ("properties", "hats.properties")
 
 FrameLike = pl.DataFrame | pl.LazyFrame
+
+
+def close_columns(name: str, columns: Collection[str]) -> list[str]:
+    """Up to three of ``columns`` that ``name`` may have meant, whatever their case."""
+    by_lower: dict[str, list[str]] = {}
+    for column in sorted(columns):
+        by_lower.setdefault(column.lower(), []).append(column)
+    key = name.lower()
+    close = [key] if key in by_lower else difflib.get_close_matches(key, by_lower, n=3)
+    return [column for key in close for column in by_lower[key]][:3]
+
+
+def select_columns(columns: Collection[str], wanted: Sequence[str], *, source: str) -> list[str]:
+    """``wanted`` without repeats; every one of them must be in ``columns``."""
+    names = (name if name in columns else name.strip() for name in wanted)
+    selected = list(dict.fromkeys(name for name in names if name))
+    if not selected:
+        raise InputError("Name at least one column to keep.")
+    if missing := [name for name in selected if name not in columns]:
+        close = list(dict.fromkeys(c for name in missing for c in close_columns(name, columns)))
+        hint = f" Did you mean {', '.join(close)}?" if close else ""
+        raise InputError(f"'{source}' has no column {', '.join(map(repr, missing))}.{hint}")
+    return selected
 
 
 def file_suffix(path: str | Path) -> str:

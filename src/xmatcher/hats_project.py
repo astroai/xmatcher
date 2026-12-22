@@ -21,7 +21,7 @@ import shutil
 import tempfile
 import urllib.error
 import urllib.parse
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -36,7 +36,7 @@ from .hats_properties import (
     write_text_atomic,
 )
 from .healpix import HEALPIX29, ORDER29
-from .io_utils import is_hats_dir
+from .io_utils import is_hats_dir, select_columns
 from .ray_union import (
     _atomic_write_parquet,
     _catalogue_root,
@@ -64,23 +64,6 @@ def _read_projected(storage: Any, part_rel: str, columns: Sequence[str]) -> pl.D
         return pl.read_parquet(local, columns=list(columns))
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
-
-
-def _validate_columns(schema: Collection[str], columns: Sequence[str], *, source: str) -> list[str]:
-    ordered: list[str] = []
-    seen: set[str] = set()
-    for column in columns:
-        if column in seen:
-            continue
-        if column not in schema:
-            raise CrossMatchError(
-                f"catalogue '{source}': column '{column}' is not in the HATS schema"
-            )
-        seen.add(column)
-        ordered.append(column)
-    if not ordered:
-        raise CrossMatchError("project-hats needs at least one column")
-    return ordered
 
 
 _STATE_NAME = "project.state"
@@ -230,7 +213,7 @@ def _project_remote_http(
         # The file is optional: a partition has the same schema.
         schema_body, _ = _http_request(f"{root}/{pixel_files[0]['rel']}", bucket)
     schema = pq.read_schema(io.BytesIO(schema_body or b""))
-    selected = _validate_columns(schema.names, columns, source=source.name)
+    selected = select_columns(schema.names, columns, source=source.name)
     props = _remote_properties(root, files, bucket)
     narrow_props = _projected_props(props, selected, source=source)
     expected = cast(pl.DataFrame, pl.from_arrow(schema.empty_table())).select(selected).schema
@@ -381,7 +364,7 @@ def project_hats(
     schema = _catalogue_schema(storage, parts[0].rel)
     if not schema:
         raise CrossMatchError(f"catalogue '{source.name}': cannot read its HATS schema")
-    selected = _validate_columns(schema, columns, source=source.name)
+    selected = select_columns(schema, columns, source=source.name)
     narrow_props = _projected_props(props, selected, source=source)
     expected = {c: schema[c] for c in selected}
 
