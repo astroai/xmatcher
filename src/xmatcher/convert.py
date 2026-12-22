@@ -160,6 +160,13 @@ def _hats_partition_files(root: Path) -> list[Path]:
     return [f for _, _, path in sorted(list_hats_pixels(root)) for f in _pixel_parquet_files(path)]
 
 
+def _parquet_dataset(src: Path, files: str | list[str], **options: Any) -> ds.Dataset:
+    try:
+        return ds.dataset(files, format="parquet", **options)
+    except (pa.ArrowException, OSError) as exc:
+        raise InputError(f"Could not read the Parquet input {src}: {exc}") from exc
+
+
 def _parquet_directory(src: Path, batch_rows: int) -> tuple[pa.Schema, _Batches]:
     """The schema and rows of a directory of Parquet files, with every column any file has.
 
@@ -172,7 +179,7 @@ def _parquet_directory(src: Path, batch_rows: int) -> tuple[pa.Schema, _Batches]
         for file in sorted(src.rglob("*.parquet"))
         if not any(part.startswith((".", "_")) for part in file.relative_to(src).parts)
     ]
-    dataset = ds.dataset(files, format="parquet", partitioning="hive", partition_base_dir=str(src))
+    dataset = _parquet_dataset(src, files, partitioning="hive", partition_base_dir=str(src))
     fragments = list(dataset.get_fragments())
     schemas = [fragment.physical_schema for fragment in fragments]
     own = {name for schema in schemas for name in schema.names}
@@ -220,7 +227,7 @@ def _open_source(
         if src.is_dir():
             full, read = _parquet_directory(src, batch_rows)
         else:
-            dataset = ds.dataset(str(src), format="parquet")
+            dataset = _parquet_dataset(src, str(src))
             full = dataset.schema
 
             def read(names: Sequence[str] | None = None) -> Iterator[pa.RecordBatch]:

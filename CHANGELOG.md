@@ -120,6 +120,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- An unreadable Parquet file, a missing input of `scan_frame` and a FITS table
+  with two columns of one name raise `InputError` instead of a library error.
 - `hats:<name>` refuses a registry short name that several catalogues share,
   listing them, instead of taking the first.
 - `project-hats` of an HTTP tree works without `dataset/_common_metadata`, joins

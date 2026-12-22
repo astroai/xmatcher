@@ -459,3 +459,26 @@ def test_the_only_fits_table_is_read_wherever_it_is(tmp_path):
     assert _rows(CatalogueSource(name="a", is_local=True, path=path)) == 2
     with pytest.raises(InputError, match="HDU 2 of FITS file .* is not a table; its tables: 3"):
         io_utils.read_fits_batches(path, hdu=2)
+
+
+def test_unreadable_inputs_are_input_errors(tmp_path):
+    from astropy.io import fits
+
+    from xmatcher.convert import convert
+
+    junk = tmp_path / "junk.parquet"
+    junk.write_bytes(b"not parquet")
+    with pytest.raises(InputError, match="Could not read Parquet file"):
+        io_utils.scan_frame(junk)
+    with pytest.raises(InputError, match="Could not read the Parquet input"):
+        convert(junk, tmp_path / "out.csv")
+    for name in ("nope.parquet", "nope.csv", "nope.fits"):
+        with pytest.raises(InputError, match="does not exist"):
+            io_utils.scan_frame(tmp_path / name)
+
+    twice = tmp_path / "twice.fits"
+    columns = [fits.Column("id", "K", array=[1]), fits.Column("zz", "K", array=[2])]
+    fits.BinTableHDU.from_columns(columns).writeto(twice)
+    twice.write_bytes(twice.read_bytes().replace(b"'zz      '", b"'id      '"))
+    with pytest.raises(InputError, match="several columns named 'id'"):
+        io_utils.scan_frame(twice)

@@ -322,6 +322,11 @@ def read_fits_batches(
     path = Path(path)
     cols = list(columns) if columns else None
     hdu, header = fits_table_header(path, hdu)
+    names = [str(header.get(f"TTYPE{i + 1}", "")).strip() for i in range(header["TFIELDS"])]
+    if repeated := sorted({name for name in names if name and names.count(name) > 1}):
+        raise InputError(
+            f"FITS file {path} has several columns named {repeated[0]!r}; rename them first."
+        )
     if _astropy_serialized(header):
         reason = "it has Astropy-serialized columns"
     else:
@@ -406,8 +411,15 @@ def scan_frame(path: str | Path) -> pl.LazyFrame:
     """
     p = Path(path).expanduser()
     suffix = file_suffix(p)
+    if suffix in SUPPORTED_SUFFIXES and not p.exists():
+        raise InputError(f"Input '{p}' does not exist.")
     if suffix == ".parquet":
-        return pl.scan_parquet(p, glob=False)
+        frame = pl.scan_parquet(p, glob=False)
+        try:
+            frame.collect_schema()
+        except pl.exceptions.PolarsError as exc:
+            raise InputError(f"Could not read Parquet file {p}: {exc}") from exc
+        return frame
     if suffix in CSV_SEPARATORS:
         return scan_csv(p)
     if suffix in FITS_SUFFIXES:

@@ -682,10 +682,11 @@ from xmatcher import (
 | Name | Signature | Description |
 |---|---|---|
 | `FrameLike` | type alias | `pl.DataFrame \| pl.LazyFrame`. |
-| `scan_frame` | `(path: str \| Path) -> pl.LazyFrame` | Lazy scan of `.parquet`, `.csv`, `.tsv` and `.tab`. `.fits`/`.fit`/`.fts` files are read eagerly through `xmatcher.io_utils.read_fits_batches` (torchfits; Astropy for Astropy-serialized masks or a table torchfits rejects), with NaN floats and blank strings read as nulls as Astropy does, and returned as a lazy frame. Other suffixes, including HATS directories, raise `InputError`; use `scan_hats` for HATS. |
+| `scan_frame` | `(path: str \| Path) -> pl.LazyFrame` | Lazy scan of `.parquet`, `.csv`, `.tsv` and `.tab`. `.fits`/`.fit`/`.fts` files are read eagerly through `xmatcher.io_utils.read_fits_batches` (torchfits; Astropy for Astropy-serialized masks or a table torchfits rejects), with NaN floats and blank strings read as nulls as Astropy does, and returned as a lazy frame; a file with several tables is refused. CSV and FITS files may be gzip-compressed (`.csv.gz`, `.fits.gz`). Other suffixes, including HATS directories, raise `InputError`; use `scan_hats` for HATS. |
+| `check_output` | `(path: str \| Path, schema: pl.Schema \| None = None) -> None` | Raises `InputError` when `write_frame` could not write `path`: an unknown or `.gz` suffix, a destination it would not replace, or (with `schema`) a column the format cannot hold. Call it before a long computation; `write_frame` calls it first. In `xmatcher.io_utils`. |
 | `write_frame` | `(frame: FrameLike, output_file: str \| Path, *, ra_column: str = "ra", dec_column: str = "dec", hats_threshold: int = 100_000, fallback_positions: Sequence[tuple[str, str]] = ()) -> None` | Format by suffix. `.parquet` and `.csv` use Polars streaming sinks; `.tsv`/`.tab` are tab-separated; `.fits`/`.fit`/`.fts` are standard binary tables streamed by the `convert` writer (`TNULL` integer nulls, NaN float nulls, blank string nulls) from a staged Parquet copy. A single-file output goes to a temporary file beside it and is renamed into place, so an interrupted write leaves the previous file. `.hats` writes a HATS tree partitioned on `ra_column`/`dec_column` with at most `hats_threshold` rows per pixel. With `fallback_positions` (other catalogues' `(ra, dec)` columns), a `.hats` output adds `_union_ra`/`_union_dec`, the first non-null position per row, and partitions on them. A `vos:` output is staged locally and uploaded. |
 | `is_hats_dir` | `(path: str \| Path) -> bool` | `True` when `path` is a directory containing a `properties` (or `hats.properties`) file. A bare `_metadata` file does not count. |
-| `astropy_table_to_polars` | `(table) -> pl.DataFrame` | Converts through Arrow/NumPy buffers. Multidimensional columns are dropped, byte-string columns decoded as UTF-8, masked values become nulls. |
+| `astropy_table_to_polars` | `(table) -> pl.DataFrame` | Converts through Arrow/NumPy buffers. Array columns become `pl.Array` columns, byte-string columns decoded as UTF-8, masked values become nulls. |
 | `polars_to_astropy` | `(frame: FrameLike) -> astropy.table.Table` | Collects a lazy frame; nullable columns become `MaskedColumn`. |
 
 ### `fill_missing_motion`
@@ -809,10 +810,12 @@ def convert(
 ) -> ConvertReport
 ```
 
-- Formats come from the paths: `.fits`, `.fit`, `.fts`, `.fits.gz`;
-  `.parquet` (a file, or as input a directory of Parquet files); `.csv`,
-  `.tsv`, `.tab`; `.hats`, or as input any HATS directory. Every pair works
-  in both directions, with memory bounded by `batch_rows`.
+- Formats come from the paths: `.fits`, `.fit`, `.fts`; `.parquet` (a file,
+  or as input a directory of Parquet files, with the columns of every file and
+  the keys of a hive layout); `.csv`, `.tsv`, `.tab`; `.hats`, or as input any
+  HATS directory. FITS and CSV inputs may be gzip-compressed (`.fits.gz`,
+  `.csv.gz`); a `.gz` output is refused. Every pair works in both directions,
+  with memory bounded by `batch_rows`.
 - FITS is read by `xmatcher.io_utils.read_fits_batches`: torchfits streams
   it (`TNULL` integers become nulls), and Astropy reads it whole when Astropy
   serialized its masks or torchfits rejects it. It is written as one
@@ -1015,7 +1018,11 @@ from xmatcher.storage import open_storage
 
 - `sync_catalogue(src, *, cache_root=None, ...) -> SyncStats` mirrors a
   `CatalogueSource`; `ensure_mirrored(src, ...) -> CatalogueSource` mirrors
-  when needed and returns a source pointing at the local copy.
+  when needed and returns a source pointing at the local copy. A TAP table is
+  counted first and refused above `max_rows` rows (default 1,000,000).
+  `auth_session` holds the credentials of the source's archive
+  (`CatalogueResolver().auth_config.get_auth_session(src.archive)`); they are
+  sent to that archive's host only.
   `open_storage(root)` returns a storage backend for a POSIX path or a `vos:`
   URI. Its `parquet_footers(rel)`, `parquet_row_count(rel)` and
   `parquet_schema(rel)` read only the Parquet footers of a file or an
