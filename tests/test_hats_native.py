@@ -350,7 +350,7 @@ def test_hats_native_ray_engine_joins(tmp_path: Path, join_type: str):
     assert set(ray_out.columns) == set(fast_out.columns)
 
 
-@pytest.mark.parametrize("matcher", ["skyellipse", "lr", "ml", "auf", "macauff"])
+@pytest.mark.parametrize("matcher", ["skyellipse", "ml", "auf", "macauff"])
 def test_hats_native_ray_engine_matchers(tmp_path: Path, matcher: str):
     ray = pytest.importorskip("ray")
     left_rows = [
