@@ -69,6 +69,9 @@ xmatcher match optical.parquet infrared.csv --radius-arcsec 1.5 -o matched.parqu
 xmatcher qa-match matched.parquet --radius-arcsec 1.5
 ```
 
+The first match after an installation can take a minute, while Python compiles
+PyTorch; later ones start in seconds.
+
 Each output row holds the columns of both sources (a name both catalogues use
 gets a `_2` suffix for the second) and their separation in `sep_arcsec`. The
 coordinate columns are found by their usual names; `--ra-column-1 RAJ2000`
