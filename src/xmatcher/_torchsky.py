@@ -12,10 +12,12 @@ partial import would otherwise fail deep inside a match.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import importlib
 import importlib.util
 import re
+from collections.abc import Iterator
 from types import ModuleType
 
 from .exceptions import CrossMatchError
@@ -64,3 +66,22 @@ def require(name: str, feature: str) -> ModuleType:
     if mod is None:
         raise CrossMatchError(f"{feature} requires torchsky>={_MIN_TEXT}: {INSTALL_HINT}")
     return mod
+
+
+@contextlib.contextmanager
+def association_errors() -> Iterator[None]:
+    """Say in xmatcher's words that an association has no solution.
+
+    Torchsky solves for a counterpart shared by no two sources by iteration,
+    which can fail to settle where many sources share their candidates.
+    """
+    try:
+        yield
+    except RuntimeError as exc:
+        if "did not converge" not in str(exc):
+            raise
+        raise CrossMatchError(
+            "The association did not settle: too many sources share the same candidate "
+            "counterparts. Narrow radius_arcsec, or give smaller positional errors if "
+            "the catalogues' are overestimated."
+        ) from exc

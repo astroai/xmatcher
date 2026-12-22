@@ -257,7 +257,7 @@ def test_nway_match_cli_end_to_end(tmp_path):
     assert exc.value.code == 2
 
 
-def test_nway_cli_runs_the_full_association_with_priors_and_budget(tmp_path):
+def test_nway_cli_runs_the_full_association_with_priors(tmp_path):
     from xmatcher.cli import main
 
     frames, _ = _scene(seed=7, n=200, n_bg=1600)
@@ -268,7 +268,6 @@ def test_nway_cli_runs_the_full_association_with_priors_and_budget(tmp_path):
         paths.append(str(path))
     out = tmp_path / "nway.parquet"
     argv = ["match", *paths, "-r", "30", "--nway", "--prior-columns", "mag"]
-    argv += ["--max-combinations-per-source", "50"]
     for i in (1, 2, 3):
         argv += [f"--ra-err-column-{i}", "err", f"--dec-err-column-{i}", "err"]
     assert main([*argv, "-o", str(out)]) == 0
@@ -276,6 +275,77 @@ def test_nway_cli_runs_the_full_association_with_priors_and_budget(tmp_path):
     assert {"p_match", "log_lr", "p_any", "nway_best"} <= set(result.columns)
     # matches="all" (the default) keeps several hypotheses per primary.
     assert result.height > result["nway_best"].sum()
+
+
+def _crowded_scene(n_cats: int = 4, per_circle: float = 20.0, n: int = 12):
+    """Precise catalogues around coarse primaries, ``per_circle`` sources within 3 arcsec."""
+    rng = np.random.default_rng(3)
+    side = 0.02
+    n_true = int(per_circle / (np.pi * (3 / 3600) ** 2) * side**2)
+    ra, dec = 10 + rng.uniform(0, side, n_true), rng.uniform(0, side, n_true)
+    frames = []
+    for c in range(n_cats):
+        rows = np.arange(n) if c == 0 else np.flatnonzero(rng.uniform(size=n_true) < 0.9)
+        sigma = 1.0 if c == 0 else 0.05
+        offset = rng.normal(0, sigma / math.sqrt(2) / 3600, (2, rows.size))
+        frames.append(
+            pl.DataFrame({"id": rows, "ra": ra[rows] + offset[0], "dec": dec[rows] + offset[1]})
+        )
+    errors = {f"default_pos_error_arcsec_{c + 1}": 0.05 if c else 1.0 for c in range(n_cats)}
+    return frames, errors
+
+
+def test_nway_in_a_crowded_field_ranks_every_combination():
+    """Above 10,000 combinations of a source torchsky 0.6.0 searched them one
+    by one and stopped with "OverflowError: math range error"."""
+    frames, errors = _crowded_scene()
+    result = CrossMatch().nway_match(frames, radius_arcsec=3.0, matches="all", **errors)
+    assert result is not None
+    per_source = result.group_by("id").agg(
+        pl.len(), pl.col("p_match").sum(), pl.col("p_any").first()
+    )
+    assert per_source["len"].max() > 10_000
+    # With "no counterpart", the posteriors of a source add up to 1.
+    np.testing.assert_allclose(per_source["p_match"], per_source["p_any"], atol=1e-9)
+    best = result.filter("nway_best").drop_nulls(["id_2", "id_3", "id_4"])
+    # Three precise positions of one object: the combination never mixes objects.
+    assert best.height > 0
+    assert best.filter(
+        (pl.col("id_2") != pl.col("id_3")) | (pl.col("id_2") != pl.col("id_4"))
+    ).is_empty()
+
+
+def test_nway_beyond_the_memory_stops_first(monkeypatch):
+    from xmatcher import nway
+
+    frames, errors = _crowded_scene()
+    monkeypatch.setattr(nway, "_COMBINATION_BYTES", 2**40)
+    with pytest.raises(
+        CrossMatchError, match=r"candidates in the other catalogues\. Narrow radius"
+    ):
+        CrossMatch().nway_match(frames, radius_arcsec=3.0, **errors)
+
+
+@pytest.mark.parametrize("function", ["associate", "associate_many"])
+def test_an_association_that_does_not_settle_is_an_xmatcher_error(monkeypatch, function):
+    """Torchsky's message names an option that xmatcher does not have."""
+    import torchsky.catalogs
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("exclusive association did not converge; pass exclusive=False")
+
+    monkeypatch.setattr(torchsky.catalogs, function, fail)
+    frames, _ = _scene(seed=7, n=20, n_bg=40)
+    n = 2 if function == "associate" else 3
+    errors = {key: value for key, value in _ERRORS.items() if int(key[-1]) <= n}
+    with pytest.raises(CrossMatchError, match=r"did not settle.*Narrow radius_arcsec"):
+        CrossMatch().crossmatch_multi(
+            frames[:n],
+            radius_arcsec=30.0,
+            match_method="likelihood-ratio",
+            lr_magnitude_column="mag",
+            **errors,
+        )
 
 
 def test_nway_rejects_options_it_does_not_use(tmp_path, capsys):
@@ -289,6 +359,8 @@ def test_nway_rejects_options_it_does_not_use(tmp_path, capsys):
         paths.append(str(path))
     assert main(["match", *paths, "--nway", "--post-match-filter", "sep_arcsec < 1"]) == 2
     assert "--nway does not use --post-match-filter" in capsys.readouterr().err
+    assert main(["match", *paths, "--nway", "--max-combinations-per-source", "9"]) == 2
+    assert "--nway does not use --max-combinations-per-source" in capsys.readouterr().err
     with pytest.raises(SystemExit) as exc:
         main(["match", *paths, "--nway", "--fof"])
     assert exc.value.code == 2

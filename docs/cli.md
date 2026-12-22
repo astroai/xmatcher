@@ -251,7 +251,7 @@ where the table says otherwise.
 | `--rate-limit-rps FLOAT` | `cache.rate_limit_rps`, else `1.0` | Requests/sec rate limit when mirroring remote catalogues. |
 | `--cache-root PATH` | `XMATCHER_CACHE_ROOT`, then `cache.root`, then `~/.cache/xmatcher` | Durable cache root for mirrored HATS catalogues. |
 | `--task-rows INT` | `2000000` | Target rows per Ray chunk task. |
-| `--max-combinations-per-source INT` | `10000` | Maximum counterpart combinations per source with `ray-union` or `--nway` (`0`: no limit with `--nway`). |
+| `--max-combinations-per-source INT` | `10000` | Maximum counterpart combinations per source with `ray-union`. |
 | `--chunk-memory-gib FLOAT` | `8.0` | Largest estimated task memory in GiB (input pools and one output block, from the column types). |
 | `--anchor-id-name COL` | `source_id` | Output name of the anchor catalogue's ID column (`ray-anchor` only). |
 | `--anchor-partitions ORDER/PIX,…` | all | Process only these anchor HATS partitions, e.g. a pilot (`ray-anchor` only); `hats.properties` names the subset as `xmatcher_anchor_partitions`. |

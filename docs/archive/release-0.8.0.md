@@ -16,7 +16,7 @@ It breaks code written for 0.7: see [Upgrading](#upgrading-from-07).
   counterpart, and the probability of a chance match.
   `xmatcher qa-match FILE` summarises and checks a result.
 - `xmatcher match --nway` runs the Bayesian association of three or more
-  catalogues, until now only in Python.
+  catalogues, until now only in Python, and works in crowded fields.
 - `epoch_candidates` finds every reference source with proper motion that
   comes within the radius of a measurement during its own epoch, or during the
   window it was taken in.
@@ -69,6 +69,8 @@ It breaks code written for 0.7: see [Upgrading](#upgrading-from-07).
   every match failed.
 - `cdshealpix` is a core dependency. The `ml` extra no longer installs
   LightGBM.
+- The Ray extras accept any Ray from 2.61.0, not only that version. To join a
+  cluster, install its Ray version.
 - The package ships its type annotations (`py.typed`).
 
 ## Upgrading from 0.7

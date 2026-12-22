@@ -123,16 +123,17 @@ def _likelihood_ratio_scoring(
             left_src.name,
             left.height,
         )
-    res = catalogs.associate(
-        catalogue(left, left_src),
-        catalogue(right, right_src),
-        gate_pvalue=1e-4,
-        max_radius_arcsec=float(spec.radius_arcsec),
-        epoch=None,
-        completeness=q,
-        terms=terms,
-        assign="none",
-    )
+    with _torchsky.association_errors():
+        res = catalogs.associate(
+            catalogue(left, left_src),
+            catalogue(right, right_src),
+            gate_pvalue=1e-4,
+            max_radius_arcsec=float(spec.radius_arcsec),
+            epoch=None,
+            completeness=q,
+            terms=terms,
+            assign="none",
+        )
     li = res.left_index.numpy().astype(np.int64)
     rj = res.right_index.numpy().astype(np.int64)
     sep = res.separation_arcsec.numpy().astype(float)

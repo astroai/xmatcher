@@ -765,10 +765,10 @@ row per counterpart hypothesis with `p_match`, `log_lr`, `p_any` and
 `nway_best` (`matches="all"` by default; `matches="best"` keeps each primary's
 MAP hypothesis), one colour term secondary − primary per `prior_columns` entry
 (CLI `--prior-columns`), and each catalogue's completeness fitted by EM unless
-`lr_counterpart_fraction` (CLI `--lr-counterpart-fraction`) fixes it. Primaries
-with more than `max_combinations_per_source` hypotheses (CLI
-`--max-combinations-per-source`, default 10,000) are enumerated best-first with
-a bound on the mass left out. Other match options are an error. See
+`lr_counterpart_fraction` (CLI `--lr-counterpart-fraction`) fixes it. Every
+hypothesis is enumerated, at about 1 kB each; in a field too crowded for the
+computer's memory the command stops at once and names the most crowded source.
+Other match options are an error. See
 [algorithms §6C](algorithms.md#c-simultaneous-n-way-association-nway_match-match_methodlikelihood-ratio-with-n-ge-3).
 
 ### G. Machine-learning classifiers (`match_method="ml"`, `match_method="xgb"`)

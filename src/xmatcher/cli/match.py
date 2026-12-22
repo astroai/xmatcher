@@ -606,10 +606,7 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
         "--max-combinations-per-source",
         metavar="COUNT",
         type=int,
-        help=more(
-            "Maximum counterpart combinations per source with ray-union or --nway "
-            "(default 10,000; 0 = no limit with --nway)."
-        ),
+        help=more("Maximum counterpart combinations per source with ray-union (default 10,000)."),
     )
     g_ray.add_argument(
         "--chunk-memory-gib",

@@ -105,7 +105,10 @@ Releases (`xmatcher.releases`):
 - `--diagnostics` (`diagnostics=True`) adds `n_within`, `second_sep_arcsec`,
   `shared_right_count` and `chance_match_prob` to each pair.
 - `xmatcher qa-match FILE` summarises and checks a match result.
-- `xmatcher match --nway` runs the Bayesian N-way association.
+- `xmatcher match --nway` runs the Bayesian N-way association. It ranks every
+  combination of counterparts, also in crowded fields, where it failed with
+  "math range error". A field with more combinations than memory holds is an
+  error before the association starts, naming the most crowded source.
 - `epoch_candidates` finds the reference sources with proper motion that come
   within the radius of each measurement at its own epoch, or during the window
   it was taken in.
@@ -139,6 +142,8 @@ Releases (`xmatcher.releases`):
 - `polars>=1.41.1` is required: every match failed with older versions that
   0.7.3 allowed. `cdshealpix` is a core dependency, and the `hats` extra needs
   hats 0.12 or later.
+- The `ray`, `hats-ray` and `all` extras accept any Ray from 2.61.0. They
+  required exactly the version of one cluster.
 - HATS trees are written with a `hats.properties` file, the HATS v1.0 name.
   Trees with the older `properties` are still read.
 - Usage errors name the option or command that was probably meant, in the words

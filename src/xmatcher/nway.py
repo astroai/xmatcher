@@ -8,8 +8,8 @@ hypothesis.
 
 from __future__ import annotations
 
-import logging
 import math
+import os
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -22,8 +22,6 @@ from .results import LOG_LR_COLUMN, PMATCH_COLUMN, SEP_COLUMN, result_names
 from .scoring import _lr_photometric_term
 from .sources import CatalogueSource
 
-logger = logging.getLogger(__name__)
-
 NWAY_BEST_COLUMN = "nway_best"
 NWAY_P_ANY_COLUMN = "p_any"
 
@@ -33,6 +31,10 @@ _NWAY_MATCHES = frozenset({"best", "all"})
 
 # chi-square (2 dof) gate of the N-way association, as for match_method="likelihood-ratio".
 _NWAY_GATE_PVALUE = 1e-4
+
+# Memory torchsky's enumeration takes for one combination of counterparts, at
+# its peak (measured with three to five catalogues).
+_COMBINATION_BYTES = 1000
 
 
 # --------------------------------------------------------------------------- #
@@ -48,11 +50,10 @@ class NWayAssociation:
     ``log_lr`` is the natural log of the hypothesis' likelihood ratio against
     "no counterpart", with the completeness priors divided out (with two
     catalogues it is the pairwise ``match_method="likelihood-ratio"`` likelihood ratio).
-    ``best`` flags each primary's MAP hypothesis. ``p_any`` and
-    ``residual_mass`` (the certified posterior mass of hypotheses that were not
-    enumerated) are per primary; ``completeness`` per catalogue (1 for the
-    primary). ``sep_arcsec[h, c - 1]`` is the separation of catalogue ``c``'s
-    member from the primary (NaN when absent).
+    ``best`` flags each primary's MAP hypothesis. ``p_any`` is per primary;
+    ``completeness`` per catalogue (1 for the primary). ``sep_arcsec[h, c - 1]``
+    is the separation of catalogue ``c``'s member from the primary (NaN when
+    absent).
     """
 
     members: np.ndarray
@@ -60,7 +61,6 @@ class NWayAssociation:
     log_lr: np.ndarray
     best: np.ndarray
     p_any: np.ndarray
-    residual_mass: np.ndarray
     completeness: list[float]
     sep_arcsec: np.ndarray
 
@@ -99,14 +99,11 @@ def _nway_catalog(catalogs, df: pl.DataFrame, src: CatalogueSource):
     )
 
 
-def _has_gated_pair(catalogs, primary, secondary, radius_arcsec: float) -> bool:
-    """Whether any (primary, secondary) pair passes the N-way chi-square gate.
+def _candidate_counts(catalogs, primary, secondary, radius_arcsec: float) -> np.ndarray:
+    """How many secondary rows pass the N-way chi-square gate, per primary row.
 
     The same test as torchsky's association gate (midpoint-frame offset,
-    summed covariances, ``d^2 <= k^2`` and the radius ceiling). A secondary
-    catalogue without one has no counterpart in any hypothesis and is left
-    out of ``associate_many``, which needs at least one candidate per
-    catalogue.
+    summed covariances, ``d^2 <= k^2`` and the radius ceiling).
     """
     import torch  # noqa: PLC0415 - loads with torchsky
 
@@ -115,8 +112,9 @@ def _has_gated_pair(catalogs, primary, secondary, radius_arcsec: float) -> bool:
         primary.lon, primary.lat, secondary.lon, secondary.lat, float(radius_arcsec)
     )
     li, rj = found.left_index, found.right_index
+    n0 = int(primary.lon.numel())
     if li.numel() == 0:
-        return False
+        return np.zeros(n0, dtype=np.int64)
 
     def xyz(lon, lat):
         lon, lat = torch.deg2rad(lon.to(torch.float64)), torch.deg2rad(lat.to(torch.float64))
@@ -132,7 +130,27 @@ def _has_gated_pair(catalogs, primary, secondary, radius_arcsec: float) -> bool:
     d2, _ = ts_assoc.mahalanobis2(delta, tl @ cov_l @ tl.mT + tr @ cov_r @ tr.mT)
     sep = torch.rad2deg(psi) * 3600.0
     keep = (d2 <= ts_assoc.gate_k2(_NWAY_GATE_PVALUE)) & (sep <= radius_arcsec)
-    return bool(keep.any())
+    return torch.bincount(li[keep], minlength=n0).cpu().numpy()
+
+
+def _check_combinations(candidates: list[np.ndarray]) -> None:
+    """Stop before enumerating more combinations of counterparts than memory holds.
+
+    A primary has one per choice of a candidate, or none, in every catalogue.
+    """
+    combinations = np.prod([counts + 1.0 for counts in candidates], axis=0)
+    needed = float(combinations.sum()) * _COMBINATION_BYTES
+    memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    if needed <= memory:
+        return
+    worst = int(combinations.argmax())
+    raise CrossMatchError(
+        f"N-way association: the sources have {combinations.sum():,.0f} combinations of "
+        f"counterparts, which need about {needed / 1024**3:,.0f} GiB of memory; this computer "
+        f"has {memory / 1024**3:,.0f} GiB. The most crowded source (row {worst} of the matched "
+        f"rows of catalogue 1) has {', '.join(str(int(c[worst])) for c in candidates)} candidates "
+        "in the other catalogues. Narrow radius_arcsec, or match one cone of the sky at a time."
+    )
 
 
 def _angular_separation_arcsec(
@@ -158,8 +176,6 @@ def nway_associate(
     color_column: str | None = None,
     same_band_columns: list[str] | tuple[str, ...] = (),
     completeness: float | None = None,
-    budget: int = 4096,
-    exclusive: bool = True,
 ) -> NWayAssociation:
     """N-way association of ``frames[0]`` (primary) with the other catalogues.
 
@@ -169,8 +185,8 @@ def nway_associate(
     positions share one true position (Budavari & Szalay 2008, full
     covariances), each catalogue's completeness and background density, and the
     photometric terms. Candidates pass a chi-square gate (p = 1e-4) and the
-    ``radius_arcsec`` ceiling. With ``exclusive=True`` a secondary row is the
-    counterpart of at most one primary (Bethe posteriors).
+    ``radius_arcsec`` ceiling. A secondary row is the counterpart of at most one
+    primary (Bethe posteriors).
 
     Photometric terms (one tuple of ``HistogramRatio`` per secondary, as for
     two catalogues): ``magnitude_columns[c - 1]`` is secondary ``c``'s
@@ -179,8 +195,7 @@ def nway_associate(
     ``same_band_columns`` adds a pair-colour term ``secondary[col] -
     primary[col]`` (the same band measured twice). ``completeness`` fixes
     every secondary's completeness (``lr_counterpart_fraction``); ``None`` fits it by EM.
-    Primaries with more than ``budget`` hypotheses are enumerated best-first
-    with a certified residual mass instead of being truncated.
+    Every hypothesis is enumerated: more than memory holds is an error.
     """
     n_cats = len(frames)
     if n_cats < 2 or len(sources) != n_cats:
@@ -188,20 +203,19 @@ def nway_associate(
     mags = list(magnitude_columns) if magnitude_columns is not None else [None] * (n_cats - 1)
     if len(mags) != n_cats - 1:
         raise CrossMatchError("magnitude_columns needs one entry per secondary catalogue")
-    if budget < 1:
-        raise CrossMatchError("budget must be a positive integer")
     catalogs = _torchsky.require("catalogs", "N-way association")
     n0 = frames[0].height
     all_cats = [
         _nway_catalog(catalogs, frame, src) if frame.height and n0 else None
         for frame, src in zip(frames, sources, strict=True)
     ]
-    active = [
-        c
+    candidates = {
+        c: _candidate_counts(catalogs, all_cats[0], all_cats[c], float(radius_arcsec))
         for c in range(1, n_cats)
         if all_cats[c] is not None
-        and _has_gated_pair(catalogs, all_cats[0], all_cats[c], float(radius_arcsec))
-    ]
+    }
+    # associate_many needs at least one candidate per catalogue.
+    active = [c for c, counts in candidates.items() if counts.any()]
     if n0 == 0 or not active:
         members = np.full((n0, n_cats), -1, dtype=np.int64)
         members[:, 0] = np.arange(n0)
@@ -211,10 +225,10 @@ def nway_associate(
             log_lr=np.zeros(n0),
             best=np.ones(n0, dtype=bool),
             p_any=np.zeros(n0),
-            residual_mass=np.zeros(n0),
             completeness=[1.0] + [0.0] * (n_cats - 1),
             sep_arcsec=np.full((n0, n_cats - 1), np.nan),
         )
+    _check_combinations([candidates[c] for c in active])
     cats = [all_cats[c] for c in [0, *active]]
     terms: list[tuple] = []
     for c in active:
@@ -247,15 +261,17 @@ def nway_associate(
     else:
         q = min(max(float(completeness), 1e-9), 1.0 - 1e-9)
         comp = [q] * len(active)
-    res = catalogs.associate_many(
-        cats,
-        gate_pvalue=_NWAY_GATE_PVALUE,
-        max_radius_arcsec=float(radius_arcsec),
-        completeness=comp,
-        terms=terms if any(terms) else None,
-        budget=int(budget),
-        exclusive=exclusive,
-    )
+    with _torchsky.association_errors():
+        res = catalogs.associate_many(
+            cats,
+            gate_pvalue=_NWAY_GATE_PVALUE,
+            max_radius_arcsec=float(radius_arcsec),
+            completeness=comp,
+            terms=terms if any(terms) else None,
+            # Beyond its budget torchsky searches one combination at a time, which
+            # overflows in 0.6.0 and is slower than enumerating them all.
+            budget=2**62,
+        )
     sub = res.members.cpu().numpy().astype(np.int64)
     n_hyp = sub.shape[0]
     members = np.full((n_hyp, n_cats), -1, dtype=np.int64)
@@ -282,20 +298,12 @@ def nway_associate(
         dec_c = frames[c][sources[c].dec_column or "dec"].cast(pl.Float64).to_numpy()
         p, m = members[on, 0], members[on, c]
         sep[on, c - 1] = _angular_separation_arcsec(ra0[p], dec0[p], ra_c[m], dec_c[m])
-    residual = res.residual_mass.detach().cpu().numpy()
-    if residual.size and float(residual.max()) > 0.0:
-        logger.info(
-            "N-way association: %d primaries enumerated best-first (max residual mass %.2g).",
-            int((residual > 0.0).sum()),
-            float(residual.max()),
-        )
     return NWayAssociation(
         members=members,
         posterior=np.clip(res.posterior.detach().cpu().numpy(), 0.0, 1.0),
         log_lr=log_lr,
         best=best,
         p_any=np.clip(res.p_any.detach().cpu().numpy(), 0.0, 1.0),
-        residual_mass=residual,
         completeness=full_comp,
         sep_arcsec=sep,
     )
@@ -316,12 +324,9 @@ def with_row_numbers(
             for index, numbers in zip(assoc.members.T, rows, strict=True)
         ]
     )
-    per_primary = {}
-    for name in ("p_any", "residual_mass"):
-        values = np.full(n_primary, np.nan)
-        values[rows[0]] = getattr(assoc, name)
-        per_primary[name] = values
-    return replace(assoc, members=members, **per_primary)
+    p_any = np.full(n_primary, np.nan)
+    p_any[rows[0]] = assoc.p_any
+    return replace(assoc, members=members, p_any=p_any)
 
 
 def build_nway_frame(

@@ -312,7 +312,6 @@ def nway_match(
     *,
     radius_arcsec: float = 1.0,
     prior_columns: list[str] | None = None,
-    max_combinations_per_source: int = 10_000,
     hats_split_rows: int = 100_000,
     progress_cb: Callable[[str], None] | None = None,
     **params: Any,
@@ -334,9 +333,9 @@ and correlations, propagated epoch covariances, or an explicit
 per-catalogue error floor), used in full. Candidates pass a $\chi^2_2$ gate
 ($p = 10^{-4}$) and the `radius_arcsec` ceiling.
 
-- `max_combinations_per_source`: primaries with more hypotheses are enumerated
-  best-first, with a certified bound on the omitted posterior mass; `0`
-  enumerates every hypothesis.
+- Every hypothesis is enumerated, at about 1 kB each. When the computer's
+  memory cannot hold them, the call stops before the association and names the
+  most crowded source.
 - `hats_split_rows`: maximum rows per HEALPix pixel for `.hats` output.
 - `engine`: `"auto"` or `"fast"`; the association runs in process, and any
   other engine is an `OptionError`.
@@ -355,8 +354,7 @@ returns each primary's maximum a posteriori (MAP) hypothesis. See
 Any other keyword set to a non-default value (`match_method`, `keep_rows`,
 `post_match_filter`, `extra_distance_columns`, `probabilistic`, `columns_<n>`, Ray
 options, ...) raises `CrossMatchError`: N-way association does not use it.
-On the CLI: `xmatcher match CAT1 CAT2 CAT3 --nway [--prior-columns COLS]
-[--max-combinations-per-source N]`.
+On the CLI: `xmatcher match CAT1 CAT2 CAT3 --nway [--prior-columns COLS]`.
 
 **Output columns**, after every catalogue's columns (suffixed `_2`, `_3`, ...
 on collision; null for absent members):
@@ -380,9 +378,7 @@ catalogues** runs the same association with these differences:
 - `keep_rows="matched"` (default) keeps primaries with a counterpart,
   `"all-from-1"` adds primaries without one; other join types, `post_match_filter`,
   `extra_distance_columns`, `prior_columns` and `probabilistic` raise
-  `CrossMatchError`;
-- at most 4096 hypotheses per primary are enumerated before the bounded
-  best-first cut.
+  `CrossMatchError`.
 
 ---
 

@@ -444,7 +444,7 @@ $$
 - $\nu_c$ is catalogue $c$'s background surface density over its footprint.
 - $\rho_c = q_c/b_c$ is the photometric ratio of the member (1 without terms): the secondary's magnitude (`lr_magnitude_column`, or `lr_magnitude_column_<n>` for catalogue $n$), the colour against `lr_primary_magnitude_column`, and, for `nway_match`, one colour term secondary − primary per `prior_columns` entry. Each is a histogram ratio learnt by EM, as in [section 6A](#a-sutherland--saunders-1992-likelihood-ratio-match_methodlikelihood-ratio).
 
-Candidates pass the same $\chi^2_2$ gate ($p = 10^{-4}$) and the `radius_arcsec` ceiling. A secondary catalogue with no gated pair is left out (completeness 0). Each secondary source is the counterpart of at most one primary (Bethe posteriors of that constraint). Primaries with more hypotheses than the budget (4096 for `match_method="likelihood-ratio"`; `max_combinations_per_source`, CLI `--max-combinations-per-source`, default 10,000, for `nway_match`, where 0 means no limit) are enumerated best-first, and the posterior mass left out is bounded rather than silently dropped.
+Candidates pass the same $\chi^2_2$ gate ($p = 10^{-4}$) and the `radius_arcsec` ceiling. A secondary catalogue with no gated pair is left out (completeness 0). Each secondary source is the counterpart of at most one primary (Bethe posteriors of that constraint). Every hypothesis is enumerated; more than the computer's memory holds is an error.
 
 `match_method="likelihood-ratio"` with three or more catalogues accepts `keep_rows="matched"` or `"all-from-1"` (which adds a null-score row for each primary without a counterpart) and rejects `post_match_filter`, `extra_distance_columns`, `prior_columns` and `probabilistic`.
 

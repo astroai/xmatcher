@@ -1801,7 +1801,6 @@ class CrossMatch:
                 output_file,
                 radius_arcsec=req.spec.radius_arcsec,
                 same_band_columns=[],
-                budget=4096,
                 matches=req.spec.matches,
                 keep_unmatched=req.spec.keep_rows == "all-from-1",
                 score_column="reliability",
@@ -1941,7 +1940,6 @@ class CrossMatch:
         *,
         radius_arcsec: float = 1.0,
         prior_columns: list[str] | None = None,
-        max_combinations_per_source: int = 10_000,
         hats_split_rows: int = 100_000,
         progress_cb: Callable[[str], None] | None = None,
         **params: Any,
@@ -1975,10 +1973,6 @@ class CrossMatch:
             Bands measured in every catalogue. Each adds, per secondary, a
             pair-colour likelihood ratio ``secondary[col] - primary[col]`` learnt
             by EM (:class:`torchsky.catalogs.HistogramRatio`).
-        max_combinations_per_source : int
-            Primaries with more hypotheses are enumerated best-first, with a
-            certified bound on the posterior mass left out (no silent cut);
-            0 enumerates every hypothesis.
         hats_split_rows : int
             Max rows per HEALPix pixel for .hats output (default 100 000).
         **params
@@ -2013,9 +2007,6 @@ class CrossMatch:
             raise CrossMatchError(
                 "nway_match requires at least 2 catalogues, got %d" % len(catalogues)
             )
-        value = max_combinations_per_source
-        if isinstance(value, bool) or not np.isfinite(value) or int(value) != value or value < 0:
-            raise CrossMatchError("max_combinations_per_source must be an integer >= 0")
         lr_counterpart_fraction = params.get("lr_counterpart_fraction")
         if lr_counterpart_fraction is not None and not 0.0 <= float(lr_counterpart_fraction) <= 1.0:
             raise OptionError("lr_counterpart_fraction must be finite and in [0, 1]")
@@ -2024,7 +2015,6 @@ class CrossMatch:
             output_file,
             radius_arcsec=radius_arcsec,
             same_band_columns=list(prior_columns or []),
-            budget=int(max_combinations_per_source) or 2**62,
             matches=params.get("matches") or "all",
             keep_unmatched=False,
             score_column=PMATCH_COLUMN,
@@ -2044,7 +2034,6 @@ class CrossMatch:
         *,
         radius_arcsec: float,
         same_band_columns: list[str],
-        budget: int,
         matches: str,
         keep_unmatched: bool,
         score_column: str,
@@ -2145,7 +2134,6 @@ class CrossMatch:
             color_column=color_column,
             same_band_columns=same_band_columns,
             completeness=completeness,
-            budget=budget,
         )
         result = _nway.build_nway_frame(
             frames,
