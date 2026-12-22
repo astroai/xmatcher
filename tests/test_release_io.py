@@ -238,3 +238,34 @@ def test_release_modules_live_only_in_their_subpackage():
         assert name not in xmatcher.__all__ and not hasattr(xmatcher, name)
         with pytest.raises(ModuleNotFoundError):
             importlib.import_module(f"xmatcher.{module}")
+
+
+def test_release_failures_are_crossmatch_errors(tmp_path):
+    from xmatcher.exceptions import CrossMatchError, OptionError
+    from xmatcher.releases.association import AssociationComponentMember
+    from xmatcher.releases.candidates import verify_candidate_release, write_candidate_release
+    from xmatcher.releases.observations import source_inventory, write_observation_release
+    from xmatcher.releases.release_io import ReleaseError, ReleaseExistsError
+
+    source = _observation_source()
+    write_observation_release(tmp_path / "taken", [source], provenance={})
+    with pytest.raises(ReleaseExistsError) as exists:
+        write_observation_release(tmp_path / "taken", [source], provenance={})
+    assert isinstance(exists.value, CrossMatchError)
+    with pytest.raises(OptionError, match="radius_arcsec"):
+        write_candidate_release(tmp_path / "new", [source], radius_arcsec=-1.0)
+    with pytest.raises(ReleaseError, match="unsupported candidate release"):
+        verify_candidate_release(tmp_path / "taken")
+    with pytest.raises(ReleaseError, match="member_id"):
+        AssociationComponentMember("release", "")
+    # Raised inside the Polars plan that hashes the IDs.
+    blank = _observation_source()
+    blank._frame = pl.LazyFrame({"id": ["a", " "], "ra": [1.0, 2.0], "dec": [0.0, 0.0]})
+    with pytest.raises(CrossMatchError, match="native identifier"):
+        source_inventory(blank).collect(engine="streaming")
+    # A dated row that cannot be moved to the target epoch fails in the match.
+    blank._frame = pl.LazyFrame({"id": [1], "ra": [1.0], "dec": [0.0]})
+    blank.epoch, blank.release_namespace = 2000.0, "pilot:dr2"
+    with pytest.raises(CrossMatchError, match="proper motion"):
+        write_candidate_release(tmp_path / "new", [source, blank], target_epoch=2016.0)
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["taken"]

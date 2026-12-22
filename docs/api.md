@@ -1107,7 +1107,7 @@ from xmatcher.releases.association import (
 #### `AssociationRecord`
 
 A frozen dataclass for one evaluated candidate pair. Construction validates
-every field and raises `ValueError` on violations.
+every field and raises `ReleaseError` on violations.
 
 | Field | Meaning |
 |---|---|
@@ -1178,6 +1178,9 @@ CrossMatchError          (base class; matching and request errors)
 ├── ConfigError          (missing, malformed or invalid registry YAML)
 │   └── ReadOnlyRootError (a write inside a read-only community root)
 ├── InputError           (unreadable or unsupported input or output)
+│   └── ReleaseError     (an invalid release, or an invalid record or table for
+│       │                 one; also a ValueError; in xmatcher.releases.release_io)
+│       └── ReleaseExistsError (the release path exists; also a FileExistsError)
 ├── OptionError          (invalid MatchSpec/MatchRequest value, or an option
 │                         combination no execution path runs; also a ValueError)
 ├── UnknownOptionError   (unknown **params keyword; also a TypeError)

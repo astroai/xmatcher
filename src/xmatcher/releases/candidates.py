@@ -17,13 +17,20 @@ from pathlib import Path
 
 import polars as pl
 
-from ..exceptions import CrossMatchError
+from ..exceptions import OptionError
 from ..io_utils import FrameLike, to_lazy
 from ..matchers import MatchSpec
 from ..out_of_core import match_to_output
 from ..request import MatchRequest
 from ..sources import CatalogueSource
-from .release_io import canonical_json, content_id, file_sha256, publish_directory, write_durable
+from .release_io import (
+    ReleaseError,
+    canonical_json,
+    content_id,
+    file_sha256,
+    publish_directory,
+    write_durable,
+)
 
 # v2: prefixed file checksums, no score semantics (pairs carry no score), and
 # verified namespace-order, epoch and survey-pair invariants.
@@ -70,12 +77,10 @@ def write_candidate_release(
     from .observations import source_inventory, validate_source_inventory
 
     output = Path(directory)
-    if output.exists() or output.is_symlink():
-        raise FileExistsError(f"candidate release path already exists: {output}")
     if not sources or any(not source.is_local for source in sources):
-        raise ValueError("sources must contain local CatalogueSource inputs")
+        raise ReleaseError("sources must contain local CatalogueSource inputs")
     if any(source.frame.lower() != "icrs" for source in sources):
-        raise ValueError(
+        raise ReleaseError(
             "candidate releases require ICRS coordinates; transform other frames first"
         )
     if (
@@ -84,33 +89,33 @@ def write_candidate_release(
         or not math.isfinite(radius_arcsec)
         or not 0 < radius_arcsec <= 180 * 3600
     ):
-        raise ValueError("radius_arcsec must be finite and in (0, 648000]")
+        raise OptionError("radius_arcsec must be finite and in (0, 648000]")
     if (
         isinstance(memory_budget_bytes, bool)
         or not isinstance(memory_budget_bytes, int)
         or memory_budget_bytes < 1024
     ):
-        raise ValueError("memory_budget_bytes must be at least 1024")
+        raise OptionError("memory_budget_bytes must be at least 1024")
     if target_epoch is not None and (
         isinstance(target_epoch, bool)
         or not isinstance(target_epoch, (int, float))
         or not math.isfinite(target_epoch)
         or target_epoch <= 0
     ):
-        raise ValueError("target_epoch must be a finite positive Julian year")
+        raise OptionError("target_epoch must be a finite positive Julian year")
     raw_namespaces = [source.release_namespace for source in sources]
     if any(not isinstance(value, str) or not value.strip() for value in raw_namespaces):
-        raise ValueError("every source needs a release_namespace")
+        raise ReleaseError("every source needs a release_namespace")
     namespaces = [str(value) for value in raw_namespaces]
     if len(set(namespaces)) != len(namespaces):
-        raise ValueError("release_namespace must be unique across sources")
+        raise ReleaseError("release_namespace must be unique across sources")
     ordered = sorted(zip(namespaces, sources, strict=True), key=lambda item: item[0])
     namespaces = [name for name, _ in ordered]
     combinations = list(itertools.combinations(namespaces, 2))
     if survey_pairs is not None:
         requested = {tuple(sorted(pair)) for pair in survey_pairs}
         if not requested <= set(combinations):
-            raise ValueError("survey_pairs must name distinct registered release namespaces")
+            raise OptionError("survey_pairs must name distinct registered release namespaces")
         combinations = sorted(requested)
     with publish_directory(output, what="candidate release") as temporary:
         scratch = temporary / "scratch"
@@ -133,7 +138,7 @@ def write_candidate_release(
                 .item()
             )
             if invalid:
-                raise ValueError(f"{namespace} contains invalid coordinates")
+                raise ReleaseError(f"{namespace} contains invalid coordinates")
             motion_fields = {
                 "pm_ra_column": source.pm_ra_column,
                 "pm_dec_column": source.pm_dec_column,
@@ -198,10 +203,7 @@ def write_candidate_release(
                 partition_order=partition_order,
                 scratch_dir=scratch,
             )
-            try:
-                statistics.append(match_to_output(request, left, right, resumable=False))
-            except CrossMatchError as exc:
-                raise ValueError(str(exc)) from exc
+            statistics.append(match_to_output(request, left, right, resumable=False))
             pair_path = scratch / f"pairs-{index}.parquet"
             pl.scan_parquet(raw_path).select(
                 "source_id",
@@ -294,14 +296,14 @@ def _verified_parameters(manifest: dict) -> tuple[float, float | None, list[tupl
         or any(not isinstance(name, str) or not name.strip() for name in namespaces)
         or namespaces != sorted(set(namespaces))
     ):
-        raise ValueError("input_release_ids must be sorted, unique release namespaces")
+        raise ReleaseError("input_release_ids must be sorted, unique release namespaces")
     parameters = manifest["parameters"]
     if not isinstance(parameters, dict) or set(parameters) != {
         "radius_arcsec",
         "target_epoch",
         "survey_pairs",
     }:
-        raise ValueError("unexpected candidate release parameters")
+        raise ReleaseError("unexpected candidate release parameters")
     radius = parameters["radius_arcsec"]
     if (
         isinstance(radius, bool)
@@ -309,7 +311,7 @@ def _verified_parameters(manifest: dict) -> tuple[float, float | None, list[tupl
         or not math.isfinite(radius)
         or not 0 < radius <= 648000
     ):
-        raise ValueError("invalid candidate release radius")
+        raise ReleaseError("invalid candidate release radius")
     epoch = parameters["target_epoch"]
     if epoch is not None and (
         isinstance(epoch, bool)
@@ -317,7 +319,7 @@ def _verified_parameters(manifest: dict) -> tuple[float, float | None, list[tupl
         or not math.isfinite(epoch)
         or epoch <= 0
     ):
-        raise ValueError("target_epoch must be null or a finite positive Julian year")
+        raise ReleaseError("target_epoch must be null or a finite positive Julian year")
     raw_pairs = parameters["survey_pairs"]
     if not isinstance(raw_pairs, list) or any(
         not isinstance(pair, list)
@@ -325,10 +327,10 @@ def _verified_parameters(manifest: dict) -> tuple[float, float | None, list[tupl
         or not all(isinstance(name, str) for name in pair)
         for pair in raw_pairs
     ):
-        raise ValueError("survey_pairs must be a list of namespace pairs")
+        raise ReleaseError("survey_pairs must be a list of namespace pairs")
     pairs = [(left, right) for left, right in raw_pairs]
     if pairs != sorted(set(pairs)) or not set(pairs) <= set(itertools.combinations(namespaces, 2)):
-        raise ValueError(
+        raise ReleaseError(
             "survey_pairs must be sorted, unique (smaller, larger) pairs of input_release_ids"
         )
     return float(radius), epoch, pairs
@@ -347,26 +349,26 @@ def verify_candidate_release(directory: str | Path) -> dict:
     root = Path(directory)
     manifest = json.loads((root / "manifest.json").read_text())
     if not isinstance(manifest, dict) or manifest.get("schema_version") != _SCHEMA:
-        raise ValueError("unsupported candidate release schema")
+        raise ReleaseError("unsupported candidate release schema")
     if set(manifest) != _MANIFEST_KEYS:
-        raise ValueError(f"candidate release manifest fields must be {sorted(_MANIFEST_KEYS)}")
+        raise ReleaseError(f"candidate release manifest fields must be {sorted(_MANIFEST_KEYS)}")
     if set(manifest["files"]) != {"sources.parquet", "candidates.parquet"}:
-        raise ValueError("unexpected candidate release files")
+        raise ReleaseError("unexpected candidate release files")
     for name, metadata in manifest["files"].items():
         if file_sha256(root / name) != metadata["sha256"]:
-            raise ValueError(f"checksum mismatch for {name}")
+            raise ReleaseError(f"checksum mismatch for {name}")
         if (
             pl.scan_parquet(root / name).select(pl.len()).collect(engine="streaming").item()
             != metadata["rows"]
         ):
-            raise ValueError(f"row count mismatch for {name}")
+            raise ReleaseError(f"row count mismatch for {name}")
     if manifest["release_id"] != content_id(_SCHEMA, _identity(manifest)):
-        raise ValueError("candidate release manifest identity mismatch")
+        raise ReleaseError("candidate release manifest identity mismatch")
     if (
         manifest["source_count"] != manifest["files"]["sources.parquet"]["rows"]
         or manifest["candidate_count"] != manifest["files"]["candidates.parquet"]["rows"]
     ):
-        raise ValueError("candidate release summary count mismatch")
+        raise ReleaseError("candidate release summary count mismatch")
     radius, target_epoch, survey_pairs = _verified_parameters(manifest)
     sources, pairs = (
         pl.scan_parquet(root / "sources.parquet"),
@@ -378,7 +380,7 @@ def verify_candidate_release(directory: str | Path) -> dict:
         .collect(engine="streaming")
         .item()
     ):
-        raise ValueError("candidate release source outside input_release_ids")
+        raise ReleaseError("candidate release source outside input_release_ids")
     endpoints = pl.concat(
         [pairs.select("source_id"), pairs.select(pl.col("candidate_id").alias("source_id"))]
     )
@@ -388,7 +390,7 @@ def verify_candidate_release(directory: str | Path) -> dict:
         .collect(engine="streaming")
         .item()
     ):
-        raise ValueError("unknown candidate release endpoint")
+        raise ReleaseError("unknown candidate release endpoint")
     joined = pairs.join(
         sources.select("source_id", pl.col("release_namespace").alias("_actual_source")),
         on="source_id",
@@ -421,13 +423,13 @@ def verify_candidate_release(directory: str | Path) -> dict:
         .item()
     )
     if invalid:
-        raise ValueError("invalid candidate separation or endpoint namespace")
+        raise ReleaseError("invalid candidate separation or endpoint namespace")
     if (
         pairs.select((pl.col("source_namespace") >= pl.col("candidate_namespace")).any())
         .collect(engine="streaming")
         .item()
     ):
-        raise ValueError("candidate pair source namespace must sort before its candidate's")
+        raise ReleaseError("candidate pair source namespace must sort before its candidate's")
     declared = pl.LazyFrame(
         {
             "source_namespace": [left for left, _ in survey_pairs],
@@ -441,17 +443,17 @@ def verify_candidate_release(directory: str | Path) -> dict:
         .collect(engine="streaming")
         .item()
     ):
-        raise ValueError("candidate pair outside the declared survey_pairs")
+        raise ReleaseError("candidate pair outside the declared survey_pairs")
     epoch = pl.col("evaluation_epoch_jyear")
     wrong_epoch = epoch.is_not_null() if target_epoch is None else epoch.ne_missing(target_epoch)
     if pairs.select(wrong_epoch.any()).collect(engine="streaming").item():
-        raise ValueError("evaluation_epoch_jyear differs from the release target_epoch")
+        raise ReleaseError("evaluation_epoch_jyear differs from the release target_epoch")
     if (
         pairs.select(pl.struct("source_id", "candidate_id").is_duplicated().any())
         .collect(engine="streaming")
         .item()
     ):
-        raise ValueError("duplicate candidate endpoint pair")
+        raise ReleaseError("duplicate candidate endpoint pair")
     counts = endpoints.group_by("source_id").agg(pl.len().cast(pl.UInt64).alias("_actual_count"))
     invalid_count = (
         sources.join(counts, on="source_id", how="left")
@@ -465,7 +467,7 @@ def verify_candidate_release(directory: str | Path) -> dict:
         .item()
     )
     if invalid_count:
-        raise ValueError("source candidate_count mismatch")
+        raise ReleaseError("source candidate_count mismatch")
     return manifest
 
 
@@ -489,14 +491,14 @@ def normalize_candidate_hypotheses(
     in that declared candidate population. Normalization is not calibration.
     """
     if not isinstance(candidate_namespace, str) or not candidate_namespace.strip():
-        raise ValueError("candidate_namespace must explicitly identify the target population")
+        raise OptionError("candidate_namespace must explicitly identify the target population")
     inventory = to_lazy(sources)
     raw_pairs = to_lazy(candidates)
     namespace_columns = {"source_namespace", "candidate_namespace"}
     names = set(raw_pairs.collect_schema().names())
     if namespace_columns & names:
         if not namespace_columns <= names or "release_namespace" not in inventory.collect_schema():
-            raise ValueError(
+            raise ReleaseError(
                 "namespaced pairs require complete namespace columns and inventory namespaces"
             )
         target_in_inventory = (
@@ -516,7 +518,7 @@ def normalize_candidate_hypotheses(
             .item()
         )
         if not target_in_inventory and pair_count and not target_in_pairs:
-            raise ValueError("candidate_namespace is absent from the supplied namespace evidence")
+            raise ReleaseError("candidate_namespace is absent from the supplied namespace evidence")
         endpoints = pl.concat(
             [
                 raw_pairs.select(
@@ -544,7 +546,7 @@ def normalize_candidate_hypotheses(
             .collect(engine="streaming")
             .item()
         ):
-            raise ValueError("candidate endpoint namespace differs from its inventory namespace")
+            raise ReleaseError("candidate endpoint namespace differs from its inventory namespace")
         forward = raw_pairs.filter(pl.col("candidate_namespace") == candidate_namespace).select(
             "source_id", "candidate_id", log_weight_column
         )
@@ -565,7 +567,7 @@ def normalize_candidate_hypotheses(
         or math.isnan(no_match_log_weight)
         or no_match_log_weight == math.inf
     ):
-        raise ValueError("no-match log weight must be finite or negative infinity")
+        raise OptionError("no-match log weight must be finite or negative infinity")
     if (
         inventory.select(
             pl.col("source_id").is_null().any() | pl.col("source_id").is_duplicated().any()
@@ -573,7 +575,7 @@ def normalize_candidate_hypotheses(
         .collect(engine="streaming")
         .item()
     ):
-        raise ValueError("source IDs must be unique and non-null")
+        raise ReleaseError("source IDs must be unique and non-null")
     invalid = (
         pairs.select(
             (
@@ -588,20 +590,20 @@ def normalize_candidate_hypotheses(
         .item()
     )
     if invalid:
-        raise ValueError("candidate endpoints and log weights must be valid")
+        raise ReleaseError("candidate endpoints and log weights must be valid")
     if (
         pairs.join(inventory, on="source_id", how="anti")
         .select(pl.len())
         .collect(engine="streaming")
         .item()
     ):
-        raise ValueError("candidate references an unknown source")
+        raise ReleaseError("candidate references an unknown source")
     if (
         pairs.select(pl.struct("source_id", "candidate_id").is_duplicated().any())
         .collect(engine="streaming")
         .item()
     ):
-        raise ValueError("duplicate candidate hypothesis")
+        raise ReleaseError("duplicate candidate hypothesis")
     no_match = inventory.with_columns(
         pl.lit(None, dtype=pl.String).alias("candidate_id"),
         pl.lit(no_match_log_weight, dtype=pl.Float64).alias("log_weight"),
@@ -614,7 +616,7 @@ def normalize_candidate_hypotheses(
         .collect(engine="streaming")
         .item()
     ):
-        raise ValueError("every source needs at least one finite log weight")
+        raise ReleaseError("every source needs at least one finite log weight")
     alternatives = alternatives.with_columns(
         (pl.col("log_weight") - pl.col("_max_weight")).exp().alias("_weight")
     )

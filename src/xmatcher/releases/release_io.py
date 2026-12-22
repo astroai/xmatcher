@@ -30,12 +30,28 @@ from typing import Any, Self
 
 import polars as pl
 
+from ..exceptions import InputError
+
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 # Non-empty printable ASCII without quotes, backslashes or surrounding spaces:
 # its JSON spelling is the text in quotes, and it passes the identifier check.
 _PLAIN_TEXT = (
     r"^[\x21\x23-\x5b\x5d-\x7e](?:[\x20\x21\x23-\x5b\x5d-\x7e]*[\x21\x23-\x5b\x5d-\x7e])?$"
 )
+
+
+class ReleaseError(InputError, ValueError):
+    """Raised when a release, or a record or table for one, is not valid.
+
+    Also a :class:`ValueError`, the conventional type for invalid data.
+    """
+
+
+class ReleaseExistsError(ReleaseError, FileExistsError):
+    """Raised when a release path exists or another writer holds it.
+
+    Also a :class:`FileExistsError`: a release is never replaced.
+    """
 
 
 def is_sha256_hex(text: object) -> bool:
@@ -57,13 +73,13 @@ def json_text(values: pl.Series, name: str) -> pl.Series:
     """``json.dumps`` spelling of each identifier, as ``ensure_ascii`` escapes it.
 
     Every value must be non-empty text without surrounding whitespace (by
-    :meth:`str.strip`), or :class:`ValueError` names ``name``.  Plain printable
+    :meth:`str.strip`), or :class:`ReleaseError` names ``name``.  Plain printable
     ASCII, nearly every catalogue identifier, is quoted by Polars; only the
     rest are checked and escaped one by one.
     """
     message = f"{name} must be a non-empty string without surrounding whitespace"
     if values.null_count():
-        raise ValueError(message)
+        raise ReleaseError(message)
     values = values.cast(pl.String)
     plain = values.str.contains(_PLAIN_TEXT)
     spelled = pl.select(pl.lit('"') + pl.lit(values) + pl.lit('"')).to_series()
@@ -72,7 +88,7 @@ def json_text(values: pl.Series, name: str) -> pl.Series:
     escaped = []
     for value in values.filter(~plain).to_list():
         if not value or value != value.strip():
-            raise ValueError(message)
+            raise ReleaseError(message)
         escaped.append(encode_basestring_ascii(value))
     return spelled.scatter((~plain).arg_true(), escaped).rename(values.name)
 
@@ -241,7 +257,7 @@ def _exclusive_lock(path: Path, target: Path, what: str) -> Iterator[None]:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             os.close(descriptor)
-            raise FileExistsError(
+            raise ReleaseExistsError(
                 f"another writer is publishing the {what} at {target} (lock {path})"
             ) from None
         # The previous holder unlinks the file on success; a lock taken on an
@@ -265,7 +281,7 @@ def _exclusive_lock(path: Path, target: Path, what: str) -> Iterator[None]:
 def publish_directory(target: str | os.PathLike[str], *, what: str) -> Iterator[Path]:
     """Yield an empty private directory that becomes ``target`` on success.
 
-    Raises :class:`FileExistsError` when ``target`` exists (before or after the
+    Raises :class:`ReleaseExistsError` when ``target`` exists (before or after the
     build) or another local writer holds its lock.  On any exception the
     temporary directory is removed and nothing is published.
     """
@@ -273,7 +289,7 @@ def publish_directory(target: str | os.PathLike[str], *, what: str) -> Iterator[
 
     def refuse_existing() -> None:
         if target.exists() or target.is_symlink():
-            raise FileExistsError(f"{what} path already exists: {target}")
+            raise ReleaseExistsError(f"{what} path already exists: {target}")
 
     refuse_existing()
     target.parent.mkdir(parents=True, exist_ok=True)

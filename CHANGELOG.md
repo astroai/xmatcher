@@ -313,6 +313,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   names, such as `write_candidate_release` and `source_inventory`, are no
   longer exported from `xmatcher`: import them from their module.
   [docs/releases.md](docs/releases.md) says what each publishes.
+- The release modules raise `ReleaseError` for invalid data or an invalid
+  release, `ReleaseExistsError` for a path that exists and `OptionError` for a
+  bad argument. All are `CrossMatchError`s, as `docs/api.md` promises for every
+  xmatcher error; they raised a bare `ValueError` or `FileExistsError`, and
+  both still catch them.
 - HATS works with hats 0.12 and later: the `hats`, `hats-ray` and `all`
   extras and the Pixi environment require `hats>=0.12`, with no upper bound.
   The HATS writer (`ray-union`, `ray-anchor`, `write_hats`, mirrored
