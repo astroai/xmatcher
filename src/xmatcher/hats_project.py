@@ -19,6 +19,7 @@ import json
 import logging
 import shutil
 import tempfile
+import urllib.error
 import urllib.parse
 from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
@@ -183,26 +184,27 @@ def _project_remote_http(
     progress_cb: Callable[[str], None] | None,
 ) -> dict[str, Any]:
     """Project an HTTPS HATS tree without mirroring every column first."""
-    from .mirror import TokenBucket, _http_request, _remote_hats_listing
+    from .mirror import TokenBucket, _http_request, _is_partition, _remote_hats_listing
 
     root = str(source.access_identifier or "").rstrip("/")
     bucket = TokenBucket(rate_limit_rps or 0.0)
     files = _remote_hats_listing(source, bucket)
-    pixel_files = [
-        entry for entry in files if entry["rel"].endswith(".parquet") and "Norder=" in entry["rel"]
-    ]
+    pixel_files = [entry for entry in files if _is_partition(entry["rel"])]
     if not pixel_files:
         raise CrossMatchError(f"catalogue '{source.name}' has no remote HATS partitions")
 
     import pyarrow.parquet as pq  # noqa: PLC0415
 
-    schema = None
-    meta_body, _ = _http_request(f"{root}/dataset/_common_metadata", bucket)
-    if meta_body and meta_body.startswith(b"PAR1"):
-        schema = pq.read_schema(io.BytesIO(meta_body))
-    if schema is None:
-        first_body, _ = _http_request(f"{root}/{pixel_files[0]['rel']}", bucket)
-        schema = pq.read_schema(io.BytesIO(first_body))
+    try:
+        schema_body, _ = _http_request(f"{root}/dataset/_common_metadata", bucket)
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (403, 404):
+            raise
+        schema_body = None
+    if not schema_body or not schema_body.startswith(b"PAR1"):
+        # The file is optional: a partition has the same schema.
+        schema_body, _ = _http_request(f"{root}/{pixel_files[0]['rel']}", bucket)
+    schema = pq.read_schema(io.BytesIO(schema_body or b""))
     selected = _validate_columns(schema.names, columns, source=source.name)
     props = _remote_properties(root, files, bucket)
     narrow_props = _projected_props(props, selected, source=source)
@@ -220,50 +222,58 @@ def _project_remote_http(
     # other servers ignore the parameter, in which case the first response is
     # the full row group and we select locally.
     chunks = [selected[i : i + 8] for i in range(0, len(selected), 8)]
+
+    def read_file(rel: str) -> pl.DataFrame:
+        """The selected columns of one remote partition file."""
+        frames: list[pl.DataFrame] = []
+        for chunk in chunks:
+            # CDS expects literal commas between column names;
+            # percent-encoding them (`%2C`) is rejected with HTTP 400.
+            # Encode individual names only (brackets and spaces are legal
+            # column characters).
+            query = "columns=" + ",".join(urllib.parse.quote(column, safe="") for column in chunk)
+            body, _ = _http_request(f"{root}/{rel}?{query}", bucket)
+            if set(pq.read_schema(io.BytesIO(body)).names) != set(chunk):
+                # The server ignored `columns`; read the whole file once and
+                # project locally rather than repeating it.
+                table = pq.read_table(io.BytesIO(body), columns=selected)
+                return cast(pl.DataFrame, pl.from_arrow(table))
+            table = pq.read_table(io.BytesIO(body), columns=chunk)
+            frames.append(cast(pl.DataFrame, pl.from_arrow(table)))
+        return pl.concat(frames, how="horizontal")
+
     out = output
     info_rows: list[tuple[int, int, int]] = []
-    for i, entry in enumerate(pixel_files):
-        parts = entry["rel"].removeprefix("dataset/").removesuffix(".parquet").split("/")
-        order = int(parts[0].split("=", 1)[1])
-        pix = int(parts[2].split("=", 1)[1])
+    # A pixel is one file, or the files of an ``Npix=N/`` directory.
+    pixels: dict[tuple[int, int], list[str]] = {}
+    for entry in pixel_files:
+        order, pix = (
+            int(entry["rel"].split(f"{key}=", 1)[1].split("/", 1)[0].split(".", 1)[0])
+            for key in ("Norder", "Npix")
+        )
+        pixels.setdefault((order, pix), []).append(entry["rel"])
+    for i, ((order, pix), rels) in enumerate(pixels.items()):
         dest = out / "dataset" / partition_rel(order, pix)
         if resume and dest.exists():
             _check_resumed(dest, expected)
             count = _parquet_row_count(dest)
         else:
-            frames: list[pl.DataFrame] = []
-            for chunk in chunks:
-                # CDS expects literal commas between column names;
-                # percent-encoding them (`%2C`) is rejected with HTTP 400.
-                # Encode individual names only (brackets and spaces are legal
-                # column characters).
-                query = "columns=" + ",".join(
-                    urllib.parse.quote(column, safe="") for column in chunk
-                )
-                body, _ = _http_request(f"{root}/{entry['rel']}?{query}", bucket)
-                body_schema = pq.read_schema(io.BytesIO(body))
-                if set(body_schema.names) != set(chunk):
-                    # The server ignored `columns`; read the whole row group
-                    # once and project locally rather than repeating it.
-                    table = pq.read_table(io.BytesIO(body), columns=selected)
-                    frames = [cast(pl.DataFrame, pl.from_arrow(table))]
-                    break
-                frames.append(
-                    cast(
-                        pl.DataFrame,
-                        pl.from_arrow(pq.read_table(io.BytesIO(body), columns=chunk)),
-                    )
-                )
-            frame = frames[0]
-            for extra in frames[1:]:
-                frame = frame.hstack(extra.get_columns())
+            frame = pl.concat([read_file(rel) for rel in rels])
             dest.parent.mkdir(parents=True, exist_ok=True)
             _atomic_write_parquet(frame, dest)
             count = frame.height
         info_rows.append((order, pix, count))
-        if progress_cb and (i + 1 == len(pixel_files) or (i + 1) % 100 == 0):
-            progress_cb(f"project-hats: {i + 1}/{len(pixel_files)} remote partitions")
+        if progress_cb and (i + 1 == len(pixels) or (i + 1) % 100 == 0):
+            progress_cb(f"project-hats: {i + 1}/{len(pixels)} remote partitions")
 
+    declared = next((entry["nrows"] for entry in files if "nrows" in entry), None)
+    written = sum(count for _, _, count in info_rows)
+    if declared is not None and written != declared:
+        raise InputError(
+            f"The HATS catalogue '{source.name}' at {root} declares {declared:,} rows but its "
+            f"partitions hold {written:,}, so {out} is incomplete: remove it, and try again "
+            "later or report the difference to the archive."
+        )
     stats = write_hats_metadata(out, info_rows, narrow_props)
     return {"rows": stats["rows"], "columns": selected, "partitions": stats["partitions"]}
 

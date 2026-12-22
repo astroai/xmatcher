@@ -10,7 +10,7 @@ import polars as pl
 import pytest
 from polars.testing import assert_frame_equal
 
-from xmatcher.exceptions import CrossMatchError
+from xmatcher.exceptions import CrossMatchError, InputError
 from xmatcher.hats_project import project_hats
 from xmatcher.mirror import _write_hats_native
 from xmatcher.sources import CatalogueSource
@@ -461,3 +461,36 @@ def test_resume_refuses_a_partition_with_another_schema(
         pl.read_parquet(part).with_columns(pl.col("ra").cast(pl.Float32)).write_parquet(part)
         with pytest.raises(CrossMatchError, match="project-hats resume"):
             run(src, resume=True)
+
+
+def test_column_names_with_spaces_are_projected(tmp_path: Path) -> None:
+    frame = pl.DataFrame({"ra": [10.0], "dec": [0.0], "e_B V": [0.1], "x": [1]})
+    _write_hats_native(frame, tmp_path / "wide", ra_column="ra", dec_column="dec")
+    out = tmp_path / "narrow"
+    project_hats(_source(tmp_path / "wide"), out, ["ra", "dec", "e_B V"], sync=False)
+    assert pl.read_parquet(next(out.rglob("Npix=*.parquet"))).columns == ["ra", "dec", "e_B V"]
+    # The list is separated by spaces; without it readers load every column.
+    assert "hats_cols_default" not in _properties(out)
+
+
+def test_https_projection_joins_directory_partitions(wide_hats: Path, tmp_path: Path) -> None:
+    """Without the optional ``_common_metadata``, and with two files per pixel."""
+    (wide_hats / "dataset" / "_common_metadata").unlink(missing_ok=True)
+    files = sorted(wide_hats.rglob("Npix=*.parquet"))
+    ids = pl.concat([pl.read_parquet(file) for file in files])["id"].sort()
+    for file in files:
+        rows = pl.read_parquet(file)
+        file.unlink()
+        file.with_suffix("").mkdir()
+        rows.head(1).write_parquet(file.with_suffix("") / "part0.parquet")
+        rows.tail(-1).write_parquet(file.with_suffix("") / "part1.parquet")
+    with (wide_hats / "hats.properties").open("a") as handle:
+        handle.write("hats_npix_suffix=/\n")
+    with _Served(wide_hats) as remote:
+        out = tmp_path / "narrow"
+        project_hats(remote, out, ["id", "ra", "dec"], rate_limit_rps=0.0)
+        written = pl.concat([pl.read_parquet(f) for f in out.rglob("Npix=*.parquet")])
+        assert written["id"].sort().equals(ids)
+        next(iter(sorted(wide_hats.rglob("part0.parquet")))).unlink()
+        with pytest.raises(InputError, match="declares 3 rows but its partitions hold 2"):
+            project_hats(remote, tmp_path / "short", ["id", "ra", "dec"], rate_limit_rps=0.0)

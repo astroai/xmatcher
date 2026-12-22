@@ -120,6 +120,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `hats:<name>` refuses a registry short name that several catalogues share,
+  listing them, instead of taking the first.
+- `project-hats` of an HTTP tree works without `dataset/_common_metadata`, joins
+  the files of an `Npix=N/` directory (each replaced the one before), and
+  refuses a tree whose partitions hold other than its declared rows. Column
+  names with spaces no longer fail it after every partition was written.
 - `convert` of a directory of Parquet files keeps the columns that only some
   files have and the keys of a hive layout (`survey=ps1/`); they were dropped
   without a word. Files whose column types cannot be combined are an error.

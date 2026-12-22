@@ -17,7 +17,9 @@ Resolution rules:
 
 - Case-insensitive exact `short_name` (or exact resource title) wins.
 - A unique prefix is accepted (`hats:des_dr2`); an ambiguous one lists the
-  candidates instead of guessing.
+  candidates instead of guessing. Registry short names hold 16 characters:
+  when different catalogues share one, the lookup lists their titles and URLs
+  and takes the title (`hats:"Some Survey DR2"`) or a URL.
 - The registry snapshot is cached under
   `<cache>/registry/hats_registry.json` for seven days and is reused when the
   registry is unreachable, so a name that resolved once keeps working offline.
