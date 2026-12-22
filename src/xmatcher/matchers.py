@@ -164,9 +164,13 @@ class MatchSpec:
     probabilistic: bool = False
     # Epoch to propagate coordinates to before spatial matching (Julian year).
     # Requires pm_ra_column / pm_dec_column + epoch metadata on the catalogue.
-    # Target-epoch skyerr requires measured motion covariance or pm_prior;
-    # unknown motion is an error even with fallback_policy='warn'.
+    # Target-epoch skyerr requires measured motion covariance or pm_prior.
     target_epoch: float | None = None
+    # When True, a row away from ``target_epoch`` that cannot be moved (no
+    # finite proper motion, or no epoch) is an error; by default it keeps its
+    # catalogue position, with a warning.  Target-epoch skyerr always
+    # requires it.
+    require_motion: bool = False
     # When True, sources that lack measured proper motions get a probabilistic
     # drift prior based on Galactic latitude (and optionally magnitude) instead
     # of being treated as stationary.  The drift uncertainty is added in
@@ -191,9 +195,6 @@ class MatchSpec:
     # bound; among candidates within that bound the nearest in N-d feature
     # space is chosen.
     extra_distance_cols: dict[str, float] = field(default_factory=dict)
-    # ``warn`` logs a warning and falls back; ``error`` raises when an engine
-    # cannot honor the requested semantics.
-    fallback_policy: str = "warn"
     # Match every pair at the epoch of its row in the catalogue without proper
     # motions (e.g. 2MASS ``jdate``) instead of at one ``target_epoch``: the
     # catalogue with motions is propagated to each candidate's own epoch, and
@@ -239,8 +240,6 @@ class MatchSpec:
             raise OptionError(
                 "extra_distance_cols must map nonempty names to finite nonnegative weights"
             )
-        if self.fallback_policy not in ("warn", "error"):
-            raise OptionError("fallback_policy must be 'warn' or 'error'")
         if self.matcher not in _MATCHER_KINDS:
             raise OptionError(
                 f"matcher must be one of {sorted(_MATCHER_KINDS)}, got {self.matcher!r}"
@@ -437,32 +436,31 @@ def _has_error_info(src: CatalogueSource) -> bool:
     )
 
 
-def resolve_error_matcher(
+def require_error_columns(
     spec: MatchSpec, left_src: CatalogueSource, right_src: CatalogueSource
-) -> MatchSpec:
-    """``spec`` with the matcher the catalogues' declared errors support.
+) -> None:
+    """Raise when the catalogues lack the positional errors ``spec.matcher`` needs.
 
     ``skyerr`` and ``skyellipse`` need positional errors (error columns, an
-    astrometric covariance or a default error) on both catalogues.  Without
-    them the match is an error under ``fallback_policy="error"`` and for a
-    target-epoch ``skyerr`` (its uncertainty is the science); otherwise it
-    warns and runs ``sky``.  Every path resolves the matcher here once.
+    astrometric covariance or a default error) on both catalogues.  Every
+    path checks them here once.
     """
-    if spec.matcher not in ("skyerr", "skyellipse") or (
-        _has_error_info(left_src) and _has_error_info(right_src)
-    ):
-        return spec
-    if spec.fallback_policy == "error" or (
-        spec.matcher == "skyerr" and spec.target_epoch is not None
-    ):
-        raise CrossMatchError(
-            f"matcher={spec.matcher!r} requires positional errors for the requested science"
+    if spec.matcher not in ("skyerr", "skyellipse"):
+        return
+    missing = [
+        (n, src) for n, src in enumerate((left_src, right_src), start=1) if not _has_error_info(src)
+    ]
+    if missing:
+        raise OptionError(
+            f"matcher={spec.matcher!r} needs the positional errors of both catalogues; "
+            f"{' and '.join(f'catalogue {n} ({src.name!r})' for n, src in missing)} "
+            f"{'has' if len(missing) == 1 else 'have'} none. Set "
+            + " and ".join(
+                f"ra_err_column_{n}/dec_err_column_{n} (or default_pos_error_arcsec_{n})"
+                for n, _ in missing
+            )
+            + "."
         )
-    logger.warning(
-        "Matcher '%s' needs positional errors on both catalogues; falling back to 'sky'.",
-        spec.matcher,
-    )
-    return dataclasses.replace(spec, matcher="sky")
 
 
 def _error_columns(src: CatalogueSource) -> list[str]:
@@ -1619,7 +1617,7 @@ def _can_move(df: pl.DataFrame, src: CatalogueSource) -> bool:
     )
 
 
-def _motion_state(df: pl.DataFrame, src: CatalogueSource, *, fallback_policy: str) -> _MotionState:
+def _motion_state(df: pl.DataFrame, src: CatalogueSource, *, require_motion: bool) -> _MotionState:
     # An undated row of the moving catalogue is dated by the catalogue epoch,
     # as on the fixed side: a NaN epoch would mean "no time difference" for
     # every pair, so the row would silently never move.
@@ -1641,7 +1639,7 @@ def _motion_state(df: pl.DataFrame, src: CatalogueSource, *, fallback_policy: st
         pmdec,
         epoch,
         label="pairwise epochs",
-        fallback_policy=fallback_policy,
+        require_motion=require_motion,
     )
     if parallax is None and src.parallax_column and src.parallax_column in df.columns:
         parallax = df[src.parallax_column].cast(pl.Float64).to_numpy()
@@ -1724,7 +1722,7 @@ def _pairwise_epoch_pairs(
     if mover.height == 0 or fixed.height == 0:
         return empty
     earth = validate_observer(fixed_src.observer) == "earth"
-    state = _motion_state(mover, mover_src, fallback_policy=spec.fallback_policy)
+    state = _motion_state(mover, mover_src, require_motion=spec.require_motion)
     if earth and state.parallax is None:
         logger.warning(
             "pairwise epochs: '%s' was observed from the Earth but '%s' has no parallax "
@@ -1893,7 +1891,7 @@ def sky_match(
         if not spec.ml_color_columns:
             raise CrossMatchError(f"matcher={spec.matcher!r} requires ml_color_columns")
         _ml_classifier(spec.matcher)
-    spec = resolve_error_matcher(spec, left_src, right_src)
+    require_error_columns(spec, left_src, right_src)
 
     from . import stilts
 
@@ -1908,10 +1906,8 @@ def sky_match(
     # ``auto`` is the in-memory torchsky engine on every machine: the result
     # must not depend on whether a JVM and STILTS happen to be installed.
     chosen = "fast" if engine == "auto" else engine
-    if chosen == "stilts" and capabilities.fall_back(
-        "stilts", capabilities.spec_features(engine_spec), spec.fallback_policy
-    ):
-        chosen = "fast"
+    if chosen in capabilities.PATHS:
+        capabilities.require(chosen, capabilities.spec_features(engine_spec))
 
     # --- proper motion propagation (common to all engines) -----------------
     if spec.target_epoch is not None:
@@ -1933,7 +1929,7 @@ def sky_match(
                 matcher=spec.matcher,
                 pm_prior=spec.pm_prior,
                 magnitude_column=spec.pm_prior_magnitude_column,
-                fallback_policy=spec.fallback_policy,
+                require_motion=spec.require_motion,
             ).lazy()
             for lf, src in ((left_lf, left_src), (right_lf, right_src))
         )
@@ -1985,19 +1981,14 @@ def sky_match(
                 java_opts=java_opts,
                 tmpdir=tmpdir,
             )
+        except CrossMatchError:
+            raise
         except Exception as exc:
-            if spec.fallback_policy == "error":
-                raise CrossMatchError(
-                    "engine='stilts' failed under fallback_policy='error'"
-                ) from exc
-            logger.warning("STILTS match failed (%s); falling back to fast engine.", exc)
-            chosen = "fast"
+            raise CrossMatchError(f"engine='stilts' failed: {exc}") from exc
 
     if spec.matcher == "lr":
         # torchsky's association searches with each pair's own gate; an
         # engine search would be discarded.
-        if chosen in capabilities.PATHS:
-            capabilities.fall_back(chosen, capabilities.spec_features(spec), spec.fallback_policy)
         left = _collect_side(left_lf, left_src, "left")
         right = _collect_side(right_lf, right_src, "right")
         l_idx = r_idx = np.zeros(0, dtype=np.int64)

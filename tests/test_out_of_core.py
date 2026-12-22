@@ -562,22 +562,6 @@ def _dense_request(tmp_path: Path, **spec) -> MatchRequest:
     )
 
 
-def test_dense_field_spill_refuses_candidates_beyond_the_budget(tmp_path, monkeypatch):
-    """Every one of the 160,000 pairs is a candidate: under
-    fallback_policy='error' the estimate refuses the match before any zone
-    is matched."""
-    from xmatcher import out_of_core
-
-    def unexpected(*args, **kwargs):
-        raise AssertionError("a zone was matched")
-
-    monkeypatch.setattr(out_of_core, "_match_partition_pair", unexpected)
-    req = _dense_request(tmp_path, fallback_policy="error")
-    with pytest.raises(CrossMatchError, match="candidate pairs .* more than the memory budget"):
-        CrossMatch().crossmatch_request(req)
-    assert not (tmp_path / "matches.parquet").exists()
-
-
 def test_dense_field_spill_warns_of_candidates_beyond_the_budget(tmp_path, monkeypatch, caplog):
     import logging
 

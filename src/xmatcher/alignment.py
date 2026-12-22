@@ -178,13 +178,13 @@ def _space_motion_rows(
     epoch: np.ndarray,
     *,
     label: str,
-    fallback_policy: str,
+    require_motion: bool,
 ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
     """Rows complete and admissible for 6D propagation, with parallax and RV.
 
     Other rows take the angular path.  A complete row faster than half the
-    speed of light is physically inconsistent: an error under
-    ``fallback_policy="error"``, else a warning and the angular path.
+    speed of light is physically inconsistent: an error with
+    ``require_motion``, else a warning and the angular path.
     """
     complete = np.zeros(df.height, dtype=bool)
     if not (
@@ -212,7 +212,7 @@ def _space_motion_rows(
     admissible = np.hypot(transverse_speed, radial_velocity) < 0.5 * 299_792.458
     rejected = complete & ~admissible
     if np.any(rejected):
-        if fallback_policy == "error":
+        if require_motion:
             raise CrossMatchError(
                 "6D space-motion propagation has physically inconsistent velocity rows."
             )
@@ -232,7 +232,7 @@ def _propagate_rows(
     epochs: np.ndarray,
     *,
     covariance: bool,
-    fallback_policy: str,
+    require_motion: bool,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     """Positions of ``df``'s rows at ``target_epoch``, and their 2x2 covariance.
 
@@ -264,7 +264,7 @@ def _propagate_rows(
         pmde,
         epochs,
         label=f"'{src.name}'",
-        fallback_policy=fallback_policy,
+        require_motion=require_motion,
     )
     new_ra = ra_arr.copy()
     new_dec = dec_arr.copy()
@@ -433,7 +433,7 @@ def align_to_epoch(
     matcher: str = ...,
     pm_prior: bool = ...,
     magnitude_column: str | None = ...,
-    fallback_policy: str = ...,
+    require_motion: bool = ...,
 ) -> pl.DataFrame: ...
 
 
@@ -446,7 +446,7 @@ def align_to_epoch(
     matcher: str = ...,
     pm_prior: bool = ...,
     magnitude_column: str | None = ...,
-    fallback_policy: str = ...,
+    require_motion: bool = ...,
 ) -> pl.LazyFrame: ...
 
 
@@ -458,7 +458,7 @@ def align_to_epoch(
     matcher: str = "sky",
     pm_prior: bool = False,
     magnitude_column: str | None = None,
-    fallback_policy: str = "warn",
+    require_motion: bool = False,
 ) -> pl.DataFrame | pl.LazyFrame:
     """Move one catalogue's positions to ``target_epoch``.
 
@@ -492,7 +492,7 @@ def align_to_epoch(
     proper motions is taken to be at the target epoch.  Any other row away
     from the target epoch that cannot move (no finite motion, no motion
     columns, or no epoch at all) keeps its catalogue position: a warning, or
-    an error under ``fallback_policy="error"``.  ``pm_prior`` instead gives
+    an error with ``require_motion``.  ``pm_prior`` instead gives
     every dated row that cannot move the drift prior of
     :func:`_pm_drift_arcsec`, in ``_PM_DRIFT_COLUMN`` or, for ``skyerr``, in
     ``_EPOCH_SIGMA``.
@@ -570,7 +570,7 @@ def align_to_epoch(
     # drift prior stands in for their motion) without finite motion.
     undated, still = int(stats["undated"]), 0 if pm_prior else int(stats["still"])
     if undated or still:
-        if strict or fallback_policy == "error":
+        if strict or require_motion:
             raise _undated_error(src, undated) if undated else _stranded_error(src, still)
         if still:
             _report_missing_motion(src, "target epoch", still, int(stats["rows"]), pm_prior=False)
@@ -635,7 +635,7 @@ def align_to_epoch(
                 epochs[moving_rows],
                 covariance=strict or bool(transported),
                 # A skyerr uncertainty cannot keep a physically inconsistent row.
-                fallback_policy="error" if strict else fallback_policy,
+                require_motion=strict or require_motion,
             )
             ra[moving_rows], dec[moving_rows] = moved_ra, moved_dec
             if strict:

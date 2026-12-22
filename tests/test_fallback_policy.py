@@ -1,15 +1,16 @@
-"""Strict engine-fallback contracts for partition-native matching."""
+"""A match runs the engine and matcher asked for, or fails."""
 
 from __future__ import annotations
 
 import builtins
+import sys
 from types import SimpleNamespace
 
 import numpy as np
 import polars as pl
 import pytest
 
-from xmatcher import CatalogueSource, CrossMatchError, MatchSpec
+from xmatcher import CatalogueSource, CrossMatchError, MatchSpec, OptionError
 from xmatcher.matchers import _local_match, _torchsky_match, sky_match
 
 
@@ -23,26 +24,54 @@ def _source(name: str, **kwargs) -> CatalogueSource:
     )
 
 
-def test_match_spec_rejects_unknown_fallback_policy() -> None:
-    with pytest.raises(ValueError, match="fallback_policy"):
-        MatchSpec(fallback_policy="silent")
-
-
-def test_ray_strict_policy_fails_when_ray_is_unavailable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr("xmatcher.ray_engine.ray_available", lambda: False)
+def test_ray_engine_fails_when_ray_is_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "ray", None)
     left = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
     right = pl.DataFrame({"ra": [10.00005], "dec": [5.00005]})
-    with pytest.raises(CrossMatchError, match="requires Ray"):
+    with pytest.raises(CrossMatchError, match=r"engine='ray' needs Ray.*xmatcher\[ray\]"):
         sky_match(
             _source("left"),
             _source("right"),
             left.lazy(),
             right.lazy(),
-            MatchSpec(fallback_policy="error"),
+            MatchSpec(),
             engine="ray",
         ).collect()
+
+
+@pytest.mark.parametrize("matcher", ["skyerr", "skyellipse"])
+def test_error_matchers_never_run_without_errors(matcher) -> None:
+    """They used to run a plain ``sky`` match with a warning."""
+    frame = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
+    with pytest.raises(
+        OptionError, match=r"catalogue 2 \('right'\) has none.*default_pos_error_arcsec_2"
+    ):
+        sky_match(
+            _source("left", default_pos_error_arcsec=0.1),
+            _source("right"),
+            frame.lazy(),
+            frame.lazy(),
+            MatchSpec(matcher=matcher),
+        )
+
+
+def test_stilts_failure_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    from xmatcher import stilts
+
+    def broken(*args: object, **kwargs: object):
+        raise RuntimeError("no JVM")
+
+    monkeypatch.setattr(stilts, "stilts_sky_match", broken)
+    frame = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
+    with pytest.raises(CrossMatchError, match="engine='stilts' failed: no JVM"):
+        sky_match(
+            _source("left"),
+            _source("right"),
+            frame.lazy(),
+            frame.lazy(),
+            MatchSpec(),
+            engine="stilts",
+        )
 
 
 def test_fast_needs_no_healpix_package(
@@ -64,7 +93,7 @@ def test_fast_needs_no_healpix_package(
         right,
         _source("left"),
         _source("right"),
-        MatchSpec(fallback_policy="error"),
+        MatchSpec(),
     )
     assert l_idx.tolist() == r_idx.tolist() == [0]
 
@@ -97,7 +126,7 @@ def test_auto_never_runs_stilts(
     assert result.height == 1
 
 
-def test_stilts_strict_policy_rejects_unsupported_match_semantics(
+def test_stilts_rejects_unsupported_match_semantics(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from xmatcher import stilts
@@ -114,7 +143,7 @@ def test_stilts_strict_policy_rejects_unsupported_match_semantics(
             source_right,
             left.lazy(),
             right.lazy(),
-            MatchSpec(matcher="skyellipse", fallback_policy="error"),
+            MatchSpec(matcher="skyellipse"),
             engine="stilts",
         )
 
@@ -186,11 +215,11 @@ def test_torchsky_skyerr_nan_sigma_is_not_accepted(
 @pytest.mark.parametrize(
     "spec",
     [
-        MatchSpec(extra_distance_cols={"mag": 1.0}, fallback_policy="error"),
-        MatchSpec(matcher="skyellipse", fallback_policy="error"),
+        MatchSpec(extra_distance_cols={"mag": 1.0}),
+        MatchSpec(matcher="skyellipse"),
     ],
 )
-def test_torchsky_strict_policy_rejects_unsupported_semantics(spec: MatchSpec) -> None:
+def test_torchsky_rejects_unsupported_semantics(spec: MatchSpec) -> None:
     left = pl.DataFrame({"ra": [10.0], "dec": [5.0], "mag": [15.0]})
     right = pl.DataFrame({"ra": [10.00005], "dec": [5.00005], "mag": [15.1]})
 

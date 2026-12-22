@@ -133,7 +133,7 @@ class AnchorPlan:
     target_epoch: float | None = None
     anchor_epoch: float | None = None
     matcher: str = "sky"
-    fallback_policy: str = "warn"
+    require_motion: bool = False
     chunk_memory_gb: float = DEFAULT_CHUNK_MEMORY_GB
     task_rows: int = DEFAULT_TASK_ROWS
     #: ``(order, pix)`` of the anchor partitions this plan is restricted to
@@ -482,7 +482,7 @@ def build_anchor_plan(
     target_epoch: float | None = None,
     anchor_id_name: str = "source_id",
     matcher: str = "sky",
-    fallback_policy: str = "warn",
+    require_motion: bool = False,
     motion_halo_arcsec: float | None = None,
     anchor_partitions: str | Sequence[str] | Sequence[tuple[int, int]] | None = None,
     read_threads: int = DEFAULT_READ_THREADS,
@@ -630,7 +630,7 @@ def build_anchor_plan(
         target_epoch=float(target_epoch) if target_epoch is not None else None,
         anchor_epoch=anchor.epoch,
         matcher=matcher,
-        fallback_policy=fallback_policy,
+        require_motion=require_motion,
         chunk_memory_gb=float(chunk_memory_gb),
         task_rows=int(task_rows),
         anchor_subset=subset,
@@ -720,7 +720,7 @@ def _read_frame(
             frame,
             _plan_source(cat),
             float(plan.target_epoch),
-            fallback_policy=plan.fallback_policy,
+            require_motion=plan.require_motion,
         )
         # Propagation of a row with broken astrometry can leave a non-finite
         # position: it aborts an anchor read and is dropped (and counted) from
@@ -1162,7 +1162,7 @@ def _fingerprint(plan: AnchorPlan) -> dict[str, Any]:
         "delta_deg": plan.delta_deg,
         "target_epoch": plan.target_epoch,
         "anchor_epoch": plan.anchor_epoch,
-        "fallback_policy": plan.fallback_policy,
+        "require_motion": plan.require_motion,
         "anchor_id": plan.anchor_id,
         "out_columns": plan.out_columns,
         "input_files": _input_fingerprint([plan.anchor, *plan.surveys]),
@@ -1191,7 +1191,7 @@ def ray_anchor_match(
     target_epoch: float | None = None,
     anchor_id_name: str = "source_id",
     matcher: str = "sky",
-    fallback_policy: str = "warn",
+    require_motion: bool = False,
     motion_halo_arcsec: float | None = None,
     anchor_partitions: str | Sequence[str] | Sequence[tuple[int, int]] | None = None,
     read_threads: int | None = None,
@@ -1256,7 +1256,7 @@ def ray_anchor_match(
                 target_epoch=target_epoch,
                 anchor_id_name=anchor_id_name,
                 matcher=matcher,
-                fallback_policy=fallback_policy,
+                require_motion=require_motion,
                 motion_halo_arcsec=motion_halo_arcsec,
                 anchor_partitions=anchor_partitions,
                 read_threads=int(read_threads or DEFAULT_READ_THREADS),

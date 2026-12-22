@@ -226,7 +226,6 @@ def test_stilts_high_level_crossmatch_streams_to_parquet(pair, tmp_path):
         matcher="sky",
         find="best",
         engine="stilts",
-        fallback_policy="error",
         lazy=True,
     )
 
@@ -444,7 +443,6 @@ def test_stilts_skyerr_end_to_end_via_crossmatch_streams_to_parquet(skyerr_pair,
         matcher="skyerr",
         max_error=3.0,
         engine="stilts",
-        fallback_policy="error",
         ra_err_column_1="rae",
         dec_err_column_1="dee",
         ra_err_column_2="rae",

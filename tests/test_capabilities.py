@@ -8,7 +8,7 @@ import polars as pl
 import pytest
 
 from xmatcher import CrossMatch, MatchSpec, capabilities
-from xmatcher.exceptions import CrossMatchError
+from xmatcher.exceptions import CrossMatchError, OptionError
 
 _REQUEST_FEATURES = {"id_join", "columns", "region", "memory_budget"}
 
@@ -34,24 +34,19 @@ def test_first_gap_names_the_feature_value_and_reason():
     assert capabilities.first_gap("spill", {"pairwise_epochs": False}) is None
 
 
-def test_fallback_gaps_obey_the_fallback_policy(caplog):
-    features = capabilities.spec_features(MatchSpec(matcher="skyellipse"))
-    with pytest.raises(CrossMatchError, match="engine='stilts' cannot honor matcher='skyellipse'"):
-        capabilities.fall_back("stilts", features, "error")
-    with caplog.at_level(logging.WARNING, logger="xmatcher.capabilities"):
-        assert capabilities.fall_back("stilts", features, "warn")
-    assert "running the fast engine instead" in caplog.text
-    assert not capabilities.fall_back("stilts", capabilities.spec_features(MatchSpec()), "error")
+@pytest.mark.parametrize("path", ["stilts", "astropy", "ray"])
+def test_an_engine_is_never_substituted_for_the_one_asked_for(path):
+    with pytest.raises(OptionError, match=f"engine='{path}' cannot honor matcher='lr'"):
+        capabilities.require(path, {"matcher": "lr"})
 
 
-def test_hard_gaps_raise_under_warn_and_reroutes_never_raise(caplog):
-    with pytest.raises(CrossMatchError, match="cannot honor find='unique'"):
-        capabilities.fall_back("spill", {"find": "unique"}, "warn")
+def test_hard_gaps_raise_and_reroutes_are_logged(caplog):
+    with pytest.raises(OptionError, match="cannot honor find='unique'"):
+        capabilities.reroutes("spill", {"find": "unique"})
     with caplog.at_level(logging.INFO, logger="xmatcher.capabilities"):
-        assert capabilities.fall_back(
-            "cds-server", capabilities.spec_features(MatchSpec()), "error"
-        )
+        assert capabilities.reroutes("cds-server", capabilities.spec_features(MatchSpec()))
     assert "CDS XMatch cannot honor find='best'" in caplog.text
+    assert not capabilities.reroutes("cds-server", {"find": "all"})
 
 
 def test_server_side_refusal_names_the_requested_find_mode():
@@ -140,8 +135,8 @@ def _option_error_cases(tmp_path):
     hats = str(tmp_path / "out.hats")
     return {
         "capability gate": lambda: capabilities.require("spill", {"find": "unique"}),
-        "fallback under error": lambda: capabilities.fall_back(
-            "stilts", {"matcher": "skyellipse"}, "error"
+        "engine without the matcher": lambda: capabilities.require(
+            "stilts", {"matcher": "skyellipse"}
         ),
         "check_match_params": lambda: cm.crossmatch_multi(["a.csv", "b.csv"], pairwise_epochs=True),
         "union join_type": lambda: cm.union_match(["a.csv", "b.csv"], join_type="1and2"),
@@ -161,7 +156,7 @@ def _option_error_cases(tmp_path):
     "case",
     [
         "capability gate",
-        "fallback under error",
+        "engine without the matcher",
         "check_match_params",
         "union join_type",
         "nway filter_expr",

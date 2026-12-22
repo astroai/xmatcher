@@ -129,24 +129,22 @@ def _case(workload: str, n: int, radius: float, density: float, seed: int) -> Ca
         rng = np.random.default_rng(seed)
         ra, dec = _patch(n, density, rng)
         frame = pl.DataFrame({"id": np.arange(n), "ra": ra, "dec": dec})
-        spec = MatchSpec(radius_arcsec=radius, find="best", fallback_policy="error")
+        spec = MatchSpec(radius_arcsec=radius, find="best")
         return Case(frame, frame, spec, expected=tuple((i, i) for i in range(n)))
     if workload == "offset":
         left, right = _counterparts(n, density, 0.1, seed)
-        spec = MatchSpec(radius_arcsec=radius, find="best", fallback_policy="error")
+        spec = MatchSpec(radius_arcsec=radius, find="best")
         return Case(left, right, spec, truth=n)
     if workload == "crowded":
         # About two sources per match disc: pi R^2 rho = 2.
         crowded = 2.0 / (math.pi * (radius * _ARCSEC) ** 2)
         left, right = _counterparts(n, crowded, 0.1, seed)
-        spec = MatchSpec(radius_arcsec=radius, find="all", fallback_policy="error")
+        spec = MatchSpec(radius_arcsec=radius, find="all")
         return Case(left, right, spec)
     if workload == "skyerr":
         rng = np.random.default_rng(seed + 1)
         left, right = _counterparts(n, density, rng.uniform(0.05, 0.5, n), seed)
-        spec = MatchSpec(
-            radius_arcsec=radius, matcher="skyerr", find="best", fallback_policy="error"
-        )
+        spec = MatchSpec(radius_arcsec=radius, matcher="skyerr", find="best")
         return Case(left, right, spec, errors=True, truth=n)
     raise ValueError(workload)
 

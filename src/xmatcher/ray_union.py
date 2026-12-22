@@ -205,7 +205,7 @@ class UnionPlan:
     target_epoch: float | None = None
     pm_prior: bool = False
     pm_prior_magnitude_column: str | None = None
-    fallback_policy: str = "warn"
+    require_motion: bool = False
 
 
 # --------------------------------------------------------------------------- #
@@ -623,7 +623,7 @@ def build_union_plan(
     target_epoch: float | None = None,
     pm_prior: bool = False,
     pm_prior_magnitude_column: str | None = None,
-    fallback_policy: str = "warn",
+    require_motion: bool = False,
     motion_bounds: MotionBounds | None = None,
 ) -> UnionPlan:
     """Return a :class:`UnionPlan`; every source must be a local HATS dir.
@@ -780,7 +780,7 @@ def build_union_plan(
             target_epoch=float(target_epoch),
             pm_prior=pm_prior,
             pm_prior_magnitude_column=pm_prior_magnitude_column,
-            fallback_policy=fallback_policy,
+            require_motion=require_motion,
         )
         items = [
             (ci, pi)
@@ -892,7 +892,7 @@ def build_union_plan(
         target_epoch=float(target_epoch) if target_epoch is not None else None,
         pm_prior=bool(pm_prior),
         pm_prior_magnitude_column=pm_prior_magnitude_column,
-        fallback_policy=fallback_policy,
+        require_motion=require_motion,
     )
 
 
@@ -982,7 +982,7 @@ def _align(frame: pl.DataFrame, cat: CataloguePlan, plan: UnionPlan) -> pl.DataF
         matcher=plan.matcher,
         pm_prior=plan.pm_prior,
         magnitude_column=plan.pm_prior_magnitude_column,
-        fallback_policy=plan.fallback_policy,
+        require_motion=plan.require_motion,
     )
     _check_coords(frame, cat.ra, cat.dec, f"{what} at epoch {target_epoch}")
     return frame
@@ -2379,7 +2379,7 @@ def ray_union_match(
     target_epoch: float | None = None,
     pm_prior: bool = False,
     pm_prior_magnitude_column: str | None = None,
-    fallback_policy: str = "warn",
+    require_motion: bool = False,
 ) -> None:
     """Distributed N-way full-outer join over mirrored HATS catalogues.
 
@@ -2433,7 +2433,7 @@ def ray_union_match(
                 target_epoch=target_epoch,
                 pm_prior=pm_prior,
                 pm_prior_magnitude_column=pm_prior_magnitude_column,
-                fallback_policy=fallback_policy,
+                require_motion=require_motion,
             )
         finally:
             if session.owns:
@@ -2457,7 +2457,7 @@ def _run_union(
     target_epoch: float | None,
     pm_prior: bool,
     pm_prior_magnitude_column: str | None,
-    fallback_policy: str,
+    require_motion: bool,
 ) -> None:
     """Plan, run and assemble a union on a joined, checked Ray cluster."""
     global _LAST_PLAN  # noqa: PLW0603 - inspectable by tests / doctor
@@ -2474,7 +2474,7 @@ def _run_union(
         target_epoch=target_epoch,
         pm_prior=pm_prior,
         pm_prior_magnitude_column=pm_prior_magnitude_column,
-        fallback_policy=fallback_policy,
+        require_motion=require_motion,
         motion_bounds=_ray_motion_bounds(ray, session),
     )
     _LAST_PLAN = plan
@@ -2485,7 +2485,7 @@ def _run_union(
         "sep_arcsec": sep_arcsec,
         "max_tuples": max_tuples,
         "plan_version": 7,
-        "fallback_policy": fallback_policy,
+        "require_motion": require_motion,
         "inputs": [
             {
                 **asdict(cat),

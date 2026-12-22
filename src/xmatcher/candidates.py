@@ -190,7 +190,7 @@ def write_candidate_release(
                     radius_arcsec=radius_arcsec,
                     find="all",
                     target_epoch=target_epoch,
-                    fallback_policy="error",
+                    require_motion=True,
                 ),
                 engine="fast",
                 output_file=raw_path,

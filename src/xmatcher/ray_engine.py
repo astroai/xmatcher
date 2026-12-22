@@ -1,8 +1,7 @@
 """Optional Ray-based distributed match engine.
 
 Requires ``ray`` (``pip install ray``).  When available, pixel-batch matching
-is fanned out across Ray workers.  When Ray is unavailable, the engine falls
-back to the single-machine ``fast`` engine unless ``fallback_policy="error"``.
+is fanned out across Ray workers.  Without Ray, ``engine="ray"`` is an error.
 
 Usage
 -----
@@ -25,7 +24,6 @@ import time
 import numpy as np
 
 from . import ray_cluster
-from .exceptions import CrossMatchError
 from .positions import _first_occurrence_indices
 
 logger = logging.getLogger(__name__)
@@ -35,16 +33,6 @@ _RAY_PIXEL_BATCH = None
 #: Most left rows one pixel-batch task matches: a denser pixel is split into
 #: several tasks so it does not become the run's one long straggler.
 _MAX_BATCH_ROWS = 200_000
-
-
-def ray_available() -> bool:
-    """Return ``True`` when Ray can be imported."""
-    try:
-        import ray  # noqa: F401
-
-        return True
-    except Exception:
-        return False
 
 
 def _get_ray_pixel_batch():
@@ -145,35 +133,11 @@ def ray_zone_match(
 
     Supports all matchers (``sky``, ``skyerr``, ``skyellipse``, ``lr``, ``ml``,
     ``xgb``, ``auf``, ``macauff``) and N-dimensional ``extra_distance_cols``.
-    Falls back to :func:`xmatcher.matchers._local_match` when Ray is unavailable
-    (unless ``fallback_policy="error"``).
 
     Parameters are identical to :func:`xmatcher.matchers._local_match`.
     """
-    from .matchers import _local_match
-
-    if not ray_available():
-        if spec.fallback_policy == "error":
-            raise CrossMatchError("engine='ray' requires Ray under fallback_policy='error'")
-        logger.info("Ray unavailable; using the single-machine fast engine.")
-        return _local_match(left, right, left_src, right_src, spec)
-
-    import ray
-
-    try:
-        session = ray_cluster.connect(ray, engine="ray")
-    except ray_cluster.RayInitError as exc:
-        # A named cluster that cannot be joined (unreachable, version
-        # mismatch, authentication) must not become a local run.
-        if exc.target.remote:
-            raise
-        if spec.fallback_policy == "error":
-            raise CrossMatchError(
-                "engine='ray' could not initialize Ray under fallback_policy='error'"
-            ) from exc
-        logger.warning("Ray init failed (%s); using the single-machine fast engine.", exc)
-        return _local_match(left, right, left_src, right_src, spec)
-
+    ray = ray_cluster.import_ray("ray")
+    session = ray_cluster.connect(ray, engine="ray")
     try:
         ray_cluster.preflight(ray, session, engine="ray")
         return _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec)

@@ -24,7 +24,7 @@ from .matchers import (
     _right_column_renames,
     _validate_coordinate_frames,
     match_columns,
-    resolve_error_matcher,
+    require_error_columns,
     sky_match,
 )
 from .positions import _pos_sigma_values
@@ -437,7 +437,8 @@ def _prepare_inputs(
     src1: CatalogueSource,
     src2: CatalogueSource,
 ) -> tuple[MatchSpec, pl.LazyFrame, pl.LazyFrame, float]:
-    spec = resolve_error_matcher(req.spec, src1, src2)
+    spec = req.spec
+    require_error_columns(spec, src1, src2)
 
     names1 = src1.lazy().collect_schema().names()
     names2 = src2.lazy().collect_schema().names()
@@ -455,7 +456,7 @@ def _prepare_inputs(
                 matcher=spec.matcher,
                 pm_prior=spec.pm_prior,
                 magnitude_column=spec.pm_prior_magnitude_column,
-                fallback_policy=spec.fallback_policy,
+                require_motion=spec.require_motion,
             )
             for lf, src in ((lf1, src1), (lf2, src2))
         )
@@ -684,8 +685,7 @@ def _check_candidate_room(
     or a wide radius can need more disk than is free, which is an error (a
     ``hats`` output is staged as Parquet beside it, then converted).
     Ordering them holds them in memory: beyond ``limit`` (the memory budget,
-    or one pair's bytes when a pair alone exceeds it) that is an error under
-    ``fallback_policy="error"`` and a warning otherwise.
+    or one pair's bytes when a pair alone exceeds it) that is a warning.
     """
     copies = 2 if spec.join_type in {"1or2", "all"} else 1
     needs = {root: size * copies, out.parent: size * (2 if hats else 1)}
@@ -704,15 +704,14 @@ def _check_candidate_room(
                 "output_file on a larger disk."
             )
     if size > limit:
-        message = (
-            f"The bounded-memory match estimates about {rows:,} candidate pairs "
-            f"(~{_human_bytes(size)}), more than the memory budget ({limit:,} bytes): ordering "
-            "them into the output may hold them in memory. Narrow radius_arcsec or match "
-            "with find='best' to keep within the budget."
+        logger.warning(
+            "The bounded-memory match estimates about %s candidate pairs (~%s), more than the "
+            "memory budget (%s bytes): ordering them into the output may hold them in memory. "
+            "Narrow radius_arcsec or match with find='best' to keep within the budget.",
+            f"{rows:,}",
+            _human_bytes(size),
+            f"{limit:,}",
         )
-        if spec.fallback_policy == "error":
-            raise CrossMatchError(message)
-        logger.warning(message)
 
 
 def _human_bytes(n: float) -> str:

@@ -128,9 +128,6 @@ Examples:
   # Check what a match would read and write, then run it with a JSON summary
   xmatcher match targets.csv gaia -o out.parquet --plan
   xmatcher match targets.csv gaia -o out.parquet --summary-json run.json --no-clobber
-
-  # Require the requested match method and engine
-  xmatcher match a.parquet b.csv --match-method scaled-positional-errors --fallback-policy error
 """
 
 _CATALOGUE_OPTIONS_BRIEF = """\
@@ -472,6 +469,15 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
         ),
     )
     g_pm.add_argument(
+        "--require-motion",
+        dest="require_motion",
+        action="store_true",
+        help=more(
+            "Fail when a row cannot be moved to --target-epoch (no proper motion or no "
+            "epoch). By default it keeps its catalogue position, with a warning."
+        ),
+    )
+    g_pm.add_argument(
         "--pairwise-epochs",
         dest="pairwise_epochs",
         action="store_true",
@@ -584,18 +590,6 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
             "counterpart from each later catalogue.",
         ),
     )
-    g_engine.add_argument(
-        "--fallback-policy",
-        dest="fallback_policy",
-        choices=["warn", "error"],
-        default="warn",
-        help=more(
-            "When an engine or matcher cannot honour the request: 'warn' logs and "
-            "substitutes a supported path; 'error' aborts. Use 'error' for reproducible "
-            "science runs."
-        ),
-    )
-
     g_storage.add_argument(
         "--hats-split-rows",
         dest="hats_threshold",
@@ -846,7 +840,7 @@ def build_params(
         retries=args.retries,
         fresh_after=args.fresh_after,
         min_free_gb=args.min_free_gb,
-        fallback_policy=args.fallback_policy,
+        require_motion=args.require_motion,
     )
     if args.find is not None:
         params["find"] = args.find

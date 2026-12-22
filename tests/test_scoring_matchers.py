@@ -203,14 +203,10 @@ def test_ml_requires_colour_columns(matcher):
 
 
 @pytest.mark.parametrize("matcher", ["ml", "xgb"])
-def test_ml_too_few_primaries_leaves_score_null_or_raises(matcher):
+def test_ml_too_few_primaries_is_an_error(matcher):
     left, right = _field(3, 0.05, 0.2)
-    kwargs = dict(radius_arcsec=2.0, matcher=matcher, ml_color_columns=["mag"])
-    out = _match(left, right, **kwargs)
-    assert out.height == 3
-    assert out[f"{matcher}_score"].is_null().all()
     with pytest.raises(CrossMatchError, match="cannot train"):
-        _match(left, right, fallback_policy="error", **kwargs)
+        _match(left, right, radius_arcsec=2.0, matcher=matcher, ml_color_columns=["mag"])
 
 
 @pytest.mark.parametrize("matcher", ["ml", "xgb"])

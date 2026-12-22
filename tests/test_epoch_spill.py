@@ -109,7 +109,6 @@ def test_skyerr_epoch_spill_inflates_uncertainty_and_halo(tmp_path, monkeypatch)
             target_epoch=2010.0,
             max_error=1.0,
             find="all",
-            fallback_policy="error",
         ),
         side1=SideOverrides(columns=("id", "ra", "dec")),
         side2=SideOverrides(columns=("id", "ra", "dec")),
@@ -271,9 +270,7 @@ def test_target_epoch_skyerr_matches_with_and_without_spill(tmp_path, monkeypatc
         dec_err_column="dec_error",
         pos_err_units="mas",
     )
-    spec = MatchSpec(
-        matcher="skyerr", target_epoch=2010.0, max_error=1.0, find=find, fallback_policy="warn"
-    )
+    spec = MatchSpec(matcher="skyerr", target_epoch=2010.0, max_error=1.0, find=find)
     eager = sky_match(
         source_left, source_right, left.lazy(), right.lazy(), spec, engine="fast"
     ).collect()
@@ -298,9 +295,8 @@ def test_target_epoch_skyerr_matches_with_and_without_spill(tmp_path, monkeypatc
     assert not any(name.startswith("_xmatcher_spill_epoch_sigma") for name in eager.columns)
 
 
-@pytest.mark.parametrize("fallback", ["warn", "error"])
 @pytest.mark.parametrize("pm_prior", [False, True])
-def test_eager_target_epoch_skyerr_fails_on_missing_covariance_even_with_warn(fallback, pm_prior):
+def test_eager_target_epoch_skyerr_fails_on_missing_covariance(pm_prior):
     from xmatcher.matchers import sky_match
 
     frame = _covariance_frame()
@@ -313,9 +309,7 @@ def test_eager_target_epoch_skyerr_fails_on_missing_covariance_even_with_warn(fa
             source,
             frame.lazy(),
             frame.lazy(),
-            MatchSpec(
-                matcher="skyerr", target_epoch=2010.0, fallback_policy=fallback, pm_prior=pm_prior
-            ),
+            MatchSpec(matcher="skyerr", target_epoch=2010.0, pm_prior=pm_prior),
             engine="fast",
         )
 
@@ -390,23 +384,20 @@ def test_eager_epoch_skyerr_refuses_unknown_or_unsupported_science(kind):
         # The astrometric covariance also carries the positional errors.
         source.ra_err_column = source.dec_err_column = None
         source.astrometric_covariance_columns = None
-    # STILTS cannot honour epoch uncertainties; under "warn" it falls back to
-    # the fast engine, so only "error" refuses.
-    policy = "error" if kind == "stilts" else "warn"
     with pytest.raises(CrossMatchError, match=EPOCH_REFUSALS[kind]):
         sky_match(
             source,
             source,
             frame.lazy(),
             frame.lazy(),
-            MatchSpec(matcher="skyerr", target_epoch=2010.0, fallback_policy=policy),
+            MatchSpec(matcher="skyerr", target_epoch=2010.0),
             engine="stilts" if kind == "stilts" else "fast",
         )
 
 
 EPOCH_REFUSALS = {
     "unknown_motion": "needs finite proper motion",
-    "missing_errors": "requires positional errors",
+    "missing_errors": "needs the positional errors",
     "stilts": "cannot honor target-epoch skyerr",
 }
 
@@ -504,7 +495,7 @@ def test_direct_spill_match_rejects_mixed_coordinate_frames(tmp_path):
     assert not request.output_file.exists()
 
 
-def _sky_epoch_paths(tmp_path, fallback_policy):
+def _sky_epoch_paths(tmp_path, *, require_motion):
     """One aligned sky match, in memory and through the bounded-memory spill."""
     from xmatcher.matchers import sky_match
 
@@ -534,7 +525,7 @@ def _sky_epoch_paths(tmp_path, fallback_policy):
         id_column="id",
         epoch=2000.0,
     )
-    spec = MatchSpec(radius_arcsec=0.5, target_epoch=2020.0, fallback_policy=fallback_policy)
+    spec = MatchSpec(radius_arcsec=0.5, target_epoch=2020.0, require_motion=require_motion)
 
     def eager():
         return sky_match(source_left, source_right, left.lazy(), right.lazy(), spec).collect()
@@ -556,9 +547,8 @@ def _sky_epoch_paths(tmp_path, fallback_policy):
 
 def test_sky_epoch_alignment_is_one_rule_in_memory_and_spilled(tmp_path, caplog):
     """Rows that cannot move (no finite motion, or a dated catalogue without
-    motion columns) stay put with a warning on both paths: the spill used to
-    refuse them under "warn", the in-memory match kept the catalogue silently."""
-    eager, spill = _sky_epoch_paths(tmp_path, "warn")
+    motion columns) stay put with a warning on both paths."""
+    eager, spill = _sky_epoch_paths(tmp_path, require_motion=False)
     with caplog.at_level("WARNING", logger="xmatcher.alignment"):
         in_memory = eager()
         spilled = spill()
@@ -568,10 +558,9 @@ def test_sky_epoch_alignment_is_one_rule_in_memory_and_spilled(tmp_path, caplog)
     assert caplog.text.count("'static'): 2 of 2 rows have no proper motion") == 2
 
 
-def test_sky_epoch_alignment_refuses_rows_without_motion_under_error(tmp_path):
-    """fallback_policy='error' refuses a row that cannot move on both paths (the
-    in-memory match used to keep it at its catalogue position)."""
-    eager, spill = _sky_epoch_paths(tmp_path, "error")
+def test_require_motion_refuses_rows_that_cannot_move(tmp_path):
+    """On both paths, in memory and spilled."""
+    eager, spill = _sky_epoch_paths(tmp_path, require_motion=True)
     for run in (eager, spill):
         with pytest.raises(CrossMatchError, match=r"needs finite proper motion.*\(1 rows"):
             run()
@@ -665,7 +654,7 @@ def test_spill_skyerr_reads_astrometric_covariance_errors(tmp_path):
         astrometric_covariance_columns={key: key for key in ASTROMETRIC_COVARIANCE_KEYS},
     )
     right, source_right = _right_offsets(tmp_path)
-    spec = MatchSpec(matcher="skyerr", max_error=1.0, find="all", fallback_policy="error")
+    spec = MatchSpec(matcher="skyerr", max_error=1.0, find="all")
     eager, spill = _spill_and_eager(tmp_path, left, source_left, right, source_right, spec)
     # sigma = hypot(0.3, 0.3) arcsec: only the 0.4 arcsec neighbour is in reach.
     assert eager["id_2"].to_list() == spill["id_2"].to_list() == [2]

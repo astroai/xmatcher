@@ -89,20 +89,18 @@ def test_columns_naming_absent_columns_are_an_error(wide_pair):
 
 def test_declared_error_columns_absent_from_the_data_are_an_error(wide_pair):
     a, b = wide_pair
-    for policy in ("warn", "error"):
-        with pytest.raises(InputError, match="missing from the data: .*e_ra_typo"):
-            CrossMatch().crossmatch(
-                str(a),
-                str(b),
-                radius_arcsec=1.0,
-                matcher="skyerr",
-                engine="fast",
-                fallback_policy=policy,
-                ra_err_column_1="e_ra_typo",
-                dec_err_column_1="e_dec",
-                ra_err_column_2="e_ra",
-                dec_err_column_2="e_dec",
-            )
+    with pytest.raises(InputError, match="missing from the data: .*e_ra_typo"):
+        CrossMatch().crossmatch(
+            str(a),
+            str(b),
+            radius_arcsec=1.0,
+            matcher="skyerr",
+            engine="fast",
+            ra_err_column_1="e_ra_typo",
+            dec_err_column_1="e_dec",
+            ra_err_column_2="e_ra",
+            dec_err_column_2="e_dec",
+        )
 
 
 def test_an_explicit_endpoint_wins_over_the_table_id_heuristic(monkeypatch):

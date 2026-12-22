@@ -541,8 +541,8 @@ def test_discover_case_fallback_lowercases_a_miss(monkeypatch):
     assert seen == [None]
 
 
-def test_cli_fallback_policy_error_fails_instead_of_substituting(tmp_path, capsys):
-    """`--fallback-policy error` makes an unsupported matcher abort."""
+def test_cli_error_method_without_errors_fails_instead_of_substituting(tmp_path, capsys):
+    """It used to run a plain angular-separation match with a warning."""
     a = tmp_path / "a.csv"
     b = tmp_path / "b.csv"
     pl.DataFrame({"ra": [10.0], "dec": [5.0]}).write_csv(a)
@@ -555,15 +555,14 @@ def test_cli_fallback_policy_error_fails_instead_of_substituting(tmp_path, capsy
             str(b),
             "--match-method",
             "scaled-positional-errors",
-            "--fallback-policy",
-            "error",
             "-o",
             str(tmp_path / "out.parquet"),
         ]
     )
-    assert rc == 1
+    assert rc == 2
     err = capsys.readouterr().err
-    assert "skyerr" in err and "positional errors" in err
+    assert "needs the positional errors of both catalogues" in err and "catalogue 2 ('b')" in err
+    assert not (tmp_path / "out.parquet").exists()
 
 
 def test_cli_list_aliases_and_describe_alias(capsys):

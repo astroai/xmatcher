@@ -139,7 +139,7 @@ _NWAY_PARAMS = frozenset(
         "lr_color_column",
         "lr_q",
         "engine",
-        "fallback_policy",
+        "require_motion",
         "target_epoch",
         "pm_prior",
         "pm_prior_magnitude_column",
@@ -577,7 +577,7 @@ def _service_side_match(req: MatchRequest, path: str, *, report: bool = False) -
         return False
     features = capabilities.request_features(req)
     if report:
-        return not capabilities.fall_back(path, features, req.spec.fallback_policy)
+        return not capabilities.reroutes(path, features)
     return capabilities.first_gap(path, features) is None
 
 
@@ -983,7 +983,7 @@ class CrossMatch:
                     matcher=req.spec.matcher,
                     pm_prior=req.spec.pm_prior,
                     magnitude_column=req.spec.pm_prior_magnitude_column,
-                    fallback_policy=req.spec.fallback_policy,
+                    require_motion=req.spec.require_motion,
                 )
                 for frame, source in zip(frames, sources, strict=True)
             ]
@@ -1383,7 +1383,7 @@ class CrossMatch:
                     target_epoch=params.get("target_epoch"),
                     pm_prior=bool(params.get("pm_prior", False)),
                     pm_prior_magnitude_column=params.get("pm_prior_magnitude_column"),
-                    fallback_policy=str(params.get("fallback_policy", "warn")),
+                    require_motion=bool(params.get("require_motion")),
                 )
                 self.last_ray_union_plan = ray_union.last_plan()  # for tests / doctor
                 if vos_out:
@@ -1520,7 +1520,7 @@ class CrossMatch:
             target_epoch=params.get("target_epoch"),
             anchor_id_name=str(params.get("anchor_id_name") or "source_id"),
             matcher=matcher,
-            fallback_policy=str(params.get("fallback_policy", "warn")),
+            require_motion=bool(params.get("require_motion")),
             anchor_partitions=params.get("anchor_partitions"),
             read_threads=params.get("read_threads"),
             task_memory_scale=params.get("task_memory_scale"),
@@ -1950,15 +1950,11 @@ class CrossMatch:
         if color_column and not any(magnitude_columns):
             raise CrossMatchError("lr_color_column needs lr_magnitude_column")
         engine_choice = (params.get("engine") or "auto").lower()
-        fallback_policy = str(params.get("fallback_policy", "warn"))
         if engine_choice not in ("auto", "fast"):
-            message = (
-                f"engine={engine_choice!r}: N-way association runs in-process "
-                "(torchsky associate_many)"
+            raise OptionError(
+                f"engine={engine_choice!r} cannot run an N-way association: it runs in "
+                "process (engine='auto')."
             )
-            if fallback_policy == "error":
-                raise CrossMatchError(message + " and cannot honour it")
-            logger.warning("%s.", message)
 
         # Resolve all sources and ensure they are local (download if remote).
         sources = [
@@ -2009,7 +2005,7 @@ class CrossMatch:
                     matcher="skyellipse",
                     pm_prior=pm_prior,
                     magnitude_column=pm_prior_magnitude_column,
-                    fallback_policy=fallback_policy,
+                    require_motion=bool(params.get("require_motion")),
                 )
                 for frame, source in zip(frames, sources, strict=True)
             ]
@@ -2105,9 +2101,7 @@ class CrossMatch:
                 )
                 return None
         elif req.memory_budget_bytes is not None:
-            capabilities.fall_back(
-                "non-local", capabilities.request_features(req), req.spec.fallback_policy
-            )
+            capabilities.require("non-local", capabilities.request_features(req))
 
         result_lf = self._dispatch(src1, src2, req, progress_cb=progress_cb)
 

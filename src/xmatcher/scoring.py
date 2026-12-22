@@ -392,8 +392,7 @@ def _ml_score(
     With ``ml_model_path`` / ``xgb_model_path``: an existing file is loaded
     and scores every pair; otherwise a model trained on all pairs is saved
     there.  Too few primaries (fewer than 10) or no negatives to learn from
-    leave the score null and keep the nearest candidate under ``find="best"``
-    (warned), or raise under ``fallback_policy="error"``.
+    are an error.
     """
     from pathlib import Path
 
@@ -443,15 +442,11 @@ def _ml_score(
         primaries = np.unique(left_idx)
         trainable = primaries.size >= _ML_MIN_PRIMARIES and (X_neg.shape[0] > 0 or (y == 0).any())
         if not trainable:
-            message = (
+            raise CrossMatchError(
                 f"matcher={matcher!r} cannot train: {primaries.size} primaries with candidates "
                 f"(at least {_ML_MIN_PRIMARIES} needed) and {int((y == 0).sum()) + X_neg.shape[0]} "
-                "negatives"
+                "negatives. Match more sources, or load a trained model."
             )
-            if spec.fallback_policy == "error":
-                raise CrossMatchError(message)
-            logger.warning("%s; the score is null and find='best' keeps the nearest.", message)
-            return _unscored(left_idx, right_idx, seps, spec)
 
         fold_of = np.empty(left.height, dtype=np.int64)
         fold_of[rng.permutation(primaries)] = np.arange(primaries.size) % _ML_FOLDS
@@ -483,20 +478,6 @@ def _ml_score(
     if spec.find == "best":
         return _pick_best_per_primary(left_idx, right_idx, seps, scores)
     return left_idx, right_idx, seps, scores
-
-
-def _unscored(
-    left_idx: np.ndarray,
-    right_idx: np.ndarray,
-    seps: np.ndarray,
-    spec: MatchSpec,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Candidates with a null (NaN) score; ``find="best"`` keeps the nearest."""
-    if spec.find != "best":
-        return left_idx, right_idx, seps, np.full(left_idx.size, np.nan)
-    order = np.lexsort((right_idx, seps, left_idx))
-    best = np.sort(order[_first_occurrence_indices(left_idx[order])])
-    return left_idx[best], right_idx[best], seps[best], np.full(best.size, np.nan)
 
 
 # --------------------------------------------------------------------------- #

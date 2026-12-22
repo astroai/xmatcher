@@ -96,7 +96,7 @@ def _time_match(
 
     # Re-wrap as lazy for sky_match (it calls .collect() internally).
     left_lf, right_lf = left.lazy(), right.lazy()
-    spec = replace(spec, fallback_policy="error")
+    spec = replace(spec)
 
     result = None
     for _ in range(n_warmup):

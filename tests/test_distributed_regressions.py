@@ -1234,8 +1234,8 @@ def test_native_hats_ray_preflight_checks_the_input_trees(tmp_path, monkeypatch)
     plan = hats_native._PixelPlan(
         src1,
         src2,
-        MatchSpec(fallback_policy="error"),
-        MatchSpec(fallback_policy="error"),
+        MatchSpec(),
+        MatchSpec(),
         "_2",
         "ray",
         right_hats=False,
@@ -1275,41 +1275,13 @@ def test_strict_ray_preserves_failed_explicit_address(monkeypatch, tmp_path, bac
     with pytest.raises(CrossMatchError, match="RAY_ADDRESS=unreachable-test-address:6379"):
         if backend == "pair":
             source = CatalogueSource(name="test", is_local=True, ra_column="ra", dec_column="dec")
-            ray_engine.ray_zone_match(
-                frame, frame, source, source, matchers.MatchSpec(fallback_policy="error")
-            )
+            ray_engine.ray_zone_match(frame, frame, source, source, matchers.MatchSpec())
         else:
             source = _pixeled_catalogue(tmp_path / "input", "test", frame, order=1)
             ray_union.ray_union_match(
                 [source, source],
                 sep_arcsec=1,
                 output_file=str(tmp_path / "output"),
-                fallback_policy="error",
             )
     assert calls == [address]
     assert os.environ["RAY_ADDRESS"] == address
-
-
-def test_ray_address_failure_never_falls_back_under_warn(monkeypatch):
-    """fallback_policy='warn' covers a local cluster that cannot start, not a named one."""
-    import os
-
-    import ray
-
-    from xmatcher import ray_engine
-    from xmatcher.exceptions import CrossMatchError
-    from xmatcher.sources import CatalogueSource
-
-    def init(**kwargs):
-        raise ConnectionError("unreachable")
-
-    monkeypatch.setenv("RAY_ADDRESS", "unreachable-test-address:6379")
-    monkeypatch.setattr(ray, "is_initialized", lambda: False)
-    monkeypatch.setattr(ray, "init", init)
-    frame = pl.DataFrame({"ra": [10.0], "dec": [0.0]})
-    source = CatalogueSource(name="test", is_local=True, ra_column="ra", dec_column="dec")
-    with pytest.raises(CrossMatchError, match="could not join the Ray cluster"):
-        ray_engine.ray_zone_match(
-            frame, frame, source, source, matchers.MatchSpec(fallback_policy="warn")
-        )
-    assert os.environ["RAY_ADDRESS"] == "unreachable-test-address:6379"

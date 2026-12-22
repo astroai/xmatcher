@@ -392,9 +392,8 @@ def test_hats_native_unique_on_ray(tmp_path):
     left, right = _boundary_field(seed=11)
     lroot, _ = _write_hats_tree(tmp_path / "L", left, order=8)
     rroot, _ = _write_hats_tree(tmp_path / "R", right, order=8)
-    # fallback_policy="error": a Ray that cannot start fails the test instead
-    # of quietly running the serial pixel path.
-    spec = MatchSpec(radius_arcsec=30.0, find="unique", join_type="all1", fallback_policy="error")
+    # A Ray that cannot start fails the test: no serial pixel path stands in.
+    spec = MatchSpec(radius_arcsec=30.0, find="unique", join_type="all1")
     on_ray = hats_native.hats_native_crossmatch(
         _hats_src("L", lroot), _hats_src("R", rroot), spec, engine="ray"
     )
@@ -440,7 +439,7 @@ def test_stilts_engine_supplies_candidates_and_unique_assigns(monkeypatch, join_
     monkeypatch.setattr(stilts, "stilts_available", lambda *a, **k: True)
     monkeypatch.setattr(stilts, "stilts_sky_match", fake_stilts)
     kwargs = {"radius_arcsec": 20.0, "find": find, "join_type": join_type}
-    got = _match(left, right, engine="stilts", fallback_policy="error", **kwargs)
+    got = _match(left, right, engine="stilts", **kwargs)
     monkeypatch.undo()
     expected = _match(left, right, engine="fast", **kwargs)
     assert requests == [("all", "1and2")]
@@ -458,7 +457,7 @@ def test_real_stilts_engine_unique_matches_fast(matcher):
         pytest.skip("STILTS is not installed")
     left, right = _field(seed=32, n_left=500, n_right=400)
     kwargs = {"radius_arcsec": 20.0, "find": "unique", "matcher": matcher, "max_error": 10.0}
-    on_stilts = _match(left, right, engine="stilts", fallback_policy="error", **kwargs)
+    on_stilts = _match(left, right, engine="stilts", **kwargs)
     on_fast = _match(left, right, engine="fast", **kwargs)
     assert _pairs(on_stilts) == _pairs(on_fast)
     assert on_stilts["rid"].is_unique().all()

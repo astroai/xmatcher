@@ -485,7 +485,7 @@ def test_forced_spill_aligns_epochs_before_partitioning(tmp_path):
     request = MatchRequest(
         tmp_path / "left.parquet",
         tmp_path / "right.parquet",
-        spec=MatchSpec(radius_arcsec=0.01, target_epoch=2020.0, fallback_policy="error"),
+        spec=MatchSpec(radius_arcsec=0.01, target_epoch=2020.0, require_motion=True),
         side1=SideOverrides(epoch=2000.0, pm_ra_column="pmra", pm_dec_column="pmdec"),
         side2=SideOverrides(epoch=2020.0),
         engine="fast",
@@ -508,7 +508,7 @@ def test_target_epoch_spill_rejects_missing_motion_instead_of_assuming_stationar
             MatchRequest(
                 path,
                 path,
-                spec=MatchSpec(target_epoch=2020.0, fallback_policy="error"),
+                spec=MatchSpec(target_epoch=2020.0, require_motion=True),
                 side1=SideOverrides(epoch=2000.0),
                 side2=SideOverrides(epoch=2020.0),
                 memory_budget_bytes=1024,

@@ -122,7 +122,7 @@ def test_hats_native_torchsky_engine(tmp_path: Path):
     out = hats_native.hats_native_crossmatch(
         src1,
         src2,
-        MatchSpec(radius_arcsec=2.0, join_type="1and2", fallback_policy="error"),
+        MatchSpec(radius_arcsec=2.0, join_type="1and2"),
         engine="torchsky",
     )
     assert out.height >= 1
@@ -679,7 +679,7 @@ def test_target_epoch_pixel_tasks_report_rows_without_motion_once(tmp_path, capl
         hats_native.hats_native_crossmatch(
             src,
             _local(src),
-            MatchSpec(radius_arcsec=1.0, target_epoch=2000.0, fallback_policy="error"),
+            MatchSpec(radius_arcsec=1.0, target_epoch=2000.0, require_motion=True),
             local_lf2=frame.lazy(),
         )
 

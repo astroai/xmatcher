@@ -4,7 +4,7 @@ import polars as pl
 import pytest
 
 from xmatcher import CatalogueResolver, CrossMatch
-from xmatcher.exceptions import ConfigError, CrossMatchError, InputError
+from xmatcher.exceptions import ConfigError, CrossMatchError, InputError, OptionError
 
 
 @pytest.fixture
@@ -629,7 +629,6 @@ def test_crossmatch_multi_remote_first_over_real_tap_protocol(cm, tmp_path, monk
             radius_arcsec=1.0,
             columns_1=["source_id", "ra", "dec"],
             engine="fast",
-            fallback_policy="error",
         )
         assert out.select("source_id", "id", "id_3").rows() == [(999, 1, 101)]
         assert out.columns.count("sep_arcsec") == 1
@@ -772,7 +771,6 @@ def test_union_aligns_accumulated_positions_only_once():
     result = CrossMatch().union_match(
         [moving, catalogue("b", 2), catalogue("c", 2)],
         engine="fast",
-        fallback_policy="error",
         radius_arcsec=0.5,
         target_epoch=2020.0,
         epoch_1=2000.0,
@@ -1332,17 +1330,9 @@ def test_union_match_heterogeneous_names_four_way():
     assert set(out["_src_cats"].to_list()) == {"1+2+3+4"}
 
 
-def test_memory_budget_on_hats_inputs_obeys_the_fallback_policy(tmp_path, caplog):
-    """The budget bounds the local spill only; HATS inputs used to ignore it silently."""
-    import logging
-
+def test_memory_budget_on_hats_inputs_is_an_error(tmp_path):
+    """The budget bounds the local spill only; HATS inputs used to ignore it."""
     a = str(_tiny_hats(tmp_path, "a", 0.0, 0.0))
     b = str(_tiny_hats(tmp_path, "b", 0.0, 0.0))
-    with pytest.raises(
-        CrossMatchError, match="HATS or remote inputs cannot honor memory_budget_bytes"
-    ):
-        CrossMatch().crossmatch(a, b, memory_budget_bytes=4096, fallback_policy="error")
-    with caplog.at_level(logging.WARNING, logger="xmatcher.capabilities"):
-        result = CrossMatch().crossmatch(a, b, memory_budget_bytes=4096)
-    assert result.height == 1
-    assert "running the match without a memory budget instead" in caplog.text
+    with pytest.raises(OptionError, match="HATS or remote inputs cannot honor memory_budget_bytes"):
+        CrossMatch().crossmatch(a, b, memory_budget_bytes=4096)

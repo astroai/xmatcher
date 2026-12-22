@@ -122,7 +122,7 @@ def test_auto_never_picks_stilts_even_when_installed(
         raise AssertionError("engine='auto' must never run STILTS")
 
     monkeypatch.setattr(stilts_mod, "stilts_sky_match", fake_stilts)
-    kwargs = {"radius_arcsec": 1.0, "fallback_policy": "error", **matcher_kwargs}
+    kwargs = {"radius_arcsec": 1.0, **matcher_kwargs}
     result = CrossMatch().crossmatch(str(left), str(right), engine="auto", **kwargs)
     assert not called
     assert result.height == 1
@@ -141,7 +141,6 @@ def test_explicit_stilts_still_refuses_an_unsupported_request(
             str(right),
             engine="stilts",
             radius_arcsec=1.0,
-            fallback_policy="error",
             extra_distance_cols={"mag": 1.0},
         )
 

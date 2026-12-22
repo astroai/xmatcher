@@ -42,7 +42,7 @@ from .matchers import (
     _require_declared_columns,
     _right_column_renames,
     match_columns,
-    resolve_error_matcher,
+    require_error_columns,
     sky_match,
 )
 from .sources import CatalogueSource, is_remote_hats_uri
@@ -416,7 +416,7 @@ def _aligned(
             matcher=spec.matcher,
             pm_prior=spec.pm_prior,
             magnitude_column=spec.pm_prior_magnitude_column,
-            fallback_policy=spec.fallback_policy,
+            require_motion=spec.require_motion,
         )
 
     if not quiet:
@@ -494,7 +494,7 @@ def _pixel_halos(
         matcher=spec.matcher,
         pm_prior=spec.pm_prior,
         magnitude_column=spec.pm_prior_magnitude_column,
-        fallback_policy=spec.fallback_policy,
+        require_motion=spec.require_motion,
     )
     if not files or not (src.pm_ra_column and src.pm_dec_column):
         return halos  # nothing moves
@@ -706,32 +706,17 @@ def _pixel_tasks_on_ray(
     shards: dict[int, pl.DataFrame],
     *,
     paths: Sequence[Path] = (),
-) -> list[pl.DataFrame] | None:
-    """Run the pixel tasks on Ray; ``None`` to run them serially here.
+) -> list[pl.DataFrame]:
+    """Run the pixel tasks on Ray.
 
-    Only a private local Ray may fall back to the serial path (and only under
-    ``fallback_policy='warn'``): a named cluster that fails is an error.
     ``paths`` are the HATS roots the tasks read, checked by the preflight.  A
     local right catalogue's shards are put in the object store once and a
     task receives only those of its own margin, not the whole catalogue.
     """
-    policy = plan.spec.fallback_policy
-    try:
-        import ray as ray_mod  # noqa: PLC0415
-    except ImportError as exc:
-        if policy == "error":
-            raise CrossMatchError(f"HATS native Ray execution failed: {exc}") from exc
-        logger.warning("HATS native Ray unavailable (%s); serial pixel tasks", exc)
-        return None
     from . import ray_cluster  # noqa: PLC0415
 
-    try:
-        session = ray_cluster.connect(ray_mod, engine="ray")
-    except ray_cluster.RayInitError as exc:
-        if policy == "error" or exc.target.remote:
-            raise CrossMatchError(f"HATS native Ray execution failed: {exc}") from exc
-        logger.warning("HATS native Ray unavailable (%s); serial pixel tasks", exc)
-        return None
+    ray_mod = ray_cluster.import_ray("ray")
+    session = ray_cluster.connect(ray_mod, engine="ray")
     try:
         ray_cluster.preflight(ray_mod, session, engine="ray", paths=paths)
         remote_fn: Any = ray_mod.remote(_checked_pixel_task)
@@ -761,13 +746,10 @@ def _pixel_tasks_on_ray(
             target=session.target,
         )
         return [frames[i] for i in range(len(tasks))]
+    except CrossMatchError:
+        raise
     except Exception as exc:
-        # A named cluster that fails must not quietly turn into a serial
-        # run on this machine.
-        if policy == "error" or session.target.remote:
-            raise CrossMatchError(f"HATS native Ray execution failed: {exc}") from exc
-        logger.warning("HATS native Ray unavailable (%s); serial pixel tasks", exc)
-        return None
+        raise CrossMatchError(f"HATS native Ray execution failed: {exc}") from exc
     finally:
         if session.owns:
             # Stop only the cluster this call started.
@@ -890,10 +872,11 @@ def hats_native_crossmatch(
         )
 
     assert left_root is not None
+    require_error_columns(spec, src1, src2)
     return _partitioned(
         src1,
         src2,
-        resolve_error_matcher(spec, src1, src2),
+        spec,
         eng,
         right_suffix,
         left_root,
@@ -996,7 +979,7 @@ def _partitioned(
         else:
             tasks.append(_Task(i, str(path), [], sorted(found)))
 
-    results: list[pl.DataFrame] | None = None
+    results: list[pl.DataFrame]
     if tasks and eng == "ray":
         results = _pixel_tasks_on_ray(
             tasks,
@@ -1004,7 +987,7 @@ def _partitioned(
             shards,
             paths=[root for root in (left_root, right_root) if root is not None],
         )
-    if results is None:
+    else:
         results = [
             _pixel_task_payload(
                 plan,

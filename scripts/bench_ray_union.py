@@ -107,7 +107,6 @@ def main() -> None:
                         sep_arcsec=1,
                         output_file=str(output),
                         max_tuples=10,
-                        fallback_policy="error",
                     )
                     elapsed = time.perf_counter() - started
                     pixels = hats_native.list_hats_pixels(output)

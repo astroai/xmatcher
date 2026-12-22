@@ -373,7 +373,7 @@ def test_pairwise_epochs_validation():
         _match(
             gaia,
             twomass,
-            MatchSpec(pairwise_epochs=True, fallback_policy="error"),
+            MatchSpec(pairwise_epochs=True),
             engine="stilts",
         )
 

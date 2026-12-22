@@ -102,7 +102,6 @@ def test_hats_match_uses_declared_errors_and_units(cm, tmp_path):
         root,
         right,
         matcher="skyerr",
-        fallback_policy="error",
         ra_err_column_1="sigma",
         dec_err_column_1="sigma",
         pos_err_units_1="mas",

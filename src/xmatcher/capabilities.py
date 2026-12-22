@@ -10,13 +10,8 @@ feature it honours.
 What a gap does depends on the path (:attr:`Path.on_gap`):
 
 ``"raise"``
-    No other path can stand in (the spill would break the memory budget, a
-    Ray engine writes its own output): always an error.
-``"fallback"``
-    Another engine honours the request but is not the one asked for
-    (``stilts`` to ``fast``; ``lr`` on ``astropy``/``ray`` runs torchsky's
-    association): an error under ``fallback_policy="error"``, a warning under
-    ``"warn"``.
+    The request asked for this path, which cannot run it: an error.  Another
+    engine is never substituted for the one asked for.
 ``"reroute"``
     An internal optimisation gives way to a general path that honours the
     request in full (server-side joins to a download, HATS-native pixel tasks
@@ -86,10 +81,10 @@ class Path:
 
     name: str
     label: str
-    on_gap: Literal["raise", "fallback", "reroute"]
+    on_gap: Literal["raise", "reroute"]
     limits: Mapping[str, Limit]
     instead: str = ""
-    """What runs instead on a ``fallback``/``reroute`` gap."""
+    """What runs instead on a ``reroute`` gap."""
 
 
 @dataclass(frozen=True)
@@ -145,21 +140,19 @@ PATHS: dict[str, Path] = {
         Path(
             "astropy",
             "engine='astropy'",
-            "fallback",
+            "raise",
             {"matcher": _LR_ASSOCIATION},
-            instead="torchsky's association",
         ),
         Path(
             "ray",
             "engine='ray'",
-            "fallback",
+            "raise",
             {"matcher": _LR_ASSOCIATION},
-            instead="torchsky's association",
         ),
         Path(
             "stilts",
             "engine='stilts'",
-            "fallback",
+            "raise",
             {
                 "matcher": _only({"sky", "skyerr"}, "tmatch2 has no elliptical or scoring matcher"),
                 "epoch_uncertainty": _off(
@@ -171,7 +164,6 @@ PATHS: dict[str, Path] = {
                 "probabilistic": _off("tmatch2 has no probabilistic scoring"),
                 "filter_expr": _off("the STILTS backend applies no filter"),
             },
-            instead="the fast engine",
         ),
         Path(
             "spill",
@@ -202,14 +194,13 @@ PATHS: dict[str, Path] = {
         Path(
             "non-local",
             "matching HATS or remote inputs",
-            "fallback",
+            "raise",
             {
                 "memory_budget": _off(
                     "the budget bounds the local CSV/Parquet spill; HATS pixels and "
                     "remote rows are read in memory"
                 ),
             },
-            instead="the match without a memory budget",
         ),
         Path(
             "hats-input",
@@ -409,23 +400,17 @@ def require(
         raise error(gap.message())
 
 
-def fall_back(path: str, features: Mapping[str, Any], fallback_policy: str) -> bool:
-    """Whether ``path`` gives way to its stand-in for ``features``.
+def reroutes(path: str, features: Mapping[str, Any]) -> bool:
+    """Whether ``path`` gives way to its general stand-in for ``features`` (logged).
 
-    A ``fallback`` gap raises under ``fallback_policy="error"`` and is a
-    warning under ``"warn"``; a ``reroute`` gap is logged; a ``raise`` gap
-    always raises.
+    Only a ``reroute`` path has one; a gap of any other path raises.
     """
     gap = first_gap(path, features)
     if gap is None:
         return False
-    entry = gap.path
-    if entry.on_gap == "raise" or (entry.on_gap == "fallback" and fallback_policy == "error"):
+    if gap.path.on_gap == "raise":
         raise OptionError(gap.message())
-    if entry.on_gap == "fallback":
-        logger.warning("%s; running %s instead.", gap.message(), entry.instead)
-    else:
-        logger.info("%s; running %s instead.", gap.message(), entry.instead)
+    logger.info("%s; running %s instead.", gap.message(), gap.path.instead)
     return True
 
 

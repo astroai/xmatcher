@@ -62,7 +62,7 @@ def test_stilts_best_allows_shared_secondary():
         _src("right"),
         left.lazy(),
         right.lazy(),
-        MatchSpec(radius_arcsec=1, find="best", fallback_policy="error"),
+        MatchSpec(radius_arcsec=1, find="best"),
         engine="stilts",
     ).collect()
     assert sorted(zip(result["id"], result["id_2"], strict=True)) == [(1, 3), (2, 3)]
@@ -545,7 +545,7 @@ def test_proper_motion_row_without_motion_keeps_its_position(pm_frames, caplog):
     assert abs(new_left["ra"][0] - left["ra"][0]) < 1e-10
     assert "1 of 2 rows have no proper motion" in caplog.text
     with pytest.raises(CrossMatchError, match=r"needs finite proper motion.*\(1 rows"):
-        _align(left, l_src, 2016.0, fallback_policy="error")
+        _align(left, l_src, 2016.0, require_motion=True)
 
 
 def test_proper_motion_uses_6d_only_for_complete_physical_rows(monkeypatch):
@@ -643,7 +643,7 @@ def test_proper_motion_transports_gaia_covariance(monkeypatch):
         "propagate_space_motion_with_jacobian",
         fake_with_jacobian,
     )
-    moved = _align(frame, source, 2026.0, matcher="skyellipse", fallback_policy="error")
+    moved = _align(frame, source, 2026.0, matcher="skyellipse", require_motion=True)
     covariance = _pos_covariance(moved, source)
 
     assert covariance is not None
@@ -703,7 +703,7 @@ def test_angular_motion_transports_gaia_covariance_without_rv(monkeypatch):
         "propagate_proper_motion_with_jacobian",
         fake_with_jacobian,
     )
-    moved = _align(frame, source, 2026.0, matcher="skyellipse", fallback_policy="error")
+    moved = _align(frame, source, 2026.0, matcher="skyellipse", require_motion=True)
     covariance = _pos_covariance(moved, source)
 
     assert covariance is not None
@@ -858,7 +858,7 @@ def test_proper_motion_undated_rows_take_the_catalogue_epoch(pm_frames):
 
 
 def test_proper_motion_missing_epoch_keeps_positions(pm_frames, caplog):
-    """Rows that cannot be dated stay put with a warning, or fail under "error"."""
+    """Rows that cannot be dated stay put with a warning, or fail with require_motion."""
     left, _ = pm_frames
     left = left.drop("ref_epoch")
     l_src = _src("a", pm_ra_column="pmra", pm_dec_column="pmdec")  # no epoch!
@@ -867,7 +867,7 @@ def test_proper_motion_missing_epoch_keeps_positions(pm_frames, caplog):
         assert _align(left, l_src, 2016.0)["ra"].to_list() == left["ra"].to_list()
     assert "2 of 2 rows have no epoch" in caplog.text
     with pytest.raises(CrossMatchError, match="2 rows without an epoch"):
-        _align(left, l_src, 2016.0, fallback_policy="error")
+        _align(left, l_src, 2016.0, require_motion=True)
 
 
 def test_proper_motion_end_to_end_via_sky_match():
@@ -1376,84 +1376,11 @@ def test_ray_engine_failed_address_raises_and_preserves_environment(monkeypatch)
     monkeypatch.setattr(ray, "init", fake_init)
     left = pl.DataFrame({"id": [0, 1], "ra": [10.0, 10.001], "dec": [5.0, 5.0]})
     right = pl.DataFrame({"id": ["r0", "r1"], "ra": [10.0005, 30.0], "dec": [5.0005, 5.0]})
-    spec = MatchSpec(radius_arcsec=15.0, find="best", fallback_policy="warn")
+    spec = MatchSpec(radius_arcsec=15.0, find="best")
     with pytest.raises(CrossMatchError, match="RAY_ADDRESS=head.example:6379"):
         sky_match(_src("a"), _src("b"), left.lazy(), right.lazy(), spec, engine="ray").collect()
     assert [call["address"] for call in calls] == ["head.example:6379"]
     assert os.environ["RAY_ADDRESS"] == "head.example:6379"
-
-
-def test_ray_engine_graceful_fallback_when_unavailable(monkeypatch):
-    """When Ray is not installed, the ray engine must fall back to zone
-    (or fast) transparently and still produce correct results."""
-    # Directly patch the availability check so the fallback path is
-    # exercised regardless of whether Ray is actually installed.
-    monkeypatch.setattr("xmatcher.ray_engine.ray_available", lambda: False)
-    # Clear the lazy-initialised remote function cache.
-    monkeypatch.setattr("xmatcher.ray_engine._RAY_PIXEL_BATCH", None)
-
-    left = pl.DataFrame({"ra": [10.0, 20.0], "dec": [5.0, 6.0]})
-    right = pl.DataFrame(
-        {
-            "ra": [10.00005, 20.5, 30.00002],
-            "dec": [5.00005, 6.5, 7.00001],
-        }
-    )
-    spec = MatchSpec(radius_arcsec=1.0)
-
-    # Should not raise; falls back internally.
-    out = sky_match(
-        _src("a"),
-        _src("b"),
-        left.lazy(),
-        right.lazy(),
-        spec,
-        engine="ray",
-    ).collect()
-    assert out.height >= 1  # at least one pair should match within 1 arcsec
-
-
-def test_ray_engine_graceful_fallback_zone_to_fast(monkeypatch):
-    """When cdshealpix is unavailable, ray→zone→fast chain must still
-    produce correct results via the final fast fallback."""
-    # Simulate no cdshealpix so zone_match falls back to _local_match.
-    # Ray is also unavailable for this test (chain: ray → zone → fast).
-    monkeypatch.setattr("xmatcher.ray_engine.ray_available", lambda: False)
-    monkeypatch.setattr("xmatcher.ray_engine._RAY_PIXEL_BATCH", None)
-
-    import sys
-
-    # Remove cdshealpix from sys.modules so a cdshealpix import in the chain
-    # actually triggers the __import__ patch below (avoids cache hit).
-    monkeypatch.delitem(sys.modules, "cdshealpix", raising=False)
-
-    # Save original __import__ so _fake_import doesn't call itself.
-    import builtins
-
-    _orig_import = builtins.__import__
-
-    def _fake_import(name, *args, **kwargs):
-        if name == "cdshealpix":
-            raise ImportError("cdshealpix not available")
-        return _orig_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", _fake_import)
-
-    left = pl.DataFrame({"ra": [10.0, 20.0], "dec": [5.0, 6.0]})
-    right = pl.DataFrame({"ra": [10.00005, 50.0], "dec": [5.00005, 5.0]})
-    spec = MatchSpec(radius_arcsec=1.0)
-
-    # Should fall through ray→zone→fast and still produce correct matches.
-    out = sky_match(
-        _src("a"),
-        _src("b"),
-        left.lazy(),
-        right.lazy(),
-        spec,
-        engine="ray",
-    ).collect()
-    assert out.height == 1
-    assert out["sep_arcsec"][0] < 1.0
 
 
 def test_margin_caching_correctness_vs_fast():
@@ -3033,9 +2960,7 @@ def test_declared_five_parameter_covariance_is_used_by_public_matcher(engine, ma
         source,
         left.lazy(),
         right.lazy(),
-        MatchSpec(
-            matcher=matcher, radius_arcsec=1.0, max_error=3.0, find="all", fallback_policy="error"
-        ),
+        MatchSpec(matcher=matcher, radius_arcsec=1.0, max_error=3.0, find="all"),
         engine=engine,
     ).collect()
     assert result.select("id", "id_2").rows() == [(1, 11)]
