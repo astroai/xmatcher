@@ -1243,9 +1243,9 @@ def dataclasses_replace_err(src: CatalogueSource) -> CatalogueSource:
     )
 
 
-def test_ray_union_target_epoch_and_pm_prior(tmp_path: Path) -> None:
-    """ray_union_match propagates proper motion to target_epoch and inflates
-    errors with pm_prior when a catalogue has epoch but no PM columns."""
+def test_ray_union_matches_at_the_target_epoch(tmp_path: Path) -> None:
+    """A source moves to target_epoch with its proper motion; a catalogue at
+    that epoch without proper motions stays where it is."""
     from dataclasses import replace
 
     # Source moves +100 mas/yr in RA over 16 years (2000 -> 2016) = +1.6 arcsec.
@@ -1285,7 +1285,6 @@ def test_ray_union_target_epoch_and_pm_prior(tmp_path: Path) -> None:
         sep_arcsec=0.5,
         output_file=str(out),
         target_epoch=2016.0,
-        pm_prior=True,
     )
     df = _read_output(out)
     assert df.height == 1

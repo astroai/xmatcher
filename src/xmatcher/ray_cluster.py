@@ -1129,10 +1129,9 @@ def require_memory_fit(
     )
     raise CrossMatchError(
         f"engine='{engine}': task {name} reserves {need / _GIB:.1f} GiB of memory, more than "
-        f"any worker of {where} offers ({cap / _GIB:.1f} GiB), of which "
-        f"{TASK_BASE_BYTES / _GIB:.0f} GiB is the allowance for a worker process. Give the "
-        f"cluster bigger workers, {smaller}or reserve less with --task-memory-scale "
-        "(0 reserves nothing)."
+        f"any worker of {where} offers ({cap / _GIB:.1f} GiB). Give the cluster bigger "
+        f"workers, {smaller}or reserve less with --task-memory-scale (0 reserves nothing): "
+        f"{TASK_BASE_BYTES / _GIB:.0f} GiB of the reservation is a fixed allowance per task."
     )
 
 
