@@ -283,6 +283,31 @@ def test_hypotheses_allow_unobserved_empty_target_namespace():
     assert result["candidate_namespace"].unique().to_list() == ["empty-target/v1"]
 
 
+def test_failed_candidate_match_does_not_promise_a_resume(tmp_path, monkeypatch, caplog):
+    """The match's work goes with the unpublished release directory."""
+    from xmatcher import out_of_core
+
+    monkeypatch.setattr(
+        out_of_core, "sky_match", lambda *a, **k: (_ for _ in ()).throw(OSError("disk error"))
+    )
+    sources = [_source("a", [0.0], [0.0]), _source("b", [0.0], [0.0])]
+    with caplog.at_level("INFO"), pytest.raises(OSError, match="disk error"):
+        write_candidate_release(tmp_path / "release", sources)
+    assert "resumes from it" not in caplog.text
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_candidates_beyond_the_budget_warn_and_are_written(tmp_path, caplog):
+    ra, dec = [10.0 + i * 1e-6 for i in range(60)], [0.0] * 60
+    manifest = write_candidate_release(
+        tmp_path / "release",
+        [_source("a", ra, dec), _source("b", ra, dec)],
+        memory_budget_bytes=64 * 1024,
+    )
+    assert manifest["candidate_count"] == 60 * 60
+    assert "Raise memory_budget_bytes or narrow radius_arcsec" in caplog.text
+
+
 def test_candidate_release_leaves_no_lock_after_a_failed_build(tmp_path):
     output = tmp_path / "release"
     sources = [_source("one", [0.0], [0.0]), _source("two", [1.0], [1.0])]

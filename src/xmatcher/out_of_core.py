@@ -26,7 +26,7 @@ from .matchers import (
     require_error_columns,
     sky_match,
 )
-from .positions import _pos_sigma_values
+from .positions import _pos_sigma_values, _SkySearch
 from .request import MatchRequest, SideOverrides
 from .results import result_names
 from .sources import CatalogueSource
@@ -153,6 +153,7 @@ def match_to_output(
     source_tags: bool = False,
     hats_threshold: int = 100_000,
     progress_cb: Callable[[str], None] | None = None,
+    resumable: bool = True,
 ) -> dict[str, int]:
     """Partition, batch-match, canonicalize, and atomically stream one result.
 
@@ -160,7 +161,8 @@ def match_to_output(
     request and its inputs (:func:`_spill_key`): the staged inputs and each
     matched zone are checkpointed, so rerunning an interrupted match resumes
     it. The directory is removed once the output is written. Without
-    ``scratch_dir`` the work goes to a temporary directory.
+    ``scratch_dir``, or with ``resumable=False`` (a scratch directory that
+    does not outlive the call), the work goes to a temporary directory.
 
     A ``.hats`` output is the Parquet result converted by the streaming HATS
     writer of :func:`xmatcher.convert.convert`, with batches sized from the
@@ -194,8 +196,9 @@ def match_to_output(
     resume_root = None
     if scratch_parent is not None:
         scratch_parent.mkdir(parents=True, exist_ok=True)
-        key = _spill_key(req, src1, src2, order, right_suffix, source_tags)
-        resume_root = scratch_parent / f"xmatcher-spill-{key}"
+        if resumable:
+            key = _spill_key(req, src1, src2, order, right_suffix, source_tags)
+            resume_root = scratch_parent / f"xmatcher-spill-{key}"
     out.parent.mkdir(parents=True, exist_ok=True)
     hats_out = out.suffix.lower() == ".hats"
     # A HATS output is converted from a Parquet result staged beside it.
@@ -277,17 +280,12 @@ def match_to_output(
             _check_candidate_room(
                 rows, size, max(budget, pair_bytes), root, out, effective_spec, hats=hats_out
             )
-            halo_bands = math.ceil((max_halo_arcsec / 3600.0) / (180.0 / n_dec))
             for k, (left_zone, left_path) in enumerate(left_zones.items(), start=1):
                 report(f"Bounded-memory match: zone {k}/{len(left_zones)}")
-                left_band = left_zone // n_ra
-                # scan every occupied RA cell in the declination halo. This is
-                # exact but can over-read dense bands; upgrade to HEALPix adjacency when
-                # that profiling ceiling is reached.
                 relevant = [
-                    (zone, path)
+                    path
                     for zone, path in right_zones.items()
-                    if abs(zone // n_ra - left_band) <= halo_bands + 1
+                    if _zones_within(left_zone, zone, n_ra, max_halo_arcsec / 3600.0)
                 ]
                 if not relevant:
                     continue
@@ -302,7 +300,7 @@ def match_to_output(
                 partial.mkdir()
                 stats["partitions_matched"] += 1
                 fragment = 0
-                for _, right_path in relevant:
+                for right_path in relevant:
                     fragment = _match_partition_pair(
                         left_path,
                         right_path,
@@ -568,6 +566,25 @@ def _stage(
     )
 
 
+def _zones_within(zone1: int, zone2: int, n_ra: int, radius_deg: float) -> bool:
+    """Whether a position in ``zone1`` can have one in ``zone2`` within ``radius_deg``.
+
+    True for every two zones that hold such a pair, and for some that do not.
+    """
+    width = 360.0 / n_ra  # degrees, of a declination band and of an RA cell
+    radius = radius_deg * (1.0 + 1e-9) + 1e-9
+    band1, band2 = zone1 // n_ra, zone2 // n_ra
+    if abs(band1 - band2) > math.floor(radius / width) + 1:
+        return False
+    # The radius spans the most RA at the edge of zone 1 nearest a pole.
+    edge = max(abs(band1 * width - 90.0), abs((band1 + 1) * width - 90.0))
+    if edge + radius >= 90.0:
+        return True
+    reach = math.degrees(math.asin(math.sin(math.radians(radius)) / math.cos(math.radians(edge))))
+    apart = abs(zone1 % n_ra - zone2 % n_ra)
+    return min(apart, n_ra - apart) <= math.floor(reach / width) + 1
+
+
 def _zone_paths(root: Path, zone_column: str = _ZONE) -> dict[int, Path]:
     return {
         int(path.name.split("=", 1)[1]): path
@@ -585,8 +602,9 @@ def _row_count(path: Path) -> int:
 
 
 def _bytes_per_row(path: Path, rows: int) -> int:
+    """Bytes per row of a staged zone, the larger of its size on disk and in memory."""
     size = sum(file.stat().st_size for file in path.glob("*.parquet"))
-    return max(32, math.ceil(size / max(1, rows)))
+    return max(32, math.ceil(size / max(1, rows)), _row_bytes(_scan_partition(path)))
 
 
 def _row_bytes(lf: pl.LazyFrame) -> int:
@@ -598,6 +616,23 @@ def _row_bytes(lf: pl.LazyFrame) -> int:
 def _slices(rows: int, batch_rows: int) -> Iterable[tuple[int, int]]:
     for offset in range(0, rows, batch_rows):
         yield offset, min(batch_rows, rows - offset)
+
+
+def _pair_slices(counts: np.ndarray, max_pairs: int) -> Iterable[tuple[int, int, int]]:
+    """Consecutive runs of rows holding at most ``max_pairs`` pairs, or one row.
+
+    ``counts`` is the number of pairs of each row. Yields the first row, the
+    number of rows and their pairs; runs without a pair are left out.
+    """
+    total = np.concatenate(([0], np.cumsum(counts)))
+    start = 0
+    while start < counts.size:
+        stop = int(np.searchsorted(total, total[start] + max_pairs, side="right")) - 1
+        stop = max(start + 1, stop)
+        pairs = int(total[stop] - total[start])
+        if pairs:
+            yield start, stop - start, pairs
+        start = stop
 
 
 def _candidate_find(spec: MatchSpec) -> str:
@@ -706,14 +741,13 @@ def _check_candidate_room(
             raise CrossMatchError(
                 f"The bounded-memory match would write about {rows:,} candidate pairs "
                 f"(~{_human_bytes(need)}) to {path}, which has {_human_bytes(free)} free. "
-                "Narrow radius_arcsec, match with find='best', or set scratch_dir and "
-                "output_file on a larger disk."
+                "Narrow radius_arcsec, or put the output and scratch_dir on a larger disk."
             )
     if size > limit:
         logger.warning(
-            "The bounded-memory match estimates about %s candidate pairs (~%s), more than the "
-            "memory budget (%s bytes): ordering them into the output may hold them in memory. "
-            "Narrow radius_arcsec or match with find='best' to keep within the budget.",
+            "The bounded-memory match estimates about %s candidate pairs (~%s), more than "
+            "memory_budget_bytes (%s): ordering them into the output may hold them in memory. "
+            "Raise memory_budget_bytes or narrow radius_arcsec.",
             f"{rows:,}",
             _human_bytes(size),
             f"{limit:,}",
@@ -748,40 +782,29 @@ def _match_partition_pair(
         return fragment
     left_bpr = _bytes_per_row(left_path, left_rows)
     right_bpr = _bytes_per_row(right_path, right_rows)
-    result_bpr = left_bpr + right_bpr + 24
+    pair_bpr = left_bpr + right_bpr + 24
 
-    candidate_find = _candidate_find(spec)
-    if candidate_find == "all":
-        max_pairs = max(1, budget // max(1, 2 * result_bpr))
-        side = max(1, math.isqrt(max_pairs))
-        left_batch_rows = min(left_rows, side)
-        right_batch_rows = min(right_rows, side)
+    # Up to a quarter of the budget holds each side's rows, the rest their pairs.
+    find = _candidate_find(spec)
+    share = budget // 4
+    left_batch_rows = max(1, min(share, budget - right_bpr - pair_bpr) // left_bpr)
+    left_bytes = left_batch_rows * left_bpr
+    right_batch_rows = max(1, min(share, budget - left_bytes - pair_bpr) // right_bpr)
+    max_pairs = max(1, (budget - left_bytes - right_batch_rows * right_bpr) // pair_bpr)
+    # A single left row can pair with every right row of a batch.
+    if find == "all":
+        right_batch_rows = min(right_batch_rows, max_pairs)
     else:
-        left_batch_rows = min(left_rows, max(1, budget // max(1, 4 * left_bpr)))
-        right_batch_rows = min(right_rows, max(1, budget // max(1, 4 * right_bpr)))
-
-    def planned_bytes(left_count: int, right_count: int) -> int:
-        result_count = left_count * right_count if candidate_find == "all" else left_count
-        return left_count * left_bpr + right_count * right_bpr + result_count * result_bpr
-
-    while planned_bytes(left_batch_rows, right_batch_rows) > budget and (
-        left_batch_rows > 1 or right_batch_rows > 1
-    ):
-        if right_batch_rows > left_batch_rows and right_batch_rows > 1:
-            right_batch_rows = max(1, right_batch_rows // 2)
-        elif left_batch_rows > 1:
-            left_batch_rows = max(1, left_batch_rows // 2)
-        else:
-            right_batch_rows = max(1, right_batch_rows // 2)
+        left_batch_rows = min(left_batch_rows, max_pairs)
     stats["minimum_batch_proxy_bytes"] = max(
-        stats["minimum_batch_proxy_bytes"], planned_bytes(1, 1)
+        stats["minimum_batch_proxy_bytes"], left_bpr + right_bpr + pair_bpr
     )
 
     candidate_spec = dataclasses.replace(
         spec,
         matcher="sky",
         radius_arcsec=max_halo_arcsec,
-        find=candidate_find,
+        find=find,
         join_type="1and2",
         prior_columns=[],
         # Positions (and the drift prior) were aligned before spatial staging.
@@ -798,41 +821,59 @@ def _match_partition_pair(
                 .slice(right_offset, right_len)
                 .collect(engine="streaming")
             )
-            stats["batch_pairs"] += 1
-            observed = int(left.estimated_size() + right.estimated_size())
-            potential_results = left_len * right_len if candidate_find == "all" else left_len
-            pair_proxy = (
-                left_len * left_bpr + right_len * right_bpr + potential_results * result_bpr
-            )
-            stats["peak_proxy_bytes"] = max(stats["peak_proxy_bytes"], pair_proxy)
-            result = sky_match(
-                src1,
-                src2,
-                left.lazy(),
-                right.lazy(),
-                candidate_spec,
-                engine=engine,
-                right_suffix=right_suffix,
-            ).collect()
-            if result.height == 0:
-                stats["observed_batch_bytes"] = max(stats["observed_batch_bytes"], observed)
-                continue
-            if spec.matcher == "skyerr":
-                limit = spec.max_error * (pl.col(_LEFT_SIGMA) + pl.col(_RIGHT_SIGMA))
-                if spec.radius_arcsec is not None:
-                    # Rank like the in-memory engines: θ / min(N·σ_pair, R).
-                    limit = pl.min_horizontal(limit, pl.lit(float(spec.radius_arcsec)))
-                result = result.filter(pl.col("sep_arcsec") <= limit).with_columns(
-                    (pl.col("sep_arcsec") / limit).alias(_RANK)
+            parts: Iterable[tuple[int, int, int]] = [(0, left_len, left_len)]
+            if find == "all":
+                counts = _pair_counts(left, right, src1, src2, max_halo_arcsec)
+                parts = _pair_slices(counts, max_pairs)
+            for start, length, pairs in parts:
+                stats["batch_pairs"] += 1
+                rows = left.slice(start, length)
+                observed = int(left.estimated_size() + right.estimated_size())
+                stats["peak_proxy_bytes"] = max(
+                    stats["peak_proxy_bytes"],
+                    left_len * left_bpr + right_len * right_bpr + pairs * pair_bpr,
                 )
-            else:
-                result = result.with_columns(pl.col("sep_arcsec").alias(_RANK))
-            observed += int(result.estimated_size())
-            stats["observed_batch_bytes"] = max(stats["observed_batch_bytes"], observed)
-            if result.height:
-                result.write_parquet(candidates_dir / f"{fragment:08d}.parquet")
-                fragment += 1
+                result = sky_match(
+                    src1,
+                    src2,
+                    rows.lazy(),
+                    right.lazy(),
+                    candidate_spec,
+                    engine=engine,
+                    right_suffix=right_suffix,
+                ).collect()
+                if spec.matcher == "skyerr":
+                    limit = spec.max_error * (pl.col(_LEFT_SIGMA) + pl.col(_RIGHT_SIGMA))
+                    if spec.radius_arcsec is not None:
+                        # Rank like the in-memory engines: θ / min(N·σ_pair, R).
+                        limit = pl.min_horizontal(limit, pl.lit(float(spec.radius_arcsec)))
+                    result = result.filter(pl.col("sep_arcsec") <= limit).with_columns(
+                        (pl.col("sep_arcsec") / limit).alias(_RANK)
+                    )
+                else:
+                    result = result.with_columns(pl.col("sep_arcsec").alias(_RANK))
+                observed += int(result.estimated_size())
+                stats["observed_batch_bytes"] = max(stats["observed_batch_bytes"], observed)
+                if result.height:
+                    result.write_parquet(candidates_dir / f"{fragment:08d}.parquet")
+                    fragment += 1
     return fragment
+
+
+def _pair_counts(
+    left: pl.DataFrame,
+    right: pl.DataFrame,
+    src1: CatalogueSource,
+    src2: CatalogueSource,
+    radius_arcsec: float,
+) -> np.ndarray:
+    """The number of right rows within the radius of each left row."""
+
+    def positions(frame: pl.DataFrame, src: CatalogueSource) -> tuple[np.ndarray, np.ndarray]:
+        ra, dec = frame.select(*(expr.alias(str(i)) for i, expr in enumerate(_coordinates(src))))
+        return ra.to_numpy(), dec.to_numpy()
+
+    return _SkySearch(*positions(right, src2)).count(*positions(left, src1), radius_arcsec)
 
 
 def _write_empty_candidate(

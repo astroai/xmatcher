@@ -246,6 +246,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   bounded-memory match unannounced: candidates beyond the free disk are an
   error, and beyond the budget a warning (an error under
   `fallback_policy="error"`).
+- The bounded-memory path sizes its batches from the candidate pairs it counts
+  instead of the product of both row counts, and reads only the sky zones
+  within the radius: a sparse 20,000 × 20,000 match ran 1,600 batches, now 1.
+  Batches count rows at their size in memory, not compressed on disk.
+- `write_candidate_release` defaults to a 1 GiB `memory_budget_bytes` (it was
+  64 MiB), and a failed release no longer promises a resume from work it
+  deleted.
 - A `.hats` match output at a `target_epoch` records it as
   `hats_coordinate_epoch`: its positions were moved there. Only the
   bounded-memory path recorded it before.

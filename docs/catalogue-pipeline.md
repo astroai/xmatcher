@@ -55,7 +55,6 @@ candidates = write_candidate_release(
     "releases/candidates-1",
     sources,
     radius_arcsec=3.0,
-    memory_budget_bytes=64 * 1024 * 1024,
     provenance={"observation_release_id": observations["release_id"]},
 )
 ```
@@ -95,18 +94,18 @@ row's `evaluation_epoch_jyear` is that target epoch.
 
 ## Candidate scope and association alternatives
 
-Candidate generation runs `matcher="sky"`, `find="all"` and
-`fallback_policy="error"` on the local partitioned spill engine. The matching
-budget controls its batch memory proxy; it does not guarantee resident memory
-for Polars scans, sorting, or graph inference. Pair outputs avoid the N-survey
+Candidate generation runs `matcher="sky"` and `find="all"` on the local
+partitioned spill engine. `memory_budget_bytes` (1 GiB by default) bounds the
+rows and pairs of each batch; it does not guarantee resident memory for Polars
+scans, sorting, or graph inference. More estimated pairs than the budget holds
+are a warning, and more than the free disk holds an error. Pair outputs avoid the N-survey
 Cartesian product. `survey_pairs` can explicitly restrict the searched release
 pairs; omitted pairs are outside the release's candidate scope.
 
 `target_epoch` aligns coordinates before repartitioning. A source that declares
 neither an epoch nor proper motions is taken to be at the target epoch. Rows
 at another epoch without finite motion, and rows of a moving source without
-any epoch, fail (candidate generation runs with `fallback_policy="error"`). The search radius
-still needs to cover the caller's declared astrometric/physical uncertainty.
+any epoch, fail. The search radius still needs to cover the caller's declared astrometric/physical uncertainty.
 Raw astrometry remains in the inventory; pair records carry the evaluation epoch.
 
 Covariance transport for target-epoch matching outside candidate releases is

@@ -54,16 +54,16 @@ def write_candidate_release(
     *,
     radius_arcsec: float = 1.0,
     target_epoch: float | None = None,
-    memory_budget_bytes: int = 64 * 1024 * 1024,
+    memory_budget_bytes: int = 1024**3,
     partition_order: str | int = "auto",
     survey_pairs: Iterable[tuple[str, str]] | None = None,
     provenance: dict | None = None,
 ) -> dict:
     """Publish all admissible pairs plus an inventory including isolated sources.
 
-    Inputs must be local and release-namespaced. Matching reuses the spill
-    engine's partition/batch memory proxy; the budget is not an RSS guarantee
-    for Polars scans/sorts. Target-epoch searches require explicit finite motion
+    Inputs must be local and release-namespaced. ``memory_budget_bytes`` (1 GiB
+    by default) sizes the match's batches; more candidate pairs than it holds
+    are a warning. It is not an RSS guarantee for Polars scans/sorts. Target-epoch searches require explicit finite motion
     on rows whose reference epoch differs. Raw positions remain in the source
     inventory. No probability or adopted physical identity is manufactured.
     """
@@ -199,7 +199,7 @@ def write_candidate_release(
                 scratch_dir=scratch,
             )
             try:
-                statistics.append(match_to_output(request, left, right))
+                statistics.append(match_to_output(request, left, right, resumable=False))
             except CrossMatchError as exc:
                 raise ValueError(str(exc)) from exc
             pair_path = scratch / f"pairs-{index}.parquet"
