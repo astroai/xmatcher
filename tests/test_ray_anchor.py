@@ -868,7 +868,6 @@ def test_prefetch_rows_reads_every_footer(mixed_order_trees: Path) -> None:
     for part in survey.partitions:
         part.est_rows = None
     _prefetch_rows([(p, storage) for p in survey.partitions], threads=4)
-    assert [p.est_rows for p in survey.partitions] == [
-        _row_count(storage, p.rel) for p in survey.partitions
-    ]
-    assert sum(p.est_rows for p in survey.partitions) == 3000
+    counts = [_row_count(storage, p.rel) for p in survey.partitions]
+    assert [p.est_rows for p in survey.partitions] == counts
+    assert sum(counts) == 3000

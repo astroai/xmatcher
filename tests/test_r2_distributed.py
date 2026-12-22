@@ -10,9 +10,9 @@ from xmatcher.ray_union import CataloguePlan
 
 
 def _plan(sep_arcsec: float) -> tuple[ray_anchor.AnchorPlan, CataloguePlan]:
-    anchor = CataloguePlan("anchor", "", "", "ra", "dec", dtypes={"ra": pl.Float64})
+    anchor = CataloguePlan("anchor", "", "", "ra", "dec", dtypes={"ra": pl.Float64()})
     survey = CataloguePlan(
-        "s", "", "", "ra_s", "dec_s", dtypes={"ra_s": pl.Float64, "dec_s": pl.Float64}
+        "s", "", "", "ra_s", "dec_s", dtypes={"ra_s": pl.Float64(), "dec_s": pl.Float64()}
     )
     plan = ray_anchor.AnchorPlan(
         anchor=anchor,
@@ -151,7 +151,7 @@ def test_hats_native_ray_stops_only_the_cluster_it_started(
             )
         )
     out = hats_native.hats_native_crossmatch(
-        *sources, MatchSpec(radius_arcsec=1.0, join_type="1and2"), engine="ray"
+        sources[0], sources[1], MatchSpec(radius_arcsec=1.0, join_type="1and2"), engine="ray"
     )
     assert out.height == 1
     assert calls == ([] if initialized else ["init", "shutdown"])

@@ -216,8 +216,8 @@ def test_anchor_resume_fingerprint_tracks_epochs_and_input_content(
 @needs_ray
 def test_union_resume_survives_raising_sizing_knobs(tmp_path: Path, small_ray) -> None:
     """The run-time guard tells the user to raise --chunk-memory-gb; doing so
-    (or changing --task-rows/--hats-threshold) does not change the output and
-    must not wipe the finished chunks of a day-scale run."""
+    (or changing --task-rows) does not change the output and must not wipe the
+    finished chunks of a day-scale run."""
     frames = [
         pl.DataFrame({"ra": [10.0, 10.1], "dec": [0.0, 0.0], "id": [f"{n}0", f"{n}1"]})
         for n in "AB"
@@ -233,6 +233,5 @@ def test_union_resume_survives_raising_sizing_knobs(tmp_path: Path, small_ray) -
         output_file=str(out),
         chunk_memory_gb=16.0,
         task_rows=4_000_000,
-        hats_threshold=50_000,
     )
     assert {p.name: p.stat().st_mtime_ns for p in (out / "chunks").glob("*.parquet")} == stamps

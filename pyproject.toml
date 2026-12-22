@@ -91,6 +91,8 @@ ignore = [
 
 [tool.mypy]
 python_version = "3.12"
+# src/xmatcher is the module xmatcher, so tests and scripts are checked against it.
+mypy_path = "src"
 explicit_package_bases = true
 ignore_missing_imports = true
 check_untyped_defs = false

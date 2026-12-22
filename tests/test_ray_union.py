@@ -12,6 +12,7 @@ from __future__ import annotations
 import importlib.util
 import math
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import polars as pl
@@ -729,6 +730,7 @@ def test_driver_progress_state_and_run_log(tmp_path: Path) -> None:
     out = tmp_path / "driver.hats"
     msgs: list[str] = []
     cm = CrossMatch()
+    assert a.path is not None and b.path is not None
     cm.union_match(
         [a.path, b.path],
         output_file=out,
@@ -1432,7 +1434,8 @@ def test_union_reserves_each_tasks_own_estimate(tmp_path: Path, monkeypatch) -> 
         ray_union.ray_union_match(sources, sep_arcsec=1.0, output_file=str(tmp_path / "o1"))
     plan = ray_union.last_plan()
     assert plan is not None
-    tasks = {t.key: t for t in [*plan.chunks, *plan.rest]}
+    planned: list[Any] = [*plan.chunks, *plan.rest]
+    tasks = {t.key: t for t in planned}
     assert seen == {k: float(ray_union._TASK_BASE_BYTES + t.memory_bytes) for k, t in tasks.items()}
     assert len(set(seen.values())) > 1  # sized per task
 

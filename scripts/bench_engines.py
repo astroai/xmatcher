@@ -223,7 +223,9 @@ def _wide_workload(size, args, tmp: Path) -> list[dict[str, object]]:
         params = {"columns_1": columns, "columns_2": columns} if columns else {}
 
         def run(params=params) -> pl.DataFrame:
-            return cm.crossmatch(left, right, radius_arcsec=args.radius, engine="fast", **params)
+            result = cm.crossmatch(left, right, radius_arcsec=args.radius, engine="fast", **params)
+            assert isinstance(result, pl.DataFrame)
+            return result
 
         width = 2 * len(kept) + 1 if columns else 2 * (_WIDE_COLUMNS + 4) + 1
 
