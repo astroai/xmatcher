@@ -81,7 +81,6 @@ def test_former_catalogue_keys_remain_valid_aliases(resolver):
         "des": "des_dr2.main",
         "smash": "smash_dr2.object",
         "unwise": "unwise_dr1.object",
-        "decals_objects": "ls_dr10.object",
         "desils": "ls_dr10.tractor",
         "gaia_noao": "gaia_dr3.gaia_source",
         "ukidss": "ukidss_dr11plus.lassource",
@@ -297,19 +296,12 @@ def test_resolve_source_datalab_alias(resolver):
         assert src.dec_column == expect_dec, f"{alias}: Dec={src.dec_column}, expected {expect_dec}"
 
 
-def test_resolve_source_datalab_aliases_point_to_tractor_not_object(resolver):
+def test_resolve_source_datalab_aliases_point_to_tractor(resolver):
     """decals and ls_dr10 resolve to the tractor table (with photometry)."""
     for alias in ("decals", "decals_dr10", "desils", "ls_dr10"):
         src = resolver.resolve_source(alias)
         assert src.access_identifier == "ls_dr10.tractor", (
             f"{alias} should resolve to tractor table, got {src.access_identifier}"
-        )
-
-    # The object table is accessible via decals_objects / ls_dr10_objects
-    for alias in ("decals_objects", "ls_dr10_objects"):
-        src = resolver.resolve_source(alias)
-        assert src.access_identifier == "ls_dr10.object", (
-            f"{alias} should resolve to object table, got {src.access_identifier}"
         )
 
 

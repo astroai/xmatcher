@@ -12,6 +12,7 @@ import pytest
 from astropy.coordinates import SkyCoord
 
 from xmatcher import CatalogueResolver, CrossMatch
+from xmatcher.discovery import guess_endpoint, looks_like_table_id
 from xmatcher.exceptions import ArchiveUnreachableError, CrossMatchError
 from xmatcher.matchers import MatchSpec
 from xmatcher.request import MatchRequest
@@ -675,7 +676,7 @@ def test_an_archive_that_is_down_names_the_other_copies(cm, monkeypatch):
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", no_connection)
     monkeypatch.setattr(tap, "backoff_sleep", lambda delay, attempt: None)
     stars = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
-    with pytest.raises(ArchiveUnreachableError, match="gaia_esa, gaia_noirlab") as caught:
+    with pytest.raises(ArchiveUnreachableError, match="use gaia_esa or gaia_noirlab") as caught:
         cm.crossmatch(stars, "gaia", radius_arcsec=1.0)
     assert caught.value.host == "tapvizier.cds.unistra.fr"
 
@@ -683,10 +684,14 @@ def test_an_archive_that_is_down_names_the_other_copies(cm, monkeypatch):
 def test_also_at_names_the_same_release_at_another_archive():
     config = CatalogueResolver().catalogues_config
     pairs = [(name, other) for name in config for other in config[name].get("also_at", [])]
-    assert ("gaia_dr3_cds", "gaia_esa") in pairs
+    assert {("gaia_dr3_cds", "gaia_esa"), ("twomass_psc", "twomass.psc")} <= set(pairs)
     for name, other in pairs:
-        assert config[other]["release"] == config[name]["release"]
-        assert config[other]["archive"] != config[name]["archive"]
+        if other in config:
+            assert config[other]["release"] == config[name]["release"]
+            assert config[other]["archive"] != config[name]["archive"]
+        else:
+            assert looks_like_table_id(other) and guess_endpoint(other) == "noirlab"
+            assert config[name]["archive"] != "noao_datalab"
 
 
 def _vizier(monkeypatch, answer):

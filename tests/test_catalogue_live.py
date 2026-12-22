@@ -132,3 +132,19 @@ def test_bundled_catalogue_matches_its_live_tap_schema(name: str, source) -> Non
         f"{name}: {source.access_identifier!r} declares columns that the live "
         f"schema does not have: {missing}. Available: {sorted(available)[:20]}…"
     )
+
+
+def _other_archives() -> list[str]:
+    """The tables (not registry names) that ``also_at`` names."""
+    config = CatalogueResolver().catalogues_config
+    named = {other for entry in config.values() for other in entry.get("also_at", [])}
+    return sorted(named - set(config))
+
+
+@pytest.mark.parametrize("table", _other_archives())
+def test_a_copy_at_another_archive_has_positions(table: str) -> None:
+    try:
+        source = CatalogueResolver().resolve_source(table)
+    except ArchiveUnreachableError as exc:
+        pytest.skip(str(exc))
+    assert source.ra_column and source.dec_column

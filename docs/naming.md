@@ -66,8 +66,8 @@ A curated catalogue key follows:
   token (`catwise_2020`).
 - **product**: only when the survey publishes several tables: `_psc`
   (`twomass_psc`), `_ais` (`galex_ais`), `_las` / `_gps` (`ukidss_las`,
-  `ukidss_gps`), `_object` (`decals_dr10_object`). Crossmatch products use
-  `<survey>_x_<survey>` (`nsc_x_gaia`, `des_x_gaia`).
+  `ukidss_gps`). Crossmatch products use `<survey>_x_<survey>` (`nsc_x_gaia`,
+  `des_x_gaia`).
 - **provider**: only when the same product is available from more than one
   archive: `_cds`, `_esa`, `_noirlab` (`gaia_dr3_cds`, `gaia_esa`,
   `gaia_noirlab`).
@@ -140,7 +140,6 @@ table with the same columns.
 | `smash` | `smash_dr2` | `smash_noao` |
 | `unwise` | `unwise_dr1` | `unwise_noao` |
 | `desils` | `legacy_dr10` | `decals`, `decals_dr10`, `ls_dr10`, `desils_dr10`, `desils_noao` |
-| `decals_objects` | `decals_dr10_object` | `decals_noao`, `ls_dr10_objects` |
 | `gaia_noao` | `gaia_noirlab` | — |
 | `ukidss` | `ukidss_las` | `ukidsslas`, `ukidsslas_noao` |
 | `erosita` | `erosita_erass1` | `erosita_cds` |
@@ -148,10 +147,8 @@ table with the same columns.
 
 Notes:
 
-- `decals` deliberately keeps resolving to the tractor table
-  (`legacy_dr10`). Pointing it at the object table would silently drop
-  photometry from existing matches; use `decals_objects` or
-  `decals_dr10_object` when you want detections only.
+- `decals` resolves to the tractor table (`legacy_dr10`), which has the
+  photometry.
 - `nsc_x_gaia`, `des_x_gaia`, `decals_x_gaia`, `allwise_x_gaia`, and
   `ukidss_x_gaia` were **not** renamed: the `<survey>_x_<survey>` pattern is
   already consistent.
@@ -186,8 +183,8 @@ existing mirror, move the directory before the first sync
    from the primary's is rejected). A HATS tree with its own columns gets a
    `<survey>_<release>_hats` key. A tree that the IVOA registry already names
    needs no key: use `hats:<name>`.
-5. `also_at:` lists the registry names of the same release at other archives.
-   They are named in the error when the entry's own archive cannot be reached;
+5. `also_at:` lists where other archives have the same release, as registry
+   names or table identifiers (`twomass.psc`). They are named in the error when the entry's own archive cannot be reached;
    nothing is read from them on its own.
 6. Run `xmatcher doctor` after editing the user overlay; an entry that
    differs from the bundled one in a structural field (`ra_column`,

@@ -170,11 +170,11 @@ def download_from_tap(
 
 
 def other_archives(src: CatalogueSource) -> str:
-    """A sentence for an error, naming where else the registry has ``src``."""
+    """A sentence for an error, naming where else ``src`` can be read."""
     if not src.also_at:
         return ""
     return (
-        f" The registry has the same catalogue at other archives: {', '.join(src.also_at)} "
+        f" Another archive has the same catalogue: use {' or '.join(src.also_at)} "
         "(column names differ)."
     )
 

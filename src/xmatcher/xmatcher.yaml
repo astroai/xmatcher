@@ -101,8 +101,6 @@ catalogue_aliases:
   "2mass": "twomass_psc"
   decals: "legacy_dr10"
   decals_dr10: "legacy_dr10"
-  decals_objects: "decals_dr10_object"
-  ls_dr10_objects: "decals_dr10_object"
   ls_dr11: "legacy_dr11"
   pristine_hats: "pristine_dr2_hats"
   hsc_hats: "hsc_pdr3_hats"
@@ -142,7 +140,6 @@ catalogue_aliases:
   nsc_noao: "nsc_dr2"
   des_noao: "des_dr2"
   desils_noao: "legacy_dr10"
-  decals_noao: "decals_dr10_object"
   delve_noao: "delve"
   delve3_noao: "delve3"
   smash_noao: "smash_dr2"
@@ -1173,6 +1170,7 @@ catalogues:
   vhs_dr5:
     description: "VISTA Hemisphere Survey via CDS VizieR TAP"
     archive: cds
+    also_at: [vhs_dr5.vhs_cat_v3]
     service_id: tap_service
     release: "dr5"
     access_identifier: "II/367/vhs_dr5"
@@ -1208,6 +1206,7 @@ catalogues:
   twomass_psc:
     description: "2MASS Point Source Catalog (All-Sky release) via CDS VizieR"
     archive: cds
+    also_at: [twomass.psc]
     service_id: tap_service
     release: "allsky"
     access_identifier: "II/246/out"
@@ -1223,6 +1222,7 @@ catalogues:
   catwise_2020:
     description: "CatWISE2020 mid-IR catalog via CDS VizieR"
     archive: cds
+    also_at: [catwise2020.main]
     service_id: tap_service
     release: "2020"
     access_identifier: "II/365/catwise"
@@ -1255,6 +1255,7 @@ catalogues:
   skymapper:
     description: "SkyMapper Southern Survey DR4 via CDS VizieR"
     archive: cds
+    also_at: [skymapper_dr4.master]
     service_id: tap_service
     release: "dr4"
     access_identifier: "II/379/smssdr4"
@@ -1406,22 +1407,6 @@ catalogues:
     default_columns: ["coadd_object_id", "ra", "dec", "mag_auto_g", "mag_auto_r", "mag_auto_i", "mag_auto_z", "magerr_auto_g", "magerr_auto_r", "magerr_auto_i", "magerr_auto_z"]
     # DES DR2 publishes no single position-error column; the 0.1" floor below
     # is the declared input model for scaled-positional-errors.
-    pos_err_units: "arcsec"
-    default_pos_error_arcsec: 0.1
-
-  decals_dr10_object:
-    description: "DECaLS DR10 (object/detection table — no photometry; use 'legacy_dr10' for tractor magnitudes) via Data Lab"
-    archive: noao_datalab
-    service_id: tap_service
-    release: "dr10"
-    access_identifier: "ls_dr10.object"
-    table_name: "ls_dr10.object"
-    epoch: 2015.0
-    estimated_size: 'huge'
-    ra_column: "ra"
-    dec_column: "dec"
-    id_column: "brick_objid"
-    default_columns: ["brick_objid", "ra", "dec", "brickid", "brick_primary", "objid"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.1
 

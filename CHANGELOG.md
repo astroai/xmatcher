@@ -226,8 +226,9 @@ Remote catalogues:
 - Requests time out, and are repeated after a dropped connection or a busy
   answer. A truncated result is an error.
 - An archive that is down is an `ArchiveUnreachableError` within about half a
-  minute, which names the other archives that have the catalogue (`gaia` at
-  CDS, `gaia_esa` and `gaia_noirlab`). A match waited for minutes in silence.
+  minute, which names the other archives that have the catalogue: `gaia_esa`
+  and `gaia_noirlab` for `gaia`, `twomass.psc` for `twomass`. A match waited for
+  minutes in silence.
 - A mirror is published only when it holds every row of its source.
 - `sync` works with services that accept only ADQL 2.0, such as the ESA Gaia
   archive, and with CADC.
@@ -259,6 +260,9 @@ Releases:
 
 ### Removed
 
+- The catalogue `decals_dr10_object` (aliases `decals_objects`,
+  `ls_dr10_objects` and `decals_noao`): Data Lab no longer has its table. Use
+  `decals`, which has the photometry of the same objects.
 - The `zone` engine and `batch_size`.
 - The HATS repair functions, now in `scripts/canfar/repair_hats.py`: they
   maintain the shared CANFAR trees.
