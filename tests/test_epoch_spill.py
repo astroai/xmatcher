@@ -70,8 +70,10 @@ def test_epoch_alignment_accepts_integer_and_float32_coordinates(dtype):
         {"id": [1], "ra": [10], "dec": [0], "pmra": [100.0], "pmdec": [0.0]}
     ).with_columns(pl.col("ra", "dec").cast(dtype))
     aligned = align_to_epoch(frame.lazy(), _source(frame), 2010.0).collect()
-    assert aligned.schema["ra"] == aligned.schema["dec"] == pl.Float64
-    assert aligned["ra"].item() == pytest.approx(10.0 + 1.0 / 3600, abs=1e-9)
+    # The catalogue keeps its own column; the moved position is beside it.
+    assert aligned.schema["ra"] == aligned.schema["dec"] == dtype
+    assert aligned["ra"].item() == 10
+    assert aligned["_xmatcher_epoch_ra"].item() == pytest.approx(10.0 + 1.0 / 3600, abs=1e-9)
 
 
 def test_skyerr_epoch_spill_inflates_uncertainty_and_halo(tmp_path, monkeypatch):
@@ -180,7 +182,7 @@ def test_epoch_covariance_mixed_rows_preserve_static_uncertainty_and_identity(mo
     source = _covariance_source(frame, epoch_column="epoch")
     result = align_to_epoch(frame.lazy(), source, 2010.0, matcher="skyerr").collect()
     assert result["id"].to_list() == [2**60 + 1, 1]
-    assert result["_xmatcher_spill_epoch_sigma"].to_list() == pytest.approx(
+    assert result["_xmatcher_epoch_sigma"].to_list() == pytest.approx(
         [
             np.sqrt(2) / 1000,
             np.sqrt(500002) / 1000,
@@ -208,7 +210,7 @@ def test_epoch_covariance_physical_path_accepts_explicit_deterministic_rv(monkey
         release_metadata={"radial_velocity_uncertainty": "deterministic"},
     )
     result = align_to_epoch(frame.lazy(), source, 2010.0, matcher="skyerr").collect()
-    assert result["_xmatcher_spill_epoch_sigma"].item() == pytest.approx(np.sqrt(500002) / 1000)
+    assert result["_xmatcher_epoch_sigma"].item() == pytest.approx(np.sqrt(500002) / 1000)
 
 
 def test_epoch_covariance_matches_real_torchsky_zero_motion_jacobian():
@@ -217,7 +219,7 @@ def test_epoch_covariance_matches_real_torchsky_zero_motion_jacobian():
     result = align_to_epoch(
         frame.lazy(), _covariance_source(frame), 2010.0, matcher="skyerr"
     ).collect()
-    sigma = result["_xmatcher_spill_epoch_sigma"].item()
+    sigma = result["_xmatcher_epoch_sigma"].item()
     assert sigma == pytest.approx(np.sqrt(2 * (1 + 10**2 * 50**2)) / 1000, rel=1e-10)
 
 
@@ -233,9 +235,7 @@ def test_epoch_covariance_scalar_epoch_broadcasts_over_multiple_rows(monkeypatch
         frame.lazy(), _covariance_source(frame), 2010.0, matcher="skyerr"
     ).collect()
     assert result["id"].to_list() == [1, 2]
-    assert result["_xmatcher_spill_epoch_sigma"].to_list() == pytest.approx(
-        [np.sqrt(500002) / 1000] * 2
-    )
+    assert result["_xmatcher_epoch_sigma"].to_list() == pytest.approx([np.sqrt(500002) / 1000] * 2)
 
 
 @pytest.mark.parametrize("find", ["best", "all"])
@@ -292,7 +292,7 @@ def test_target_epoch_skyerr_matches_with_and_without_spill(tmp_path, monkeypatc
         .sort("id_2")
         .equals(spill.select("id", "id_2", "sep_arcsec").sort("id_2"))
     )
-    assert not any(name.startswith("_xmatcher_spill_epoch_sigma") for name in eager.columns)
+    assert not any(name.startswith("_xmatcher_") for name in eager.columns)
 
 
 @pytest.mark.parametrize("pm_prior", [False, True])
@@ -343,7 +343,7 @@ def test_eager_epoch_skyerr_outer_rows_do_not_leak_evaluated_uncertainty(monkeyp
         engine="fast",
     ).collect()
     assert result.height == 2
-    assert not any(name.startswith("_xmatcher_spill_epoch_sigma") for name in result.columns)
+    assert not any(name.startswith("_xmatcher_") for name in result.columns)
 
 
 def test_epoch_uncertainty_prior_uses_existing_radial_rms_convention(monkeypatch):
@@ -368,12 +368,12 @@ def test_epoch_uncertainty_prior_uses_existing_radial_rms_convention(monkeypatch
     ).collect()
     # Reference radial RMS is 5 arcsec; the declared model adds 10 mas/yr
     # * 100 years = 1 arcsec radial RMS, once: sqrt(5**2 + 1**2).
-    assert evaluated["_xmatcher_spill_epoch_sigma"].item() == pytest.approx(np.sqrt(26))
+    assert evaluated["_xmatcher_epoch_sigma"].item() == pytest.approx(np.sqrt(26))
     assert evaluated["ra"].item() == 10.0
 
 
-@pytest.mark.parametrize("kind", ["unknown_motion", "missing_errors", "stilts"])
-def test_eager_epoch_skyerr_refuses_unknown_or_unsupported_science(kind):
+@pytest.mark.parametrize("kind", ["unknown_motion", "missing_errors"])
+def test_eager_epoch_skyerr_refuses_unknown_science(kind):
     from xmatcher.matchers import sky_match
 
     frame = _covariance_frame()
@@ -391,14 +391,13 @@ def test_eager_epoch_skyerr_refuses_unknown_or_unsupported_science(kind):
             frame.lazy(),
             frame.lazy(),
             MatchSpec(matcher="skyerr", target_epoch=2010.0),
-            engine="stilts" if kind == "stilts" else "fast",
+            engine="fast",
         )
 
 
 EPOCH_REFUSALS = {
     "unknown_motion": "needs finite proper motion",
     "missing_errors": "needs the positional errors",
-    "stilts": "cannot honor target-epoch skyerr",
 }
 
 

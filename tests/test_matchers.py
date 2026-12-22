@@ -5,6 +5,7 @@ import polars as pl
 import pytest
 
 from xmatcher import stilts
+from xmatcher.alignment import _EPOCH_DEC, _EPOCH_RA, _PM_DRIFT_COLUMN, drop_epoch_columns
 from xmatcher.exceptions import CrossMatchError, InputError
 from xmatcher.matchers import (
     MatchSpec,
@@ -525,12 +526,12 @@ def test_proper_motion_propagates_both_sides(pm_frames):
     new_left = _align(left, l_src, 2016.0)
     new_right = _align(right, r_src, 2016.0)
     # First left star has 100 mas/yr PM for 0.5 yr → ~50 mas → ~0.0139 deg RA shift
-    delta_ra_left = abs(new_left["ra"][0] - left["ra"][0])
+    delta_ra_left = abs(new_left[_EPOCH_RA][0] - left["ra"][0])
     assert delta_ra_left > 1e-7, f"Expected RA shift from PM, got {delta_ra_left}"
     # Second left star has zero PM → no shift
-    assert abs(new_left["ra"][1] - left["ra"][1]) < 1e-10
+    assert abs(new_left[_EPOCH_RA][1] - left["ra"][1]) < 1e-10
     # Right side should also shift
-    delta_ra_right = abs(new_right["ra"][0] - right["ra"][0])
+    delta_ra_right = abs(new_right[_EPOCH_RA][0] - right["ra"][0])
     assert delta_ra_right > 1e-7, f"Expected RA shift on right side, got {delta_ra_right}"
 
 
@@ -542,7 +543,7 @@ def test_proper_motion_row_without_motion_keeps_its_position(pm_frames, caplog):
 
     with caplog.at_level(logging.WARNING, logger="xmatcher.alignment"):
         new_left = _align(left, l_src, 2016.0)
-    assert abs(new_left["ra"][0] - left["ra"][0]) < 1e-10
+    assert abs(new_left[_EPOCH_RA][0] - left["ra"][0]) < 1e-10
     assert "1 of 2 rows have no proper motion" in caplog.text
     with pytest.raises(CrossMatchError, match=r"needs finite proper motion.*\(1 rows"):
         _align(left, l_src, 2016.0, require_motion=True)
@@ -590,7 +591,7 @@ def test_proper_motion_uses_6d_only_for_complete_physical_rows(monkeypatch):
     assert len(angular_calls) == 1
     assert len(space_calls) == 1
     np.testing.assert_allclose(space_calls[0][0], [10.0])
-    np.testing.assert_allclose(moved["ra"], [20.0, 21.0, 31.0, 41.0])
+    np.testing.assert_allclose(moved[_EPOCH_RA], [20.0, 21.0, 31.0, 41.0])
     assert moved["tag"].to_list() == left["tag"].to_list()
     np.testing.assert_allclose(moved["parallax"], left["parallax"])
 
@@ -651,8 +652,8 @@ def test_proper_motion_transports_gaia_covariance(monkeypatch):
     np.testing.assert_allclose(east, [421.0e-6])
     np.testing.assert_allclose(north, [902.25e-6])
     np.testing.assert_allclose(rho, [0.0])
-    np.testing.assert_allclose(moved["ra"], [11.0])
-    np.testing.assert_allclose(moved["dec"], [22.0])
+    np.testing.assert_allclose(moved[_EPOCH_RA], [11.0])
+    np.testing.assert_allclose(moved[_EPOCH_DEC], [22.0])
 
 
 def test_angular_motion_transports_gaia_covariance_without_rv(monkeypatch):
@@ -711,8 +712,8 @@ def test_angular_motion_transports_gaia_covariance_without_rv(monkeypatch):
     np.testing.assert_allclose(east, [421.0e-6])
     np.testing.assert_allclose(north, [902.25e-6])
     np.testing.assert_allclose(rho, [0.0])
-    np.testing.assert_allclose(moved["ra"], [11.0])
-    np.testing.assert_allclose(moved["dec"], [22.0])
+    np.testing.assert_allclose(moved[_EPOCH_RA], [11.0])
+    np.testing.assert_allclose(moved[_EPOCH_DEC], [22.0])
 
 
 def test_invalid_gaia_covariance_row_is_not_zero_imputed():
@@ -772,7 +773,7 @@ def test_five_parameter_covariance_supplies_positional_sigma_and_ellipse():
 def test_pm_drift_has_same_radial_budget_for_sigma_and_covariance():
     from xmatcher.positions import _pos_covariance, _pos_sigma_arcsec
 
-    frame = pl.DataFrame({"rae": [0.3], "dee": [0.4], "_pm_drift_arcsec": [0.5]})
+    frame = pl.DataFrame({"rae": [0.3], "dee": [0.4], _PM_DRIFT_COLUMN: [0.5]})
     source = _src("drift", ra_err_column="rae", dec_err_column="dee")
     covariance = _pos_covariance(frame, source)
 
@@ -818,7 +819,7 @@ def test_proper_motion_empty_frame_preserves_schema():
         }
     )
     source = _src("empty", pm_ra_column="pmra", pm_dec_column="pmdec", epoch_column="epoch")
-    assert _align(empty, source, 2025.0).schema == empty.schema
+    assert drop_epoch_columns(_align(empty, source, 2025.0)).schema == empty.schema
 
 
 def test_proper_motion_rejects_nonfinite_target_epoch():
@@ -829,7 +830,9 @@ def test_proper_motion_rejects_nonfinite_target_epoch():
 def test_proper_motion_no_pm_columns_returns_unchanged(pm_frames):
     """A catalogue without PM columns is stationary."""
     left, _ = pm_frames
-    assert _align(left, _src("a"), 2016.0).equals(left)
+    moved = _align(left, _src("a"), 2016.0)
+    assert drop_epoch_columns(moved).equals(left)
+    assert moved[_EPOCH_RA].equals(left["ra"], check_names=False)
 
 
 def test_proper_motion_catalogue_level_epoch(pm_frames):
@@ -840,7 +843,7 @@ def test_proper_motion_catalogue_level_epoch(pm_frames):
     l_src = _src("a", pm_ra_column="pmra", pm_dec_column="pmdec", epoch=2015.5)
 
     new_left = _align(left, l_src, 2016.0)
-    delta_ra = abs(new_left["ra"][0] - left["ra"][0])
+    delta_ra = abs(new_left[_EPOCH_RA][0] - left["ra"][0])
     assert delta_ra > 1e-7, f"Expected RA shift using catalogue-level epoch, got {delta_ra}"
 
 
@@ -853,8 +856,8 @@ def test_proper_motion_undated_rows_take_the_catalogue_epoch(pm_frames):
     )
     moved = _align(left, dated, 2016.0)
     reference = _align(left.with_columns(pl.lit(2015.5).alias("ref_epoch")), dated, 2016.0)
-    assert moved["ra"].to_list() == reference["ra"].to_list()
-    assert abs(moved["ra"][0] - left["ra"][0]) > 1e-7
+    assert moved[_EPOCH_RA].to_list() == reference[_EPOCH_RA].to_list()
+    assert abs(moved[_EPOCH_RA][0] - left["ra"][0]) > 1e-7
 
 
 def test_proper_motion_missing_epoch_keeps_positions(pm_frames, caplog):
@@ -2527,34 +2530,26 @@ def test_nonfinite_coordinates_raise_clean_error(engine):
         ).collect()
 
 
-def test_nan_dec_raises_clean_error():
-    left = pl.DataFrame({"ra": [10.0], "dec": [np.nan]})
-    right = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
-    with pytest.raises(CrossMatchError, match="non-finite|out-of-range"):
-        sky_match(
-            _src("a"), _src("b"), left.lazy(), right.lazy(), MatchSpec(radius_arcsec=1.0)
-        ).collect()
+def test_an_impossible_declination_is_an_error():
+    left = pl.DataFrame({"ra": [10.0], "dec": [95.0]})
+    with pytest.raises(CrossMatchError, match="out-of-range"):
+        sky_match(_src("a"), _src("b"), left.lazy(), left.lazy(), MatchSpec()).collect()
 
 
-@pytest.mark.parametrize("engine", ["auto", "stilts"])
-@pytest.mark.parametrize("bad_side", ["left", "right"])
-def test_stilts_validates_coordinates_before_external_matching(monkeypatch, engine, bad_side):
-    from xmatcher import stilts
-
-    called = []
-
-    def external_match(*args, **kwargs):
-        called.append(True)
-        return pl.DataFrame()
-
-    monkeypatch.setattr(stilts, "stilts_available", lambda command: True)
-    monkeypatch.setattr(stilts, "stilts_sky_match", external_match)
-    valid = pl.DataFrame({"ra": [10.0], "dec": [0.0]})
-    invalid = valid.with_columns(pl.lit(float("nan")).alias("dec"))
-    left, right = (invalid, valid) if bad_side == "left" else (valid, invalid)
-    with pytest.raises(CrossMatchError, match="non-finite|out-of-range"):
-        sky_match(_src("a"), _src("b"), left.lazy(), right.lazy(), MatchSpec(), engine=engine)
-    assert called == []
+@pytest.mark.parametrize("missing", [None, float("nan")])
+@pytest.mark.parametrize("join_type,expected", [("1and2", 1), ("all1", 2), ("1not2", 1)])
+def test_rows_without_a_position_are_unmatched(missing, join_type, expected, caplog):
+    left = pl.DataFrame({"id": [1, 2], "ra": [missing, 10.0], "dec": [5.0, 5.0]})
+    right = pl.DataFrame({"id": [7, 8], "ra": [10.0, missing], "dec": [5.0, 5.0]})
+    out = sky_match(
+        _src("a"), _src("b"), left.lazy(), right.lazy(), MatchSpec(join_type=join_type)
+    ).collect()
+    assert out.height == expected
+    assert "1 of 2 rows have no position" in caplog.text
+    if join_type != "1not2":
+        assert out.filter(pl.col("id") == 2)["id_2"].to_list() == [7]
+    else:
+        assert out["id"].to_list() == [1]
 
 
 @pytest.mark.parametrize(
@@ -2887,7 +2882,7 @@ def test_covariance_inflation_preserves_measured_cross_covariance(metadata, infl
             "gaia", astrometric_covariance_columns={key: key for key in ASTROMETRIC_COVARIANCE_KEYS}
         )
     if inflation == "drift":
-        frame = frame.with_columns(pl.lit(np.sqrt(2.0)).alias("_pm_drift_arcsec"))
+        frame = frame.with_columns(pl.lit(np.sqrt(2.0)).alias(_PM_DRIFT_COLUMN))
         expected_variance = 1.25
     else:
         source.default_pos_error_arcsec = 1.0

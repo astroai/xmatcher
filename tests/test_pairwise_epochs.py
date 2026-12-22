@@ -536,7 +536,7 @@ def test_skyerr_drift_prior_matches_the_documented_radial_rms(monkeypatch):
         frame.lazy(), source, 2000.0, matcher="skyerr", pm_prior=True
     ).collect()
     # 5 arcsec radial RMS plus 10 mas/yr over 100 years, in quadrature.
-    assert evaluated["_xmatcher_spill_epoch_sigma"].item() == pytest.approx(np.sqrt(26))
+    assert evaluated["_xmatcher_epoch_sigma"].item() == pytest.approx(np.sqrt(26))
 
 
 def test_dated_catalogue_without_motion_aligns_at_its_nominal_epoch(monkeypatch):
@@ -557,7 +557,7 @@ def test_dated_catalogue_without_motion_aligns_at_its_nominal_epoch(monkeypatch)
         }
     )
     source = _fixed(ra_err_column="e_pos", dec_err_column="e_pos")
-    sigma = "_xmatcher_spill_epoch_sigma"
+    sigma = "_xmatcher_epoch_sigma"
     kept = align_to_epoch(frame.lazy(), source, 2000.0, matcher="skyerr").collect()
     assert kept["RAJ2000"].to_list() == [10.0, 11.0]
     with pytest.raises(CrossMatchError, match="needs finite proper motion"):

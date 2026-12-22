@@ -984,6 +984,7 @@ def _align(frame: pl.DataFrame, cat: CataloguePlan, plan: UnionPlan) -> pl.DataF
         magnitude_column=plan.pm_prior_magnitude_column,
         require_motion=plan.require_motion,
     )
+    frame = alignment.with_moved_position(frame, _plan_source(cat))
     _check_coords(frame, cat.ra, cat.dec, f"{what} at epoch {target_epoch}")
     return frame
 

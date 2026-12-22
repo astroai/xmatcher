@@ -43,6 +43,14 @@ def drop_epoch_columns(frame: pl.DataFrame) -> pl.DataFrame:
     return frame.drop([name for name in frame.columns if name.startswith(_EPOCH_PREFIX)])
 
 
+def with_moved_position(frame: pl.DataFrame, src: CatalogueSource) -> pl.DataFrame:
+    """``frame`` from :func:`align_to_epoch`, its moved position in the catalogue's columns."""
+    assert src.ra_column and src.dec_column
+    return frame.with_columns(
+        pl.col(_EPOCH_RA).alias(src.ra_column), pl.col(_EPOCH_DEC).alias(src.dec_column)
+    ).drop(_EPOCH_RA, _EPOCH_DEC)
+
+
 def epoch_source(src: CatalogueSource) -> CatalogueSource:
     """``src`` with its position in the columns :func:`align_to_epoch` adds."""
     return replace(src, ra_column=_EPOCH_RA, dec_column=_EPOCH_DEC)

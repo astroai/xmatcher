@@ -121,7 +121,7 @@ def test_auto_never_picks_stilts_even_when_installed(
         called.append(True)
         raise AssertionError("engine='auto' must never run STILTS")
 
-    monkeypatch.setattr(stilts_mod, "stilts_sky_match", fake_stilts)
+    monkeypatch.setattr(stilts_mod, "stilts_pairs", fake_stilts)
     kwargs = {"radius_arcsec": 1.0, **matcher_kwargs}
     result = CrossMatch().crossmatch(str(left), str(right), engine="auto", **kwargs)
     assert not called

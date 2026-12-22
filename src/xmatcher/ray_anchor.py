@@ -722,6 +722,7 @@ def _read_frame(
             float(plan.target_epoch),
             require_motion=plan.require_motion,
         )
+        frame = alignment.with_moved_position(frame, _plan_source(cat))
         # Propagation of a row with broken astrometry can leave a non-finite
         # position: it aborts an anchor read and is dropped (and counted) from
         # a survey, exactly like an invalid input coordinate.

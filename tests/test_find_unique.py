@@ -9,7 +9,7 @@ from xmatcher import _torchsky, matchers
 from xmatcher.cli.match import build_params, parse_args
 from xmatcher.crossmatch import CrossMatch
 from xmatcher.exceptions import CrossMatchError
-from xmatcher.matchers import MatchSpec, _one_to_one, sky_match
+from xmatcher.matchers import MatchSpec, _local_match, _one_to_one, sky_match
 from xmatcher.nway import build_nway_frame
 from xmatcher.resolver import CatalogueResolver
 from xmatcher.sources import CatalogueSource
@@ -424,8 +424,8 @@ def test_nway_rejects_unique_before_resolving_catalogues(monkeypatch, find):
 def test_stilts_engine_supplies_candidates_and_unique_assigns(monkeypatch, join_type, find):
     """STILTS returns every admitted pair; the assignment must still run.
 
-    A stand-in returns STILTS's ``find=all`` inner join (computed here by the
-    fast engine), so this runs without Java.
+    A stand-in returns STILTS's pairs (computed here by the fast engine), so
+    this runs without Java.
     """
     from xmatcher import stilts
 
@@ -433,16 +433,16 @@ def test_stilts_engine_supplies_candidates_and_unique_assigns(monkeypatch, join_
     requests = []
 
     def fake_stilts(left_src, right_src, lft, rgt, spec, **kwargs):
-        requests.append((spec.find, spec.join_type))
-        return sky_match(left_src, right_src, lft.lazy(), rgt.lazy(), spec, engine="fast").collect()
+        requests.append(spec.find)
+        return _local_match(lft, rgt, left_src, right_src, spec)
 
     monkeypatch.setattr(stilts, "stilts_available", lambda *a, **k: True)
-    monkeypatch.setattr(stilts, "stilts_sky_match", fake_stilts)
+    monkeypatch.setattr(stilts, "stilts_pairs", fake_stilts)
     kwargs = {"radius_arcsec": 20.0, "find": find, "join_type": join_type}
     got = _match(left, right, engine="stilts", **kwargs)
     monkeypatch.undo()
     expected = _match(left, right, engine="fast", **kwargs)
-    assert requests == [("all", "1and2")]
+    assert requests == ["all"]
     assert got.columns == expected.columns
     assert _pairs(got) == _pairs(expected)
     assert sorted(got["lid"].to_list()) == sorted(expected["lid"].to_list())

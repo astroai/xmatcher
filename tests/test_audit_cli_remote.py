@@ -4,39 +4,34 @@ import polars as pl
 import pytest
 
 from xmatcher import stilts
-from xmatcher.matchers import MatchSpec
+from xmatcher.matchers import MatchSpec, sky_match
 from xmatcher.sources import CatalogueSource
 
 
-def test_stilts_case_only_column_clash_keeps_separation(monkeypatch):
-    """STILTS suffixes ``RA`` against ``ra`` (case-insensitive dups)."""
+def test_stilts_reads_positions_only_and_keeps_the_shared_schema(monkeypatch):
+    """STILTS never sees the catalogues' own names, whatever they contain."""
     from astropy.table import Table
 
+    seen = {}
+
     def fake_run(base, task, params, java_opts=None, tmpdir=None):
-        Table(
-            {
-                "id": [1],
-                "ra": [10.0],
-                "dec": [20.0],
-                "sid": [7],
-                "RA_2": [10.0001],
-                "DEC_2": [20.0001],
-                "Separation": [0.49],
-            }
-        ).write(params["out"], format="fits")
+        seen["columns"] = [Table.read(params[key]).colnames for key in ("in1", "in2")]
+        Table({"row_1": [0], "row_2": [0]}).write(params["out"], format="fits")
 
     monkeypatch.setattr(stilts, "_resolve_base_command", lambda _base: ["stilts"])
     monkeypatch.setattr(stilts, "_run_stilts", fake_run)
     left = pl.DataFrame({"id": [1], "ra": [10.0], "dec": [20.0]})
-    right = pl.DataFrame({"sid": [7], "RA": [10.0001], "DEC": [20.0001]})
-    result = stilts.stilts_sky_match(
+    right = pl.DataFrame({"my id": [7], "RA": [10.0001], "DEC": [20.0001]})
+    result = sky_match(
         CatalogueSource(name="a", is_local=True, ra_column="ra", dec_column="dec"),
         CatalogueSource(name="b", is_local=True, ra_column="RA", dec_column="DEC"),
-        left,
-        right,
+        left.lazy(),
+        right.lazy(),
         MatchSpec(radius_arcsec=2.0),
-    )
-    assert result.columns == ["id", "ra", "dec", "sid", "RA", "DEC", "sep_arcsec"]
+        engine="stilts",
+    ).collect()
+    assert seen["columns"] == [["row", "ra", "dec"]] * 2
+    assert result.columns == ["id", "ra", "dec", "my id", "RA", "DEC", "sep_arcsec"]
     assert result["sep_arcsec"][0] == pytest.approx(0.494, abs=1e-3)
 
 

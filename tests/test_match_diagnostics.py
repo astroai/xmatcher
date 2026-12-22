@@ -132,18 +132,28 @@ def test_crossmatch_and_cli_carry_diagnostics(tmp_path):
     assert set(_DIAGNOSTICS) <= set(pl.read_parquet(result).columns)
 
 
+def test_each_step_of_a_chain_has_its_own_diagnostics():
+    left, right, _ = _scene()
+    pair = CrossMatch().crossmatch(left, right, radius_arcsec=1.0, diagnostics=True)
+    chain = CrossMatch().crossmatch_multi(
+        [left, right, right], radius_arcsec=1.0, diagnostics=True
+    )
+    for step in (2, 3):
+        for name in ["sep_arcsec", *_DIAGNOSTICS]:
+            assert chain[f"{name}_{step}"].to_list() == pair[name].to_list(), (name, step)
+
+
 @pytest.mark.parametrize(
     "call",
     [
-        lambda cm, f: cm.crossmatch_multi([f, f, f], radius_arcsec=1.0, diagnostics=True),
         lambda cm, f: cm.crossmatch(f, f, radius_arcsec=1.0, engine="ray-union", diagnostics=True),
         lambda cm, f: cm.crossmatch(
             f, f, f + ".out.parquet", radius_arcsec=1.0, memory_budget_bytes=1024, diagnostics=True
         ),
     ],
-    ids=["multi", "ray", "bounded-memory"],
+    ids=["ray", "bounded-memory"],
 )
-def test_diagnostics_need_a_two_catalogue_in_memory_match(call, tmp_path):
+def test_diagnostics_need_an_in_memory_match(call, tmp_path):
     left, right, _ = _scene()
     path = tmp_path / "cat.parquet"
     pl.concat([left.drop("lid"), right.drop("rid")]).write_parquet(path)

@@ -413,7 +413,7 @@ def test_crossmatch_id_join(cm):
 def test_crossmatch_id_join_missing_columns_errors(cm):
     a = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
     b = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
-    with pytest.raises(CrossMatchError, match="id columns"):
+    with pytest.raises(CrossMatchError, match="ID column of .* is unknown: set id_column_1"):
         cm.crossmatch(a, b, id_join=True)
 
 
@@ -556,9 +556,9 @@ def test_crossmatch_multi_three_way_intersection(cm, three_frames):
     assert "ra" in out.columns  # from cat-1
     assert "ra_2" in out.columns  # from cat-2 (renamed)
     assert "ra_3" in out.columns  # from cat-3 (renamed)
-    assert "sep_arcsec" in out.columns
-    # Verify sep_arcsec appears exactly once (not duplicated from chain).
-    assert out.columns.count("sep_arcsec") == 1
+    # Each step has its own separation from cat-1, and no internal column shows.
+    assert [c for c in out.columns if "sep" in c] == ["sep_arcsec_2", "sep_arcsec_3"]
+    assert not [c for c in out.columns if c.startswith("_")]
 
 
 def test_crossmatch_multi_lazy(cm, three_frames):
@@ -631,7 +631,7 @@ def test_crossmatch_multi_remote_first_over_real_tap_protocol(cm, tmp_path, monk
             engine="fast",
         )
         assert out.select("source_id", "id", "id_3").rows() == [(999, 1, 101)]
-        assert out.columns.count("sep_arcsec") == 1
+        assert out["sep_arcsec_2"].to_list() == [0.0]
         assert len(server.queries) == 1
         assert server.jobs == {}
     finally:
@@ -779,7 +779,9 @@ def test_union_aligns_accumulated_positions_only_once():
     )
     assert isinstance(result, pl.DataFrame)
     assert result["_src_cats"].to_list() == ["1+2+3"]
-    assert result["_accum_ra"][0] == pytest.approx(45 + 2 / 3600, abs=1e-10)
+    # Positions are matched at the target epoch and written as catalogued.
+    assert result["ra"].to_list() == [45.0]
+    assert result["sep_arcsec_3"][0] == pytest.approx(0.0, abs=1e-6)
 
 
 def test_ray_union_rejects_explicit_best_selection(union_frames, tmp_path):

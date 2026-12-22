@@ -55,15 +55,9 @@ def test_error_matchers_never_run_without_errors(matcher) -> None:
         )
 
 
-def test_stilts_failure_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    from xmatcher import stilts
-
-    def broken(*args: object, **kwargs: object):
-        raise RuntimeError("no JVM")
-
-    monkeypatch.setattr(stilts, "stilts_sky_match", broken)
+def test_stilts_failure_is_an_error() -> None:
     frame = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
-    with pytest.raises(CrossMatchError, match="engine='stilts' failed: no JVM"):
+    with pytest.raises(CrossMatchError, match="STILTS task 'tmatch2' failed"):
         sky_match(
             _source("left"),
             _source("right"),
@@ -71,6 +65,7 @@ def test_stilts_failure_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
             frame.lazy(),
             MatchSpec(),
             engine="stilts",
+            stilts_cmd_base="false",
         )
 
 
@@ -108,7 +103,7 @@ def test_auto_never_runs_stilts(
     def stilts_must_not_run(*args: object, **kwargs: object):
         raise AssertionError("STILTS cannot implement this matcher")
 
-    monkeypatch.setattr(stilts, "stilts_sky_match", stilts_must_not_run)
+    monkeypatch.setattr(stilts, "stilts_pairs", stilts_must_not_run)
     left = pl.DataFrame({"ra": [10.0], "dec": [5.0], "rae": [0.1], "dee": [0.1]})
     right = pl.DataFrame({"ra": [10.00005], "dec": [5.0], "rae": [0.1], "dee": [0.1]})
     source_left = _source("left", ra_err_column="rae", dec_err_column="dee")

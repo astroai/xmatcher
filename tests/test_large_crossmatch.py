@@ -28,7 +28,7 @@ import polars as pl
 import pytest
 
 from xmatcher import CrossMatch, stilts
-from xmatcher.matchers import MatchSpec
+from xmatcher.matchers import MatchSpec, sky_match
 from xmatcher.sources import CatalogueSource
 
 # Skip the entire module when STILTS isn't on the path. Mirrors the convention
@@ -135,15 +135,14 @@ def _great_circle_arcsec(
 # --------------------------------------------------------------------------- #
 # Tests
 # --------------------------------------------------------------------------- #
-# Call the STILTS backend directly so its failures surface without engine fallback.
 def _stilts(left: pl.DataFrame, right: pl.DataFrame, spec: MatchSpec) -> pl.DataFrame:
-    return stilts.stilts_sky_match(
-        CatalogueSource(name="L", is_local=True, ra_column="ra", dec_column="dec"),
-        CatalogueSource(name="R", is_local=True, ra_column="ra", dec_column="dec"),
-        left,
-        right,
-        spec,
+    left_src, right_src = (
+        CatalogueSource(name=name, is_local=True, ra_column="ra", dec_column="dec")
+        for name in ("L", "R")
     )
+    return sky_match(
+        left_src, right_src, left.lazy(), right.lazy(), spec, engine="stilts"
+    ).collect()
 
 
 def test_stilts_sky_match_finds_only_injected_pairs(pair):
@@ -346,7 +345,9 @@ def _src_err(name: str = "cat") -> CatalogueSource:
 
 def _stilts_skyerr(left: pl.DataFrame, right: pl.DataFrame, *, max_error: float) -> pl.DataFrame:
     spec = MatchSpec(radius_arcsec=1.0, matcher="skyerr", max_error=max_error)
-    return stilts.stilts_sky_match(_src_err("L"), _src_err("R"), left, right, spec)
+    return sky_match(
+        _src_err("L"), _src_err("R"), left.lazy(), right.lazy(), spec, engine="stilts"
+    ).collect()
 
 
 def test_stilts_skyerr_matches_within_n_sigma(skyerr_pair):
