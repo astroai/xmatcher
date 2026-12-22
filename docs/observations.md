@@ -2,18 +2,19 @@
 
 Part of [Publishing releases](releases.md).
 
-`xmatcher.releases.observations` builds lazy, source-preserving measurement tables. It
-records supplied conventions and upstream evidence; it does not choose physical
-counterparts, adopt conflicting properties, or infer limits from missing data.
+`xmatcher.releases.observations` builds lazy, source-preserving measurement
+tables. It records supplied conventions and upstream evidence; it does not
+choose physical counterparts, adopt conflicting properties, or infer limits
+from missing data.
 
-Resolve inputs with `CatalogueResolver.resolve_source` (the registry and
-local overrides). Each input needs an explicit `release_namespace` identifying
-its upstream release and product, and a unique string/integer `id_column`. The source identity is
-`source_id = "xmatch.source.v1:"` followed by the hex SHA-256 of the canonical
-JSON `[release_namespace, "int" | "str", native_id]`, so reordering or
-partitioning rows does not change it, and integer `17` and string `"17"` are
-different native identifiers. Floats and anonymous row numbers are not accepted
-as authoritative IDs.
+Resolve inputs with `CatalogueResolver.resolve_source` (the registry and local
+overrides). Each input needs an explicit `release_namespace` identifying its
+upstream release and product, and a unique string/integer `id_column`. The
+source identity is `source_id = "xmatch.source.v1:"` followed by the hex
+SHA-256 of the canonical JSON `[release_namespace, "int" | "str", native_id]`,
+so reordering or partitioning rows does not change it, and integer `17` and
+string `"17"` are different native identifiers. Floats and anonymous row
+numbers are not accepted as authoritative IDs.
 
 ```python
 import polars as pl
@@ -89,17 +90,17 @@ publication. The helper does not change matching defaults or download data.
 ## Source inventory
 
 `source_inventory(source)` returns `source_id`, `release_namespace`, string
-`native_id`, `native_id_type`, `ra_deg`, `dec_deg`, `epoch_jyear`, and a `native`
-struct containing every original column. All sources survive, including sources
-without photometry and sources absent from other surveys. A missing or NaN
-coordinate is null in `ra_deg`/`dec_deg`; an infinite one, or a declination
-beyond 90 degrees, stops the release. Standard coordinate columns carry the original declared frame's longitude and latitude; the
-inventory does not transform frames. The release manifest records that frame.
-Consumers doing ICRS matching must transform or reject other frames.
-The crossmatch orchestrator rejects unequal declared frames before spatial
-matching or remote acquisition. Same-frame spherical matching is allowed;
-target-epoch propagation requires ICRS. Relational ID joins do not require a
-coordinate frame transform.
+`native_id`, `native_id_type`, `ra_deg`, `dec_deg`, `epoch_jyear`, and a
+`native` struct containing every original column. All sources survive,
+including sources without photometry and sources absent from other surveys. A
+missing or NaN coordinate is null in `ra_deg`/`dec_deg`; an infinite one, or a
+declination beyond 90 degrees, stops the release. Standard coordinate columns
+carry the original declared frame's longitude and latitude; the inventory does
+not transform frames. The release manifest records that frame. Consumers doing
+ICRS matching must transform or reject other frames. The crossmatch
+orchestrator rejects unequal declared frames before spatial matching or remote
+acquisition. Same-frame spherical matching is allowed; target-epoch propagation
+requires ICRS. Relational ID joins do not require a coordinate frame transform.
 
 `epoch_jyear` comes only from declared astrometric reference-epoch metadata.
 An equinox such as J2000 must not be used as an observation/reference epoch.

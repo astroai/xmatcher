@@ -88,7 +88,8 @@ release checks.
 ## Platform notes
 
 - torchsky publishes wheels for Linux x86_64 and macOS 14 or later on Apple
-  silicon, the platforms xmatcher is tested on. Elsewhere pip builds it from source, which needs a C++ compiler.
+  silicon, the platforms xmatcher is tested on. Elsewhere pip builds it from
+  source, which needs a C++ compiler.
 - In a conda or Pixi environment, take PyTorch from conda-forge (the Pixi
   environment does). The PyPI PyTorch wheel bundles its own OpenMP runtime,
   which aborts the process on macOS when another OpenMP runtime is loaded.

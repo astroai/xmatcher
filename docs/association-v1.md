@@ -43,10 +43,10 @@ Scores must declare one of three semantics:
 
 `calibration_id` must be null for the other two semantics.
 
-The packaged `xmatcher/releases/fixtures/association_v1.json` file includes a unique selection,
-an ambiguous crowded-field candidate pair, and an unpropagated-epoch example.
-Consumers must parse every record with `AssociationRecord.from_mapping` and
-must preserve unknown flags.
+The packaged `xmatcher/releases/fixtures/association_v1.json` file includes a
+unique selection, an ambiguous crowded-field candidate pair, and an
+unpropagated-epoch example. Consumers must parse every record with
+`AssociationRecord.from_mapping` and must preserve unknown flags.
 
 ## Release directories
 

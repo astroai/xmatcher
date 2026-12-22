@@ -7,634 +7,257 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-22
+
+The [release note](docs/archive/release-0.8.0.md) has the highlights and tables
+of every renamed option and value.
+
 ### Breaking
 
-- The credentials variables `XMATCHER_VIZIER_*` and `XMATCHER_GAIA_ARCHIVE_*`
-  are gone: use `XMATCHER_CDS_*` and `XMATCHER_ESA_GAIA_*`.
-- `sync_catalogue` and `ensure_mirrored` take `max_rows` instead of
-  `estimated_size`; the hidden limit of 750,000 rows, met only after
-  downloading that many, is gone. TAP mirrors made before 0.8 are fetched again
-  on their next sync.
+Interface:
+
+- One name for each option: a command-line option is the Python keyword with
+  dashes, and takes the same values. `matcher` is `match_method`, `find` is
+  `matches`, `join_type` is `keep_rows`, and so on.
+- The match methods are `angular-separation`, `scaled-positional-errors`,
+  `error-ellipse`, `likelihood-ratio`, `ml`, `xgb`, `auf` and `macauff`, and
+  the kept rows `matched`, `all-sources`, `all-from-1`, `all-from-2`,
+  `unmatched-1` and `unmatched-2`, in Python too.
+- An option that the chosen method, engine or command does not read is an
+  `OptionError` (exit status 2). Many were ignored.
+- `fallback_policy` is gone. A match never replaces the method or engine you
+  asked for: what cannot run is an error that says what is missing.
+- `lazy=` is gone. A match returns a `DataFrame`, or `None` when it writes
+  `output_file`.
+- `CatalogueResolver` (`cm.catalogues` of a `CrossMatch`) resolves names and
+  holds the configuration: `resolve_source`, `source_from_table_id`,
+  `get_catalogue_config`, `suggest`, `config` and the like are no longer
+  methods of `CrossMatch`.
+- `union_match` does not run `ray-anchor`: use `anchor_match`.
+- The CLI has one spelling of each option, and refuses abbreviated ones. A
+  setting of catalogue `N` is `--KEY-N VALUE`, for any number of catalogues.
+- Exit statuses are 0 success, 1 failure, 2 usage error, 130 interrupted and
+  141 when the reader of the output has gone. `qa-hats`, `qa-match` and
+  `doctor` exit 0 on a pass or a warning and 1 on a failure.
+
+Results:
+
+- Input columns keep their values at a `target_epoch`: the output has the
+  catalogue positions, not the moved ones. `ray-anchor` adds the anchor's
+  position at that epoch as `ra_epoch` and `dec_epoch`, and `ray-union` has it
+  in `_union_ra` and `_union_dec`.
+- A match of three or more catalogues has one separation per later catalogue
+  (`sep_arcsec_2`, `sep_arcsec_3`, …), in memory and on Ray. `sep_arcsec` was
+  that of the last step, or of the closest counterpart.
+- `ray-union` writes one row per source and combination of its counterparts,
+  as the in-memory union does. It also wrote every partial combination: a
+  source seen in 6 surveys took 31 rows.
+- `likelihood-ratio` and the N-way association write `log_lr`, the natural
+  logarithm of the ratio, in place of `lr`, which overflowed to `inf`. They
+  need positional errors, or `default_pos_error_arcsec`, for both catalogues
+  (0.5″ was assumed), and fit the counterpart fraction unless it is given
+  (0.8 was assumed).
+- `macauff_magnitude_columns` (it was `macauff_flux_columns`) reads magnitudes,
+  as it always did, and refuses columns that hold fluxes.
+- An ID join keeps the order of the first catalogue, and one identifier column
+  with the first catalogue's name.
+- `engine="auto"` is the in-memory `fast` engine on every machine. STILTS runs
+  only with `engine="stilts"`.
+- `ml` needs scikit-learn 1.4 and `xgb` XGBoost 2, with no substitute model,
+  and both need `ml_color_columns`. Model files of earlier versions are
+  refused.
+
+Data and configuration:
+
+- A FITS file with several tables is refused with their list. `convert --hdu`
+  picks one.
+- `project_hats` takes `no_sync` in place of `sync`, and the columns must
+  include the positions.
+- `sync_catalogue` and `ensure_mirrored` take `max_rows` in place of
+  `estimated_size`. TAP mirrors made before 0.8 are fetched again on their next
+  sync.
+- `XMATCHER_VIZIER_*` is `XMATCHER_CDS_*`, `XMATCHER_GAIA_ARCHIVE_*` is
+  `XMATCHER_ESA_GAIA_*`, and `XMATCHER_MIN_FREE_GB` is
+  `XMATCHER_MIN_FREE_GIB`. The configuration has no `cache.roots`.
+
+Releases (`xmatcher.releases`):
+
+- The release modules are the subpackage `xmatcher.releases`, and their
+  functions are no longer exported from `xmatcher`.
+- The schemas are `xmatch.observations.release.v2` and
+  `xmatch.candidates.release.v2`. `write_observation_release` takes no
+  `release_id`: both releases derive it from a digest of each table's content
+  ([docs/releases.md](docs/releases.md#release-identity)), so the same inputs
+  give the same ID with every Polars version.
+- Invalid data raise `ReleaseError`, and an existing path
+  `ReleaseExistsError`. Both are `CrossMatchError`s.
 
 ### Added
 
-- `xmatcher qa-hats TREE` prints each layer's verdict and every finding, or
-  the whole report with `--json`; `--output-dir` (`qa_hats(output_dir=)`) is
-  optional. It checks a collection's primary catalogue, `dataset/_metadata`
-  and `_common_metadata`, and names the missing partitions.
-- `.fits.gz` and `.csv.gz` (`.tsv.gz`) files are read by every command. A `.gz`
-  output is refused; it was written uncompressed under that name.
-- `xmatcher.io_utils.check_output(path, schema=None)`: whether a result can be
-  written to a path, before the work starts.
-- `xmatcher sync --max-rows N` (`sync_catalogue(max_rows=)`): the largest TAP
-  table to mirror, 1,000,000 rows by default. The table is counted first and
-  refused with its size before any row is downloaded.
-- `epoch_candidates`: every reference source of a HATS catalogue with proper
-  motions that comes within the radius of each measurement during its own
-  epoch, or during the window it was taken in when the epoch is only bounded.
-  The closest approach over the window is exact (closed form for linear motion
-  on the sphere) and returned with the largest separation and its epoch, so a
-  match that holds at every epoch of the window can be told from one that
-  depends on when the measurement was taken. Only the partitions within reach
-  of the measurements are read, each once, without a margin cache; a fast
-  star is found in whichever partition it sits at the reference epoch. The
-  closed form is `xmatcher.epoch_window.closest_approach`.
-- `diagnostics=True` (CLI `--diagnostics`) adds `n_within`,
-  `second_sep_arcsec`, `shared_right_count` and `chance_match_prob` to each
-  pair, counted over every admitted candidate before `matches` keeps the best or
-  one-to-one pairs. Two-catalogue in-memory matches only.
-- `xmatcher qa-match FILE` (`xmatcher.match_qa.summarize_match`) summarises a
-  match result (`.parquet`, `.csv`, `.fits` or `.hats`: pairs, the fraction
-  of the kept sources with a counterpart, separation median/p95/max, and the
-  crowded, shared-counterpart and likely-chance fractions with diagnostics)
-  and checks it: separations finite and within `-r`/`--radius-arcsec`,
-  diagnostics in range (FAIL), no pair at all or crowding above 10% of pairs
-  (WARN). `--json`; exit 1 on FAIL.
-- `xmatcher match --nway` runs the full Bayesian $N$-way association
-  (`nway_match`) with `--prior-columns`, the `likelihood-ratio` options and
-  `--max-combinations-per-source`; other match options are an error.
-- `columns_1`/`columns_2` (`--columns-1`/`--columns-2`) project local inputs
-  too, keeping the columns the match reads; an unknown name is an error.
-  HATS inputs reject them.
-- A local catalogue matched against a remote TAP/CDS one downloads up to 32
-  cones around groups of its sources when they cover less than half of one
-  enclosing cone, each remote row kept once: a sparse all-sky target list no
-  longer downloads the whole sky.
-- Remote `scaled-positional-errors`, `error-ellipse`, `target_epoch` and `pairwise_epochs` matches
-  derive their download region: `radius_arcsec` caps every matcher, and epoch
-  matches widen it by 10.4″/yr (the largest known proper motion) over the
-  epochs compared, plus 0.8″ of parallax with `pairwise_epochs`. A remote that
-  dates each row is taken at its declared epoch and the downloaded rows are
-  checked.
-- The bounded-memory path reports its progress per zone and, with
-  `scratch_dir`, checkpoints the partitioned inputs and each matched zone, so
-  rerunning an interrupted match resumes it.
-- `CrossMatch.close()` and context-manager use release archive sessions;
-  `AuthConfig.close()` likewise.
-- `export_hats(overwrite=...)` and `export-hats --overwrite`; `discover` and
-  `search --json`; `xmatcher help [COMMAND]`; `list --hats --refresh`;
-  `describe` accepts `vizier:`, `tap:` and `hats:` identifiers.
-- `epoch_candidates` reads epochs in `jd`/`mjd` (`epoch_unit`) and rejects
-  invalid positions.
-- The Pixi environment includes scikit-learn and CPU XGBoost, so CI runs the
-  `ml` and `xgb` matchers on their real classifiers.
-- `scripts/bench_engines.py` (`pixi run bench`) times identity,
-  displaced-counterpart, crowded and `scaled-positional-errors` workloads on the chosen engines,
-  checking every run against the true pairs or `fast`'s, plus wide tables and
-  the CLI end to end; it writes JSON and compares against a baseline. CI keeps
-  each `pixi run bench-smoke` result.
-- `qa_hats(column_kinds=...)` names what a column
-  holds (`mag`, `flux`, `phot_error`, `phot_ivar`, `pos_error_mas`,
-  `pos_error_arcsec`, `pos_error_deg`, `pos_ivar_deg2`, `ignore`), and
-  `qa_hats(gaia_checks=GaiaChecks(...))` sets the Gaia proper-motion-sign and
-  colour-locus thresholds and apertures.
-- `convert(..., epoch=)` records `hats_coordinate_epoch` in a HATS output;
-  without it a HATS source's declared epoch is kept. A conflicting, non-finite
-  or JD epoch, or an epoch with a non-HATS output, is refused before writing.
-- `Storage.parquet_footers` and `Storage.parquet_row_count`: on `vos:` roots,
-  schemas and row counts read only the Parquet footer (HTTP range requests).
-- `xmatcher match --plan` prints the resolved inputs, engine and route, the
-  columns each input reads, rows, size and bytes to read, and the planned
-  output schema, then exits without matching (`CrossMatch.match_route` names
-  the route). `--summary-json FILE` (`-` for stdout) records a run: inputs,
-  engine, output, rows, pairs, matched fraction, separation percentiles and
-  checks, wall seconds and warnings. `-q/--quiet`, `--no-clobber`, and the
-  elapsed time in the summary line.
-- `scripts/bench_releases.py` times observation, candidate and association
-  release building on synthetic data, with peak memory per step.
-- `xmatcher.capabilities`: one table of what each execution path honours
-  (in-memory engines, the bounded-memory path, HATS-native, `ray-union`,
-  `ray-anchor`, the sequential, FoF and N-way paths, server-side CDS XMatch
-  and TAP joins). Every engine gate reads it; a gap raises, falls back under
-  `fallback_policy`, or reroutes to a general path (logged), as the path
-  declares. `docs/api.md` lists the table.
-- HATS-native matching runs as pixel tasks for mixed-order trees,
-  `scaled-positional-errors`/`error-ellipse`, every join type (right-only rows added from row
-  identities), `matches="unique"`/`"mutual"` with outer joins, and target
-  epochs (each pixel's margin grows by the measured motion halos). Results
-  equal the global match's; rows come per pixel, then right-only rows.
-- Bounded-memory matches write `.hats` outputs through the streaming
-  converter, and estimate their candidate pairs before matching (stats
-  `estimated_candidate_rows`, `estimated_candidate_bytes`).
-- One per-catalogue option syntax for any number of catalogues: `--KEY-N
-  VALUE` is the keyword `KEY_N` (`--ra-column-3 RAdeg`).
-- `xmatcher match --help` shows the common options; `--help-all` (also
-  `xmatcher --help-all`) shows every option.
-- `convert --epoch JYEAR`, `qa-hats --column-kind COL=KIND` and the
-  `qa-hats --gaia-*` thresholds (one flag per `GaiaChecks` field).
-- `ray-union` reads `task_memory_scale` (`--task-memory-scale`), as
-  `ray-anchor` does.
-
-### Fixed
-
-- `qa-hats` reports a tree with a damaged file (unreadable, truncated, or
-  without a column of the others) and checks the other files; it stopped with
-  a traceback and no report.
-- `qa-hats` no longer fails valid catalogues: empty ones, margin caches,
-  collections, epochs from 1900 on (was 1990), positional errors above 10″
-  and a repeated column that only looks like an identifier.
-- `qa-hats`: a column named like an epoch (`mjd`) no longer overrides
-  `--epoch` or `hats_coordinate_epoch` in the proper-motion sign check, which
-  then reported `flipped_pm_sign_detected`; `--sample-parts` no longer reports
-  the duplicate check as exact; placeholders are recognised before the unit
-  is converted; one null `_healpix_29` counts as one mismatch.
-- **Breaking:** a column name that is not in the files (`--phot-columns`,
-  `--err-columns`, `--column-kind`, `--id-columns`, `--epoch-column`, `--ra-column`,
-  `--dec-column`) and a `--gaia-ref` that is not a complete HATS catalogue are
-  usage errors of `qa-hats` (exit 2); most were ignored.
-- A local HATS tree with missing partitions or files is an error naming them
-  (match, `scan_hats`, `export-hats`, `convert`, `epoch_candidates`); they
-  were left out of the result without a word. The partition list is
-  `partition_info`, else `dataset/_metadata`.
-- Local HATS trees whose partitions have another `hats_npix_suffix` than
-  `.parquet` or `/` are read (`.snappy.parquet`, `.parq`), `Npix=` entries
-  that cannot be read as partitions are reported, and hidden files such as
-  macOS `._part0.parquet` no longer stop a match.
-- The CANFAR repair scripts never delete or replace what exists unless told
-  to: a staging directory must be new (or `overwrite=True`,
-  `--overwrite-staging`) and is left as it was when a rebuild fails, a backup
-  path must not exist, and permissions change only with `chmod_public=True`
-  and never in a dry run.
-- HATS deduplication keeps rows whose identifier is null, NaN or blank; it
-  dropped all but one of them. `rows_without_id` counts them.
-- The string-photometry repair refuses text its cast would lose (`"<21.5"`,
-  `"9.7"` in an integer column) unless `null_text` lists it; it stored nulls.
-- The surgical HATS repair checks every schema, index and backup before its
-  first write, finishes an interrupted run's metadata on the next run, and no
-  longer takes a file's schema from an old backup, which could drop columns.
-- An unreadable Parquet file, a missing input of `scan_frame` and a FITS table
-  with two columns of one name raise `InputError` instead of a library error.
-- `hats:<name>` refuses a registry short name that several catalogues share,
-  listing them, instead of taking the first.
-- `project-hats` of an HTTP tree works without `dataset/_common_metadata`, joins
-  the files of an `Npix=N/` directory (each replaced the one before), and
-  refuses a tree whose partitions hold other than its declared rows. Column
-  names with spaces no longer fail it after every partition was written.
-- `convert` of a directory of Parquet files keeps the columns that only some
-  files have and the keys of a hive layout (`survey=ps1/`); they were dropped
-  without a word. Files whose column types cannot be combined are an error.
-- A FITS table is read from whichever HDU holds it. A file with several tables
-  is refused with their list, instead of reading the first: name one with
-  `convert --hdu`.
-- `xmatcher sync` uses the archive's credentials, as the other commands do, and
-  credentials are sent only to the host of the service they belong to: a TAP
-  service could direct them to another host, or to plain `http`. VizieR's TAP
-  service is reached over `https`. The credentials variables are documented.
-- `xmatcher sync` over HTTP fetches the files of `Npix=N/` directory partitions
-  (`hats_npix_suffix=/`); it stored the server's HTML index of the directory
-  as the partition. A remote tree whose partitions hold fewer rows than its
-  `hats_nrows` is refused with the number missing, and the previous copy kept.
-- S3 and Hugging Face downloads cut off part-way are requested again, and a
-  truncated S3 listing without a next page is an error.
-- Dates, times and categoricals are written to FITS and CSV as strings, and a
-  column the output format cannot hold is refused by name.
-- `convert --overwrite` no longer deletes a directory that holds files other
-  than a catalogue's; `convert` expands `~`; a `.hats` output is not refused
-  because the macOS Finder left a `.DS_Store` in it.
-- FITS output opens in Astropy with its nulls when an unsigned or `int8` column
-  holds nulls: such a column is stored in a wider signed type. Integer arrays
-  with a null element no longer lose digits above 2**53, null arrays and
-  one-element arrays are written, and `TDIM` shapes are kept.
-- FITS output with more than 999 columns, or a column name FITS cannot hold, is
-  refused; the file was unreadable, or the error a traceback.
-- Array columns of TAP results and of FITS tables read by Astropy are kept as
-  fixed-size arrays, and FITS string arrays are read element by element: they
-  were dropped, or joined into one string. Complex columns are named in a
-  warning.
-- A failed TAP job reports the service's own message, not only `ERROR`.
-- `xmatcher sync` of a TAP table works on services that accept only ADQL 2.0,
-  such as the ESA Gaia archive: pages use `TOP` and continue after the last key
-  instead of `LIMIT`/`OFFSET`. CADC tables are found, and the `cadc` endpoint
-  is the archive's current one.
-- A TAP mirror is published only when it holds as many rows as the table: a
-  service that returns short pages, a damaged stored page, rows inserted
-  between stored pages and an emptied table left a short or stale mirror marked
-  complete. A damaged page is fetched again, and an interrupted first sync
-  continues where it stopped.
-- A TAP mirror follows changes of the entry's `default_columns`, `id_column`,
-  coordinate columns and epoch.
-- A local file matched through `ray-union` or `ray-anchor` is converted again
-  when its content, coordinate columns, epoch or id column change, and files
-  of the same name in different directories no longer share one cached copy:
-  the old rows were matched silently.
-- `qa-hats` no longer takes columns whose names start with a band letter
-  and `m` for magnitudes: VizieR's element reference columns (`r_Mg1`,
-  `r_Mn1`, `r_Mo1` in Gaia-ESO) failed layer 5 as text magnitudes. A band
-  letter and `m` or `mag` must now end the name or a part of it (`j_m`,
-  `Gmag`, `j_m_ext`, `Vmag1`).
-- `qa-hats` layer 5 no longer warns on inverse variances of 0, the usual
-  "no measurement" (SDSS, DESI, Legacy Surveys): only a negative ivar is
-  invalid. Each error/ivar column reports `zero_count`; errors must still be
-  positive.
-- Scoring matchers:
-  - `match_method="auf"` estimates the background from the secondary's density in
-    an annulus around every primary and fits the counterpart fraction per
-    separation bin as non-increasing: a dense field scored its true pairs
-    ~1e-5, and a field without counterparts now scores near 0 instead of
-    `1/(1+sep)`.
-  - `match_method="macauff"` and `prior_columns` add magnitude-difference log
-    likelihood ratios in log space: a 15-mag mismatch kept a probability ≈ 1
-    (both likelihoods were floored to 1e-300), and the `prior_columns` KDE
-    ignored the difference and raised on a null magnitude. A missing value
-    gives no evidence.
-  - `match_method="ml"`/`"xgb"`: a missing photometric value is a missing feature
-    with an indicator, not a perfect match; scores are out-of-fold (5 folds of
-    primaries), never from a model that saw the pair's own label; features are
-    no longer rescaled per run.
-  - `match_method="likelihood-ratio"` runs no engine search, whose pairs it discarded.
-- STILTS `scaled-positional-errors` with `matches="best"` reduces STILTS's admitted pairs locally
-  and no longer loses an in-radius match to an out-of-radius one.
-- Every column a match reads (errors, covariances, epochs, proper motions,
-  `prior_columns`, `extra_distance_columns`, the scoring matchers' columns) must
-  exist: a missing one is an `InputError` naming it, under either fallback
-  policy, instead of no matches or a silently degraded score.
-- Pairwise epochs: a moving-catalogue row with a null epoch takes the
-  catalogue epoch (logged) or fails, instead of staying at its reference
-  position. `closest_approach` returned a wrong largest separation for a
-  source more than 90° away.
-- Non-finite or negative positional errors are an error naming the
-  catalogue, instead of a NaN search radius.
-- `pm_prior` requires `target_epoch`, and `pm_prior_magnitude_column`
-  requires `pm_prior`; both used to be ignored.
-- An explicit `endpoint` wins over the one guessed from a source name; `~`
-  expands in local paths; `tap:<endpoint>/<table>` resolves configured
-  archives and their credentials; `fof_match` rejects `matches` other than
-  `"all"`; `--fof` with `--union` is a usage error.
-- TAP and VizieR requests time out (30 s connect, 300 s read), retry on 429,
-  502, 503, 504 and dropped connections with `Retry-After` or exponential
-  backoff plus jitter, and give up on one query after 6 hours; a result
-  truncated at `MAXREC` is an error instead of a short table. Archive
-  sessions time out.
-- A remote HATS input without a local copy names `xmatcher sync` and
-  `--engine ray-union`.
-- HATS integrity:
-  - One HEALPix rule (cdshealpix) for every HATS writer, repair and QA check;
-    `convert` and `qa-hats` disagreed at cell vertices such as (0°, 0°).
-  - Every HATS writer records `hats_version=v1.0`, the real catalogue name
-    and `hats_coordinate_epoch` (still reading `hats_epoch`) through one
-    properties builder, and removes stale `properties`/`partition_info` files.
-  - `repair-hats` refuses a staging directory that is, contains or lies
-    inside the source (it could delete the source), refuses read-only roots,
-    cleans sentinels only in magnitude columns and never casts name, id or
-    unit columns, reads the whole tree, deduplicates in bounded memory (and
-    across all the files of one partition in surgical mode), repairs a null
-    `_healpix_29`, and keeps the partition index's format.
-  - `qa-hats` fails layer 1 on a hats/lsdb reader error, checks every
-    partition-index field (`Dir`, `Nfiles`, `count`, `file_size`,
-    `file_loc`), audits every photometric column (no 24-column cap), warns
-    when its duplicate checks sample, reports exact schema-mismatch counts,
-    runs a real 60″ cone search (report key `cone_search`) and checks ACLs on
-    every sampled partition.
-  - `adopt hats` reads `vos:`, `s3://` and `hf://` trees and refuses
-    half-synced local ones; `project-hats` validates columns before writing
-    its resume state and checks resumed partitions' schemas, and refuses a
-    plain file; `export-hats` refuses non-HATS input and existing outputs.
-- `convert` keeps the old output until the new one is complete, writes FITS
-  `TNULL` only for integer columns with nulls and with a value the column
-  does not use, and validates its numeric options in the library too.
-- Storage: VOSpace failures are errors (only a missing node is absence) and
-  uploads are atomic; S3 child readers keep the endpoint and truncated
-  listings raise; Hugging Face `HEAD` requests stay `HEAD` through redirects
-  and pagination stays on the endpoint; mirror page hashes are streamed.
-- CLI: out-of-range numeric options are usage errors (exit 2); `doctor`
-  compares the merged configuration; `adopt` and `discover` resolve endpoints
-  like `search` and use the archive's credentials; `search` queries each
-  service once, concurrently, and names failed endpoints; `sync --output-dir`
-  checks only the output directory; zsh completion includes every command.
-- Observation releases derive `release_id` from the manifest content,
-  candidate releases verify their invariants and `sha256:` checksums, hex
-  digests are strict, an inverse variance of 0 is a missing measurement, and
-  release writers publish under a lock a crashed writer cannot leave behind.
-- The HATS registry snapshot survives read-only community roots and
-  discards malformed snapshots.
-- `from xmatcher import qa_hats` always returns the function.
-- `ray-union` no longer reads every partition on the driver for
-  `scaled-positional-errors`/`error-ellipse` (the radius caps every pair). With `target_epoch`
-  it measures each partition's largest move as Ray tasks and widens only that
-  partition's candidate cone, so one fast or corrupt row cannot widen every
-  chunk.
-- `ray-union` reads around each partition as far as that partition's own cell
-  reaches. The largest cell of any input set the reach of every chunk, so one
-  coarse partition made each task read most of the sky, or exceed
-  `--task-rows` whatever the tiling.
-- `ray-union` and `ray-anchor` size each task from its row counts and column
-  types instead of a fixed 64/96 bytes per row. Each task reserves a 2 GiB
-  worker baseline plus its estimate, never clamped to a node, and a run whose
-  largest task no worker or canfar-lab pool can hold stops before any task is
-  submitted. A dense `ray-union` output block is split instead of failing.
-- `ray-anchor` counts the anchor rows plus the largest survey against
-  `--task-rows`, and its `--chunk-memory-gib` guard uses the column types.
-- `ray-union` and `ray-anchor` check coordinates after epoch propagation: a
-  non-finite anchor position stops the run; a survey row is dropped and
-  counted.
-- `ray-anchor` allocates output column names from one namespace, so an anchor
-  column named like a survey column or a `<survey>_…` metadata column no
-  longer duplicates it (the later one gets `_x`); a null or repeated anchor id
-  stops the task.
-- `ray-union` and `ray-anchor` check the cluster (Ray installed, cluster
-  alive, token present) before mirroring, and join it and run the preflight
-  before planning. `ray-union` without Ray names the `ray` extra.
-- Ray drivers cancel their pending tasks when they fail. A malformed
-  canfar-lab `cluster.json` or a failing stall diagnosis no longer ends a run,
-  and `RAY_AUTH_TOKEN_PATH` is restored after connecting.
-- HATS-native Ray matching preflights its input trees and sends each pixel
-  task only the shards of a local right catalogue within its margin.
-- `qa-hats` checks the access mode of every path of the tree, whatever
-  `--sample-parts` says, and reports the exact count (`acl.n_violations`).
-- The `qa-hats` Gaia colour locus moves Gaia to each row's epoch, keeps a star
-  with one missing proper-motion component static, and no longer cuts bands
-  or Gaia rows.
-- `project-hats` over HTTP(S) reads the source properties before writing its
-  resume state, and a resume refuses a remote tree whose partitions changed.
-- `epoch_candidates` counts the reference rows without proper motion (either
-  component null or NaN), keeps them static as documented, and warns once
-  with the total.
-- The release and PyPI jobs run only in `astroai/xmatcher`: a `v*` tag pushed
-  to a fork no longer publishes a GitHub release or tries PyPI.
-- A multi-catalogue chain with a scoring matcher (`auf`, `macauff`, and the
-  `log_lr`, `reliability`, `ml_score`, `xgb_score` and diagnostics columns)
-  no longer fails with a duplicate column at the third catalogue: like
-  `sep_arcsec` and `p_match`, each pair column holds the latest step's value.
-- An empty `auf`, `macauff`, `ml` or `xgb` match keeps its score column.
-- `convert` reports invalid option values as `OptionError` (CLI exit 2).
-- A catalogue dated row by row without motion, projected with `columns_N`
-  and matched at a `target_epoch`, failed with a missing epoch column.
-- A dense field could fill the disk or exceed the memory budget of a
-  bounded-memory match unannounced: candidates beyond the free disk are an
-  error, and beyond the budget a warning (an error under
-  `fallback_policy="error"`).
-- The bounded-memory path sizes its batches from the candidate pairs it counts
-  instead of the product of both row counts, and reads only the sky zones
-  within the radius: a sparse 20,000 × 20,000 match ran 1,600 batches, now 1.
-  Batches count rows at their size in memory, not compressed on disk.
-- A bounded-memory match with a `.hats` output deleted the files of an
-  existing directory of that name; like every writer, it now refuses a directory
-  that holds anything but a HATS tree.
-- `polars>=1.41.1` is required: every match failed with the 1.40 that
-  `xmatcher` allowed. CI now installs the wheel with its oldest allowed and its
-  newest dependencies and runs the README quickstart
-  (`scripts/quickstart.sh`).
-- A published release directory has the permissions of the umask, so a group
-  can read it (it was private to its writer), and its Parquet files are flushed
-  to disk before it appears.
-- Release writers check the provenance, metadata and mappings of every source
-  before they start: a date in the provenance failed after all the matching.
-  `radius_arcsec=3` and `3.0` give the same `release_id`.
-- `verify_observation_release` and `verify_candidate_release` reject repeated or
-  null IDs, impossible coordinates, unsorted candidate tables, missing or extra
-  columns, wrong separations and photometry of unknown sources, and name what is
-  wrong with a malformed manifest instead of raising `KeyError` or `TypeError`.
-  An observation release with an impossible coordinate is not written, and a NaN
-  coordinate counts as missing.
-- `write_candidate_release` defaults to a 1 GiB `memory_budget_bytes` (it was
-  64 MiB), and a failed release no longer promises a resume from work it
-  deleted.
-- A `.hats` match output records the first catalogue's epoch as
-  `hats_coordinate_epoch`, also at a `target_epoch`: it keeps the catalogue
-  positions.
-- `match --nway` fits each catalogue's completeness by EM, as `nway_match`
-  does, unless `--lr-counterpart-fraction` is given. The option defaulted to
-  0.8, so the CLI always fixed it. A pairwise likelihood-ratio match still
-  defaults to 0.8.
-- A local HATS tree given as a path takes its position columns
-  (`hats_col_ra`/`hats_col_dec`) and coordinate epoch (`hats_coordinate_epoch`)
-  from its `hats.properties` when they are not given. Its epoch was ignored,
-  so a dated tree matched at another `target_epoch` was taken to be at that
-  epoch without a word; now a tree without motion columns warns, as any dated
-  catalogue does. A declared epoch that is not a Julian year (`B1950`) is an
-  error until `epoch_<n>` is given.
-- `ray-union` and `ray-anchor` size their tasks from every partition's real
-  row count, read from its Parquet footers on `vos:` roots as on local ones;
-  they assumed `--hats-split-rows` rows for a partition whose footer they did
-  not read. A footer that cannot be read is now an error naming the file,
-  and an unlisted partition is checked from its footer, never read whole.
-- A `ray-anchor` tree's `_metadata` and `_common_metadata` no longer carry one
-  partition's dropped-row counts and writer record as if they described the
-  tree; each partition keeps its own.
-- `ray-union` and `ray-anchor` accept relative input and output paths on a
-  cluster whose workers run in another directory: the driver resolves them.
-- `ray-union` and `ray-anchor` report a missing coordinate, error or motion
-  column, or `scaled-positional-errors`/`error-ellipse` without positional errors, before mirroring
-  any input and without creating the output directory, naming the catalogue and
-  the option. It was a traceback from the conversion or from a worker.
-- `ray-union` with `pm_prior_magnitude_column` ignored the magnitude of every
-  catalogue but the first when both had a column of that name. A name no
-  catalogue has is an error.
-- `RAY_ADDRESS=host:port` with nothing listening there fails within 10 s with
-  the address and what to set. Ray retried it for minutes without a word.
-- **Breaking:** `ray-anchor` and `ray-union` with a `target_epoch` keep every
-  input column as catalogued. `ray-anchor` adds the anchor's position at the
-  target epoch as `ra_epoch` and `dec_epoch`, and its tree declares the
-  anchor's own epoch: it used to overwrite the anchor's coordinates, which left
-  rows in the wrong HATS partition with a stale `_healpix_29`. `ray-union` has
-  the moved position in `_union_ra` and `_union_dec`, and no longer records the
-  first catalogue's epoch for catalogues of different epochs.
-- `ray-union` tiles the rows outside the first catalogue's partitions by row
-  count, up to a million rows each. It used the first catalogue's deepest order,
-  so a small deep catalogue matched with a full-sky one wrote almost one file
-  per row.
-- `ray-union` keeps input columns named `_hub` and `_out`.
-- `ray-anchor` at a `target_epoch` far from a catalogue's epoch no longer stops
-  at the fastest stars: a source may move 12 arcsec a year, at least 300. The
-  error for a larger move names no option that cannot be set.
-- A `ray-union` or `ray-anchor` task that no worker can hold is reported with
-  advice that can help: on machines smaller than the 2 GiB worker allowance,
-  splitting the inputs is no longer suggested.
-- `ray-union` and `ray-anchor` refuse an output named as a single file
-  (`out.parquet`, `out.fits`) instead of making a directory of that name, and
-  one that is an existing file.
+- pandas, Astropy, PyArrow and NumPy tables, dictionaries of columns and
+  `SkyCoord` objects are catalogues. The units their columns declare are read,
+  and a radius can be a `Quantity`.
+- `xmatcher match --plan` prints the inputs, engine, columns to read and output
+  schema without matching. `--summary-json FILE` records a run, `--quiet`
+  silences it and `--no-clobber` keeps an existing output.
+- `--diagnostics` (`diagnostics=True`) adds `n_within`, `second_sep_arcsec`,
+  `shared_right_count` and `chance_match_prob` to each pair.
+- `xmatcher qa-match FILE` summarises and checks a match result.
+- `xmatcher match --nway` runs the Bayesian N-way association.
+- `epoch_candidates` finds the reference sources with proper motion that come
+  within the radius of each measurement at its own epoch, or during the window
+  it was taken in.
+- `require_motion` (`--require-motion`) refuses a catalogue or row that cannot
+  be moved to the `target_epoch`.
+- A local catalogue matched with a remote one downloads up to 32 cones around
+  groups of its sources, when that is less than half of one enclosing cone.
+- Remote matches with positional errors, a `target_epoch` or `pairwise_epochs`
+  work out the region to download.
+- The bounded-memory path reports its progress, resumes an interrupted match
+  from `scratch_dir`, and accepts `pm_prior` and astrometric covariances.
+- HATS catalogues are matched by pixel whatever their orders, with positional
+  errors, every choice of `keep_rows` and `matches`, and target epochs.
+- `columns_1` and `columns_2` also select the columns of local files.
+- `xmatcher project-hats --overwrite`, `export-hats --overwrite`,
+  `sync --max-rows`, `convert --epoch` and `--hdu`, `list --refresh`,
+  `discover --json`, `search --json` and `--timeout`, `match --force-sync` and
+  `--sync-workers`, `xmatcher help COMMAND` and `--help-all`.
+- `qa-hats` prints a report, or JSON with `--json`, and `--output-dir` is
+  optional. `--column-kind` says what a column holds, and the `--gaia-*`
+  options set the thresholds of the Gaia checks.
+- `.fits.gz`, `.csv.gz` and `.tsv.gz` files are read by every command.
+- `ray-union` reads `task_memory_scale`, as `ray-anchor` does.
+- `CrossMatch` is a context manager that closes its archive sessions.
+- The package ships its type annotations (`py.typed`), and method signatures
+  list every option with its default.
 
 ### Changed
 
-- `xmatcher.matchers` (2,290 lines, was 4,460) keeps `MatchSpec`, the
-  pairwise engines and their filters. The epoch alignment (`align_to_epoch`
-  and the columns it adds) is `xmatcher.alignment`; the `likelihood-ratio`, `ml`/`xgb`,
-  `auf` and `macauff` scorers and the `prior_columns` Bayesian qualification
-  are `xmatcher.scoring`; unit vectors, the exact cone search and per-row
-  positional uncertainties are `xmatcher.positions`; the N-way association
-  (`nway_associate`, `build_nway_frame`, `NWAY_BEST_COLUMN`,
-  `NWAY_P_ANY_COLUMN`) is `xmatcher.nway`. Nothing is re-exported from
-  `matchers`.
-- **Breaking:** catalogue configuration and input resolution moved out of
-  `CrossMatch` into `xmatcher.resolver.CatalogueResolver` (exported as
-  `xmatcher.CatalogueResolver`); a `CrossMatch` holds one as `cm.catalogues`.
-  `resolve_source`, `source_from_table_id`, `resolve_name`,
-  `get_catalogue_config`, `find_catalogue_by_access_id`, `suggest`, `config`,
-  `config_file`, `catalogues_config`, `archives_config`, `aliases_config`,
-  `default_endpoint` and `auth_config` are the resolver's, with no aliases on
-  `CrossMatch`: write `CatalogueResolver().resolve_source(...)` or
-  `cm.catalogues.resolve_source(...)`. The registry's `cache:` block is
-  `CatalogueResolver.cache_config()`. `CrossMatch(config_file=..., endpoint=...)`
-  is unchanged, and `CrossMatch.close()` closes its resolver's sessions. The
-  `sync`, `list`, `describe`, `discover`, `search`, `adopt`, `project-hats`,
-  `export-hats`, `completion` and `doctor` commands load only a resolver.
-- `docs/install.md` shows how to install the CPU build of PyTorch on Linux,
-  where pip takes the CUDA one with more than 2 GB of NVIDIA packages.
-- The package ships `py.typed`, so type checkers read its annotations. The
-  source archive leaves out `docs/archive`, and the README's links also work on
-  PyPI.
-- `check_release.py --tag` requires `xmatcher.__version__`, a dated changelog
-  section of that version and an empty `[Unreleased]`; it passed without them.
-- **Breaking:** the release modules are the subpackage `xmatcher.releases`:
-  `xmatcher.releases.observations`, `.candidates`, `.association` and
-  `.release_io` (they were `xmatcher.observations` and so on). Their eleven
-  names, such as `write_candidate_release` and `source_inventory`, are no
-  longer exported from `xmatcher`: import them from their module.
-  [docs/releases.md](docs/releases.md) says what each publishes.
-- The release modules raise `ReleaseError` for invalid data or an invalid
-  release, `ReleaseExistsError` for a path that exists and `OptionError` for a
-  bad argument. All are `CrossMatchError`s, as `docs/api.md` promises for every
-  xmatcher error; they raised a bare `ValueError` or `FileExistsError`, and
-  both still catch them.
-- **Breaking:** the release schemas are `xmatch.observations.release.v2` and
-  `xmatch.candidates.release.v2` (0.7.3 wrote v1 of both). Readers of a v1
-  manifest need these changes:
-  - `write_observation_release` takes no `release_id`: like a candidate
-    release's, it is derived from the content. Both use a content digest of
-    each table, `xmatch.table.v1:<hex>`, defined in
-    [docs/releases.md](docs/releases.md#release-identity), so the same inputs
-    give the same ID with every Polars version, whatever the input files are
-    called.
-  - Observation sources have `<kind>_content` and no longer `name` or
-    `<kind>_schema`; candidate `files` entries have `content`. Checksums are
-    spelled `sha256:<hex>`.
-  - Candidate manifests have no `score_semantics`. Separations are outside the
-    ID; without a `target_epoch`, verification recomputes them.
-- HATS works with hats 0.12 and later: the `hats`, `hats-ray` and `all`
-  extras and the Pixi environment require `hats>=0.12`, with no upper bound.
-  The HATS writer (`ray-union`, `ray-anchor`, `write_hats`, mirrored
-  conversions) names the root properties file `hats.properties`, the HATS
-  v1.0 name and the only one hats 0.12 reads. xmatcher's own readers still
-  accept a legacy `properties`. Local conversions are cached as layout 4
-  (`local4-`), so trees from earlier releases are converted again.
-- **Breaking:** `engine="auto"` is the in-memory `fast` engine on every
-  machine; STILTS runs only when asked for (`engine="stilts"`).
-- **Breaking:** `match_method="likelihood-ratio"` and $N$-way association write `log_lr`
-  (natural log of the likelihood ratio) instead of `likelihood-ratio`, which overflowed to
-  `inf`; `likelihood-ratio` needs positional errors or `default_pos_error_arcsec` on both
-  catalogues (it assumed 0.5″).
-- **Breaking:** `match_method="ml"` needs scikit-learn ≥ 1.4 and `"xgb"` XGBoost
-  ≥ 2, with no substitute model, and both require `ml_color_columns`; with
-  fewer than 10 primaries the score is null (an error under
-  `fallback_policy="error"`). Model files are versioned (matcher, features,
-  radius, xmatcher version), written atomically, and refused for another
-  matcher or feature list.
-- **Breaking:** `extra_distance_columns` is rejected with the scoring matchers
-  (`likelihood-ratio`, `ml`, `xgb`, `auf`, `macauff`), which rank by their score.
-- **Breaking:** `MatchRequest.from_params` rejects unknown keywords
-  (`UnknownOptionError`, also a `TypeError`); invalid option values raise
-  `OptionError` (also a `ValueError`). Both are `CrossMatchError`s.
-- **Breaking:** the HATS QA module is `xmatcher.hats_qa` (the function is
-  still `xmatcher.qa_hats`); its cone report key is `cone_search`.
-- cdshealpix is a core dependency (it was in the `hats`, `hats-ray`, `ray`
-  and `all` extras); `engine="ray"` no longer falls back without it.
-- A bounded-memory match interrupted with `scratch_dir` keeps its work there
-  for a resume instead of deleting it.
-- `ray-union` tasks search with torchsky's sky index instead of SciPy
-  `cKDTree`, run one per worker process (`max_calls=1`), and record wall
-  time, peak memory and pool sizes under `task_stats` in `resume.state`; the
-  run's summary (rows by `_src_cats`, matched rows, ambiguous centre rows) is
-  under `qa`. Older union runs restart instead of resuming.
-- **Breaking:** `ray-union` writes one row per source and combination of its
-  counterparts, the rows of `union_match(..., matches="all")`. It also wrote
-  every partial combination: a source seen once in each of 6 surveys took 31
-  rows (`1+2`, `1+3`, `1+2+3`, …), now 1.
-- **Breaking:** `ray-union` of three or more catalogues writes one separation
-  per later catalogue (`sep_arcsec_2`, `sep_arcsec_3`, …), as the in-memory
-  union does, in place of the closest one. A separation is null, not NaN, where
-  the row has no member of the catalogue.
-- `ray-union` and `ray-anchor` planning reads Parquet footers concurrently and
-  computes cell geometry once per order.
-- Union, anchor and HATS-native Ray tasks limit PyTorch to one thread, and
-  the `ray` engine splits pixels with more than 200k left rows into several
-  tasks.
-- **Breaking:** `qa_hats(err_cols=...)` (`--err-columns`) names photometric
-  error columns only; positional errors come from the RA/Dec error pairs or a
-  positional `column_kinds` entry.
-- **Breaking:** the staged repairs (`repair_string_photometry_tree`,
-  `deduplicate_hats_tree`) write only `hats.properties`, no legacy
-  `properties` copy.
-- One HATS metadata writer, `hats_properties.write_hats_metadata`, writes the
-  properties, partition info and Parquet metadata of every tree (`ray-union`,
-  `ray-anchor`, repair, `convert`, mirrors); it refuses duplicate or missing
-  partitions, footer row-count mismatches and mixed schemas.
-- **Breaking:** the CLI is the package `xmatcher.cli` (`xmatcher.cli.match`,
-  `.catalogues`, `.hats`, `.doctor`, `.plan`, `.completion`).
-- **Breaking:** exit statuses are 0 success, 1 failure, 2 usage error and
-  130 interrupted; `qa-hats`, `qa-match` and `doctor` exit 0 on pass or warn,
-  1 on fail and 2 when they cannot run. A configuration that cannot be
-  loaded, a `qa-match` input that is not a match result, and library
-  `OptionError`/`UnknownOptionError` now exit 2 (they exited 1).
-- `discover` on an unconfigured public endpoint uses the credentials `adopt`
-  uses.
-- **Breaking:** option combinations no path runs raise `OptionError` (CLI
-  exit 2) instead of `CrossMatchError` (exit 1): capability gaps, `nway` with
-  `post_match_filter`, the `ray-anchor`/`ray-union` output checks,
-  `anchor_partitions` without `ray-anchor`, a `union_match` join other than a
-  full outer join, and `columns_N` on HATS inputs.
-- **Breaking:** one epoch alignment (`xmatcher.alignment.align_to_epoch`) for every
-  path, so every engine moves the same rows the same way. A dated catalogue
-  without motion away from the target epoch keeps its positions with a
-  warning (an error under `fallback_policy="error"`, or for `scaled-positional-errors`); rows
-  without their own epoch take the catalogue's; a catalogue that declares
-  neither an epoch nor motion is taken to be at the target epoch.
-- **Breaking:** `union_match` no longer runs `ray-anchor`; use
-  `anchor_match`.
-- **Breaking:** `ray_union_match`, `ray_anchor_match`, `build_union_plan`
-  and `build_anchor_plan` take no `hats_split_rows`: partition sizes come from
-  the input trees, and row counts from their footers. The Ray sizing errors
-  name re-tiling the input (`convert --hats-split-rows`) instead of a match
-  option that had no effect on them.
-- The bounded-memory path accepts `pm_prior` and astrometric-covariance
-  `scaled-positional-errors`; a memory budget on HATS or remote inputs follows
-  `fallback_policy`; `likelihood-ratio` with three or more catalogues at a `target_epoch`
-  runs the aligned N-way association; `match --plan` reports the same
-  `ray-union` and N-way routes the match takes.
-- `qa-hats` moves Gaia positions and converts epochs with the matcher's
-  functions (`propagate_proper_motion`, `epoch_to_jyear`), so its checks
-  validate the positions a match uses.
-- Observation releases hash each source ID once, read each source once, and
-  check inventory uniqueness with hash-partitioned Arrow spill files instead
-  of SQLite: a 3-band release of 1M rows takes about 8 s instead of 16 s.
-  Candidate releases write each source inventory once.
-- Association components are built from Polars columns with
-  `scipy.sparse.csgraph.connected_components` instead of a Python
-  union-find: at 1M edges, construction takes about 4 s instead of 16 s and
-  a delta release 8 s instead of 24 s. Component, delta and equivalence IDs
-  and release bytes are unchanged (pinned by `tests/test_release_pins.py`).
-  Member uniqueness and the one-to-one equivalence checks run in bounded
-  memory (spill files past 2M keys).
+- `polars>=1.41.1` is required: every match failed with older versions that
+  0.7.3 allowed. `cdshealpix` is a core dependency, and the `hats` extra needs
+  hats 0.12 or later.
+- HATS trees are written with a `hats.properties` file, the HATS v1.0 name.
+  Trees with the older `properties` are still read.
+- Usage errors name the option or command that was probably meant, in the words
+  of the command line. A missing column is named with the closest ones.
+- `xmatcher match --help` shows the common options, and `--help-all` all of
+  them.
+- A dated catalogue without proper motion that is matched at another
+  `target_epoch` keeps its positions, with a warning.
+- `auf`, `macauff`, `ml`, `xgb` and `prior_columns` compute their scores anew:
+  - `auf` measures the background around every source. A dense field scored its
+    true pairs about 1e-5.
+  - `macauff` and `prior_columns` no longer ignore a large magnitude
+    difference, and a missing value gives no evidence.
+  - `ml` and `xgb` never score a pair with a model that saw its label.
+- `ray-union` and `ray-anchor` size their tasks from the real row counts and
+  column types, and check the cluster, the columns and the output before
+  mirroring anything. A task no worker can hold stops the run at the start.
+- `ray-union` tiles the rows outside the first catalogue by row count, and
+  reads around each partition only as far as its own cell reaches.
+- Observation releases are written twice as fast, association components four
+  times.
+- `docs/install.md` shows how to install the CPU build of PyTorch on Linux.
+
+### Fixed
+
+Matching:
+
+- A result matched again, or a chain, kept the separation and scores of an
+  earlier step on rows without a new counterpart.
+- STILTS with positional errors lost the unmatched rows of an outer join, and
+  pairs within the radius.
+- `post_match_filter` reads the separation, the scores and the columns of every
+  catalogue of a chain, and also applies to ID joins.
+- A union with positional errors compares each source with its own errors. It
+  used those of the first catalogue.
+- A union with a remote catalogue downloads around the sources of every local
+  one, not only the first.
+- A source without a position is unmatched, with a warning. It stopped the
+  match.
+- A null positional error takes `default_pos_error_arcsec`. A negative or
+  infinite one is an error naming the catalogue.
+- A missing-magnitude code such as −999 no longer ruins a likelihood ratio.
+- With `pairwise_epochs`, a row without an epoch takes the catalogue's, and a
+  half-measured proper motion moves nothing.
+- The `astropy` engine compared `float32` coordinates in single precision.
+- Every column a match reads must exist, and a missing one is named. The match
+  returned nothing, or a poorer score.
+- The bounded-memory path ran thousands of batches for sparse catalogues, and
+  could fill the disk. It counts its pairs first, and stops when they do not
+  fit.
+
+Files:
+
+- FITS output keeps nulls in unsigned and `int8` columns, integers above 2⁵³ in
+  arrays, null arrays, and shapes. Dates and categories are written as text. A
+  column that a format cannot hold is refused by name, before the match.
+- Array columns of FITS tables and TAP results are read. They were dropped.
+- A table in any HDU of a FITS file is found.
+- Every column and hive key of a Parquet directory is read.
+- CSV types are read from the whole file, and the usual spellings of a missing
+  value are nulls.
+- `convert` and `match` never delete or replace a directory that holds anything
+  but a catalogue, and keep the old output until the new one is complete.
+
+HATS:
+
+- A local tree with missing partitions or files is an error naming them. They
+  were left out of the result.
+- Trees whose partitions are directories or have another suffix than `.parquet`
+  are read, locally and over HTTP.
+- A local tree's position columns and epoch come from its `hats.properties`.
+- An empty catalogue matched with a local file lost the rows of the file.
+- A local file converted for the HATS engines is converted again when it
+  changes. The old rows were matched.
+- `qa-hats` reports a damaged file and goes on, and no longer fails empty
+  trees, margin caches, collections, early epochs, large positional errors and
+  inverse variances of 0. It checks every photometric column and every path's
+  permissions, and says when a check only samples.
+- `project-hats` handles trees without `_common_metadata`, partitions of
+  several files and column names with spaces, and does not resume over a source
+  that changed.
+
+Remote catalogues:
+
+- Requests time out, and are repeated after a dropped connection or a busy
+  answer. A truncated result is an error.
+- A mirror is published only when it holds every row of its source.
+- `sync` works with services that accept only ADQL 2.0, such as the ESA Gaia
+  archive, and with CADC.
+- Credentials are sent only to the host of the service they belong to, over
+  `https`. `sync` uses them, as the other commands do.
+- A failed TAP job reports the service's own message.
+- `hats:NAME` refuses a name that several catalogues share, listing them.
+
+Ray:
+
+- Relative paths work on a cluster whose workers run elsewhere.
+- `RAY_ADDRESS` pointing at nothing fails within 10 s. It hung for minutes.
+- `ray-anchor` at a `target_epoch` far from a catalogue's no longer stops at
+  the fastest stars.
+- `ray-union` ignored the `pm_prior_magnitude_column` of every catalogue but
+  the first when both had that name.
+- A failed run cancels its pending tasks.
+
+Releases:
+
+- `verify_observation_release` and `verify_candidate_release` check the
+  contents of the tables, not only their checksums.
+- Release writers check every source before any work, and publish directories
+  with the usual permissions.
 
 ### Removed
 
-- **Breaking:** the HATS repair functions (`repair_string_photometry_tree`,
-  `deduplicate_hats_tree`, `fix_acl_public`, `upgrade_hats_metadata_additive`,
-  `repair_partitions_surgical`, `verify_and_swap_staged_tree`) are no longer
-  part of the package: they maintain the shared CANFAR trees and live in
-  `scripts/canfar/repair_hats.py`, beside the script that runs them.
-- **Breaking:** `xmatcher.QAConfig` is no longer exported (`qa_hats` takes the
-  same settings as arguments); `xmatcher.GaiaChecks` is.
-- The `zone` engine and the `batch_size` option.
-- `nway_match(chunk_size=...)`, which was ignored.
-- `xmatcher.bayes.compute_nway_bayes_factor`, `compute_nway_p_match` and the
-  KDE helpers (the $N$-way association is `nway_match`).
-- `astro_utils.sky_extent_from_frame`.
-- LightGBM from the `ml` extra.
-- The `vos` command-line backend of `vos:` roots: vostools installs no `vos`
-  command, so only the python `vos` client (`pip install vos`) was ever used.
-- `matchers._apply_proper_motion`, `_apply_pm_drift_prior`,
-  `_missing_motion` and `_stilts_unsupported`, `out_of_core._align_epoch` and
-  `_has_errors`: `align_to_epoch` and the capability table replace them.
-- **Breaking:** the other CLI spellings: `--radius`, `--match_method`,
-  `--max-error`, `--join` (and its values, including `all`), `--matches`,
-  `--filter-expr`, `--ra1`/`--dec1`/`--ra2`/`--dec2`/`--id1`/`--id2`,
-  `--side N`, `--side1`/`--side2`, `--catalogue-option N KEY=VALUE`,
-  `--ra`/`--dec`/`--radius-deg`, `--lr-color-column`, `--lr-q`,
-  `--macauff-flux-cols`, `--max-tuples`, the `--lr-magnitude-column A,B`
-  list, `--hats-threshold` (match, sync, project-hats), convert
-  `--hats-max-rows`, `--min-free-gb`, sync `--threads` and
-  `--rate-limit-rps`; and abbreviated long options. `docs/cli.md` lists the
-  one spelling of each.
+- The `zone` engine and `batch_size`.
+- The HATS repair functions, now in `scripts/canfar/repair_hats.py`: they
+  maintain the shared CANFAR trees.
+- `FrameLike`, `is_hats_dir` and `QAConfig` from the top-level package
+  (`GaiaChecks` is new there).
+- `nway_match(chunk_size=)`, which was ignored, and the N-way and KDE helpers of
+  `xmatcher.bayes`.
+- LightGBM from the `ml` extra, and the `vos` command as a way to reach VOSpace:
+  the Python `vos` client is used.
 
 ## [0.7.3] — 2026-12-11
 

@@ -42,8 +42,9 @@ pip install "xmatcher[all]"     # plus HATS, Ray, VizieR/CDS and ML backends
 ```
 
 Python 3.12 or later. torchsky ships wheels for Linux x86_64 and macOS 14+ on
-Apple silicon. See the [installation guide](https://github.com/astroai/xmatcher/blob/main/docs/install.md) for the optional
-extras, the Pixi developer environment and platform notes.
+Apple silicon. See the
+[installation guide](https://github.com/astroai/xmatcher/blob/main/docs/install.md)
+for the optional extras, the Pixi developer environment and platform notes.
 
 ## Quickstart
 
@@ -117,7 +118,8 @@ xmatcher match targets.csv gaia --radius-arcsec 1 --keep-rows all-from-1 -o targ
 | Merge surveys and keep every source | `xmatcher match a b c --union` |
 | Join full-sky catalogues on a cluster | `--engine ray-union`, `--engine ray-anchor` |
 
-The [user guide](https://github.com/astroai/xmatcher/blob/main/docs/usage.md) has a worked example of each.
+The [user guide](https://github.com/astroai/xmatcher/blob/main/docs/usage.md)
+has a worked example of each.
 
 ## Engines
 
@@ -131,7 +133,8 @@ The [user guide](https://github.com/astroai/xmatcher/blob/main/docs/usage.md) ha
 | `ray-union` | Ray cluster, HATS inputs | Full outer join of many surveys |
 | `ray-anchor` | Ray cluster, HATS inputs | One row per anchor source (normally Gaia) with each survey's best counterpart |
 
-The [user guide](https://github.com/astroai/xmatcher/blob/main/docs/usage.md) explains how to choose between them.
+The [user guide](https://github.com/astroai/xmatcher/blob/main/docs/usage.md)
+explains how to choose between them.
 
 ## Documentation
 
@@ -150,8 +153,10 @@ The [user guide](https://github.com/astroai/xmatcher/blob/main/docs/usage.md) ex
 
 ## Contributing
 
-See [CONTRIBUTING.md](https://github.com/astroai/xmatcher/blob/main/CONTRIBUTING.md) for the development environment, tests
-and pull-request conventions. Changes are listed in the
+See
+[CONTRIBUTING.md](https://github.com/astroai/xmatcher/blob/main/CONTRIBUTING.md)
+for the development environment, tests and pull-request conventions. Changes
+are listed in the
 [changelog](https://github.com/astroai/xmatcher/blob/main/CHANGELOG.md).
 
 ## License

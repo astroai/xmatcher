@@ -94,8 +94,9 @@ For each anchor partition, the plan selects the survey partitions whose own
 cells overlap a cone around the anchor cell's centre. The cone radius is that
 anchor cell's centre-to-boundary radius plus the match radius plus a motion
 halo (0 without `target_epoch`; see [below](#epochs-and-proper-motion)). The
-cone depends only on the anchor partition, so a survey with order-0 partitions no longer widens every
-task to the whole sky: at order 2 the cone is about 10° plus the radius.
+cone depends only on the anchor partition, so a survey with order-0 partitions
+no longer widens every task to the whole sky: at order 2 the cone is about 10°
+plus the radius.
 
 Survey rows with a non-finite coordinate or `|dec| > 90` are dropped before
 matching instead of aborting the task; the count per survey is written to the
@@ -130,21 +131,20 @@ Each anchor cone reads survey candidates out to the cell radius plus the match
 radius plus, with `--target-epoch`, a motion halo. The halo lets the anchor and
 a survey source each move by 300 arcsec, or by 12 arcsec (more than any known
 star) for each year between the target epoch and the catalogue's, if that is
-larger. If propagation moves a source further, the run
-stops with an error that names the catalogue, rather than missing pairs the
-partition plan never read. Coordinates are checked again after propagation:
-an anchor row left non-finite stops the run, and a survey row is dropped and
-counted with the survey's other invalid rows. This usually indicates wrong proper-motion columns
-or units.
+larger. If propagation moves a source further, the run stops with an error that
+names the catalogue, rather than missing pairs the partition plan never read.
+Coordinates are checked again after propagation: an anchor row left non-finite
+stops the run, and a survey row is dropped and counted with the survey's other
+invalid rows. This usually indicates wrong proper-motion columns or units.
 
 `pm_warn` compares the epochs the positions are actually at: the target epoch
 for a catalogue that was propagated, else its configured epoch (for the anchor,
 the anchor epoch). It is false when either is unknown or they are equal, so a
-survey propagated to `--target-epoch` alongside the anchor raises no flag. A row with a usable anchor proper motion is
-flagged when its drift over the baseline exceeds half the radius. A row
-without usable motion (a null proper motion, or an anchor with no
-proper-motion columns) is flagged when the baseline exceeds five years, rather
-than being treated as stationary.
+survey propagated to `--target-epoch` alongside the anchor raises no flag. A
+row with a usable anchor proper motion is flagged when its drift over the
+baseline exceeds half the radius. A row without usable motion (a null proper
+motion, or an anchor with no proper-motion columns) is flagged when the
+baseline exceeds five years, rather than being treated as stationary.
 
 ## Gaia XP sidecar
 
@@ -222,21 +222,20 @@ per task; on the serial path it is the running maximum of the process.
 Each task also reserves Ray `memory` equal to its estimated peak times
 `--task-memory-scale` (default 1.0; `0` schedules by CPU only), so the few
 partitions with a large candidate survey are not packed onto one node. A
-reservation is never lowered to fit a node: when no worker of the cluster
-can hold the largest one, the run stops before it submits a task (see
+reservation is never lowered to fit a node: when no worker of the cluster can
+hold the largest one, the run stops before it submits a task (see
 [Running on a Ray cluster](ray-cluster.md#pacing)). The estimate is a 2 GiB
-worker baseline, the
-output frame (anchor rows × the full output width) and the largest single
-survey (its projected rows counted twice, since the per-file frames and their
-concatenation can coexist, plus its sky index, and propagation arrays when it
-moves); surveys are read and matched one at a time. Widths come from the
-column types (strings count 16 bytes). On the Gaia-master pilots
-it was ~1.1× the measured peak of the largest task (59.5 GiB: 289M Euclid DR1
+worker baseline, the output frame (anchor rows × the full output width) and the
+largest single survey (its projected rows counted twice, since the per-file
+frames and their concatenation can coexist, plus its sky index, and propagation
+arrays when it moves); surveys are read and matched one at a time. Widths come
+from the column types (strings count 16 bytes). On the Gaia-master pilots it
+was ~1.1× the measured peak of the largest task (59.5 GiB: 289M Euclid DR1
 candidate rows) and ~1.4× that of a many-survey HSC partition (19.6 GiB), so
 reservations are conservative; `memory_estimate_gib` sits next to
-`peak_rss_gib` in `task_stats`. Within a task, `--read-threads` (default 8) partition files
-are read concurrently and concatenated in partition order. A survey without
-proper-motion metadata is not propagated (it cannot move), so
+`peak_rss_gib` in `task_stats`. Within a task, `--read-threads` (default 8)
+partition files are read concurrently and concatenated in partition order. A
+survey without proper-motion metadata is not propagated (it cannot move), so
 `--target-epoch` costs nothing for it.
 
 Before it plans, the driver joins the cluster named by `RAY_ADDRESS`, or else
@@ -288,11 +287,12 @@ including why SDSS DR16 is the photometry source, are in
 
 ## Limits
 
-- The anchor must have a usable identifier column (`id_column` in the
-  catalogue entry, `--id-column-1`, or a recognised name such as `source_id`/`Source`
-  in its HATS schema).
-- The current engine supports `match_method="angular-separation"` and keeps the best counterpart
-  per survey. Use `ray-union` for `scaled-positional-errors`/`error-ellipse`.
+- The anchor must have a usable identifier column (`id_column` in the catalogue
+  entry, `--id-column-1`, or a recognised name such as `source_id`/`Source` in
+  its HATS schema).
+- The current engine supports `match_method="angular-separation"` and keeps the
+  best counterpart per survey. Use `ray-union` for
+  `scaled-positional-errors`/`error-ellipse`.
 - The output always keeps every row from the first catalogue: leave
   `--keep-rows` unset or give `all-from-1`; any other value is an error.
 - The engine rejects (exit 2) any `--match-method` but

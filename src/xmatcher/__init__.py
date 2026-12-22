@@ -19,7 +19,7 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING, Any
 
-__version__ = "0.7.3"
+__version__ = "0.8.0"
 
 # public name -> defining submodule
 _EXPORTS = {

@@ -101,8 +101,8 @@ xmatcher match CATALOGUE1 CATALOGUE2 [CATALOGUE ...] [options]
   - Local files: `.parquet`, `.csv`, `.tsv`, `.tab`, `.fits`, `.fit`, `.fts`;
     CSV and FITS files may be gzip-compressed (`.csv.gz`, `.fits.gz`).
   - HATS directories: path to a local HATS tree or collection.
-  - Configured catalogue names or aliases, matched case-insensitively:
-    `gaia`, `allwise`, `twomass`, `des_dr2`, `ps1`, etc. (`xmatcher list --aliases`).
+  - Configured catalogue names or aliases, matched case-insensitively: `gaia`,
+    `allwise`, `twomass`, `des_dr2`, `ps1`, etc. (`xmatcher list --aliases`).
   - Explicit identifiers: `vizier:<id>` (e.g. `vizier:II/349/ps1`),
     `tap:<endpoint>/<table>` (e.g. `tap:noirlab/nsc_dr2.object`), or
     `hats:<url-or-registry-name>` (`https://...`, `vos:...`, `s3://...`,
@@ -653,11 +653,12 @@ Reads any result with a `sep_arcsec` column (`.parquet`, `.csv`, `.fits` or
 `.hats`) and reports `rows`, `pairs` (rows with a separation), and the median,
 95th percentile and largest separation. When the join kept unmatched sources,
 `matched_fraction` is the fraction of that catalogue's sources (the first
-catalogue's, for `--keep-rows all-sources`) that have a counterpart, each counted once;
-a result with matched pairs only cannot tell, and has none. For a match run with `--diagnostics` it adds `crowded_fraction`
-(pairs whose source had several candidates), `shared_counterpart_fraction`
-(pairs whose counterpart several sources admitted), `likely_chance_fraction`
-(`chance_match_prob` above 0.05) and the median `chance_match_prob`.
+catalogue's, for `--keep-rows all-sources`) that have a counterpart, each
+counted once; a result with matched pairs only cannot tell, and has none. For a
+match run with `--diagnostics` it adds `crowded_fraction` (pairs whose source
+had several candidates), `shared_counterpart_fraction` (pairs whose counterpart
+several sources admitted), `likely_chance_fraction` (`chance_match_prob` above
+0.05) and the median `chance_match_prob`.
 
 | Check | FAIL or WARN when |
 |---|---|
@@ -877,9 +878,9 @@ xmatcher match historical_catalog.csv gaia_field.parquet \
 ```
 
 A remote input is downloaded around the local sources, widened for epoch
-propagation by the largest possible motion ([usage](usage.md#matching-against-a-remote-tap-catalogue));
-`--cone-ra-deg`, `--cone-dec-deg` and `--cone-radius-deg` choose the region
-instead.
+propagation by the largest possible motion
+([usage](usage.md#matching-against-a-remote-tap-catalogue)); `--cone-ra-deg`,
+`--cone-dec-deg` and `--cone-radius-deg` choose the region instead.
 
 ### 5. Distributed multi-survey outer join (Ray union)
 

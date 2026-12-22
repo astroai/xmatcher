@@ -1,6 +1,6 @@
 # xmatcher Python API reference
 
-This page covers the public API of xmatcher 0.7.3, including the names in
+This page covers the public API of xmatcher 0.8.0, including the names in
 `xmatcher.__all__`, plus the modules named in their own sections below
 (`xmatcher.convert`, `xmatcher.mirror`, `xmatcher.releases`). Any other
 module or name is internal.
@@ -43,7 +43,8 @@ CrossMatch(
 - `stilts_cmd_base`, `java_opts`, `tmpdir`: STILTS command, JVM options and
   scratch directory; default to the `stilts_config` block of the registry.
 
-`cm.close()` closes the archive sessions' pooled connections; `with CrossMatch() as cm:` closes them on exit.
+`cm.close()` closes the archive sessions' pooled connections;
+`with CrossMatch() as cm:` closes them on exit.
 
 ### Methods
 
@@ -70,10 +71,10 @@ and `fof_match` take matching options as `**params`:
   astrometry field of `SideOverrides` and `n` is the 1-based catalogue
   position (`ra_column_1`, `pos_err_units_3`); `n` may not exceed the number
   of catalogues;
-- options of the distributed `ray-union` and `ray-anchor` routes
-  (`no_sync`, `force_sync`, `rate_limit_rps`, `sync_workers`, `task_rows`,
-  `cache_root`, `max_combinations_per_source`, `chunk_memory_gib`, `anchor_id_name`, `retries`,
-  `fresh_after`, `min_free_gib`).
+- options of the distributed `ray-union` and `ray-anchor` routes (`no_sync`,
+  `force_sync`, `rate_limit_rps`, `sync_workers`, `task_rows`, `cache_root`,
+  `max_combinations_per_source`, `chunk_memory_gib`, `anchor_id_name`,
+  `retries`, `fresh_after`, `min_free_gib`).
 
 Any other keyword raises `TypeError` with close-match suggestions, so a
 misspelling (`radius=5`) does not silently run with the default.
@@ -143,8 +144,9 @@ pass a `MatchSpec` through `crossmatch_request`.
   unless the spill path below applies.
 - `**params`: see [Keyword parameters](#keyword-parameters). The main ones:
   - `radius_arcsec` (`float`): search radius in arcseconds.
-  - `match_method` (`str`): `"angular-separation"`, `"scaled-positional-errors"`, `"error-ellipse"`, `"likelihood-ratio"`, `"ml"`,
-    `"xgb"`, `"auf"`, `"macauff"`.
+  - `match_method` (`str`): `"angular-separation"`,
+    `"scaled-positional-errors"`, `"error-ellipse"`, `"likelihood-ratio"`,
+    `"ml"`, `"xgb"`, `"auf"`, `"macauff"`.
   - `engine` (`str`): `"auto"`, `"stilts"`, `"astropy"`, `"fast"`,
     `"torchsky"`, `"ray"`, `"ray-union"`, `"ray-anchor"`. See
     [Execution engines](#execution-engines).
@@ -189,8 +191,8 @@ available later catalogue's position. Colliding column names from catalogue
 `k` get the suffix `_k` (`_2`, `_3`, ...). At least two catalogues are
 required.
 
-With `match_method="likelihood-ratio"` and three or more catalogues (and not via `union_match`),
-the call is one $N$-way association instead of a chain; see
+With `match_method="likelihood-ratio"` and three or more catalogues (and not
+via `union_match`), the call is one $N$-way association instead of a chain; see
 [`nway_match`](#nway_match).
 
 ```python
@@ -219,25 +221,27 @@ def union_match(
 ) -> pl.DataFrame | None
 ```
 
-Builds a union catalogue with full outer joins (`keep_rows="all-sources"`). Rows found in one catalogue only keep their own coordinates and
-columns; the other catalogues' columns are null. The `_src_cats` column lists
-the contributing catalogues (`"1+2+3"`).
+Builds a union catalogue with full outer joins (`keep_rows="all-sources"`).
+Rows found in one catalogue only keep their own coordinates and columns; the
+other catalogues' columns are null. The `_src_cats` column lists the
+contributing catalogues (`"1+2+3"`).
 
 - With `engine="auto"`, no cone (`cone_ra_deg`, `cone_dec_deg`,
-  `cone_radius_deg`), and every input remote, the call routes to `engine="ray-union"` and writes a full-sky HATS
-  tree. An `output_file` is then required; without one the call raises
-  `CrossMatchError`.
-- `engine="ray-union"` supports `angular-separation`, `scaled-positional-errors` and `error-ellipse`, full-outer
-  join types only, and HATS output only. It rejects regions, filters, ID
-  joins, probabilistic scores and extra distance columns. Interval planning
-  handles mixed-order and RING inputs; distributed tasks widen the search by
-  measured per-source uncertainty and epoch-motion halos, so planning may read
-  additional partitions.
+  `cone_radius_deg`), and every input remote, the call routes to
+  `engine="ray-union"` and writes a full-sky HATS tree. An `output_file` is
+  then required; without one the call raises `CrossMatchError`.
+- `engine="ray-union"` supports `angular-separation`,
+  `scaled-positional-errors` and `error-ellipse`, full-outer join types only,
+  and HATS output only. It rejects regions, filters, ID joins, probabilistic
+  scores and extra distance columns. Interval planning handles mixed-order and
+  RING inputs; distributed tasks widen the search by measured per-source
+  uncertainty and epoch-motion halos, so planning may read additional
+  partitions.
 - `engine="ray"` with a full-outer join, a `.hats` or `vos:` output, a
-  `angular-separation`/`scaled-positional-errors`/`error-ellipse` matcher, and compatible inputs and options
-  is also routed to `ray-union`. Otherwise `engine="ray"` distributes
-  only the pairwise candidate search; inputs are materialized and the result
-  is collected on the coordinator.
+  `angular-separation`/`scaled-positional-errors`/`error-ellipse` matcher, and
+  compatible inputs and options is also routed to `ray-union`. Otherwise
+  `engine="ray"` distributes only the pairwise candidate search; inputs are
+  materialized and the result is collected on the coordinator.
 - The pairwise native HATS path materializes both catalogues for adaptive,
   RING, mixed-order and epoch-aligned cases.
 - HATS union outputs carry non-null `_union_ra` and `_union_dec` routing
@@ -284,11 +288,12 @@ survey do not create rows.
 - Per survey, the output adds `<survey>_sep_arcsec`, `<survey>_sep_second`,
   `<survey>_n_within`, `<survey>_crowded`, `<survey>_pm_warn` and
   `<survey>_quality`.
-- Only `match_method="angular-separation"` and `matches="best"` are supported. ID joins, filters,
-  probabilistic scores, `prior_columns`, `pm_prior`, regions, extra distance
-  columns, `columns_1`/`columns_2`, `memory_budget_bytes` and a `vos:` output
-  raise `CrossMatchError`. The output is always a left join from the anchor:
-  `keep_rows` can only be `"all-from-1"`.
+- Only `match_method="angular-separation"` and `matches="best"` are supported.
+  ID joins, filters, probabilistic scores, `prior_columns`, `pm_prior`,
+  regions, extra distance columns, `columns_1`/`columns_2`,
+  `memory_budget_bytes` and a `vos:` output raise `CrossMatchError`. The output
+  is always a left join from the anchor: `keep_rows` can only be
+  `"all-from-1"`.
 - `pm_warn` flags anchor motion over the anchor-survey epoch baseline.
 - The run is resumable per anchor partition; a changed plan fingerprint
   removes the old dataset instead of mixing plans. See
@@ -336,14 +341,14 @@ per-catalogue error floor), used in full. Candidates pass a $\chi^2_2$ gate
   other engine is an `OptionError`.
 
 Photometric terms are learnt by EM, as for `match_method="likelihood-ratio"`:
-`lr_magnitude_column` (every secondary) or `lr_magnitude_column_<n>`
-(catalogue `n`) adds a magnitude likelihood ratio; `lr_primary_magnitude_column` (a
+`lr_magnitude_column` (every secondary) or `lr_magnitude_column_<n>` (catalogue
+`n`) adds a magnitude likelihood ratio; `lr_primary_magnitude_column` (a
 primary column) turns it into the colour secondary − primary; each
 `prior_columns` entry, which must exist in every catalogue, adds the colour
-`secondary[col] - primary[col]`. `lr_counterpart_fraction` fixes every secondary's completeness
-(default: fitted). `matches="all"` (the default here) returns every hypothesis
-with at least one counterpart; `matches="best"` returns each primary's maximum
-a posteriori (MAP) hypothesis. See
+`secondary[col] - primary[col]`. `lr_counterpart_fraction` fixes every
+secondary's completeness (default: fitted). `matches="all"` (the default here)
+returns every hypothesis with at least one counterpart; `matches="best"`
+returns each primary's maximum a posteriori (MAP) hypothesis. See
 [algorithms §6C](algorithms.md#6-probabilistic--bayesian-matchers).
 
 Any other keyword set to a non-default value (`match_method`, `keep_rows`,
@@ -363,8 +368,8 @@ on collision; null for absent members):
 | `p_any` | Probability that the primary has any counterpart. |
 | `nway_best` | The hypothesis is the primary's MAP hypothesis. |
 
-**`crossmatch_multi(..., match_method="likelihood-ratio")` with three or more catalogues** runs
-the same association with these differences:
+**`crossmatch_multi(..., match_method="likelihood-ratio")` with three or more
+catalogues** runs the same association with these differences:
 
 - a magnitude column (`lr_magnitude_column` or `lr_magnitude_column_<n>`) is
   required for every secondary;
@@ -395,11 +400,11 @@ def fof_match(
 ) -> pl.DataFrame | None
 ```
 
-Friends-of-friends grouping: finds the cross-catalogue edges for every pair
-of catalogues (`matches="all"`), then takes connected components of the edge
-graph (`scipy.sparse.csgraph.connected_components`). Edges come from the
-`fast` engine with the matcher's filter; `engine="ray"` distributes edge discovery, but input
-frames and components are still assembled on the coordinator.
+Friends-of-friends grouping: finds the cross-catalogue edges for every pair of
+catalogues (`matches="all"`), then takes connected components of the edge graph
+(`scipy.sparse.csgraph.connected_components`). Edges come from the `fast`
+engine with the matcher's filter; `engine="ray"` distributes edge discovery,
+but input frames and components are still assembled on the coordinator.
 
 Only components containing a source from the first catalogue are emitted;
 isolated first-catalogue sources are kept, secondary-only components are
@@ -517,13 +522,12 @@ non-finite or out-of-range numbers) raise `ValueError` at construction.
 
 Result columns: every positional match adds `sep_arcsec` (great-circle
 separation). Scoring adds `p_match` (`probabilistic` or `prior_columns`),
-`log_lr` and `reliability` (`likelihood-ratio`), `ml_score` (`ml`), `xgb_score` (`xgb`),
-`auf_prob` (`auf`) or `macauff_prob` (`macauff`); `diagnostics=True` adds
-`n_within`, `second_sep_arcsec`, `shared_right_count` and
+`log_lr` and `reliability` (`likelihood-ratio`), `ml_score` (`ml`), `xgb_score`
+(`xgb`), `auf_prob` (`auf`) or `macauff_prob` (`macauff`); `diagnostics=True`
+adds `n_within`, `second_sep_arcsec`, `shared_right_count` and
 `chance_match_prob`, which `xmatcher.match_qa.summarize_match(result,
 radius_arcsec=None)` (CLI `xmatcher qa-match`) summarises and checks.
-Right-side columns that
-collide with left-side names get the suffix `_2`.
+Right-side columns that collide with left-side names get the suffix `_2`.
 
 ### `SideOverrides`
 
@@ -555,14 +559,13 @@ Supply `astrometric_covariance_columns` through Python or YAML.
 ### `CatalogueSource`
 
 `xmatcher.CatalogueSource` (defined in `xmatcher.sources`) is the resolved
-input that `CatalogueResolver.resolve_source` returns and that `project_hats`, `export_hats`,
-`scan_hats` and the observation functions accept; every match method takes one
-as a catalogue too. It carries `name`,
-`is_local`, the column and astrometry fields of `SideOverrides` (with
-`pos_err_units="arcsec"`, `frame="icrs"`, `epoch_unit="jyear"` and
-`observer="barycentric"` as defaults), the access fields
-`access_method`, `archive`, `access_identifier`, `tap_url` and
-`default_columns`, a local `path`, and release metadata. Build one with
+input that `CatalogueResolver.resolve_source` returns and that `project_hats`,
+`export_hats`, `scan_hats` and the observation functions accept; every match
+method takes one as a catalogue too. It carries `name`, `is_local`, the column
+and astrometry fields of `SideOverrides` (with `pos_err_units="arcsec"`,
+`frame="icrs"`, `epoch_unit="jyear"` and `observer="barycentric"` as defaults),
+the access fields `access_method`, `archive`, `access_identifier`, `tap_url`
+and `default_columns`, a local `path`, and release metadata. Build one with
 `CatalogueResolver.resolve_source` rather than directly.
 
 ---
@@ -589,11 +592,12 @@ counterparts.
 
 - Pairwise matches use `fast`; `auto` never selects STILTS.
 - A local catalogue against a CDS X-Match source, or two TAP sources on the
-  same service, is matched server-side when the request is `match_method="angular-separation"`,
-  `matches="all"`, `keep_rows="matched"` with no ID join, cone, epoch, scoring,
-  filter, extra distance columns, diagnostics or column projection (the
-  `cds-server`/`tap-server` rows of the [capability table](#engine-capabilities));
-  any other request downloads the remote rows, logged at information level.
+  same service, is matched server-side when the request is
+  `match_method="angular-separation"`, `matches="all"`, `keep_rows="matched"`
+  with no ID join, cone, epoch, scoring, filter, extra distance columns,
+  diagnostics or column projection (the `cds-server`/`tap-server` rows of the
+  [capability table](#engine-capabilities)); any other request downloads the
+  remote rows, logged at information level.
 - The spill path (`memory_budget_bytes`) uses `fast`.
 - `union_match` with all-remote inputs and no cone routes to `ray-union`
   (`capabilities.remote_union`); so does `engine="ray"` for a full-outer
@@ -601,8 +605,8 @@ counterparts.
 
 Paths outside the `engine` switch:
 
-- `nway_match` and `crossmatch_multi(match_method="likelihood-ratio")` with $N \ge 3$ run
-  torchsky `associate_many` in process.
+- `nway_match` and `crossmatch_multi(match_method="likelihood-ratio")` with
+  $N \ge 3$ run torchsky `associate_many` in process.
 - `ml` and `xgb` compute a local-density feature with torchsky's sky index
   on the secondary catalogue, after the engine's candidate search.
 
@@ -645,17 +649,18 @@ request in full; it is logged and never an error. The functions:
 
 ### Local search: torchsky zone index and Astropy
 
-`fast` and `astropy` are alternative in-process candidate
-searches. Their relative speed depends on catalogue sizes, candidate density
-and hardware; measure on representative data with
-[`scripts/bench_engines.py`](../scripts/bench_engines.py) (`pixi run bench --help`):
-identity, displaced-counterpart, crowded and `scaled-positional-errors` workloads, each run
-checked against the true pairs or the `fast` engine's, plus wide-table and
-CLI timings, a choice of engines (Ray starts only when chosen), and JSON
-results that a later run compares against as a baseline. CI keeps each
-`pixi run bench-smoke` result as the `bench-linux` artifact. The zone index, the
-search radius per matcher and the `extra_distance_columns` ranking are described
-in [algorithms §3](algorithms.md#3-candidate-search).
+`fast` and `astropy` are alternative in-process candidate searches. Their
+relative speed depends on catalogue sizes, candidate density and hardware;
+measure on representative data with
+[`scripts/bench_engines.py`](../scripts/bench_engines.py)
+(`pixi run bench --help`): identity, displaced-counterpart, crowded and
+`scaled-positional-errors` workloads, each run checked against the true pairs
+or the `fast` engine's, plus wide-table and CLI timings, a choice of engines
+(Ray starts only when chosen), and JSON results that a later run compares
+against as a baseline. CI keeps each `pixi run bench-smoke` result as the
+`bench-linux` artifact. The zone index, the search radius per matcher and the
+`extra_distance_columns` ranking are described in
+[algorithms §3](algorithms.md#3-candidate-search).
 
 ---
 
@@ -728,11 +733,11 @@ epoch_candidates(
 ```
 
 Every reference source that comes within `radius` of each measurement during
-its epoch window, the measurement's epoch or the interval it was taken in
-(in `epoch_unit`; epochs that are no plausible Julian year, such as a JD read
-as `jyear`, are an error). The reference positions are at `reference_epoch` with proper
-motions in the `pm` columns (mas/yr, the first including $\cos\delta$). A
-row whose motion is missing (either component null or NaN) has no motion and
+its epoch window, the measurement's epoch or the interval it was taken in (in
+`epoch_unit`; epochs that are no plausible Julian year, such as a JD read as
+`jyear`, are an error). The reference positions are at `reference_epoch` with
+proper motions in the `pm` columns (mas/yr, the first including $\cos\delta$).
+A row whose motion is missing (either component null or NaN) has no motion and
 stays at its reference-epoch position; how many of the rows read have none is
 logged once, as a warning. Only the partitions within reach are read, each once
 ([algorithms, 5D](algorithms.md#d-epoch-windows-against-a-hats-reference-epoch_candidates)).
@@ -750,12 +755,12 @@ One row per candidate, sorted by `row` and `rank`:
 The `columns` follow (default: the reference's `hats_cols_survey_id`). A
 measurement without candidates, or without a finite position, has no row.
 `max_pm_mas_yr` is required with `pm` and must hold for the whole reference
-(Barnard's star moves 10393 mas/yr). `InputError` for a positioned row without a finite
-window ($t_0 \le t_1$) or positive radius, a measurement or reference row with
-a non-finite position or $|\delta| > 90°$, a reference partition with a faster
-source, a reference without the requested columns or a coordinate epoch, or
-`columns` that would shadow an output column. `workers` > 1 reads partitions
-in that many processes.
+(Barnard's star moves 10393 mas/yr). `InputError` for a positioned row without
+a finite window ($t_0 \le t_1$) or positive radius, a measurement or reference
+row with a non-finite position or $|\delta| > 90°$, a reference partition with
+a faster source, a reference without the requested columns or a coordinate
+epoch, or `columns` that would shadow an output column. `workers` > 1 reads
+partitions in that many processes.
 
 ```python
 # Literature stars at unknown epochs, survey spectra at their dates, against DR4
@@ -1014,12 +1019,13 @@ from xmatcher.storage import open_storage
   `~/.cache/xmatcher`. A catalogue is stored under
   `<cache>/<name>/<version>/`.
 - **Cache roots.** `xmatcher.storage.all_cache_roots(cache_cfg)` returns the
-  writable roots (primary, then `cache.replica_roots`). `community_roots(cache_cfg)` returns
-  the read-only roots (`XMATCHER_COMMUNITY_ROOTS`, else
-  `cache.community_roots`, else an empty list). `assert_writable(path, label)` raises
-  `xmatcher.ReadOnlyRootError` (a `ConfigError`) for a path inside a read-only
-  root; `LocalStorage`/`VOSpaceStorage` opened there
-  read normally and refuse every write.
+  writable roots (primary, then `cache.replica_roots`).
+  `community_roots(cache_cfg)` returns the read-only roots
+  (`XMATCHER_COMMUNITY_ROOTS`, else `cache.community_roots`, else an empty
+  list). `assert_writable(path, label)` raises `xmatcher.ReadOnlyRootError` (a
+  `ConfigError`) for a path inside a read-only root;
+  `LocalStorage`/`VOSpaceStorage` opened there read normally and refuse every
+  write.
 - **Read-only copies.** `ensure_mirrored`, `locate_mirrored` and
   `sync_catalogue` take `read_roots=` (default `community_roots()`) and first
   call `xmatcher.community.resolve_in_place(src, read_roots=..., cache_root=...)`,
@@ -1066,8 +1072,8 @@ from xmatcher.storage import open_storage
 
 ## Association contract & provenance graph (`xmatcher.releases.association`)
 
-`xmatcher.releases.association` implements the content-addressed association contract
-`xmatch.association.v1`: candidate associations, component graphs and
+`xmatcher.releases.association` implements the content-addressed association
+contract `xmatch.association.v1`: candidate associations, component graphs and
 identity continuity between releases. The normative schema is in
 [association-v1.md](association-v1.md).
 
@@ -1123,8 +1129,9 @@ Sidecar graph of multi-catalogue components.
   continues, which records splits and merges across releases.
 - `AssociationComponentMember(input_release_id, member_id)`: a source in one
   input catalogue release (for example `input_release_id="catalog:gaia_dr3:v1"`).
-- `AssociationMemberEquivalence(parent_association_release_id, current_association_release_id, parent_member, current_member)`:
-  maps a member between two association releases.
+- `AssociationMemberEquivalence(parent_association_release_id,
+  current_association_release_id, parent_member, current_member)`: maps a
+  member between two association releases.
 
 ### Release files
 
@@ -1183,13 +1190,13 @@ caused the error; `InputError(message, *, source=None)` sets it. One
 
 ## Catalogue and model-training products
 
-`xmatcher.releases.observations` supplies `source_inventory`, `namespaced_source_id`,
-`normalize_photometry`, `normalize_property_evidence`,
+`xmatcher.releases.observations` supplies `source_inventory`,
+`namespaced_source_id`, `normalize_photometry`, `normalize_property_evidence`,
 `required_observation_columns`, `validate_source_inventory`,
 `write_observation_release` and `verify_observation_release`.
 `xmatcher.releases.candidates` supplies `write_candidate_release`,
-`verify_candidate_release` and `normalize_candidate_hypotheses`.
-See [Publishing releases](releases.md) for what these modules are for, and
+`verify_candidate_release` and `normalize_candidate_hypotheses`. See
+[Publishing releases](releases.md) for what these modules are for, and
 [observation mappings](observations.md) and the
 [catalogue-to-model pipeline](catalogue-pipeline.md) for contracts and
 examples.

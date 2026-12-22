@@ -380,7 +380,8 @@ def require_read(path: str, params: Mapping[str, Any]) -> None:
     """Raise when ``params`` sets an option that ``path`` does not read."""
     for option, readers in _OPTION_PATHS.items():
         value = params.get(option)
-        if path in readers or not value or value == _OPTION_DEFAULTS.get(option):
+        unset = value is None or value is False or value == _OPTION_DEFAULTS.get(option)
+        if path in readers or unset:
             continue
         engines = " and ".join(f"engine={name!r}" for name in sorted(readers, reverse=True))
         raise OptionError(f"{option} has no effect here; it is an option of {engines}.")

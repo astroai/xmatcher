@@ -270,13 +270,13 @@ Prefer keeping HATS for survey-scale catalogues.
 
 ## Community HATS trees
 
-Community roots hold HATS trees laid out as `<survey>/<product>`. Trees
-under configured `community_roots` are used in place and never synced,
-replicated or written (see [the user guide](usage.md#community-trees-used-in-place)).
-Enable shared-root lookup with `XMATCHER_COMMUNITY_ROOTS` or
-`cache.community_roots`. The following bundled entries describe known
-products; set `local_paths` or mount a community root to read them in place,
-otherwise their `access_identifier` (HTTPS or `vos:`) is mirrored.
+Community roots hold HATS trees laid out as `<survey>/<product>`. Trees under
+configured `community_roots` are used in place and never synced, replicated or
+written (see [the user guide](usage.md#community-trees-used-in-place)). Enable
+shared-root lookup with `XMATCHER_COMMUNITY_ROOTS` or `cache.community_roots`.
+The following bundled entries describe known products; set `local_paths` or
+mount a community root to read them in place, otherwise their
+`access_identifier` (HTTPS or `vos:`) is mirrored.
 
 | Entry | Relative tree | Rows | Notes |
 |---|---|---:|---|

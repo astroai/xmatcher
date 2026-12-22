@@ -43,8 +43,8 @@ starts, so sessions of the cluster's owner already have it.
 xmatcher sets `RAY_AUTH_TOKEN_PATH` only while it connects and then restores
 the value the calling process had, so later Ray sessions of the same process
 are not pointed at the file. A missing token stops the run before it connects,
-and the message names the file it looked for. A refused token means the file is not the one the
-cluster started with. Restart the cluster
+and the message names the file it looked for. A refused token means the file is
+not the one the cluster started with. Restart the cluster
 (`canfar lab cluster stop -y && canfar lab cluster start`) if the token
 changed. For a cluster without token authentication, set
 `RAY_AUTH_MODE=disabled`.
@@ -82,17 +82,19 @@ come from the nodes' environment. Choose how they get there:
   export XMATCHER_RAY_RUNTIME_ENV=@/arc/projects/myproject/xmatcher-runtime-env.json
   ```
 
-  with the file holding `{"uv": ["polars==2.1.0", "pyarrow==26.0.1", "torchsky==0.6.0", "hats==0.12.0"]}`
-  and the other checked libraries listed below.
+  with the file holding `{"uv": ["polars==2.1.0", "pyarrow==26.0.1",
+  "torchsky==0.6.0", "hats==0.12.0"]}` and the other checked libraries listed
+  below.
 
 `XMATCHER_RAY_RUNTIME_ENV` holds a Ray `runtime_env` as JSON, or `@path` to a
-JSON file. xmatcher adds its own package to `py_modules` and leaves the rest
-to Ray. When workers run other library versions than the driver, the
-refusal message prints a `uv` runtime_env with all of the driver's versions,
-ready to use. PyTorch from PyPI is the CUDA build. For CPU-only pools, use
-Ray's dictionary form, `{"uv": {"packages": [...], "uv_pip_install_options": [...]}}`,
-with options that add `https://download.pytorch.org/whl/cpu` as an extra
-index; the refusal message spells them out.
+JSON file. xmatcher adds its own package to `py_modules` and leaves the rest to
+Ray. When workers run other library versions than the driver, the refusal
+message prints a `uv` runtime_env with all of the driver's versions, ready to
+use. PyTorch from PyPI is the CUDA build. For CPU-only pools, use Ray's
+dictionary form,
+`{"uv": {"packages": [...], "uv_pip_install_options": [...]}}`, with options
+that add `https://download.pytorch.org/whl/cpu` as an extra index; the refusal
+message spells them out.
 
 Under Ray Client, the CANFAR path, the head runs part of the driver. It
 unpickles the run's objects in a process started with this runtime_env. The
@@ -105,9 +107,9 @@ image, from a `py_executable` that exists on the head, or through a `uv` or
 Before mirroring any input, `ray-union` and `ray-anchor` check that Ray is
 installed (`ray-union` without it stops with an error naming the `ray` extra),
 that the cluster looks alive and that its token exists. They then join the
-cluster and run these checks before they plan, so a stopped cluster, a refused token, a missing Ray install or
-a worker with other software is reported before the planner reads every
-partition footer.
+cluster and run these checks before they plan, so a stopped cluster, a refused
+token, a missing Ray install or a worker with other software is reported before
+the planner reads every partition footer.
 
 On a remote cluster, before the first task, the driver runs one probe on
 every worker node (a head started without CPUs runs no tasks and is skipped).
@@ -152,16 +154,18 @@ peak memory (`-v`) and keeps them under `task_stats` in `resume.state`.
 
 `ray-union` and `ray-anchor` tasks also reserve Ray memory: a 2 GiB worker
 baseline plus the task's own estimate, computed while planning from its row
-counts and column types (see [Gaia-anchored masters](ray-anchor.md#resume-and-scheduling)
-and the `ray-union` section of the [user guide](usage.md#distributed-full-sky-union-ray-union)).
+counts and column types (see
+[Gaia-anchored masters](ray-anchor.md#resume-and-scheduling) and the
+`ray-union` section of the
+[user guide](usage.md#distributed-full-sky-union-ray-union)).
 `--task-memory-scale` multiplies it (`0` reserves nothing); small jobs on a
-laptop use far less than the baseline.
-Small tasks therefore share a node, and a node never takes more large ones
-than its memory holds. A reservation is never lowered to fit a node. When the
-largest one exceeds the memory of every running worker and of every pool the
-canfar-lab autoscaler can start, the run stops before any task is submitted
-and names the task. When no worker size is known yet, the run starts and
-the stall diagnosis below reports a task that cannot be placed.
+laptop use far less than the baseline. Small tasks therefore share a node, and
+a node never takes more large ones than its memory holds. A reservation is
+never lowered to fit a node. When the largest one exceeds the memory of every
+running worker and of every pool the canfar-lab autoscaler can start, the run
+stops before any task is submitted and names the task. When no worker size is
+known yet, the run starts and the stall diagnosis below reports a task that
+cannot be placed.
 
 When no task has finished for `XMATCHER_RAY_STALL_SECONDS`, the
 driver logs one of three diagnoses. The tasks may be infeasible, because no

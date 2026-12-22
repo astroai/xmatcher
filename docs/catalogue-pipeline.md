@@ -65,9 +65,9 @@ candidates = write_candidate_release(
 
 Both writers refuse to replace existing releases, stage in a sibling temporary
 directory under an exclusive writer lock, and publish Parquet files with
-checksum manifests. Both release IDs are derived from the manifest content. Candidate releases
-require local, ICRS inputs with unique `release_namespace` values. A candidate
-release directory holds:
+checksum manifests. Both release IDs are derived from the manifest content.
+Candidate releases require local, ICRS inputs with unique `release_namespace`
+values. A candidate release directory holds:
 
 - `sources.parquet`: every native source, including zero-candidate sources, with
   `source_id`, `release_namespace`, `native_id`, `native_id_type`, `ra_deg`,
@@ -78,24 +78,25 @@ release directory holds:
   `candidate_id`); within each survey pair the source side is the
   lexicographically smaller namespace;
 - `manifest.json`: schema `xmatch.candidates.release.v2`, counts, each file's
-  content digest and byte checksum (`sha256:<hex>`), the sorted `input_release_ids`, the search
-  parameters (`radius_arcsec`, `target_epoch`, sorted `survey_pairs`),
-  `association_state: "unevaluated_candidates"`, the supplied provenance,
-  execution statistics, and a `release_id` derived from the content (see
-  [Release identity](releases.md#release-identity)). Pairs carry no score, so
-  the manifest declares no score semantics.
+  content digest and byte checksum (`sha256:<hex>`), the sorted
+  `input_release_ids`, the search parameters (`radius_arcsec`, `target_epoch`,
+  sorted `survey_pairs`), `association_state: "unevaluated_candidates"`, the
+  supplied provenance, execution statistics, and a `release_id` derived from
+  the content (see [Release identity](releases.md#release-identity)). Pairs
+  carry no score, so the manifest declares no score semantics.
 
 Namespaced source IDs distinguish identical native IDs in different releases.
-`candidate_count` is graph degree, not confidence or the number of physical objects.
-`verify_candidate_release` rechecks checksums, content digests, exact columns,
-counts, endpoint references and the release ID, and the documented invariants:
-both tables are sorted as above without a null or repeated ID, every source has
-valid coordinates, `input_release_ids` are sorted and unique, every source belongs to one of them, `survey_pairs` are sorted,
-unique (smaller, larger) pairs of them, the radius is finite and in
-(0, 648000] arcsec, each pair's source side has the smaller namespace and
-belongs to a declared survey pair, every separation is finite and within the
-radius, `target_epoch` is null or a finite positive Julian year, and every
-row's `evaluation_epoch_jyear` is that target epoch. Without a target epoch it
+`candidate_count` is graph degree, not confidence or the number of physical
+objects. `verify_candidate_release` rechecks checksums, content digests, exact
+columns, counts, endpoint references and the release ID, and the documented
+invariants: both tables are sorted as above without a null or repeated ID,
+every source has valid coordinates, `input_release_ids` are sorted and unique,
+every source belongs to one of them, `survey_pairs` are sorted, unique
+(smaller, larger) pairs of them, the radius is finite and in (0, 648000]
+arcsec, each pair's source side has the smaller namespace and belongs to a
+declared survey pair, every separation is finite and within the radius,
+`target_epoch` is null or a finite positive Julian year, and every row's
+`evaluation_epoch_jyear` is that target epoch. Without a target epoch it
 recomputes every separation. Every failure is a `ReleaseError`.
 
 ## Candidate scope and association alternatives
@@ -110,11 +111,12 @@ Cartesian product. `survey_pairs` can explicitly restrict the searched release
 pairs; omitted pairs are outside the release's candidate scope.
 
 `target_epoch` aligns coordinates before repartitioning. A source that declares
-neither an epoch nor proper motions is taken to be at the target epoch. Rows
-at another epoch without finite motion, and rows of a moving source without
-any epoch, fail (candidate generation runs with `require_motion=True`). The search radius
-still needs to cover the caller's declared astrometric/physical uncertainty.
-Raw astrometry remains in the inventory; pair records carry the evaluation epoch.
+neither an epoch nor proper motions is taken to be at the target epoch. Rows at
+another epoch without finite motion, and rows of a moving source without any
+epoch, fail (candidate generation runs with `require_motion=True`). The search
+radius still needs to cover the caller's declared astrometric/physical
+uncertainty. Raw astrometry remains in the inventory; pair records carry the
+evaluation epoch.
 
 Covariance transport for target-epoch matching outside candidate releases is
 described under [epoch propagation](algorithms.md#a-epoch-propagation-target_epoch);
@@ -142,16 +144,17 @@ hypotheses = normalize_candidate_hypotheses(
 ```
 
 The resulting alternatives compete within the named target survey. Stored pairs
-are oriented so the target survey is the candidate side, and every source outside
-that survey receives an explicit no-match alternative. The output has
+are oriented so the target survey is the candidate side, and every source
+outside that survey receives an explicit no-match alternative. The output has
 `source_id`, `candidate_id` (null for no match), `log_weight`, `probability`
-(the softmax of the log weights per source), `hypothesis_kind`
-(`counterpart` or `no_match`), `score_semantics` and `candidate_namespace`;
-`log_weight_column` names a different input column. Log weights must include the declared priors and
-selection/coverage assumptions. Output semantics are `assumed_prior_posterior`;
-normalization does not establish calibration, global one-to-one consistency,
-or deblending. Joint multi-survey/blend hypotheses need a scientific inference
-model, rather than pooling all detections into one list of competing candidates.
+(the softmax of the log weights per source), `hypothesis_kind` (`counterpart`
+or `no_match`), `score_semantics` and `candidate_namespace`;
+`log_weight_column` names a different input column. Log weights must include
+the declared priors and selection/coverage assumptions. Output semantics are
+`assumed_prior_posterior`; normalization does not establish calibration, global
+one-to-one consistency, or deblending. Joint multi-survey/blend hypotheses need
+a scientific inference model, rather than pooling all detections into one list
+of competing candidates.
 
 For namespaced pair tables, both endpoint labels are checked against the
 inventory. A nonempty pair table must also contain evidence for the requested
