@@ -10,7 +10,7 @@ import pytest
 
 from xmatcher import CatalogueSource, CrossMatch, MatchRequest, MatchSpec, SideOverrides
 from xmatcher.cli.match import parse_args
-from xmatcher.exceptions import CrossMatchError
+from xmatcher.exceptions import CrossMatchError, InputError
 
 
 def _catalogues(tmp_path: Path) -> tuple[Path, Path]:
@@ -572,7 +572,8 @@ def test_dense_field_spill_warns_of_candidates_beyond_the_budget(tmp_path, monke
     cm = CrossMatch()
     with caplog.at_level(logging.WARNING, logger="xmatcher.out_of_core"):
         cm.crossmatch_request(_dense_request(tmp_path))
-    assert any("more than the memory budget" in r.getMessage() for r in caplog.records)
+    (warning,) = [r.getMessage() for r in caplog.records if "candidate pairs" in r.getMessage()]
+    assert "Raise memory_budget_bytes or narrow radius_arcsec" in warning
     stats = cm.last_spill_stats
     assert stats is not None
     # The fine grid sees the field's density: tens of thousands of pairs.
@@ -589,6 +590,154 @@ def test_spill_refuses_candidates_beyond_the_free_disk(tmp_path, monkeypatch):
     monkeypatch.setattr(shutil, "disk_usage", lambda path: usage(10**6, 10**6 - 4096, 4096))
     with pytest.raises(CrossMatchError, match="free"):
         CrossMatch().crossmatch_request(_dense_request(tmp_path))
+
+
+def _spill_directly(left: Path, right: Path, output: Path, budget: int, **options) -> dict:
+    """The bounded-memory match, whatever the size of the inputs."""
+    from xmatcher.out_of_core import match_to_output
+
+    resolve = CrossMatch().catalogues.resolve_source
+    request = MatchRequest(
+        left,
+        right,
+        spec=MatchSpec(radius_arcsec=options.pop("radius_arcsec", 3.0), find="all"),
+        output_file=output,
+        memory_budget_bytes=budget,
+        **options,
+    )
+    return match_to_output(request, resolve(left, {}), resolve(right, {}))
+
+
+def test_sparse_field_spill_needs_few_batches(tmp_path):
+    """Batches follow the pairs there are, not the product of the row counts."""
+    import numpy as np
+
+    n = 20_000
+    rng = np.random.default_rng(0)
+    ra, dec = rng.uniform(0.0, 5.0, n), rng.uniform(-2.0, 3.0, n)
+    paths = []
+    for name in ("left", "right"):
+        paths.append(tmp_path / f"{name}.parquet")
+        pl.DataFrame({"id": range(n), "ra": ra, "dec": dec}).write_parquet(paths[-1])
+    output = tmp_path / "out.parquet"
+    stats = _spill_directly(*paths, output, 64 * 1024 * 1024, radius_arcsec=1.0)
+    assert pl.scan_parquet(output).select(pl.len()).collect().item() >= n
+    assert stats["batch_pairs"] <= 4
+
+
+def test_crowded_field_spill_stays_within_the_budget(tmp_path):
+    """Every pair of the field is a candidate: batches shrink to hold the budget."""
+    left, right = _dense_field(tmp_path)
+    output = tmp_path / "out.parquet"
+    budget = 4 * 1024 * 1024
+    stats = _spill_directly(left, right, output, budget)
+    assert stats["batch_pairs"] > 10
+    assert stats["peak_proxy_bytes"] <= budget
+    assert stats["observed_batch_bytes"] <= budget
+    expected = CrossMatch().crossmatch(left, right, radius_arcsec=3.0, find="all")
+    assert expected.height == 160_000
+    keys = ["id", "id_2", "sep_arcsec"]
+    assert pl.read_parquet(output, columns=keys).sort(keys).equals(expected.select(keys).sort(keys))
+
+
+def test_spill_batches_are_sized_from_rows_in_memory(tmp_path):
+    """Rows that compress well on disk still count at their size in memory."""
+    n = 4000
+    paths = []
+    for name in ("left", "right"):
+        paths.append(tmp_path / f"{name}.parquet")
+        pl.DataFrame(
+            {
+                "id": range(n),
+                "ra": [10.0 + i * 0.001 for i in range(n)],
+                "dec": [1.0] * n,
+                "note": ["x" * 2000] * n,
+            }
+        ).write_parquet(paths[-1])
+    budget = 4 * 1024 * 1024
+    output = tmp_path / "out.parquet"
+    stats = _spill_directly(*paths, output, budget, radius_arcsec=1.0, partition_order=0)
+    assert pl.scan_parquet(output).select(pl.len()).collect().item() == n
+    assert stats["observed_batch_bytes"] <= budget
+
+
+def test_pair_slices_cover_every_row_with_pairs():
+    import numpy as np
+
+    from xmatcher.out_of_core import _pair_slices
+
+    counts = np.array([0, 3, 2, 9, 0, 0, 1, 4, 0])
+    assert list(_pair_slices(counts, 5)) == [(0, 3, 5), (3, 1, 9), (4, 5, 5)]
+    assert list(_pair_slices(np.zeros(4, dtype=np.int64), 5)) == []
+
+
+@pytest.mark.parametrize("radius_deg", [1e-4, 3.0, 25.0])
+@pytest.mark.parametrize("order", [0, 2, 4])
+def test_zones_within_never_misses_a_pair(order, radius_deg):
+    import numpy as np
+
+    from xmatcher.out_of_core import _zones_within
+
+    n_ra = 2 << order
+    width = 360.0 / n_ra
+    rng = np.random.default_rng(order)
+    n = 4000
+    # Uniform positions, the poles, and both sides of zone edges.
+    ra = np.concatenate([rng.uniform(0, 360, n), rng.integers(0, n_ra, n) * width])
+    dec = np.concatenate([np.degrees(np.arcsin(rng.uniform(-1, 1, n))), rng.uniform(80, 90, n)])
+    dec = np.where(rng.random(2 * n) < 0.5, dec, -dec)
+    # A second position at up to the radius, in a random direction.
+    distance = np.radians(radius_deg) * np.sqrt(rng.random(2 * n))
+    angle = rng.uniform(0, 2 * np.pi, 2 * n)
+    d1 = np.radians(dec)
+    sin_d2 = np.sin(d1) * np.cos(distance) + np.cos(d1) * np.sin(distance) * np.cos(angle)
+    d2 = np.arcsin(np.clip(sin_d2, -1, 1))
+    ra2 = np.degrees(
+        np.radians(ra)
+        + np.arctan2(
+            np.sin(angle) * np.sin(distance) * np.cos(d1), np.cos(distance) - np.sin(d1) * sin_d2
+        )
+    )
+
+    def zones(ra_deg, dec_deg):
+        band = np.clip(np.floor((dec_deg + 90.0) / width), 0, n_ra // 2 - 1)
+        return (band * n_ra + np.clip(np.floor((ra_deg % 360.0) / width), 0, n_ra - 1)).astype(int)
+
+    pairs = set(zip(zones(ra, dec).tolist(), zones(ra2, np.degrees(d2)).tolist(), strict=True))
+    assert all(_zones_within(z1, z2, n_ra, radius_deg) for z1, z2 in pairs)
+    if order == 4 and radius_deg < 1:
+        assert not _zones_within(8 * n_ra, 8 * n_ra + n_ra // 2, n_ra, radius_deg)
+
+
+def test_spill_refuses_a_directory_that_is_not_a_hats_tree(tmp_path, monkeypatch):
+    """The refusal comes before any work, and the user's files stay."""
+    from xmatcher import out_of_core
+
+    left, right = _catalogues(tmp_path)
+    monkeypatch.setattr(out_of_core, "_stage", lambda *a: pytest.fail("the inputs were staged"))
+    out = tmp_path / "results.hats"
+    out.mkdir()
+    (out / "notes.txt").write_text("keep me")
+    with pytest.raises(InputError, match="contains other files"):
+        _spill_directly(left, right, out, 4096)
+    assert [path.name for path in out.iterdir()] == ["notes.txt"]
+    with pytest.raises(CrossMatchError, match=r"\.parquet, \.csv and \.hats only; got '\.txt'"):
+        _spill_directly(left, right, tmp_path / "out.txt", 4096)
+
+
+@pytest.mark.parametrize("stray", [False, True])
+def test_spill_replaces_only_a_hats_tree(tmp_path, stray):
+    left, right = _catalogues(tmp_path)
+    out = tmp_path / "results.hats"
+    _spill_directly(left, right, out, 1 << 20)
+    if stray:
+        (out / "notes.txt").write_text("keep me")
+        with pytest.raises(InputError, match="contains other files"):
+            _spill_directly(left, right, out, 1 << 20)
+        assert (out / "notes.txt").read_text() == "keep me"
+    else:
+        _spill_directly(left, right, out, 1 << 20)
+        assert (out / "dataset").is_dir()
 
 
 @pytest.mark.parametrize("join_type", ["1and2", "1or2"])

@@ -1,6 +1,8 @@
 # Source and measurement releases
 
-`xmatcher.observations` builds lazy, source-preserving measurement tables. It
+Part of [Publishing releases](releases.md).
+
+`xmatcher.releases.observations` builds lazy, source-preserving measurement tables. It
 records supplied conventions and upstream evidence; it does not choose physical
 counterparts, adopt conflicting properties, or infer limits from missing data.
 
@@ -16,7 +18,7 @@ as authoritative IDs.
 ```python
 import polars as pl
 from xmatcher import CatalogueResolver
-from xmatcher.observations import (
+from xmatcher.releases.observations import (
     normalize_photometry,
     normalize_property_evidence,
     source_inventory,
@@ -89,8 +91,9 @@ publication. The helper does not change matching defaults or download data.
 `source_inventory(source)` returns `source_id`, `release_namespace`, string
 `native_id`, `native_id_type`, `ra_deg`, `dec_deg`, `epoch_jyear`, and a `native`
 struct containing every original column. All sources survive, including sources
-without photometry and sources absent from other surveys. Standard coordinate
-columns carry the original declared frame's longitude and latitude; the
+without photometry and sources absent from other surveys. A missing or NaN
+coordinate is null in `ra_deg`/`dec_deg`; an infinite one, or a declination
+beyond 90 degrees, stops the release. Standard coordinate columns carry the original declared frame's longitude and latitude; the
 inventory does not transform frames. The release manifest records that frame.
 Consumers doing ICRS matching must transform or reject other frames.
 The crossmatch orchestrator rejects unequal declared frames before spatial
@@ -212,13 +215,14 @@ mapping, in mapping order. The release directory holds:
   source-0001/...              # one directory per input source, in input order
 ```
 
-The manifest records the supplied provenance and, per source, paths, row
-counts, Parquet schemas, SHA-256 checksums, registry mappings,
-`release_metadata` and frame/motion/error metadata. Its `release_id` is derived
-from that content: the schema version followed by the SHA-256 of the canonical
-JSON of the rest of the manifest. Identical inputs and provenance give the same
-ID; any change to a shard, its recorded checksum or the provenance gives
-another.
+The manifest records the supplied provenance and, per source, registry
+mappings, `release_metadata`, frame/motion/error metadata, and each shard's
+`<kind>_path`, `<kind>_count`, `<kind>_content` (its content digest) and
+`<kind>_sha256` (the checksum of its bytes). Its `release_id` is derived from
+all of that except the byte checksums: see
+[Release identity](releases.md#release-identity). Identical inputs in the same
+order with identical provenance give the same ID, whatever the input files are
+called; any change to a shard's rows, a mapping or the provenance gives another.
 
 Publication builds the release in a sibling temporary directory under an
 exclusive `flock` on `.<name>.lock`, then renames it into place. Existing
@@ -227,9 +231,11 @@ refused. Duplicate namespaces, native IDs or identical measurement mappings
 fail before publication. The kernel releases the lock if a writer dies, so a
 crashed writer blocks nothing; the next writer removes its temporary directory.
 
-`verify_observation_release` checks the manifest schema version and fields,
-then each shard's checksum, row count and recorded schema, rejecting paths
-outside the release directory, and finally recomputes the release ID from the
-manifest. These checks establish
+`verify_observation_release` checks the manifest schema version and fields;
+each shard's path, checksum, exact columns, row count and content digest; and
+the release ID. It then rejects a null or repeated source, measurement or
+evidence ID, impossible coordinates, rows of another namespace, and photometry
+or evidence that is not one row per mapping of each inventoried source. Every
+failure is a `ReleaseError`. These checks establish
 consistency with the local manifest; they do not authenticate the upstream
 archive, validate survey calibration, or establish scientific association truth.

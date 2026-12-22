@@ -20,6 +20,7 @@ import polars as pl
 
 from .release_io import (
     DistinctKeys,
+    ReleaseError,
     is_sha256_hex,
     json_text,
     publish_directory,
@@ -75,19 +76,19 @@ class AssociationComponentDeltaKind(StrEnum):
 
 def _text(value: Any, name: str) -> str:
     if not isinstance(value, str) or not value or value != value.strip():
-        raise ValueError(f"{name} must be a non-empty string without surrounding whitespace")
+        raise ReleaseError(f"{name} must be a non-empty string without surrounding whitespace")
     return value
 
 
 def _finite_number(value: Any, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be a finite number")
+        raise ReleaseError(f"{name} must be a finite number")
     try:
         result = float(value)
     except OverflowError as exc:
-        raise ValueError(f"{name} must be a finite number") from exc
+        raise ReleaseError(f"{name} must be a finite number") from exc
     if not math.isfinite(result):
-        raise ValueError(f"{name} must be a finite number")
+        raise ReleaseError(f"{name} must be a finite number")
     # -0.0 == 0.0 but serialises differently; keep one canonical spelling.
     return result + 0.0
 
@@ -95,13 +96,15 @@ def _finite_number(value: Any, name: str) -> float:
 def _exact_keys(data: Mapping[str, Any], expected: set[str], name: str) -> None:
     actual = set(data)
     if actual != expected:
-        raise ValueError(f"{name} fields must be exactly {sorted(expected)}; got {sorted(actual)}")
+        raise ReleaseError(
+            f"{name} fields must be exactly {sorted(expected)}; got {sorted(actual)}"
+        )
 
 
 def _sha256(value: str, name: str) -> str:
     digest = _text(value, name)
     if not digest.startswith("sha256:") or not is_sha256_hex(digest[7:]):
-        raise ValueError(f"{name} must be 'sha256:' followed by 64 lowercase hexadecimal digits")
+        raise ReleaseError(f"{name} must be 'sha256:' followed by 64 lowercase hexadecimal digits")
     return digest
 
 
@@ -109,7 +112,7 @@ def _content_id(value: str, schema_version: str, name: str) -> str:
     identifier = _text(value, name)
     prefix = f"{schema_version}:"
     if not identifier.startswith(prefix) or not is_sha256_hex(identifier.removeprefix(prefix)):
-        raise ValueError(f"{name} must identify {schema_version}")
+        raise ReleaseError(f"{name} must identify {schema_version}")
     return identifier
 
 
@@ -121,7 +124,7 @@ def _require_canonical(line: bytes, data: Mapping[str, Any], name: str, line_num
     # The file checksum alone would accept any spelling of the same rows, giving
     # one content two release IDs; only the canonical bytes are a release.
     if line != _canonical_json(data) + b"\n":
-        raise ValueError(f"{name} line {line_number} is not canonical JSON")
+        raise ReleaseError(f"{name} line {line_number} is not canonical JSON")
 
 
 # The canonical lines of members and memberships are spelled directly, field
@@ -193,9 +196,9 @@ class _MemberKeys(DistinctKeys):
 
 def _require_bijection(parent_members: _MemberKeys, current_members: _MemberKeys) -> None:
     if parent_members.repeated():
-        raise ValueError("a parent member cannot have multiple current equivalents")
+        raise ReleaseError("a parent member cannot have multiple current equivalents")
     if current_members.repeated():
-        raise ValueError("a current member cannot have multiple parent equivalents")
+        raise ReleaseError("a current member cannot have multiple parent equivalents")
 
 
 @dataclass(frozen=True)
@@ -208,12 +211,12 @@ class AssociationProvenance:
 
     def __post_init__(self) -> None:
         if not isinstance(self.input_release_ids, (tuple, list)):
-            raise ValueError("input_release_ids must be a sequence")
+            raise ReleaseError("input_release_ids must be a sequence")
         releases = tuple(
             sorted(_text(value, "input_release_ids item") for value in self.input_release_ids)
         )
         if len(releases) < 2 or len(set(releases)) != len(releases):
-            raise ValueError("input_release_ids must contain at least two distinct releases")
+            raise ReleaseError("input_release_ids must contain at least two distinct releases")
         object.__setattr__(self, "input_release_ids", releases)
         _text(self.software_version, "software_version")
         _sha256(self.parameters_sha256, "parameters_sha256")
@@ -227,7 +230,7 @@ class AssociationProvenance:
         )
         releases = data["input_release_ids"]
         if not isinstance(releases, list):
-            raise ValueError("input_release_ids must be a list")
+            raise ReleaseError("input_release_ids must be a list")
         return cls(tuple(releases), data["software_version"], data["parameters_sha256"])
 
     def to_dict(self) -> dict[str, Any]:
@@ -259,13 +262,13 @@ class AssociationRecord:
 
     def __post_init__(self) -> None:
         if not isinstance(self.decision, AssociationDecision):
-            raise ValueError("decision is not defined by association.v1")
+            raise ReleaseError("decision is not defined by association.v1")
         if not isinstance(self.score_semantics, ScoreSemantics):
-            raise ValueError("score_semantics is not defined by association.v1")
+            raise ReleaseError("score_semantics is not defined by association.v1")
         if not isinstance(self.provenance, AssociationProvenance):
-            raise ValueError("provenance must be AssociationProvenance")
+            raise ReleaseError("provenance must be AssociationProvenance")
         if not isinstance(self.flags, (tuple, list)):
-            raise ValueError("flags must be a sequence")
+            raise ReleaseError("flags must be a sequence")
         for name in (
             "evidence_id",
             "source_id",
@@ -277,26 +280,26 @@ class AssociationRecord:
             _text(getattr(self, name), name)
         separation = _finite_number(self.separation_arcsec, "separation_arcsec")
         if separation < 0:
-            raise ValueError("separation_arcsec must be non-negative")
+            raise ReleaseError("separation_arcsec must be non-negative")
         object.__setattr__(self, "separation_arcsec", separation)
         if self.evaluation_epoch_jyear is not None:
             epoch = _finite_number(self.evaluation_epoch_jyear, "evaluation_epoch_jyear")
             if epoch <= 0:
-                raise ValueError("evaluation_epoch_jyear must be positive")
+                raise ReleaseError("evaluation_epoch_jyear must be positive")
             object.__setattr__(self, "evaluation_epoch_jyear", epoch)
         score = _finite_number(self.score_value, "score_value")
         if self.score_semantics is not ScoreSemantics.RANKING_SCORE and not 0 <= score <= 1:
-            raise ValueError(f"{self.score_semantics.value} score_value must be in [0, 1]")
+            raise ReleaseError(f"{self.score_semantics.value} score_value must be in [0, 1]")
         object.__setattr__(self, "score_value", score)
         if self.score_semantics is ScoreSemantics.CALIBRATED_PROBABILITY:
             _text(self.calibration_id, "calibration_id")
         elif self.calibration_id is not None:
-            raise ValueError("calibration_id is only valid for calibrated_probability")
+            raise ReleaseError("calibration_id is only valid for calibrated_probability")
         flags = tuple(sorted(_text(value, "flags item") for value in self.flags))
         if len(set(flags)) != len(flags):
-            raise ValueError("flags must not contain duplicates")
+            raise ReleaseError("flags must not contain duplicates")
         if self.evaluation_epoch_jyear is None and "epoch_unknown" not in flags:
-            raise ValueError("evaluation_epoch_jyear=None requires the epoch_unknown flag")
+            raise ReleaseError("evaluation_epoch_jyear=None requires the epoch_unknown flag")
         object.__setattr__(self, "flags", flags)
 
     @cached_property
@@ -338,22 +341,22 @@ class AssociationRecord:
             "association",
         )
         if data["schema_version"] != ASSOCIATION_SCHEMA_VERSION:
-            raise ValueError(f"schema_version must be {ASSOCIATION_SCHEMA_VERSION!r}")
+            raise ReleaseError(f"schema_version must be {ASSOCIATION_SCHEMA_VERSION!r}")
         score = data["score"]
         if not isinstance(score, Mapping):
-            raise ValueError("score must be an object")
+            raise ReleaseError("score must be an object")
         _exact_keys(score, {"name", "value", "semantics", "calibration_id"}, "score")
         provenance = data["provenance"]
         if not isinstance(provenance, Mapping):
-            raise ValueError("provenance must be an object")
+            raise ReleaseError("provenance must be an object")
         flags = data["flags"]
         if not isinstance(flags, list):
-            raise ValueError("flags must be a list")
+            raise ReleaseError("flags must be a list")
         try:
             decision = AssociationDecision(data["decision"])
             semantics = ScoreSemantics(score["semantics"])
         except (TypeError, ValueError) as exc:
-            raise ValueError(
+            raise ReleaseError(
                 "decision or score semantics is not defined by association.v1"
             ) from exc
         record = cls(
@@ -373,7 +376,7 @@ class AssociationRecord:
             provenance=AssociationProvenance.from_mapping(provenance),
         )
         if data["association_id"] != record.association_id:
-            raise ValueError("association_id does not match the record identity")
+            raise ReleaseError("association_id does not match the record identity")
         return record
 
     def to_dict(self) -> dict[str, Any]:
@@ -435,16 +438,16 @@ class AssociationReleaseManifest:
 
     def __post_init__(self) -> None:
         if self.association_schema_version != ASSOCIATION_SCHEMA_VERSION:
-            raise ValueError(f"association_schema_version must be {ASSOCIATION_SCHEMA_VERSION!r}")
+            raise ReleaseError(f"association_schema_version must be {ASSOCIATION_SCHEMA_VERSION!r}")
         if self.records_path != _RELEASE_RECORDS:
-            raise ValueError(f"records_path must be {_RELEASE_RECORDS!r}")
+            raise ReleaseError(f"records_path must be {_RELEASE_RECORDS!r}")
         if isinstance(self.record_count, bool) or not isinstance(self.record_count, int):
-            raise ValueError("record_count must be a non-negative integer")
+            raise ReleaseError("record_count must be a non-negative integer")
         if self.record_count < 0:
-            raise ValueError("record_count must be a non-negative integer")
+            raise ReleaseError("record_count must be a non-negative integer")
         _sha256(self.records_sha256, "records_sha256")
         if not isinstance(self.provenance, AssociationProvenance):
-            raise ValueError("provenance must be AssociationProvenance")
+            raise ReleaseError("provenance must be AssociationProvenance")
         if self.parent_release_id is not None:
             _content_id(
                 self.parent_release_id,
@@ -458,7 +461,7 @@ class AssociationReleaseManifest:
             provenance=self.provenance,
         )
         if self.release_id != expected:
-            raise ValueError("release_id does not match the release identity")
+            raise ReleaseError("release_id does not match the release identity")
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> AssociationReleaseManifest:
@@ -477,10 +480,10 @@ class AssociationReleaseManifest:
             "association release manifest",
         )
         if data["schema_version"] != ASSOCIATION_RELEASE_SCHEMA_VERSION:
-            raise ValueError(f"schema_version must be {ASSOCIATION_RELEASE_SCHEMA_VERSION!r}")
+            raise ReleaseError(f"schema_version must be {ASSOCIATION_RELEASE_SCHEMA_VERSION!r}")
         provenance = data["provenance"]
         if not isinstance(provenance, Mapping):
-            raise ValueError("provenance must be an object")
+            raise ReleaseError("provenance must be an object")
         return cls(
             release_id=data["release_id"],
             record_count=data["record_count"],
@@ -512,9 +515,9 @@ def load_association_release_manifest(
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"cannot read association release manifest: {path}") from exc
+        raise ReleaseError(f"cannot read association release manifest: {path}") from exc
     if not isinstance(data, Mapping):
-        raise ValueError("association release manifest must be an object")
+        raise ReleaseError("association release manifest must be an object")
     return AssociationReleaseManifest.from_mapping(data)
 
 
@@ -530,39 +533,41 @@ def _validated_release_records(
     try:
         handle = path.open("rb")
     except OSError as exc:
-        raise ValueError(f"cannot read association release records: {path}") from exc
+        raise ReleaseError(f"cannot read association release records: {path}") from exc
     with handle:
         for line_number, line in enumerate(handle, start=1):
             digest.update(line)
             if not line.endswith(b"\n"):
-                raise ValueError(f"association record line {line_number} is not newline-terminated")
+                raise ReleaseError(
+                    f"association record line {line_number} is not newline-terminated"
+                )
             try:
                 data = json.loads(line)
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise ValueError(
+                raise ReleaseError(
                     f"association record line {line_number} is not valid JSON"
                 ) from exc
             if not isinstance(data, Mapping):
-                raise ValueError(f"association record line {line_number} must be an object")
+                raise ReleaseError(f"association record line {line_number} must be an object")
             record = AssociationRecord.from_mapping(data)
             _require_canonical(line, record.to_dict(), "association record", line_number)
             if record.provenance != manifest.provenance:
-                raise ValueError(
+                raise ReleaseError(
                     f"association record line {line_number} provenance differs from the manifest"
                 )
             if previous_id is not None and record.association_id <= previous_id:
-                raise ValueError("association records must be strictly ordered by association_id")
+                raise ReleaseError("association records must be strictly ordered by association_id")
             previous_id = record.association_id
             count += 1
             yield record
 
     if count != manifest.record_count:
-        raise ValueError(
+        raise ReleaseError(
             f"record_count mismatch: manifest has {manifest.record_count}, records have {count}"
         )
     actual_digest = f"sha256:{digest.hexdigest()}"
     if actual_digest != manifest.records_sha256:
-        raise ValueError("records_sha256 does not match associations.jsonl")
+        raise ReleaseError("records_sha256 does not match associations.jsonl")
 
 
 def iter_association_release(
@@ -600,7 +605,7 @@ def write_association_release(
     external sort before publication.
     """
     if not isinstance(provenance, AssociationProvenance):
-        raise ValueError("provenance must be AssociationProvenance")
+        raise ReleaseError("provenance must be AssociationProvenance")
     if parent_release_id is not None:
         _content_id(
             parent_release_id,
@@ -621,11 +626,11 @@ def write_association_release(
                     else AssociationRecord.from_mapping(item)
                 )
                 if record.provenance != provenance:
-                    raise ValueError(
+                    raise ReleaseError(
                         "association record provenance differs from release provenance"
                     )
                 if previous_id is not None and record.association_id <= previous_id:
-                    raise ValueError(
+                    raise ReleaseError(
                         "association records must be strictly ordered by association_id"
                     )
                 previous_id = record.association_id
@@ -715,11 +720,11 @@ class AssociationMemberEquivalence:
             "current_association_release_id",
         )
         if not isinstance(self.parent_member, AssociationComponentMember):
-            raise ValueError("parent_member must be AssociationComponentMember")
+            raise ReleaseError("parent_member must be AssociationComponentMember")
         if not isinstance(self.current_member, AssociationComponentMember):
-            raise ValueError("current_member must be AssociationComponentMember")
+            raise ReleaseError("current_member must be AssociationComponentMember")
         if self.parent_member.input_release_id == self.current_member.input_release_id:
-            raise ValueError("member equivalence requires an input-release namespace change")
+            raise ReleaseError("member equivalence requires an input-release namespace change")
 
     @cached_property
     def equivalence_id(self) -> str:
@@ -745,13 +750,13 @@ class AssociationMemberEquivalence:
             "association member equivalence",
         )
         if data["schema_version"] != ASSOCIATION_MEMBER_EQUIVALENCE_SCHEMA_VERSION:
-            raise ValueError(
+            raise ReleaseError(
                 f"schema_version must be {ASSOCIATION_MEMBER_EQUIVALENCE_SCHEMA_VERSION!r}"
             )
         if not isinstance(data["parent_member"], Mapping) or not isinstance(
             data["current_member"], Mapping
         ):
-            raise ValueError("parent_member and current_member must be objects")
+            raise ReleaseError("parent_member and current_member must be objects")
         equivalence = cls(
             parent_association_release_id=data["parent_association_release_id"],
             current_association_release_id=data["current_association_release_id"],
@@ -759,7 +764,7 @@ class AssociationMemberEquivalence:
             current_member=AssociationComponentMember.from_mapping(data["current_member"]),
         )
         if data["equivalence_id"] != equivalence.equivalence_id:
-            raise ValueError("equivalence_id does not match the member equivalence identity")
+            raise ReleaseError("equivalence_id does not match the member equivalence identity")
         return equivalence
 
     def to_dict(self) -> dict[str, Any]:
@@ -811,12 +816,12 @@ class AssociationMemberEquivalenceReleaseManifest:
 
     def __post_init__(self) -> None:
         if self.equivalence_schema_version != ASSOCIATION_MEMBER_EQUIVALENCE_SCHEMA_VERSION:
-            raise ValueError(
+            raise ReleaseError(
                 "equivalence_schema_version must be "
                 f"{ASSOCIATION_MEMBER_EQUIVALENCE_SCHEMA_VERSION!r}"
             )
         if self.equivalences_path != _MEMBER_EQUIVALENCES:
-            raise ValueError(f"equivalences_path must be {_MEMBER_EQUIVALENCES!r}")
+            raise ReleaseError(f"equivalences_path must be {_MEMBER_EQUIVALENCES!r}")
         _content_id(
             self.parent_association_release_id,
             ASSOCIATION_RELEASE_SCHEMA_VERSION,
@@ -832,7 +837,7 @@ class AssociationMemberEquivalenceReleaseManifest:
             or not isinstance(self.equivalence_count, int)
             or self.equivalence_count < 0
         ):
-            raise ValueError("equivalence_count must be a non-negative integer")
+            raise ReleaseError("equivalence_count must be a non-negative integer")
         _sha256(self.equivalences_sha256, "equivalences_sha256")
         expected = _member_equivalence_release_id(
             parent_association_release_id=self.parent_association_release_id,
@@ -841,7 +846,7 @@ class AssociationMemberEquivalenceReleaseManifest:
             equivalences_sha256=self.equivalences_sha256,
         )
         if self.equivalence_release_id != expected:
-            raise ValueError(
+            raise ReleaseError(
                 "equivalence_release_id does not match the member equivalence release identity"
             )
 
@@ -862,7 +867,7 @@ class AssociationMemberEquivalenceReleaseManifest:
             "association member equivalence release manifest",
         )
         if data["schema_version"] != ASSOCIATION_MEMBER_EQUIVALENCE_RELEASE_SCHEMA_VERSION:
-            raise ValueError(
+            raise ReleaseError(
                 f"schema_version must be {ASSOCIATION_MEMBER_EQUIVALENCE_RELEASE_SCHEMA_VERSION!r}"
             )
         return cls(
@@ -896,9 +901,9 @@ def load_association_member_equivalence_release_manifest(
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"cannot read association member equivalence manifest: {path}") from exc
+        raise ReleaseError(f"cannot read association member equivalence manifest: {path}") from exc
     if not isinstance(data, Mapping):
-        raise ValueError("association member equivalence release manifest must be an object")
+        raise ReleaseError("association member equivalence release manifest must be an object")
     return AssociationMemberEquivalenceReleaseManifest.from_mapping(data)
 
 
@@ -915,22 +920,22 @@ def _validated_member_equivalences(
     try:
         handle = path.open("rb")
     except OSError as exc:
-        raise ValueError(f"cannot read association member equivalences: {path}") from exc
+        raise ReleaseError(f"cannot read association member equivalences: {path}") from exc
     with handle, parent_members, current_members:
         for line_number, line in enumerate(handle, start=1):
             digest.update(line)
             if not line.endswith(b"\n"):
-                raise ValueError(
+                raise ReleaseError(
                     f"association member equivalence line {line_number} is not newline-terminated"
                 )
             try:
                 data = json.loads(line)
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise ValueError(
+                raise ReleaseError(
                     f"association member equivalence line {line_number} is not valid JSON"
                 ) from exc
             if not isinstance(data, Mapping):
-                raise ValueError(
+                raise ReleaseError(
                     f"association member equivalence line {line_number} must be an object"
                 )
             equivalence = AssociationMemberEquivalence.from_mapping(data)
@@ -942,12 +947,12 @@ def _validated_member_equivalences(
                 or equivalence.current_association_release_id
                 != manifest.current_association_release_id
             ):
-                raise ValueError(
+                raise ReleaseError(
                     f"association member equivalence line {line_number} endpoint differs "
                     "from the manifest"
                 )
             if previous_id is not None and equivalence.equivalence_id <= previous_id:
-                raise ValueError(
+                raise ReleaseError(
                     "association member equivalences must be strictly ordered by equivalence_id"
                 )
             previous_id = equivalence.equivalence_id
@@ -957,12 +962,12 @@ def _validated_member_equivalences(
             yield equivalence
         _require_bijection(parent_members, current_members)
     if count != manifest.equivalence_count:
-        raise ValueError(
+        raise ReleaseError(
             "equivalence_count mismatch: manifest has "
             f"{manifest.equivalence_count}, equivalences have {count}"
         )
     if f"sha256:{digest.hexdigest()}" != manifest.equivalences_sha256:
-        raise ValueError("equivalences_sha256 does not match equivalences.jsonl")
+        raise ReleaseError("equivalences_sha256 does not match equivalences.jsonl")
 
 
 def iter_association_member_equivalence_release(
@@ -992,30 +997,32 @@ def verify_association_member_equivalence_release(
     if parent_association_release_directory is not None:
         parent_manifest = verify_association_release(parent_association_release_directory)
         if manifest.parent_association_release_id != parent_manifest.release_id:
-            raise ValueError("parent association release does not match the equivalence manifest")
+            raise ReleaseError("parent association release does not match the equivalence manifest")
     if current_association_release_directory is not None:
         current_manifest = verify_association_release(current_association_release_directory)
         if manifest.current_association_release_id != current_manifest.release_id:
-            raise ValueError("current association release does not match the equivalence manifest")
+            raise ReleaseError(
+                "current association release does not match the equivalence manifest"
+            )
     if (
         parent_manifest is not None
         and current_manifest is not None
         and current_manifest.parent_release_id != parent_manifest.release_id
     ):
-        raise ValueError("association releases are not direct parent/current lineage")
+        raise ReleaseError("association releases are not direct parent/current lineage")
     for equivalence in _validated_member_equivalences(path, manifest):
         if (
             parent_manifest is not None
             and equivalence.parent_member.input_release_id
             not in parent_manifest.provenance.input_release_ids
         ):
-            raise ValueError("parent member input release is absent from parent provenance")
+            raise ReleaseError("parent member input release is absent from parent provenance")
         if (
             current_manifest is not None
             and equivalence.current_member.input_release_id
             not in current_manifest.provenance.input_release_ids
         ):
-            raise ValueError("current member input release is absent from current provenance")
+            raise ReleaseError("current member input release is absent from current provenance")
     return manifest
 
 
@@ -1033,7 +1040,7 @@ def write_association_member_equivalence_release(
     parent_manifest = verify_association_release(parent_association_release_directory)
     current_manifest = verify_association_release(current_association_release_directory)
     if current_manifest.parent_release_id != parent_manifest.release_id:
-        raise ValueError("association releases are not direct parent/current lineage")
+        raise ReleaseError("association releases are not direct parent/current lineage")
 
     with publish_directory(directory, what="association member equivalence") as temporary:
         digest = hashlib.sha256()
@@ -1044,28 +1051,30 @@ def write_association_member_equivalence_release(
         with path.open("xb") as handle, parent_members, current_members:
             for equivalence in equivalences:
                 if not isinstance(equivalence, AssociationMemberEquivalence):
-                    raise ValueError(
+                    raise ReleaseError(
                         "equivalences must contain AssociationMemberEquivalence values"
                     )
                 if (
                     equivalence.parent_association_release_id != parent_manifest.release_id
                     or equivalence.current_association_release_id != current_manifest.release_id
                 ):
-                    raise ValueError("member equivalence differs from association endpoints")
+                    raise ReleaseError("member equivalence differs from association endpoints")
                 if (
                     equivalence.parent_member.input_release_id
                     not in parent_manifest.provenance.input_release_ids
                 ):
-                    raise ValueError("parent member input release is absent from parent provenance")
+                    raise ReleaseError(
+                        "parent member input release is absent from parent provenance"
+                    )
                 if (
                     equivalence.current_member.input_release_id
                     not in current_manifest.provenance.input_release_ids
                 ):
-                    raise ValueError(
+                    raise ReleaseError(
                         "current member input release is absent from current provenance"
                     )
                 if previous_id is not None and equivalence.equivalence_id <= previous_id:
-                    raise ValueError(
+                    raise ReleaseError(
                         "association member equivalences must be strictly ordered by equivalence_id"
                     )
                 previous_id = equivalence.equivalence_id
@@ -1132,16 +1141,16 @@ def _equivalence_crosswalk(
         manifest.parent_association_release_id != parent_association_release_id
         or manifest.current_association_release_id != current_association_release_id
     ):
-        raise ValueError("member equivalence release does not match component endpoints")
+        raise ReleaseError("member equivalence release does not match component endpoints")
 
     def rows() -> Iterator[tuple[str, str, str, str]]:
         # one validating pass: the generator raises at EOF on checksum/count errors
         for equivalence in _validated_member_equivalences(path, manifest):
             current, parent = equivalence.current_member, equivalence.parent_member
             if parent.input_release_id not in parent_input_release_ids:
-                raise ValueError("parent member input release is absent from parent provenance")
+                raise ReleaseError("parent member input release is absent from parent provenance")
             if current.input_release_id not in current_input_release_ids:
-                raise ValueError("current member input release is absent from current provenance")
+                raise ReleaseError("current member input release is absent from current provenance")
             yield (
                 current.input_release_id,
                 current.member_id,
@@ -1224,19 +1233,19 @@ class AssociationComponent:
             "association_release_id",
         )
         if not isinstance(self.members, (tuple, list)):
-            raise ValueError("members must be a sequence")
+            raise ReleaseError("members must be a sequence")
         if not all(isinstance(member, AssociationComponentMember) for member in self.members):
-            raise ValueError("members must contain AssociationComponentMember values")
+            raise ReleaseError("members must contain AssociationComponentMember values")
         members = tuple(
             sorted(self.members, key=lambda item: (item.input_release_id, item.member_id))
         )
         if not members:
-            raise ValueError("an association component must contain at least one member")
+            raise ReleaseError("an association component must contain at least one member")
         if len(set(members)) != len(members):
-            raise ValueError("association component members must not contain duplicates")
+            raise ReleaseError("association component members must not contain duplicates")
         object.__setattr__(self, "members", members)
         if not isinstance(self.parent_component_ids, (tuple, list)):
-            raise ValueError("parent_component_ids must be a sequence")
+            raise ReleaseError("parent_component_ids must be a sequence")
         parents = tuple(
             sorted(
                 _content_id(value, ASSOCIATION_COMPONENT_SCHEMA_VERSION, "parent_component_id")
@@ -1244,7 +1253,7 @@ class AssociationComponent:
             )
         )
         if len(set(parents)) != len(parents):
-            raise ValueError("parent_component_ids must not contain duplicates")
+            raise ReleaseError("parent_component_ids must not contain duplicates")
         object.__setattr__(self, "parent_component_ids", parents)
 
     @cached_property
@@ -1277,7 +1286,7 @@ class AssociationComponentMembership:
         _text(self.input_release_id, "input_release_id")
         _text(self.member_id, "member_id")
         if not isinstance(self.parent_component_ids, (tuple, list)):
-            raise ValueError("parent_component_ids must be a sequence")
+            raise ReleaseError("parent_component_ids must be a sequence")
         parents = tuple(
             sorted(
                 _content_id(value, ASSOCIATION_COMPONENT_SCHEMA_VERSION, "parent_component_id")
@@ -1285,7 +1294,7 @@ class AssociationComponentMembership:
             )
         )
         if len(set(parents)) != len(parents):
-            raise ValueError("parent_component_ids must not contain duplicates")
+            raise ReleaseError("parent_component_ids must not contain duplicates")
         object.__setattr__(self, "parent_component_ids", parents)
 
     @classmethod
@@ -1303,12 +1312,12 @@ class AssociationComponentMembership:
             "association component membership",
         )
         if data["schema_version"] != ASSOCIATION_COMPONENT_MEMBERSHIP_SCHEMA_VERSION:
-            raise ValueError(
+            raise ReleaseError(
                 f"schema_version must be {ASSOCIATION_COMPONENT_MEMBERSHIP_SCHEMA_VERSION!r}"
             )
         parents = data["parent_component_ids"]
         if not isinstance(parents, list):
-            raise ValueError("parent_component_ids must be a list")
+            raise ReleaseError("parent_component_ids must be a list")
         return cls(
             association_release_id=data["association_release_id"],
             component_id=data["component_id"],
@@ -1375,20 +1384,20 @@ class AssociationComponentReleaseManifest:
             "association_release_id",
         )
         if self.membership_schema_version != ASSOCIATION_COMPONENT_MEMBERSHIP_SCHEMA_VERSION:
-            raise ValueError(
+            raise ReleaseError(
                 "membership_schema_version must be "
                 f"{ASSOCIATION_COMPONENT_MEMBERSHIP_SCHEMA_VERSION!r}"
             )
         if self.memberships_path != _COMPONENT_MEMBERSHIPS:
-            raise ValueError(f"memberships_path must be {_COMPONENT_MEMBERSHIPS!r}")
+            raise ReleaseError(f"memberships_path must be {_COMPONENT_MEMBERSHIPS!r}")
         for value, name in (
             (self.component_count, "component_count"),
             (self.membership_count, "membership_count"),
         ):
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError(f"{name} must be a non-negative integer")
+                raise ReleaseError(f"{name} must be a non-negative integer")
         if self.component_count > self.membership_count:
-            raise ValueError("component_count must not exceed membership_count")
+            raise ReleaseError("component_count must not exceed membership_count")
         _sha256(self.memberships_sha256, "memberships_sha256")
         if self.parent_component_release_id is not None:
             _content_id(
@@ -1397,7 +1406,7 @@ class AssociationComponentReleaseManifest:
                 "parent_component_release_id",
             )
         if not isinstance(self.provenance, AssociationProvenance):
-            raise ValueError("provenance must be AssociationProvenance")
+            raise ReleaseError("provenance must be AssociationProvenance")
         expected = _component_release_id(
             association_release_id=self.association_release_id,
             component_count=self.component_count,
@@ -1407,7 +1416,7 @@ class AssociationComponentReleaseManifest:
             provenance=self.provenance,
         )
         if self.component_release_id != expected:
-            raise ValueError("component_release_id does not match the component release identity")
+            raise ReleaseError("component_release_id does not match the component release identity")
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> AssociationComponentReleaseManifest:
@@ -1428,12 +1437,12 @@ class AssociationComponentReleaseManifest:
             "association component release manifest",
         )
         if data["schema_version"] != ASSOCIATION_COMPONENT_RELEASE_SCHEMA_VERSION:
-            raise ValueError(
+            raise ReleaseError(
                 f"schema_version must be {ASSOCIATION_COMPONENT_RELEASE_SCHEMA_VERSION!r}"
             )
         provenance = data["provenance"]
         if not isinstance(provenance, Mapping):
-            raise ValueError("provenance must be an object")
+            raise ReleaseError("provenance must be an object")
         return cls(
             component_release_id=data["component_release_id"],
             association_release_id=data["association_release_id"],
@@ -1469,9 +1478,9 @@ def load_association_component_release_manifest(
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"cannot read association component release manifest: {path}") from exc
+        raise ReleaseError(f"cannot read association component release manifest: {path}") from exc
     if not isinstance(data, Mapping):
-        raise ValueError("association component release manifest must be an object")
+        raise ReleaseError("association component release manifest must be an object")
     return AssociationComponentReleaseManifest.from_mapping(data)
 
 
@@ -1487,7 +1496,7 @@ def _finish_component(
         members_sha256=f"sha256:{member_digest.hexdigest()}",
     )
     if component_id != expected:
-        raise ValueError("component_id does not match its exact release-scoped membership")
+        raise ReleaseError("component_id does not match its exact release-scoped membership")
 
 
 _MEMBERSHIP_KEYS = frozenset(
@@ -1533,37 +1542,37 @@ def _validated_component_memberships(
     try:
         handle = path.open("rb")
     except OSError as exc:
-        raise ValueError(f"cannot read association component memberships: {path}") from exc
+        raise ReleaseError(f"cannot read association component memberships: {path}") from exc
     with handle, seen_members:
         for line_number, line in enumerate(handle, start=1):
             digest.update(line)
             if not line.endswith(b"\n"):
-                raise ValueError(
+                raise ReleaseError(
                     f"association component membership line {line_number} is not newline-terminated"
                 )
             try:
                 data = json.loads(line)
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise ValueError(
+                raise ReleaseError(
                     f"association component membership line {line_number} is not valid JSON"
                 ) from exc
             if not isinstance(data, dict):
-                raise ValueError(
+                raise ReleaseError(
                     f"association component membership line {line_number} must be an object"
                 )
             _exact_keys(data, _MEMBERSHIP_KEYS, "association component membership")
             if data["schema_version"] != ASSOCIATION_COMPONENT_MEMBERSHIP_SCHEMA_VERSION:
-                raise ValueError(
+                raise ReleaseError(
                     f"schema_version must be {ASSOCIATION_COMPONENT_MEMBERSHIP_SCHEMA_VERSION!r}"
                 )
             if data["association_release_id"] != release_id:
-                raise ValueError(
+                raise ReleaseError(
                     f"association component membership line {line_number} release differs "
                     "from the manifest"
                 )
             input_release_id = data["input_release_id"]
             if not isinstance(input_release_id, str) or input_release_id not in input_release_ids:
-                raise ValueError(
+                raise ReleaseError(
                     f"association component membership line {line_number} input release "
                     "is absent from provenance"
                 )
@@ -1573,7 +1582,7 @@ def _validated_component_memberships(
                 _content_id(component_id, ASSOCIATION_COMPONENT_SCHEMA_VERSION, "component_id")
                 if current_component_id is not None:
                     if component_id <= current_component_id:
-                        raise ValueError(
+                        raise ReleaseError(
                             "association component memberships must be strictly ordered by "
                             "component_id, input_release_id, member_id"
                         )
@@ -1585,7 +1594,7 @@ def _validated_component_memberships(
                     )
                 parents = data["parent_component_ids"]
                 if not isinstance(parents, list):
-                    raise ValueError("parent_component_ids must be a list")
+                    raise ReleaseError("parent_component_ids must be a list")
                 current_parent_ids = tuple(
                     sorted(
                         _content_id(
@@ -1595,7 +1604,7 @@ def _validated_component_memberships(
                     )
                 )
                 if len(set(current_parent_ids)) != len(current_parent_ids):
-                    raise ValueError("parent_component_ids must not contain duplicates")
+                    raise ReleaseError("parent_component_ids must not contain duplicates")
                 current_parents_json = _ids_json(current_parent_ids)
                 missing = (
                     set(current_parent_ids).difference(parent_component_ids)
@@ -1603,25 +1612,25 @@ def _validated_component_memberships(
                     else set()
                 )
                 if missing:
-                    raise ValueError("parent_component_ids contains an unknown parent component")
+                    raise ReleaseError("parent_component_ids contains an unknown parent component")
                 current_component_id = component_id
                 current_member_digest = hashlib.sha256()
                 current_member_count = 0
                 component_count += 1
                 previous_key = None
             elif data["parent_component_ids"] != list(current_parent_ids):
-                raise ValueError(
+                raise ReleaseError(
                     "parent_component_ids must be identical for every component member"
                 )
             if line != _membership_line(
                 release_id, component_id, input_release_id, member_id, current_parents_json
             ):
-                raise ValueError(
+                raise ReleaseError(
                     f"association component membership line {line_number} is not canonical JSON"
                 )
             key = (input_release_id, member_id)
             if previous_key is not None and key <= previous_key:
-                raise ValueError(
+                raise ReleaseError(
                     "association component memberships must be strictly ordered by "
                     "component_id, input_release_id, member_id"
                 )
@@ -1640,7 +1649,7 @@ def _validated_component_memberships(
             )
             yield membership
         if seen_members.repeated():
-            raise ValueError("an association member cannot belong to multiple components")
+            raise ReleaseError("an association member cannot belong to multiple components")
 
     if current_component_id is not None:
         _finish_component(
@@ -1650,18 +1659,18 @@ def _validated_component_memberships(
             current_member_digest,
         )
     if component_count != manifest.component_count:
-        raise ValueError(
+        raise ReleaseError(
             f"component_count mismatch: manifest has {manifest.component_count}, "
             f"memberships have {component_count}"
         )
     if membership_count != manifest.membership_count:
-        raise ValueError(
+        raise ReleaseError(
             f"membership_count mismatch: manifest has {manifest.membership_count}, "
             f"memberships have {membership_count}"
         )
     actual_digest = f"sha256:{digest.hexdigest()}"
     if actual_digest != manifest.memberships_sha256:
-        raise ValueError("memberships_sha256 does not match memberships.jsonl")
+        raise ReleaseError("memberships_sha256 does not match memberships.jsonl")
 
 
 def _verified_parent_component_ids(
@@ -1689,7 +1698,7 @@ def iter_association_component_release(
             parent_component_directory
         )
         if manifest.parent_component_release_id != parent_manifest.component_release_id:
-            raise ValueError("parent component release does not match the manifest")
+            raise ReleaseError("parent component release does not match the manifest")
     yield from _validated_component_memberships(
         path,
         manifest,
@@ -1710,9 +1719,9 @@ def verify_association_component_release(
     if association_release_directory is not None:
         association_manifest = verify_association_release(association_release_directory)
         if manifest.association_release_id != association_manifest.release_id:
-            raise ValueError("association release does not match the component manifest")
+            raise ReleaseError("association release does not match the component manifest")
         if manifest.provenance != association_manifest.provenance:
-            raise ValueError("component provenance differs from the association release")
+            raise ReleaseError("component provenance differs from the association release")
 
     parent_component_ids: set[str] | None = None
     if parent_component_directory is not None:
@@ -1720,12 +1729,14 @@ def verify_association_component_release(
             parent_component_directory
         )
         if manifest.parent_component_release_id != parent_manifest.component_release_id:
-            raise ValueError("parent component release does not match the manifest")
+            raise ReleaseError("parent component release does not match the manifest")
         if (
             association_manifest is not None
             and association_manifest.parent_release_id != parent_manifest.association_release_id
         ):
-            raise ValueError("parent component release does not match association release lineage")
+            raise ReleaseError(
+                "parent component release does not match association release lineage"
+            )
 
     for _ in _validated_component_memberships(
         path,
@@ -1757,7 +1768,9 @@ def write_association_component_release(
             parent_component_directory
         )
         if association_manifest.parent_release_id != parent_manifest.association_release_id:
-            raise ValueError("parent component release does not match association release lineage")
+            raise ReleaseError(
+                "parent component release does not match association release lineage"
+            )
         parent_component_release_id = parent_manifest.component_release_id
 
     input_release_ids = association_manifest.provenance.input_release_ids
@@ -1773,12 +1786,14 @@ def write_association_component_release(
         with memberships_path.open("xb") as handle, _MemberKeys(temporary) as seen_members:
             for component in components:
                 if not isinstance(component, AssociationComponent):
-                    raise ValueError("components must contain AssociationComponent values")
+                    raise ReleaseError("components must contain AssociationComponent values")
                 if component.association_release_id != association_manifest.release_id:
-                    raise ValueError("component association release differs from the input release")
+                    raise ReleaseError(
+                        "component association release differs from the input release"
+                    )
                 component_id = component.component_id
                 if previous_component_id is not None and component_id <= previous_component_id:
-                    raise ValueError(
+                    raise ReleaseError(
                         "association components must be strictly ordered by component_id"
                     )
                 previous_component_id = component_id
@@ -1786,17 +1801,19 @@ def write_association_component_release(
                     parent_component_ids or ()
                 )
                 if component.parent_component_ids and parent_component_ids is None:
-                    raise ValueError(
+                    raise ReleaseError(
                         "parent component release is required when component lineage is present"
                     )
                 if missing_parents:
-                    raise ValueError("parent_component_ids contains an unknown parent component")
+                    raise ReleaseError("parent_component_ids contains an unknown parent component")
 
                 # Repeating lineage on every member keeps one canonical stream.
                 parents_json = _ids_json(component.parent_component_ids)
                 for member in component.members:
                     if member.input_release_id not in input_release_ids:
-                        raise ValueError("component member input release is absent from provenance")
+                        raise ReleaseError(
+                            "component member input release is absent from provenance"
+                        )
                     seen_members.append(member.input_release_id, member.member_id)
                     line = _membership_line(
                         release_id,
@@ -1810,7 +1827,7 @@ def write_association_component_release(
                     membership_count += 1
                 component_count += 1
             if seen_members.repeated():
-                raise ValueError("an association member cannot belong to multiple components")
+                raise ReleaseError("an association member cannot belong to multiple components")
             handle.flush()
             os.fsync(handle.fileno())
 
@@ -1849,7 +1866,7 @@ def _membership_table(
         parent_manifest is not None
         and manifest.parent_component_release_id != parent_manifest.component_release_id
     ):
-        raise ValueError("parent component release does not match the manifest")
+        raise ReleaseError("parent component release does not match the manifest")
     lineage: list[tuple[str, tuple[str, ...]]] = []
 
     def rows() -> Iterator[tuple[str, str, str]]:
@@ -2005,11 +2022,11 @@ def _additional_members(
     def rows() -> Iterator[tuple[str, str]]:
         for member in additional_members:
             if not isinstance(member, AssociationComponentMember):
-                raise ValueError(
+                raise ReleaseError(
                     "additional_members must contain AssociationComponentMember values"
                 )
             if input_release_ids is not None and member.input_release_id not in input_release_ids:
-                raise ValueError(
+                raise ReleaseError(
                     "additional member input release is absent from association provenance"
                 )
             yield member.input_release_id, member.member_id
@@ -2048,22 +2065,24 @@ def construct_association_components(
         _text(candidate_input_release_id, "candidate_input_release_id"),
     )
     if not set(endpoint_releases).issubset(manifest.provenance.input_release_ids):
-        raise ValueError("endpoint input release is absent from association provenance")
+        raise ReleaseError("endpoint input release is absent from association provenance")
     try:
         decisions = set(included_decisions)
     except TypeError as exc:
-        raise ValueError("included_decisions must be an iterable") from exc
+        raise ReleaseError("included_decisions must be an iterable") from exc
     if not all(isinstance(decision, AssociationDecision) for decision in decisions):
-        raise ValueError("included_decisions must contain AssociationDecision values")
+        raise ReleaseError("included_decisions must contain AssociationDecision values")
 
     parent_members: pl.DataFrame | None = None
     crosswalk: pl.DataFrame | None = None
     if member_equivalence_directory is not None and parent_component_directory is None:
-        raise ValueError("member equivalence requires a parent component release")
+        raise ReleaseError("member equivalence requires a parent component release")
     if parent_component_directory is not None:
         parent_manifest, parent_members, _ = _membership_table(parent_component_directory)
         if manifest.parent_release_id != parent_manifest.association_release_id:
-            raise ValueError("parent component release does not match association release lineage")
+            raise ReleaseError(
+                "parent component release does not match association release lineage"
+            )
         if member_equivalence_directory is not None:
             crosswalk = _equivalence_crosswalk(
                 member_equivalence_directory,
@@ -2126,15 +2145,15 @@ def construct_association_components_from_edge_shards(
     for path in edge_shard_paths:
         shard = Path(path)
         if not shard.is_file():
-            raise FileNotFoundError(f"edge shard not found: {shard}")
+            raise ReleaseError(f"edge shard not found: {shard}")
         frame = pl.scan_parquet(shard)
         schema = frame.collect_schema()
         for column in (src_col, cand_col):
             if column not in schema:
-                raise ValueError(f"edge shard {shard} has no column {column!r}")
+                raise ReleaseError(f"edge shard {shard} has no column {column!r}")
             dtype = schema[column]
             if dtype != pl.String and not dtype.is_integer():
-                raise ValueError(
+                raise ReleaseError(
                     f"edge shard {shard} column {column!r} must hold string or integer IDs, "
                     f"not {dtype}"
                 )
@@ -2146,7 +2165,7 @@ def construct_association_components_from_edge_shards(
             pl.col(name).is_null() | (pl.col(name) == "") for name in edges.columns
         )
         if edges.select(empty.any()).item():
-            raise ValueError(f"empty endpoint id in edge shard {shard}")
+            raise ReleaseError(f"empty endpoint id in edge shard {shard}")
         shards.append(edges)
     pairs = (
         pl.concat(shards)
@@ -2224,11 +2243,11 @@ class AssociationComponentDelta:
         ):
             _content_id(value, schema, name)
         if not isinstance(self.kind, AssociationComponentDeltaKind):
-            raise ValueError("kind is not defined by association component delta.v1")
+            raise ReleaseError("kind is not defined by association component delta.v1")
         for name in ("parent_component_ids", "current_component_ids"):
             values = getattr(self, name)
             if not isinstance(values, (tuple, list)):
-                raise ValueError(f"{name} must be a sequence")
+                raise ReleaseError(f"{name} must be a sequence")
             normalized = tuple(
                 sorted(
                     _content_id(value, ASSOCIATION_COMPONENT_SCHEMA_VERSION, name)
@@ -2236,7 +2255,7 @@ class AssociationComponentDelta:
                 )
             )
             if len(set(normalized)) != len(normalized):
-                raise ValueError(f"{name} must not contain duplicates")
+                raise ReleaseError(f"{name} must not contain duplicates")
             object.__setattr__(self, name, normalized)
         counts = (len(self.parent_component_ids), len(self.current_component_ids))
         expected = {
@@ -2245,15 +2264,15 @@ class AssociationComponentDelta:
             AssociationComponentDeltaKind.RETIRED: (1, 0),
         }
         if self.kind in expected and counts != expected[self.kind]:
-            raise ValueError(f"{self.kind.value} component delta has invalid endpoint counts")
+            raise ReleaseError(f"{self.kind.value} component delta has invalid endpoint counts")
         if self.kind is AssociationComponentDeltaKind.MERGED and not (
             counts[0] >= 2 and counts[1] == 1
         ):
-            raise ValueError("merged component delta has invalid endpoint counts")
+            raise ReleaseError("merged component delta has invalid endpoint counts")
         if self.kind is AssociationComponentDeltaKind.SPLIT and not (
             counts[0] == 1 and counts[1] >= 2
         ):
-            raise ValueError("split component delta has invalid endpoint counts")
+            raise ReleaseError("split component delta has invalid endpoint counts")
 
     @cached_property
     def delta_id(self) -> str:
@@ -2285,16 +2304,16 @@ class AssociationComponentDelta:
             "association component delta",
         )
         if data["schema_version"] != ASSOCIATION_COMPONENT_DELTA_SCHEMA_VERSION:
-            raise ValueError(
+            raise ReleaseError(
                 f"schema_version must be {ASSOCIATION_COMPONENT_DELTA_SCHEMA_VERSION!r}"
             )
         for name in ("parent_component_ids", "current_component_ids"):
             if not isinstance(data[name], list):
-                raise ValueError(f"{name} must be a list")
+                raise ReleaseError(f"{name} must be a list")
         try:
             kind = AssociationComponentDeltaKind(data["kind"])
         except (TypeError, ValueError) as exc:
-            raise ValueError("kind is not defined by association component delta.v1") from exc
+            raise ReleaseError("kind is not defined by association component delta.v1") from exc
         delta = cls(
             parent_association_release_id=data["parent_association_release_id"],
             parent_component_release_id=data["parent_component_release_id"],
@@ -2305,7 +2324,7 @@ class AssociationComponentDelta:
             current_component_ids=tuple(data["current_component_ids"]),
         )
         if data["delta_id"] != delta.delta_id:
-            raise ValueError("delta_id does not match the component delta identity")
+            raise ReleaseError("delta_id does not match the component delta identity")
         return delta
 
     def to_dict(self) -> dict[str, Any]:
@@ -2367,7 +2386,9 @@ def _classified_component_deltas(
         parents, left_on="component_id", right_on="current_component_id", how="left"
     )
     if lineage.select((pl.col("parent_component_ids") != pl.col("parents")).any()).item():
-        raise ValueError("current component lineage does not match exact parent membership overlap")
+        raise ReleaseError(
+            "current component lineage does not match exact parent membership overlap"
+        )
     children = (
         parent_lineage.select(pl.col("component_id").alias("parent_component_id"))
         .join(
@@ -2485,11 +2506,11 @@ class AssociationComponentDeltaReleaseManifest:
 
     def __post_init__(self) -> None:
         if self.delta_schema_version != ASSOCIATION_COMPONENT_DELTA_SCHEMA_VERSION:
-            raise ValueError(
+            raise ReleaseError(
                 f"delta_schema_version must be {ASSOCIATION_COMPONENT_DELTA_SCHEMA_VERSION!r}"
             )
         if self.deltas_path != _COMPONENT_DELTAS:
-            raise ValueError(f"deltas_path must be {_COMPONENT_DELTAS!r}")
+            raise ReleaseError(f"deltas_path must be {_COMPONENT_DELTAS!r}")
         for value, schema, name in (
             (
                 self.parent_association_release_id,
@@ -2514,9 +2535,9 @@ class AssociationComponentDeltaReleaseManifest:
         ):
             _content_id(value, schema, name)
         if isinstance(self.delta_count, bool) or not isinstance(self.delta_count, int):
-            raise ValueError("delta_count must be a non-negative integer")
+            raise ReleaseError("delta_count must be a non-negative integer")
         if self.delta_count < 0:
-            raise ValueError("delta_count must be a non-negative integer")
+            raise ReleaseError("delta_count must be a non-negative integer")
         _sha256(self.deltas_sha256, "deltas_sha256")
         expected = _component_delta_release_id(
             parent_association_release_id=self.parent_association_release_id,
@@ -2527,7 +2548,9 @@ class AssociationComponentDeltaReleaseManifest:
             deltas_sha256=self.deltas_sha256,
         )
         if self.delta_release_id != expected:
-            raise ValueError("delta_release_id does not match the component delta release identity")
+            raise ReleaseError(
+                "delta_release_id does not match the component delta release identity"
+            )
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> AssociationComponentDeltaReleaseManifest:
@@ -2548,7 +2571,7 @@ class AssociationComponentDeltaReleaseManifest:
             "association component delta release manifest",
         )
         if data["schema_version"] != ASSOCIATION_COMPONENT_DELTA_RELEASE_SCHEMA_VERSION:
-            raise ValueError(
+            raise ReleaseError(
                 f"schema_version must be {ASSOCIATION_COMPONENT_DELTA_RELEASE_SCHEMA_VERSION!r}"
             )
         return cls(
@@ -2586,9 +2609,9 @@ def load_association_component_delta_release_manifest(
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"cannot read association component delta manifest: {path}") from exc
+        raise ReleaseError(f"cannot read association component delta manifest: {path}") from exc
     if not isinstance(data, Mapping):
-        raise ValueError("association component delta release manifest must be an object")
+        raise ReleaseError("association component delta release manifest must be an object")
     return AssociationComponentDeltaReleaseManifest.from_mapping(data)
 
 
@@ -2603,22 +2626,22 @@ def _validated_component_deltas(
     try:
         handle = path.open("rb")
     except OSError as exc:
-        raise ValueError(f"cannot read association component deltas: {path}") from exc
+        raise ReleaseError(f"cannot read association component deltas: {path}") from exc
     with handle:
         for line_number, line in enumerate(handle, start=1):
             digest.update(line)
             if not line.endswith(b"\n"):
-                raise ValueError(
+                raise ReleaseError(
                     f"association component delta line {line_number} is not newline-terminated"
                 )
             try:
                 data = json.loads(line)
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise ValueError(
+                raise ReleaseError(
                     f"association component delta line {line_number} is not valid JSON"
                 ) from exc
             if not isinstance(data, Mapping):
-                raise ValueError(
+                raise ReleaseError(
                     f"association component delta line {line_number} must be an object"
                 )
             delta = AssociationComponentDelta.from_mapping(data)
@@ -2630,24 +2653,24 @@ def _validated_component_deltas(
                 "current_component_release_id",
             ):
                 if getattr(delta, field) != getattr(manifest, field):
-                    raise ValueError(
+                    raise ReleaseError(
                         f"association component delta line {line_number} endpoint differs "
                         "from the manifest"
                     )
             if previous_id is not None and delta.delta_id <= previous_id:
-                raise ValueError(
+                raise ReleaseError(
                     "association component deltas must be strictly ordered by delta_id"
                 )
             previous_id = delta.delta_id
             count += 1
             yield delta
     if count != manifest.delta_count:
-        raise ValueError(
+        raise ReleaseError(
             f"delta_count mismatch: manifest has {manifest.delta_count}, deltas have {count}"
         )
     actual_digest = f"sha256:{digest.hexdigest()}"
     if actual_digest != manifest.deltas_sha256:
-        raise ValueError("deltas_sha256 does not match deltas.jsonl")
+        raise ReleaseError("deltas_sha256 does not match deltas.jsonl")
 
 
 def iter_association_component_delta_release(
@@ -2687,14 +2710,14 @@ def verify_association_component_delta_release(
         manifest.parent_association_release_id != parent_manifest.association_release_id
         or manifest.parent_component_release_id != parent_manifest.component_release_id
     ):
-        raise ValueError("parent component release does not match the delta manifest")
+        raise ReleaseError("parent component release does not match the delta manifest")
     if current_component_directory is not None and (
         manifest.current_association_release_id != current_manifest.association_release_id
         or manifest.current_component_release_id != current_manifest.component_release_id
     ):
-        raise ValueError("current component release does not match the delta manifest")
+        raise ReleaseError("current component release does not match the delta manifest")
     if expected is not None and actual != expected:
-        raise ValueError("component deltas do not match exact endpoint membership overlap")
+        raise ReleaseError("component deltas do not match exact endpoint membership overlap")
     return manifest
 
 

@@ -2,7 +2,7 @@
 
 This page covers the public API of xmatcher 0.7.3, including the names in
 `xmatcher.__all__`, plus the modules named in their own sections below
-(`xmatcher.convert`, `xmatcher.mirror`, `xmatcher.association`). Any other
+(`xmatcher.convert`, `xmatcher.mirror`, `xmatcher.releases`). Any other
 module or name is internal.
 
 xmatcher needs Python 3.12 or later. `torchsky>=0.6.0` (sky indexing and
@@ -1069,15 +1069,15 @@ from xmatcher.storage import open_storage
 
 ---
 
-## Association contract & provenance graph (`xmatcher.association`)
+## Association contract & provenance graph (`xmatcher.releases.association`)
 
-`xmatcher.association` implements the content-addressed association contract
+`xmatcher.releases.association` implements the content-addressed association contract
 `xmatch.association.v1`: candidate associations, component graphs and
 identity continuity between releases. The normative schema is in
 [association-v1.md](association-v1.md).
 
 ```python
-from xmatcher.association import (
+from xmatcher.releases.association import (
     AssociationComponent,
     AssociationComponentMember,
     AssociationDecision,
@@ -1099,7 +1099,7 @@ from xmatcher.association import (
 #### `AssociationRecord`
 
 A frozen dataclass for one evaluated candidate pair. Construction validates
-every field and raises `ValueError` on violations.
+every field and raises `ReleaseError` on violations.
 
 | Field | Meaning |
 |---|---|
@@ -1170,6 +1170,9 @@ CrossMatchError          (base class; matching and request errors)
 ├── ConfigError          (missing, malformed or invalid registry YAML)
 │   └── ReadOnlyRootError (a write inside a read-only community root)
 ├── InputError           (unreadable or unsupported input or output)
+│   └── ReleaseError     (an invalid release, or an invalid record or table for
+│       │                 one; also a ValueError; in xmatcher.releases.release_io)
+│       └── ReleaseExistsError (the release path exists; also a FileExistsError)
 ├── OptionError          (invalid MatchSpec/MatchRequest value, or an option
 │                         combination no execution path runs; also a ValueError)
 ├── UnknownOptionError   (unknown **params keyword; also a TypeError)
@@ -1185,13 +1188,13 @@ caused the error; `InputError(message, *, source=None)` sets it. One
 
 ## Catalogue and model-training products
 
-`xmatcher.observations` supplies `source_inventory`, `namespaced_source_id`,
+`xmatcher.releases.observations` supplies `source_inventory`, `namespaced_source_id`,
 `normalize_photometry`, `normalize_property_evidence`,
 `required_observation_columns`, `validate_source_inventory`,
 `write_observation_release` and `verify_observation_release`.
-`xmatcher.candidates` supplies `write_candidate_release`,
+`xmatcher.releases.candidates` supplies `write_candidate_release`,
 `verify_candidate_release` and `normalize_candidate_hypotheses`.
-All of them are also exported from `xmatcher`. See
+See [Publishing releases](releases.md) for what these modules are for, and
 [observation mappings](observations.md) and the
 [catalogue-to-model pipeline](catalogue-pipeline.md) for contracts and
 examples.

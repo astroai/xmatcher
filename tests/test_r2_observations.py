@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 
@@ -9,7 +10,7 @@ import polars as pl
 import pytest
 
 from xmatcher import CatalogueResolver
-from xmatcher.observations import (
+from xmatcher.releases.observations import (
     _digest,
     namespaced_source_id,
     normalize_photometry,
@@ -136,7 +137,7 @@ def test_release_verification_detects_shard_tampering(tmp_path) -> None:
 
 
 def _count_hashed(monkeypatch) -> list[int]:
-    import xmatcher.observations as observations
+    import xmatcher.releases.observations as observations
 
     hashed: list[int] = []
     original = observations.sha256_hex
@@ -190,8 +191,8 @@ def test_text_ids_with_python_whitespace_are_refused() -> None:
 
 
 def test_inventory_validation_spills_and_still_finds_repeats(tmp_path, monkeypatch) -> None:
-    from xmatcher import release_io
-    from xmatcher.observations import validate_source_inventory
+    from xmatcher.releases import release_io
+    from xmatcher.releases.observations import validate_source_inventory
 
     path = tmp_path / "inventory.parquet"
     ids = [f"xmatch.source.v1:{index:064x}" for index in range(5000)]
@@ -210,3 +211,124 @@ def test_inventory_validation_spills_and_still_finds_repeats(tmp_path, monkeypat
     with pytest.raises(ValueError, match="null"):
         validate_source_inventory(path)
     assert sorted(item.name for item in tmp_path.iterdir()) == ["inventory.parquet"]
+
+
+def _sealed(target, edit_manifest=None) -> None:
+    """Re-record every hash, count and the identity after an edit."""
+    from xmatcher.releases.observations import OBSERVATION_RELEASE_SCHEMA_VERSION, _identity
+    from xmatcher.releases.release_io import content_id, file_sha256, table_digest
+
+    manifest = json.loads((target / "manifest.json").read_text())
+    for entry in manifest["sources"]:
+        for kind in ("inventory", "photometry", "evidence"):
+            shard = target / entry[f"{kind}_path"]
+            entry[f"{kind}_sha256"] = file_sha256(shard)
+            entry[f"{kind}_content"] = table_digest(shard)
+            entry[f"{kind}_count"] = pl.read_parquet(shard).height
+        entry["source_count"] = entry["inventory_count"]
+    if edit_manifest is not None:
+        edit_manifest(manifest)
+    with contextlib.suppress(AttributeError, KeyError, TypeError):
+        manifest["release_id"] = content_id(OBSERVATION_RELEASE_SCHEMA_VERSION, _identity(manifest))
+    (target / "manifest.json").write_text(json.dumps(manifest))
+
+
+@pytest.fixture
+def two_source_release(tmp_path):
+    frame = pl.DataFrame(
+        {"id": [3, 1, 2], "ra": [1.0, 2.0, None], "dec": [0.0] * 3, "g": [1.0] * 3}
+    )
+    columns = {"ra_column": "ra", "dec_column": "dec"}
+    sources = [
+        _source(frame, photometry=_BANDS[:1], property_evidence=_EVIDENCE, **columns),
+        _source(frame, **{**columns, "release_namespace": "ns:2"}),
+    ]
+    target = tmp_path / "release"
+    write_observation_release(target, sources, provenance={})
+    _sealed(target)
+    assert verify_observation_release(target)["sources"][1]["release_namespace"] == "ns:2"
+    return target
+
+
+@pytest.mark.parametrize(
+    ("kind", "edit", "message"),
+    [
+        ("inventory", lambda t: pl.concat([t, t.head(1)]), "duplicate native identity"),
+        ("inventory", lambda t: t.with_columns(source_id=pl.lit(None, pl.String)), "null native"),
+        ("inventory", lambda t: t.with_columns(native_id=pl.lit(None, pl.String)), "native ID"),
+        ("inventory", lambda t: t.with_columns(dec_deg=200.0), "impossible coordinates"),
+        ("inventory", lambda t: t.with_columns(ra_deg=float("inf")), "impossible coordinates"),
+        ("inventory", lambda t: t.with_columns(release_namespace=pl.lit("z")), "another release"),
+        ("inventory", lambda t: t.drop("native"), "must have the columns"),
+        ("inventory", lambda t: t.with_columns(extra=1), "must have the columns"),
+        ("photometry", lambda t: t.with_columns(source_id=pl.lit("nope")), "unknown sources"),
+        ("photometry", lambda t: t.head(2), "one photometry row per source and mapping"),
+        ("photometry", lambda t: pl.concat([t.head(2), t.head(1)]), "duplicate measurement_id"),
+        ("photometry", lambda t: t.select("source_id"), "must have the columns"),
+        (
+            "evidence",
+            lambda t: t.with_columns(evidence_id=pl.lit(None, pl.String)),
+            "null evidence",
+        ),
+        ("evidence", lambda t: t.with_columns(release_namespace=pl.lit("z")), "another release"),
+    ],
+)
+def test_observation_verification_rejects_invalid_tables(two_source_release, kind, edit, message):
+    from xmatcher.releases.release_io import ReleaseError
+
+    path = two_source_release / "source-0000" / f"{kind}.parquet"
+    edit(pl.read_parquet(path)).write_parquet(path)
+    _sealed(two_source_release)
+    with pytest.raises(ReleaseError, match=message):
+        verify_observation_release(two_source_release)
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda m: m.update(sources=None),
+        lambda m: m["sources"].__setitem__(0, None),
+        lambda m: m["sources"][0].pop("inventory_path"),
+        lambda m: m["sources"][0].update(inventory_path=None),
+        lambda m: m["sources"][0].update(name="file.parquet"),
+        lambda m: m["sources"][0].update(photometry=None),
+        lambda m: m["sources"][0].update(photometry=[]),
+        lambda m: m["sources"][0].update(release_namespace=1),
+        lambda m: m["sources"][0].update(source_count=2),
+        lambda m: m["sources"][1].update(release_namespace=m["sources"][0]["release_namespace"]),
+        lambda m: m["sources"].reverse(),
+        lambda m: m.pop("provenance"),
+    ],
+)
+def test_observation_verification_names_a_malformed_manifest(two_source_release, edit):
+    from xmatcher.releases.release_io import ReleaseError
+
+    _sealed(two_source_release, edit)
+    with pytest.raises(ReleaseError):
+        verify_observation_release(two_source_release)
+
+
+def test_observation_inventory_keeps_missing_and_refuses_impossible_positions(tmp_path) -> None:
+    frame = pl.DataFrame({"id": [1, 2, 3], "ra": [1.0, float("nan"), None], "dec": [0.0, 1.0, 2.0]})
+    source = _source(frame, ra_column="ra", dec_column="dec")
+    manifest = write_observation_release(tmp_path / "release", [source], provenance={})
+    inventory = pl.read_parquet(tmp_path / "release" / manifest["sources"][0]["inventory_path"])
+    assert inventory["ra_deg"].to_list() == [1.0, None, None]
+    assert inventory["native"].struct.field("ra").is_nan().to_list() == [False, True, None]
+    source = _source(frame.with_columns(dec=91.0), ra_column="ra", dec_column="dec")
+    with pytest.raises(ValueError, match="3 sources with impossible coordinates"):
+        write_observation_release(tmp_path / "other", [source], provenance={})
+    assert not (tmp_path / "other").exists()
+
+
+def test_verification_leaves_a_read_only_release_alone(two_source_release, monkeypatch) -> None:
+    from xmatcher.releases import release_io
+
+    original = release_io.DistinctKeys.__init__
+
+    def spill(self, parent, *, bucket_rows=1 << 21, fanout=64):
+        assert not parent.is_relative_to(two_source_release)
+        original(self, parent, bucket_rows=1, fanout=2)
+
+    monkeypatch.setattr(release_io.DistinctKeys, "__init__", spill)
+    verify_observation_release(two_source_release)

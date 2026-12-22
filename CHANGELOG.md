@@ -357,6 +357,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   bounded-memory match unannounced: candidates beyond the free disk are an
   error, and beyond the budget a warning (an error under
   `fallback_policy="error"`).
+- The bounded-memory path sizes its batches from the candidate pairs it counts
+  instead of the product of both row counts, and reads only the sky zones
+  within the radius: a sparse 20,000 × 20,000 match ran 1,600 batches, now 1.
+  Batches count rows at their size in memory, not compressed on disk.
+- A bounded-memory match with a `.hats` output deleted the files of an
+  existing directory of that name; like every writer, it now refuses a directory
+  that holds anything but a HATS tree.
+- `polars>=1.41.1` is required: every match failed with the 1.40 that
+  `xmatcher` allowed. CI now installs the wheel with its oldest allowed and its
+  newest dependencies and runs the README quickstart
+  (`scripts/quickstart.sh`).
+- A published release directory has the permissions of the umask, so a group
+  can read it (it was private to its writer), and its Parquet files are flushed
+  to disk before it appears.
+- Release writers check the provenance, metadata and mappings of every source
+  before they start: a date in the provenance failed after all the matching.
+  `radius_arcsec=3` and `3.0` give the same `release_id`.
+- `verify_observation_release` and `verify_candidate_release` reject repeated or
+  null IDs, impossible coordinates, unsorted candidate tables, missing or extra
+  columns, wrong separations and photometry of unknown sources, and name what is
+  wrong with a malformed manifest instead of raising `KeyError` or `TypeError`.
+  An observation release with an impossible coordinate is not written, and a NaN
+  coordinate counts as missing.
+- `write_candidate_release` defaults to a 1 GiB `memory_budget_bytes` (it was
+  64 MiB), and a failed release no longer promises a resume from work it
+  deleted.
 - A `.hats` match output records the first catalogue's epoch as
   `hats_coordinate_epoch`, also at a `target_epoch`: it keeps the catalogue
   positions.
@@ -404,6 +430,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   is unchanged, and `CrossMatch.close()` closes its resolver's sessions. The
   `sync`, `list`, `describe`, `discover`, `search`, `adopt`, `project-hats`,
   `export-hats`, `completion` and `doctor` commands load only a resolver.
+- `docs/install.md` shows how to install the CPU build of PyTorch on Linux,
+  where pip takes the CUDA one with more than 2 GB of NVIDIA packages.
+- The package ships `py.typed`, so type checkers read its annotations. The
+  source archive leaves out `docs/archive`, and the README's links also work on
+  PyPI.
+- `check_release.py --tag` requires `xmatcher.__version__`, a dated changelog
+  section of that version and an empty `[Unreleased]`; it passed without them.
+- **Breaking:** the release modules are the subpackage `xmatcher.releases`:
+  `xmatcher.releases.observations`, `.candidates`, `.association` and
+  `.release_io` (they were `xmatcher.observations` and so on). Their eleven
+  names, such as `write_candidate_release` and `source_inventory`, are no
+  longer exported from `xmatcher`: import them from their module.
+  [docs/releases.md](docs/releases.md) says what each publishes.
+- The release modules raise `ReleaseError` for invalid data or an invalid
+  release, `ReleaseExistsError` for a path that exists and `OptionError` for a
+  bad argument. All are `CrossMatchError`s, as `docs/api.md` promises for every
+  xmatcher error; they raised a bare `ValueError` or `FileExistsError`, and
+  both still catch them.
+- **Breaking:** the release schemas are `xmatch.observations.release.v2` and
+  `xmatch.candidates.release.v2` (0.7.3 wrote v1 of both). Readers of a v1
+  manifest need these changes:
+  - `write_observation_release` takes no `release_id`: like a candidate
+    release's, it is derived from the content. Both use a content digest of
+    each table, `xmatch.table.v1:<hex>`, defined in
+    [docs/releases.md](docs/releases.md#release-identity), so the same inputs
+    give the same ID with every Polars version, whatever the input files are
+    called.
+  - Observation sources have `<kind>_content` and no longer `name` or
+    `<kind>_schema`; candidate `files` entries have `content`. Checksums are
+    spelled `sha256:<hex>`.
+  - Candidate manifests have no `score_semantics`. Separations are outside the
+    ID; without a `target_epoch`, verification recomputes them.
 - HATS works with hats 0.12 and later: the `hats`, `hats-ray` and `all`
   extras and the Pixi environment require `hats>=0.12`, with no upper bound.
   The HATS writer (`ray-union`, `ray-anchor`, `write_hats`, mirrored
@@ -492,8 +550,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Observation releases hash each source ID once, read each source once, and
   check inventory uniqueness with hash-partitioned Arrow spill files instead
   of SQLite: a 3-band release of 1M rows takes about 8 s instead of 16 s.
-  Candidate releases write each source inventory once. Release bytes and IDs
-  are unchanged.
+  Candidate releases write each source inventory once.
 - Association components are built from Polars columns with
   `scipy.sparse.csgraph.connected_components` instead of a Python
   union-find: at 1M edges, construction takes about 4 s instead of 16 s and

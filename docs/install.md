@@ -26,6 +26,21 @@ With every optional backend:
 pip install "xmatcher[all]"
 ```
 
+On Linux, PyPI's PyTorch is the CUDA build, with more than 2 GB of NVIDIA
+packages. xmatcher matches on the CPU, so unless something else needs the GPU
+build, install the CPU one first; `xmatcher` then keeps it:
+
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install xmatcher
+```
+
+With [uv](https://docs.astral.sh/uv/), one command does the same:
+
+```bash
+uv pip install --torch-backend cpu xmatcher
+```
+
 From a source checkout:
 
 ```bash
@@ -73,7 +88,7 @@ release checks.
 ## Platform notes
 
 - torchsky publishes wheels for Linux x86_64 and macOS 14 or later on Apple
-  silicon. Elsewhere pip builds it from source, which needs a C++ compiler.
+  silicon, the platforms xmatcher is tested on. Elsewhere pip builds it from source, which needs a C++ compiler.
 - In a conda or Pixi environment, take PyTorch from conda-forge (the Pixi
   environment does). The PyPI PyTorch wheel bundles its own OpenMP runtime,
   which aborts the process on macOS when another OpenMP runtime is loaded.

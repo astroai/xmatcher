@@ -994,7 +994,9 @@ It rejects ID joins, `skyellipse` and the scoring matchers, `find="unique"`
 and `"mutual"`, N-way matching, post-filters, Bayesian priors and
 probabilistic scoring, extra-distance columns, per-pair epochs and
 diagnostics (an `OptionError`). Convert FITS inputs to Parquet first
-(`xmatcher convert`). The budget bounds an internal batch-memory proxy, not all
+(`xmatcher convert`). Up to a quarter of the budget holds the rows of each
+catalogue in memory at once, and the rest their pairs, counted before they are
+built, so batches shrink in crowded fields only. The budget does not cover all
 Python, Polars or OS memory, and scratch disk space is required. A budget
 with HATS or remote inputs, or with three or more catalogues, is an
 `OptionError`.

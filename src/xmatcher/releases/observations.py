@@ -9,24 +9,31 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import tempfile
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
 import polars as pl
 
-from .astro_utils import epoch_jyear_expr
+from ..astro_utils import epoch_jyear_expr
+from ..sources import CatalogueSource
 from .release_io import (
     DistinctKeys,
-    canonical_json,
+    ReleaseError,
     content_id,
+    count_rows,
     file_sha256,
+    json_object,
     json_text,
+    off_sky,
     publish_directory,
+    read_manifest,
     sha256_hex,
+    table_digest,
+    verify_table,
     write_durable,
 )
-from .sources import CatalogueSource
 
 # Persisted v1 wire names stay fixed across the package rename to preserve IDs.
 # v2 releases are content-addressed (v1 took a caller-chosen release_id).
@@ -103,7 +110,7 @@ _EVIDENCE_SCHEMA = {
 
 def _text(value: Any, name: str) -> str:
     if not isinstance(value, str) or not value or value != value.strip():
-        raise ValueError(f"{name} must be a non-empty string without surrounding whitespace")
+        raise ReleaseError(f"{name} must be a non-empty string without surrounding whitespace")
     return value
 
 
@@ -117,7 +124,7 @@ def namespaced_source_id(release_namespace: str, native_id: str | int) -> str:
     """Stable identity over the explicit release namespace and typed native ID."""
     _text(release_namespace, "release_namespace")
     if isinstance(native_id, bool) or not isinstance(native_id, (str, int)):
-        raise ValueError("native identifier must be a string or integer")
+        raise ReleaseError("native identifier must be a string or integer")
     if isinstance(native_id, str):
         _text(native_id, "native identifier")
     return f"{SOURCE_ID_SCHEMA_VERSION}:{_digest([release_namespace, type(native_id).__name__, native_id])}"
@@ -137,7 +144,7 @@ def _source_ids(release_namespace: str, values: pl.Series) -> pl.Series:
     value spelled exactly as ``json.dumps`` spells it, assembled by Polars.
     """
     if values.null_count():
-        raise ValueError("native identifier must be a string or integer")
+        raise ReleaseError("native identifier must be a string or integer")
     text = values.dtype == pl.String
     spelled = json_text(values, "native identifier") if text else values.cast(pl.String)
     prefix = json.dumps([release_namespace, "str" if text else "int"], separators=(",", ":"))
@@ -152,10 +159,10 @@ def _native(source: CatalogueSource) -> tuple[pl.LazyFrame, pl.Schema]:
     frame = source.lazy()
     schema = frame.collect_schema()
     if source.id_column not in schema:
-        raise ValueError(f"native id_column {source.id_column!r} is missing")
+        raise ReleaseError(f"native id_column {source.id_column!r} is missing")
     dtype = schema[source.id_column]
     if dtype != pl.String and not dtype.is_integer():
-        raise ValueError("native id_column must have string or integer dtype")
+        raise ReleaseError("native id_column must have string or integer dtype")
     return frame, schema
 
 
@@ -183,7 +190,7 @@ def _column(
     if name is None:
         return pl.lit(None, dtype=dtype)
     if name not in schema:
-        raise ValueError(f"mapped column {name!r} is missing")
+        raise ReleaseError(f"mapped column {name!r} is missing")
     return pl.col(name).cast(dtype)
 
 
@@ -195,8 +202,8 @@ def _inventory(
         pl.lit(source.release_namespace).alias("release_namespace"),
         pl.col(source.id_column).cast(pl.String).alias("native_id"),
         pl.lit(str(schema[source.id_column])).alias("native_id_type"),
-        _column(schema, source.ra_column).alias("ra_deg"),
-        _column(schema, source.dec_column).alias("dec_deg"),
+        _column(schema, source.ra_column).fill_nan(None).alias("ra_deg"),
+        _column(schema, source.dec_column).fill_nan(None).alias("dec_deg"),
         (
             epoch_jyear_expr(_column(schema, source.epoch_column), source.epoch_unit)
             if source.epoch_column
@@ -249,10 +256,10 @@ def _mapping(
     raw: Mapping[str, Any], allowed: set[str], required: tuple[str, ...]
 ) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
-        raise ValueError("measurement mappings must be dictionaries")
+        raise ReleaseError("measurement mappings must be dictionaries")
     unknown = set(raw) - allowed
     if unknown:
-        raise ValueError(f"unknown measurement mapping fields: {sorted(unknown)}")
+        raise ReleaseError(f"unknown measurement mapping fields: {sorted(unknown)}")
     for name in required:
         _text(raw.get(name), name)
     result = dict(raw)
@@ -270,13 +277,13 @@ def _mapping(
                 or not isinstance(value, (int, float))
                 or not math.isfinite(value)
             ):
-                raise ValueError(f"{name} must be finite")
+                raise ReleaseError(f"{name} must be finite")
     if result.get("zeropoint_jy") is not None and result["zeropoint_jy"] <= 0:
-        raise ValueError("zeropoint_jy must be positive")
+        raise ReleaseError("zeropoint_jy must be positive")
     if result.get("limit_sigma") is not None and result["limit_sigma"] <= 0:
-        raise ValueError("limit_sigma must be positive")
+        raise ReleaseError("limit_sigma must be positive")
     if result.get("limit_confidence") is not None and not 0 < result["limit_confidence"] < 1:
-        raise ValueError("limit_confidence must be between zero and one")
+        raise ReleaseError("limit_confidence must be between zero and one")
     if (
         result.get("observation_time_column") is not None
         or result.get("observation_time") is not None
@@ -364,7 +371,9 @@ def _photometry(source: CatalogueSource, schema: pl.Schema, key: str) -> list[li
         mapping = _mapping(raw, allowed, ("passband", "value_column", "unit"))
         mapping_id = _digest(mapping)
         if mapping_id in seen:
-            raise ValueError("duplicate photometry mapping creates duplicate measurement identity")
+            raise ReleaseError(
+                "duplicate photometry mapping creates duplicate measurement identity"
+            )
         seen.add(mapping_id)
         value = _column(schema, mapping["value_column"])
         missing = mapping.get("missing_values", [])
@@ -372,13 +381,13 @@ def _photometry(source: CatalogueSource, schema: pl.Schema, key: str) -> list[li
             isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item)
             for item in missing
         ):
-            raise ValueError("missing_values must be a list of finite numeric sentinels")
+            raise ReleaseError("missing_values must be a list of finite numeric sentinels")
         raw_error = _column(schema, mapping.get("error_column"))
         error_kind = mapping.get("error_kind", "sigma")
         if error_kind not in ("sigma", "variance", "inverse_variance"):
-            raise ValueError("error_kind must be sigma, variance or inverse_variance")
+            raise ReleaseError("error_kind must be sigma, variance or inverse_variance")
         if error_kind != "sigma" and not mapping.get("error_column"):
-            raise ValueError("variance and inverse_variance require an error_column")
+            raise ReleaseError("variance and inverse_variance require an error_column")
         raw_error_valid = raw_error.is_not_null() & raw_error.is_finite()
         raw_error_valid &= raw_error > 0 if error_kind == "inverse_variance" else raw_error >= 0
         # An inverse variance of 0 is the usual "no measurement" (SDSS, DESI,
@@ -400,7 +409,7 @@ def _photometry(source: CatalogueSource, schema: pl.Schema, key: str) -> list[li
             or status_char_index < 0
             or not mapping.get("status_column")
         ):
-            raise ValueError("status_char_index requires a zero-based index and status_column")
+            raise ReleaseError("status_char_index requires a zero-based index and status_column")
         if mapping.get("status_column"):
             status_values = mapping.get("status_values")
             if (
@@ -408,7 +417,7 @@ def _photometry(source: CatalogueSource, schema: pl.Schema, key: str) -> list[li
                 or not status_values
                 or not set(status_values.values()) <= _STATUSES
             ):
-                raise ValueError(
+                raise ReleaseError(
                     "status_column requires explicit status_values using canonical statuses"
                 )
             status = _column(schema, mapping["status_column"], pl.String)
@@ -443,7 +452,7 @@ def _photometry(source: CatalogueSource, schema: pl.Schema, key: str) -> list[li
         scale = mapping.get("flux_scale_jy")
         if scale is not None:
             if scale <= 0 or factor is not None or unit in {"ABmag", "Vegamag"}:
-                raise ValueError(
+                raise ReleaseError(
                     "flux_scale_jy must be positive and used with a native linear unit"
                 )
             _text(mapping.get("calibration_id"), "calibration_id")
@@ -578,15 +587,15 @@ def _evidence(source: CatalogueSource, schema: pl.Schema, key: str) -> list[list
         mapping = _mapping(raw, allowed, ("property", "value_column", "category", "method"))
         mapping_id = _digest(mapping)
         if mapping_id in seen:
-            raise ValueError("duplicate property evidence mapping")
+            raise ReleaseError("duplicate property evidence mapping")
         seen.add(mapping_id)
         if mapping["category"] not in _CATEGORIES:
-            raise ValueError(f"unsupported evidence category: {mapping['category']}")
+            raise ReleaseError(f"unsupported evidence category: {mapping['category']}")
         if mapping["category"] == "prediction":
             _text(mapping.get("model_id"), "prediction model_id")
         value_column = mapping["value_column"]
         if value_column not in schema:
-            raise ValueError(f"mapped column {value_column!r} is missing")
+            raise ReleaseError(f"mapped column {value_column!r} is missing")
         dtype = schema[value_column]
         if dtype.is_nested():
             native_value = pl.col(value_column).map_elements(
@@ -635,19 +644,34 @@ def validate_source_inventory(path: str | Path) -> None:
 
     The column is read in Arrow batches; up to two million IDs are checked in
     memory, and larger inventories are hash-partitioned into temporary spill
-    files beside ``path`` (see :class:`~xmatcher.release_io.DistinctKeys`).
+    files beside ``path`` (see :class:`~xmatcher.releases.release_io.DistinctKeys`).
     """
+    _check_ids(Path(path), "source_id", Path(path).parent)
+
+
+def _check_ids(path: Path, column: str, scratch: Path) -> None:
+    """Refuse a null or repeated ID; past two million, spill files go to ``scratch``."""
     import pyarrow.parquet as pq
 
-    path = Path(path)
-    with DistinctKeys(path.parent) as keys:
-        for batch in pq.ParquetFile(path).iter_batches(batch_size=65536, columns=["source_id"]):
+    what = "native identity in release_namespace" if column == "source_id" else column
+    with DistinctKeys(scratch) as keys, pq.ParquetFile(path) as table:
+        for batch in table.iter_batches(batch_size=65536, columns=[column]):
             ids = pl.DataFrame(pl.from_arrow(batch))
-            if ids["source_id"].null_count():
-                raise ValueError("null native identity in release_namespace")
+            if ids[column].null_count():
+                raise ReleaseError(f"null {what}")
             keys.add(ids)
         if keys.repeated():
-            raise ValueError("duplicate native identity in release_namespace")
+            raise ReleaseError(f"duplicate {what}")
+
+
+def _check_positions(inventory: Path, namespace: str) -> None:
+    """Refuse a source whose coordinates are given but are no sky position."""
+    off = count_rows(pl.scan_parquet(inventory), off_sky().fill_null(False))
+    if off:
+        raise ReleaseError(
+            f"{namespace} has {off:,} sources with impossible coordinates: right ascension must be "
+            "finite and declination within 90 degrees"
+        )
 
 
 def _write_source_shards(source: CatalogueSource, shard: Path) -> dict[str, Path]:
@@ -676,6 +700,7 @@ def _write_source_shards(source: CatalogueSource, shard: Path) -> dict[str, Path
         sinks.append(keyed.select(key, *mapped).sink_parquet(measured, lazy=True))
     pl.collect_all(sinks, engine="streaming")
     validate_source_inventory(paths["inventory"])
+    _check_positions(paths["inventory"], str(source.release_namespace))
     if photometry or evidence:
         base = pl.scan_parquet(measured)
         _concat(base, photometry, _PHOTOMETRY_SCHEMA).sink_parquet(
@@ -691,6 +716,48 @@ def _write_source_shards(source: CatalogueSource, shard: Path) -> dict[str, Path
     return paths
 
 
+def _manifest_entry(source: CatalogueSource) -> dict[str, Any]:
+    """One source's manifest entry before its shards, with its mappings checked."""
+    _, schema = _native(source)
+    metadata = {
+        name: getattr(source, name)
+        for name in (
+            "id_column",
+            "ra_column",
+            "dec_column",
+            "epoch",
+            "epoch_column",
+            "epoch_unit",
+            "observer",
+            "frame",
+            "pm_ra_column",
+            "pm_dec_column",
+            "parallax_column",
+            "radial_velocity_column",
+            "ra_err_column",
+            "dec_err_column",
+            "corr_column",
+            "astrometric_covariance_columns",
+            "pos_err_units",
+            "default_pos_error_arcsec",
+        )
+    }
+    for name in ("epoch", "default_pos_error_arcsec"):
+        if metadata[name] is not None:
+            metadata[name] = float(metadata[name])
+    entry = {
+        "release_namespace": source.release_namespace,
+        "release_metadata": source.release_metadata,
+        "source_metadata": metadata,
+        "photometry": source.photometry,
+        "property_evidence": source.property_evidence,
+    }
+    entry = json_object(entry, f"the metadata of source {source.release_namespace!r}")
+    _photometry(source, schema, "source_id")
+    _evidence(source, schema, "source_id")
+    return entry
+
+
 def write_observation_release(
     path: str | Path,
     sources: Iterable[CatalogueSource],
@@ -700,76 +767,40 @@ def write_observation_release(
     """Stream per-namespace Parquet shards and atomically publish a manifest.
 
     The ``release_id`` is derived from the manifest content (schema version,
-    provenance, per-source metadata and every shard's path, checksum, row
-    count and Parquet schema), so a changed shard or manifest cannot keep it.
+    provenance, per-source metadata and every shard's path, row count and
+    content digest), so a changed shard or manifest cannot keep it, and
+    another Parquet writer of the same tables gives the same one.
     Never replace a release. Duplicate namespaces/native IDs fail publication.
     Provenance must supply real acquisition/checksum/software facts; this
     function records it without claiming independent verification of upstreams.
     """
-    if not isinstance(provenance, Mapping):
-        raise ValueError("provenance must be a mapping")
+    checked = json_object(provenance, "provenance")
+    catalogues = [(source, _manifest_entry(source)) for source in sources]
+    if not catalogues:
+        raise ReleaseError("sources must contain at least one explicit catalogue")
+    namespaces = [entry["release_namespace"] for _, entry in catalogues]
+    if len(set(namespaces)) != len(namespaces):
+        raise ReleaseError(
+            "each release_namespace must occur once; concatenate same-release inputs explicitly"
+        )
     with publish_directory(path, what="observation release") as temporary:
         manifest: dict[str, Any] = {
             "schema_version": OBSERVATION_RELEASE_SCHEMA_VERSION,
-            "provenance": dict(provenance),
+            "provenance": checked,
             "sources": [],
         }
-        namespaces: set[str] = set()
-        for index, source in enumerate(sources):
-            namespace = _text(source.release_namespace, "release_namespace")
-            if namespace in namespaces:
-                raise ValueError(
-                    "each release_namespace must occur once; concatenate same-release inputs explicitly"
-                )
-            namespaces.add(namespace)
+        for index, (source, entry) in enumerate(catalogues):
             shard = temporary / f"source-{index:04d}"
             shard.mkdir()
-            entry = {
-                "name": source.name,
-                "release_namespace": namespace,
-                "release_metadata": source.release_metadata,
-                "source_metadata": {
-                    name: getattr(source, name)
-                    for name in (
-                        "id_column",
-                        "ra_column",
-                        "dec_column",
-                        "epoch",
-                        "epoch_column",
-                        "epoch_unit",
-                        "observer",
-                        "frame",
-                        "pm_ra_column",
-                        "pm_dec_column",
-                        "parallax_column",
-                        "radial_velocity_column",
-                        "ra_err_column",
-                        "dec_err_column",
-                        "corr_column",
-                        "astrometric_covariance_columns",
-                        "pos_err_units",
-                        "default_pos_error_arcsec",
-                    )
-                },
-                "photometry": source.photometry,
-                "property_evidence": source.property_evidence,
-            }
             for kind, destination in _write_source_shards(source, shard).items():
                 count = pl.scan_parquet(destination).select(pl.len()).collect().item()
                 entry[f"{kind}_path"] = str(destination.relative_to(temporary))
                 entry[f"{kind}_count"] = count
+                entry[f"{kind}_content"] = table_digest(destination)
                 entry[f"{kind}_sha256"] = file_sha256(destination)
-                entry[f"{kind}_schema"] = {
-                    name: str(dtype)
-                    for name, dtype in pl.scan_parquet(destination).collect_schema().items()
-                }
             entry["source_count"] = entry["inventory_count"]
             manifest["sources"].append(entry)
-        if not manifest["sources"]:
-            raise ValueError("sources must contain at least one explicit catalogue")
-        # Round-trip through JSON so the identity hashes what verification reads.
-        manifest = json.loads(canonical_json(manifest))
-        manifest["release_id"] = content_id(OBSERVATION_RELEASE_SCHEMA_VERSION, manifest)
+        manifest["release_id"] = content_id(OBSERVATION_RELEASE_SCHEMA_VERSION, _identity(manifest))
         write_durable(
             temporary / "manifest.json",
             (json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n").encode(),
@@ -778,43 +809,117 @@ def write_observation_release(
 
 
 _MANIFEST_KEYS = {"schema_version", "release_id", "provenance", "sources"}
+_INVENTORY_SCHEMA = {
+    "source_id": pl.String,
+    "release_namespace": pl.String,
+    "native_id": pl.String,
+    "native_id_type": pl.String,
+    "ra_deg": pl.Float64,
+    "dec_deg": pl.Float64,
+    "epoch_jyear": pl.Float64,
+    "native": pl.Struct,  # the source's own columns
+}
+_SHARDS = {
+    "inventory": _INVENTORY_SCHEMA,
+    "photometry": _PHOTOMETRY_SCHEMA,
+    "evidence": _EVIDENCE_SCHEMA,
+}
+_SOURCE_KEYS = {
+    "release_namespace",
+    "release_metadata",
+    "source_metadata",
+    "photometry",
+    "property_evidence",
+    "source_count",
+    *(f"{kind}_{field}" for kind in _SHARDS for field in ("path", "count", "content", "sha256")),
+}
+
+
+def _identity(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """The manifest minus its ID and the checksums of the shards' bytes."""
+    kept = {key: value for key, value in manifest.items() if key != "release_id"}
+    kept["sources"] = [
+        {key: value for key, value in entry.items() if not key.endswith("_sha256")}
+        for entry in manifest["sources"]
+    ]
+    return kept
 
 
 def verify_observation_release(path: str | Path) -> dict[str, Any]:
-    """Verify shard checksums, row counts, Parquet schemas and the release identity.
+    """Verify a release's shards, their relations and the release identity.
 
-    The ``release_id`` must equal the content identity recomputed from the
-    manifest, so an edited manifest (for example re-recorded shard
-    checksums) is refused even when its shards match it.
+    Checks each shard's checksum, exact columns, row count and content digest;
+    that the ``release_id`` is the one recomputed from the manifest, so an
+    edited manifest is refused even when its shards match it; that every
+    source ID, measurement ID and evidence ID is present once; that
+    coordinates are possible; and that photometry and evidence hold one row
+    per mapping of each source and no other. Raises
+    :class:`~xmatcher.releases.release_io.ReleaseError`.
     """
     root = Path(path).resolve()
-    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-    if not isinstance(manifest, dict) or manifest.get("schema_version") != (
-        OBSERVATION_RELEASE_SCHEMA_VERSION
+    manifest = read_manifest(
+        root, OBSERVATION_RELEASE_SCHEMA_VERSION, _MANIFEST_KEYS, "observation release"
+    )
+    sources = manifest["sources"]
+    if not isinstance(sources, list) or not sources:
+        raise ReleaseError("observation release lists no sources")
+    for index, source in enumerate(sources):
+        if not isinstance(source, dict) or set(source) != _SOURCE_KEYS:
+            raise ReleaseError(f"observation release source fields must be {sorted(_SOURCE_KEYS)}")
+        for kind, columns in _SHARDS.items():
+            name = f"source-{index:04d}/{kind}.parquet"
+            if source[f"{kind}_path"] != name or not (root / name).resolve().is_relative_to(root):
+                raise ReleaseError(
+                    f"observation shard {source[f'{kind}_path']!r} must be {name!r}, inside the "
+                    "release directory"
+                )
+            verify_table(
+                root / name,
+                name,
+                columns,
+                rows=source[f"{kind}_count"],
+                content=source[f"{kind}_content"],
+                sha256=source[f"{kind}_sha256"],
+            )
+    if manifest["release_id"] != content_id(
+        OBSERVATION_RELEASE_SCHEMA_VERSION, _identity(manifest)
     ):
-        raise ValueError("unsupported observation release schema")
-    if set(manifest) != _MANIFEST_KEYS:
-        raise ValueError(f"observation release manifest fields must be {sorted(_MANIFEST_KEYS)}")
-    if not isinstance(manifest["sources"], list) or not manifest["sources"]:
-        raise ValueError("observation release lists no sources")
-    for source in manifest["sources"]:
-        for kind in ("inventory", "photometry", "evidence"):
-            relative = Path(source[f"{kind}_path"])
-            candidate = (root / relative).resolve()
-            if relative.is_absolute() or not candidate.is_relative_to(root):
-                raise ValueError("observation shard path escapes release directory")
-            if file_sha256(candidate) != source[f"{kind}_sha256"]:
-                raise ValueError(f"checksum mismatch for {relative}")
-            frame = pl.scan_parquet(candidate)
-            schema = {name: str(dtype) for name, dtype in frame.collect_schema().items()}
-            if (
-                schema != source[f"{kind}_schema"]
-                or frame.select(pl.len()).collect().item() != source[f"{kind}_count"]
-            ):
-                raise ValueError(f"schema/count mismatch for {relative}")
-        if source["source_count"] != source["inventory_count"]:
-            raise ValueError("observation release source_count mismatch")
-    identity = {key: value for key, value in manifest.items() if key != "release_id"}
-    if manifest["release_id"] != content_id(OBSERVATION_RELEASE_SCHEMA_VERSION, identity):
-        raise ValueError("observation release identity mismatch")
+        raise ReleaseError("observation release identity mismatch")
+    namespaces = [_text(source["release_namespace"], "release_namespace") for source in sources]
+    if len(set(namespaces)) != len(namespaces):
+        raise ReleaseError("each release_namespace must occur once")
+    for index, source in enumerate(sources):
+        _verify_source(root / f"source-{index:04d}", source)
     return manifest
+
+
+def _verify_source(shard: Path, source: dict[str, Any]) -> None:
+    """Check one source's tables against each other, given that each is intact."""
+    namespace, count = source["release_namespace"], source["inventory_count"]
+    if source["source_count"] != count:
+        raise ReleaseError("observation release source_count mismatch")
+    inventory = pl.scan_parquet(shard / "inventory.parquet")
+    _check_positions(shard / "inventory.parquet", namespace)
+    if count_rows(inventory, pl.col("native_id").is_null()):
+        raise ReleaseError(f"{namespace} has a source without a native ID")
+    records = (
+        ("photometry", "photometry", "measurement_id"),
+        ("evidence", "property_evidence", "evidence_id"),
+    )
+    with tempfile.TemporaryDirectory(prefix="xmatcher-verify-") as scratch:
+        _check_ids(shard / "inventory.parquet", "source_id", Path(scratch))
+        for kind, mappings, column in records:
+            path = shard / f"{kind}.parquet"
+            if not isinstance(source[mappings], list) or (
+                source[f"{kind}_count"] != count * len(source[mappings])
+            ):
+                raise ReleaseError(f"{namespace} must have one {kind} row per source and mapping")
+            _check_ids(path, column, Path(scratch))
+            known = inventory.select("source_id")
+            orphans = pl.scan_parquet(path).join(known, on="source_id", how="anti")
+            if orphans.select(pl.len()).collect(engine="streaming").item():
+                raise ReleaseError(f"{namespace} has {kind} rows of unknown sources")
+    for kind in _SHARDS:
+        rows = pl.scan_parquet(shard / f"{kind}.parquet")
+        if count_rows(rows, pl.col("release_namespace") != namespace):
+            raise ReleaseError(f"{kind} rows of {namespace} name another release_namespace")
