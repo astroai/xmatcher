@@ -25,6 +25,7 @@ from .common import (
     new_parser,
     non_negative_float,
     positive_int,
+    reword_options,
     setup_logging,
     split_csv,
 )
@@ -603,7 +604,8 @@ def run_qa_match(argv: Sequence[str]) -> int:
 
 
 def run_convert(argv: Sequence[str]) -> int:
-    args = build_convert_parser().parse_args(list(argv))
+    parser = build_convert_parser()
+    args = parser.parse_args(list(argv))
     setup_logging(args.verbose)
     console = make_console(no_color=bool(args.no_color))
 
@@ -634,4 +636,4 @@ def run_convert(argv: Sequence[str]) -> int:
         )
         return EXIT_OK
 
-    return guarded(None, console, body)
+    return guarded(None, console, body, reword=lambda message: reword_options(message, parser))

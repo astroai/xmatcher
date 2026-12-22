@@ -93,9 +93,7 @@ from .scoring import (
     _ml_score,
     _pick_best_per_primary,
 )
-from .sources import (
-    CatalogueSource,
-)
+from .sources import CatalogueSource, position_error_to_arcsec_factor
 
 logger = logging.getLogger(__name__)
 
@@ -352,6 +350,13 @@ def _validate_coordinate_frames(
         check_units(source)
         validate_epoch_unit(source.epoch_unit)
         validate_observer(source.observer)
+        position_error_to_arcsec_factor(source.pos_err_units)
+        error = source.default_pos_error_arcsec
+        if error is not None and not (math.isfinite(error) and error >= 0):
+            raise OptionError(
+                f"default_pos_error_arcsec must be a non-negative number of arcseconds; '{source.name}' "
+                f"has {error:g}."
+            )
     frames = set()
     for source in sources:
         if (
@@ -1831,13 +1836,13 @@ def sky_match(
 
     if spec.match_method == "likelihood-ratio":
         if not spec.lr_magnitude_column:
-            raise CrossMatchError(
+            raise OptionError(
                 "match_method='likelihood-ratio' requires lr_magnitude_column to be set "
                 "(the magnitude column for background density estimation)."
             )
     elif spec.match_method in ("ml", "xgb"):
         if not spec.ml_color_columns:
-            raise CrossMatchError(f"match_method={spec.match_method!r} requires ml_color_columns")
+            raise OptionError(f"match_method={spec.match_method!r} requires ml_color_columns")
         _ml_classifier(spec.match_method)
     require_error_columns(spec, left_src, right_src)
 

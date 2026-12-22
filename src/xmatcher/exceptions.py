@@ -5,9 +5,9 @@ from :class:`CrossMatchError` so callers can catch the full family with a
 single ``except CrossMatchError``. Exceptions that are never raised by the
 current implementation have been pruned to keep the surface honest.
 
-:class:`InputError` carries an optional ``source`` attribute — the user-supplied
-identifier that triggered the failure — so the CLI's error handler can offer
-"did you mean?" suggestions without regex-parsing the rendered message.
+:class:`InputError` carries an optional ``source`` attribute, the user-supplied
+identifier that triggered the failure. For an :class:`UnknownCatalogueError` the
+CLI offers "did you mean?" suggestions from it.
 """
 
 from __future__ import annotations
@@ -16,9 +16,8 @@ from __future__ import annotations
 class CrossMatchError(Exception):
     """Base class for every public xmatcher exception.
 
-    Subclasses may attach an optional ``source`` attribute — the
-    user-supplied identifier that triggered the failure — so the CLI's
-    error handler can offer "did you mean?" suggestions.
+    Subclasses may attach an optional ``source`` attribute, the
+    user-supplied identifier that triggered the failure.
     """
 
     source: str | None = None
@@ -32,14 +31,16 @@ class InputError(CrossMatchError):
     """Raised when an input file/frame is unreadable or unusable.
 
     The optional ``source`` attribute (keyword-only) holds the user-supplied
-    identifier that triggered the failure, when one is available. The CLI's
-    error-handler uses it to render a "did you mean?" suggestion against the
-    known catalogue name space without having to regex-parse the message.
+    identifier that triggered the failure, when one is available.
     """
 
     def __init__(self, message: str, *, source: str | None = None) -> None:
         super().__init__(message)
         self.source = source
+
+
+class UnknownCatalogueError(InputError):
+    """Raised when ``source`` names no file, HATS directory or known catalogue."""
 
 
 class OptionError(CrossMatchError, ValueError):

@@ -45,6 +45,16 @@ def healpix29(ra_deg: ArrayLike, dec_deg: ArrayLike, *, label: str = "coordinate
     return np.asarray(cells, dtype=np.int64)
 
 
+def wrapped_ra(ra_deg: np.ndarray) -> np.ndarray:
+    """Right ascensions in [0, 360), as HATS stores them; those already there are unchanged."""
+    outside = (ra_deg < 0.0) | (ra_deg >= 360.0)
+    if not outside.any():
+        return ra_deg
+    wrapped = np.mod(ra_deg, 360.0).astype(ra_deg.dtype)
+    # A small negative angle rounds to 360.
+    return np.where(outside, np.where(wrapped >= 360.0, 0, wrapped), ra_deg).astype(ra_deg.dtype)
+
+
 def healpix(
     ra_deg: ArrayLike, dec_deg: ArrayLike, order: int, *, label: str = "coordinates"
 ) -> np.ndarray:
@@ -54,4 +64,4 @@ def healpix(
     return healpix29(ra_deg, dec_deg, label=label) >> (2 * (ORDER29 - int(order)))
 
 
-__all__ = ["HEALPIX29", "ORDER29", "healpix", "healpix29"]
+__all__ = ["HEALPIX29", "ORDER29", "healpix", "healpix29", "wrapped_ra"]

@@ -57,11 +57,22 @@ import pyarrow.parquet as pq
 from .astro_utils import JYEAR_PLAUSIBLE_RANGE, find_coord_columns
 from .csv_input import CSV_SEPARATORS
 from .exceptions import InputError, OptionError
-from .hats_properties import declared_epoch, hats_properties, partition_rel, write_hats_metadata
-from .healpix import HEALPIX29, healpix29
-from .io_utils import FITS_SUFFIXES, file_suffix
+from .hats_properties import (
+    declared_epoch,
+    hats_properties,
+    partition_rel,
+    reading_partitions,
+    write_hats_metadata,
+)
+from .healpix import HEALPIX29, healpix29, wrapped_ra
+from .inputs import check_units
+from .io_utils import FITS_SUFFIXES, file_suffix, fits_units
+from .sources import CatalogueSource
 
 logger = logging.getLogger(__name__)
+#: Partition size at which a HEALPix cell of a HATS output is split, and the deepest order.
+HATS_SPLIT_ROWS = 1_000_000
+HATS_MAX_ORDER = 10
 #: Files of HATS trees and Parquet datasets besides the Parquet ones.
 _TREE_FILES = {
     *("hats.properties", "properties", "collection.properties", "partition_info.csv"),
@@ -240,7 +251,8 @@ def _open_source(
         assert_sync_complete(root)
         props = _read_properties(root)
         files = _hats_partition_files(root)
-        schema = pq.read_schema(files[0] if files else _empty_hats_metadata(root))
+        with reading_partitions(files[:1]):
+            schema = pq.read_schema(files[0] if files else _empty_hats_metadata(root))
         # Hive columns are not data; the spatial index is dropped unless asked.
         drop = {"Norder", "Dir", "Npix"} | (set() if keep_healpix29 else {HEALPIX29})
         names = cols if cols is not None else [n for n in schema.names if n not in drop]
@@ -251,9 +263,10 @@ def _open_source(
 
         def hats_batches(subset: Sequence[str] | None = None) -> Iterator[pa.RecordBatch]:
             for f in files:
-                yield from pq.ParquetFile(f).iter_batches(
-                    batch_size=batch_rows, columns=list(subset or names)
-                )
+                with reading_partitions([f]):
+                    yield from pq.ParquetFile(f).iter_batches(
+                        batch_size=batch_rows, columns=list(subset or names)
+                    )
 
         return _Source("hats", schema, hats_batches, props)
     if fmt == "csv":
@@ -572,8 +585,16 @@ class _FitsTableWriter:
 
 
 def _radec(batch: pa.RecordBatch, ra: str, dec: str) -> tuple[np.ndarray, np.ndarray]:
-    r = batch.column(ra).cast(pa.float64()).to_numpy(zero_copy_only=False)
-    d = batch.column(dec).cast(pa.float64()).to_numpy(zero_copy_only=False)
+    try:
+        r, d = (
+            batch.column(name).cast(pa.float64()).to_numpy(zero_copy_only=False)
+            for name in (ra, dec)
+        )
+    except (pa.ArrowInvalid, pa.ArrowNotImplementedError) as exc:
+        raise InputError(
+            f"The coordinates ({ra}, {dec}) are not numbers in decimal degrees; convert "
+            "sexagesimal text first, e.g. with astropy.coordinates.SkyCoord."
+        ) from exc
     bad = ~(np.isfinite(r) & np.isfinite(d) & (np.abs(d) <= 90.0))
     if bad.any():
         raise InputError(
@@ -677,6 +698,11 @@ def _write_hats(
                 continue
             batch = _conform(batch, source.schema)
             h29 = healpix29(*_radec(batch, ra, dec))
+            index = batch.schema.get_field_index(ra)
+            values = batch.column(index).to_numpy(zero_copy_only=False)
+            if (wrapped := wrapped_ra(values)) is not values:
+                field = source.schema.field(index)
+                batch = batch.set_column(index, field, pa.array(wrapped, type=field.type))
             leaf = np.searchsorted(starts, h29 >> shift29, side="right") - 1
             full = pa.RecordBatch.from_arrays(
                 [*batch.columns, pa.array(h29, pa.int64())], schema=out_schema
@@ -881,8 +907,8 @@ def convert(
     hdu: int | str | None = None,
     ra_column: str | None = None,
     dec_column: str | None = None,
-    hats_split_rows: int = 1_000_000,
-    hats_max_order: int = 10,
+    hats_split_rows: int = HATS_SPLIT_ROWS,
+    hats_max_order: int = HATS_MAX_ORDER,
     keep_healpix29: bool = False,
     batch_rows: int = 262_144,
     spill_rows: int = 4_000_000,
@@ -936,11 +962,30 @@ def convert(
             f"epoch is recorded only in a HATS output; '{dst}' is {dst_fmt}. Keep the epoch "
             "in a column, or write a .hats output."
         )
+    for given, wanted, side, path, fmt in (
+        ({f"hdu={hdu!r}": hdu is not None}, "fits", "input", src, src_fmt),
+        ({"keep_healpix29": keep_healpix29}, "hats", "input", src, src_fmt),
+        (
+            {
+                "ra_column": ra_column is not None,
+                "dec_column": dec_column is not None,
+                "hats_split_rows": hats_split_rows != HATS_SPLIT_ROWS,
+                "hats_max_order": hats_max_order != HATS_MAX_ORDER,
+            },
+            "hats",
+            "output",
+            dst,
+            dst_fmt,
+        ),
+    ):
+        names = [name for name, is_given in given.items() if is_given]
+        if names and fmt != wanted:
+            raise OptionError(
+                f"{names[0]} is an option of a {wanted.upper()} {side}, and '{path}' is {fmt}."
+            )
     if dst_p.exists() or dst_p.is_symlink():
         if not overwrite:
-            raise InputError(
-                f"Output '{dst}' exists; pass overwrite=True (--overwrite) to replace it."
-            )
+            raise InputError(f"Output '{dst}' exists; pass overwrite=True to replace it.")
         if dst_p.resolve() == src_p.resolve():
             raise InputError("Input and output are the same path.")
         if other := _other_file(dst_p):
@@ -979,6 +1024,15 @@ def convert(
     try:
         if dst_fmt == "hats":
             ra, dec = _position_columns(source, ra_column, dec_column)
+            check_units(
+                CatalogueSource(
+                    name=src_p.stem,
+                    is_local=True,
+                    ra_column=ra,
+                    dec_column=dec,
+                    column_units=fits_units(src_p, hdu) if src_fmt == "fits" else {},
+                )
+            )
             tmp.mkdir(parents=True)
             rows, partitions = _write_hats(
                 source,

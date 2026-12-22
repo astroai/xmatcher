@@ -575,6 +575,23 @@ def _catalogue_schema(storage: Storage, rel: str) -> dict[str, pl.DataType]:
         return {}
 
 
+def _tree_schema(
+    storage: Storage, rel: str, parts: Sequence[PartitionPlan]
+) -> tuple[str, dict[str, pl.DataType]]:
+    """The file that gives a tree's schema, and that schema ('{}' when unreadable).
+
+    It is the first partition or, in a tree without rows, ``_common_metadata``.
+    """
+    if parts:
+        return parts[0].rel, _catalogue_schema(storage, parts[0].rel)
+    prefix = f"{rel}/" if rel else ""
+    file, schema = "", {}
+    for file in (f"{prefix}dataset/_common_metadata", f"{prefix}_common_metadata"):
+        if schema := _catalogue_schema(storage, file):
+            break
+    return file, schema
+
+
 def _partition_rows(part: PartitionPlan, storage: Storage) -> int:
     """A partition's rows, from its footers: read once, then kept in ``est_rows``."""
     if part.est_rows is None:
@@ -769,15 +786,7 @@ def build_union_plan(
             )
         parts.sort(key=lambda p: (p.order, p.pix))
         _prefetch_rows([(part, storage) for part in parts])
-        schema_rel = (
-            parts[0].rel
-            if parts
-            else (f"{rel}/dataset/_common_metadata" if rel else "dataset/_common_metadata")
-        )
-        schema = _catalogue_schema(storage, schema_rel)
-        if not parts and not schema:
-            schema_rel = f"{rel}/_common_metadata" if rel else "_common_metadata"
-            schema = _catalogue_schema(storage, schema_rel)
+        schema_rel, schema = _tree_schema(storage, rel, parts)
         if "file_loc" in schema:  # partition_info-style file is not data
             schema = {}
         cols = list(schema)
@@ -1524,6 +1533,7 @@ def _block_combos(
     centre_out: list[int] = []
     src_out: list[str] = []
     planned = 0
+    capped = 0
 
     for bi in range(len(centre_ra)):
         nbrs: list[tuple[np.ndarray, np.ndarray]] = []  # (sorted idx, sep)
@@ -1604,6 +1614,7 @@ def _block_combos(
                     if neighbor not in visited:
                         visited.add(neighbor)
                         heapq.heappush(frontier, state(neighbor))
+            capped += 1
             if require_source_coverage:
                 for k, (candidates, _) in enumerate(nbrs):
                     retained = {combo[k] for combo in ordered if combo[k] >= 0}
@@ -1627,6 +1638,14 @@ def _block_combos(
                 cat_sep[k].extend([math.nan] * len(mates))
         src_out.extend(["+".join(map(str, labels))] * len(ordered))
 
+    if capped:
+        logger.warning(
+            "%s: %d sources have more counterpart combinations than "
+            "--max-combinations-per-source=%d; only their closest ones are kept.",
+            block_label,
+            capped,
+            max_combinations_per_source,
+        )
     return (
         {k: np.asarray(ids, dtype=np.int64) for k, ids in cat_sel.items()},
         {k: np.asarray(seps, dtype=float) for k, seps in cat_sep.items()},

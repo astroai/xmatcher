@@ -35,6 +35,7 @@ _EXPORTS = {
     "ConfigError": "exceptions",
     "ReadOnlyRootError": "exceptions",
     "InputError": "exceptions",
+    "UnknownCatalogueError": "exceptions",
     "OptionError": "exceptions",
     "UnknownOptionError": "exceptions",
     "TapError": "exceptions",
@@ -64,6 +65,7 @@ __all__ = [
     "ConfigError",
     "ReadOnlyRootError",
     "InputError",
+    "UnknownCatalogueError",
     "OptionError",
     "UnknownOptionError",
     "TapError",
@@ -106,6 +108,7 @@ if TYPE_CHECKING:
         ReadOnlyRootError,
         StiltsError,
         TapError,
+        UnknownCatalogueError,
         UnknownOptionError,
     )
     from .hats_export import export_hats, scan_hats

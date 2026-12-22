@@ -396,11 +396,11 @@ def _sigma_expr(src: CatalogueSource, alias: str) -> pl.Expr:
         if src.default_pos_error_arcsec is not None
         else None
     )
-    errors = (src.ra_err_column, src.dec_err_column)
-    if not all(errors) and src.astrometric_covariance_columns:
-        errors = tuple(src.astrometric_covariance_columns[k] for k in ("ra_error", "dec_error"))
+    errors = [name for name in (src.ra_err_column, src.dec_err_column) if name]
+    if len(errors) < 2 and src.astrometric_covariance_columns:
+        errors = [src.astrometric_covariance_columns[k] for k in ("ra_error", "dec_error")]
         factor = position_error_to_arcsec_factor("mas")
-    if all(errors):
+    if len(errors) == 2:
         ra_error, dec_error = (pl.col(name).cast(pl.Float64) * factor for name in errors)
         sigma = (ra_error**2 + dec_error**2).sqrt()
         if floor is not None:
@@ -425,12 +425,17 @@ def _validate_sigma(lf: pl.LazyFrame, column: str, src: CatalogueSource) -> None
         )
 
 
-def _stranded_error(src: CatalogueSource, count: int) -> CrossMatchError:
+def _stranded_error(src: CatalogueSource, count: int, match_method: str) -> CrossMatchError:
+    # The prior widens positional errors, which an angular match does not read.
+    prior = (
+        ""
+        if match_method == "angular-separation"
+        else "set pm_prior to give them the drift prior, "
+    )
     return CrossMatchError(
         f"'{src.name}' needs finite proper motion for rows away from target_epoch "
-        f"({count} rows have none); set pm_prior to give them the drift prior, "
-        "fill their motion with fill_missing_motion(), or supply an explicitly "
-        "stationary model."
+        f"({count} rows have none); {prior}fill their motion with fill_missing_motion(), "
+        "or supply an explicitly stationary model."
     )
 
 
@@ -602,7 +607,9 @@ def align_to_epoch(
     undated, still = int(stats["undated"]), 0 if pm_prior else int(stats["still"])
     if undated or still:
         if strict or require_motion:
-            raise _undated_error(src, undated) if undated else _stranded_error(src, still)
+            if undated:
+                raise _undated_error(src, undated)
+            raise _stranded_error(src, still, match_method)
         if still:
             _report_missing_motion(src, "target epoch", still, int(stats["rows"]), pm_prior=False)
         if undated:

@@ -16,13 +16,19 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 
 from .. import __version__
-from ..exceptions import ConfigError, CrossMatchError, OptionError, UnknownOptionError
+from ..exceptions import (
+    ConfigError,
+    CrossMatchError,
+    OptionError,
+    UnknownCatalogueError,
+    UnknownOptionError,
+)
 
 if TYPE_CHECKING:
     from ..crossmatch import CrossMatch
@@ -482,6 +488,37 @@ def load_crossmatch(config_file: str | Path | None, console: Console) -> CrossMa
         return None
 
 
+_KEYWORD_RE = re.compile(
+    r"(?<![\w./\-])(?P<name>[a-z][a-z_]*[a-z]\d*)(?:_(?P<n>[1-9]\d*|N|<n>))?"
+    r"(?:=(?P<value>'[^']*'|\"[^\"]*\"|[\w.]*\w))?(?![\w(/]|\.\w)"
+)
+
+
+def reword_options(
+    message: str, parser: argparse.ArgumentParser, *, numbered: Collection[str] = ()
+) -> str:
+    """``message`` from the library with its keywords written as ``parser``'s options.
+
+    ``numbered`` are the keywords of one catalogue (``--ra-column-N``). A
+    keyword that is also a word (``matches``) is one only with a value.
+    """
+    options = {a.dest: a.option_strings[-1] for a in parser._actions if a.option_strings}
+
+    def option(found: re.Match[str]) -> str:
+        name, n, value = found["name"], found["n"], found["value"]
+        if name in numbered and (n or ("_" in name and name not in options)):
+            text = f"--{name.replace('_', '-')}-{'N' if n in (None, '<n>') else n}"
+        elif not n and name in options and ("_" in name or value):
+            text = options[name]
+        else:
+            return found[0]
+        if value is None or value == "True":
+            return text
+        return f"{text} {value.strip(chr(39) + chr(34))}"
+
+    return _KEYWORD_RE.sub(option, message)
+
+
 def pipe_closed() -> int:
     """End quietly once the reader of standard output is gone; the exit status."""
     # What is still buffered has nowhere to go: the interpreter flushes it on exit.
@@ -514,8 +551,8 @@ def guarded(
         return EXIT_USAGE
     except CrossMatchError as exc:
         console.error(f"Error: {reword(str(exc))}")
-        source = getattr(exc, "source", None)
-        hint = suggest(resolver, source) if resolver is not None and source else ""
+        unknown = isinstance(exc, UnknownCatalogueError) and exc.source
+        hint = suggest(resolver, unknown) if resolver is not None and unknown else ""
         if hint:
             console.hint(f"  {hint}")
         return EXIT_FAILURE

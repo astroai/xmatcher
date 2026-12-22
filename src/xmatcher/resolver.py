@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import polars as pl
+import pyarrow as pa
 
 from . import auth, io_utils
 from .astro_utils import find_coord_columns, validate_epoch_unit, validate_observer
@@ -30,7 +31,7 @@ from .discovery import (
     looks_like_table_id,
     resolve_tap_endpoint,
 )
-from .exceptions import ConfigError, CrossMatchError, InputError
+from .exceptions import ConfigError, CrossMatchError, InputError, UnknownCatalogueError
 from .hats_registry import resolve_hats_short_name
 from .inputs import ACCEPTED, read_table, use_units
 from .options import SIDE_SOURCE_OPTIONS
@@ -387,10 +388,13 @@ class CatalogueResolver:
             source = replace(value, **_source_metadata(overrides))
             use_units(source, _source_metadata(overrides))
             return source
-        table = read_table(value)
+        name = "table" if side is None else f"catalogue {side}"
+        try:
+            table = read_table(value)
+        except (pl.exceptions.PolarsError, pa.ArrowException, TypeError, ValueError) as exc:
+            raise InputError(f"Cannot read {name}, a {type(value).__name__}: {exc}") from exc
         if table is not None:
             frame, units = table
-            name = "table" if side is None else f"catalogue {side}"
             return self._local_source(name, lf=frame, units=units, overrides=overrides)
         if not isinstance(value, (str, os.PathLike)):
             raise InputError(
@@ -444,7 +448,7 @@ class CatalogueResolver:
             try:
                 url = resolve_hats_short_name(target)
             except InputError as exc:
-                raise InputError(
+                raise UnknownCatalogueError(
                     f"Cannot resolve HATS catalogue '{target}': {exc}", source=target
                 ) from exc
             logger.info("resolved hats:%s to %s", target, url)
@@ -469,6 +473,11 @@ class CatalogueResolver:
             io_utils.file_suffix(path) in io_utils.SUPPORTED_SUFFIXES
         ):
             # Clearly a path: catalogue-name suggestions would only mislead.
+            if path.is_dir():
+                raise InputError(
+                    f"'{text}' is a directory without the properties file of a HATS catalogue "
+                    "(hats.properties, or properties)."
+                )
             raise InputError(f"No such file or directory: '{text}'")
 
         # Prefer a configured catalogue when the user pastes an ACCESS id from
@@ -489,7 +498,7 @@ class CatalogueResolver:
 
         # Defer the "did you mean?" rendering to the CLI: the exception
         # carries `.source` so callers can decide how loudly to hint.
-        raise InputError(
+        raise UnknownCatalogueError(
             f"'{text}' is not a file, HATS dir, or known catalogue.",
             source=text,
         )
@@ -613,6 +622,8 @@ class CatalogueResolver:
         )
         if path is not None and io_utils.is_fits(path):
             src.column_units = io_utils.fits_units(path)
+        elif path is not None and io_utils.file_suffix(path) == ".parquet":
+            src.column_units = io_utils.parquet_units(path)
         use_units(src, _source_metadata(overrides))
         # Apply explicit overrides first; fall back to auto-detection. Note that
         # we no longer raise on missing RA/Dec here so ``id_join`` flows can

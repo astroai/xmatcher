@@ -73,7 +73,6 @@ from .ray_union import (
     _atomic_write_text,
     _catalogue_epoch,
     _catalogue_root,
-    _catalogue_schema,
     _cell_radii_deg,
     _check_coords,
     _cone_ranges,
@@ -95,6 +94,7 @@ from .ray_union import (
     _row_bytes,
     _row_count,
     _sweep_temporaries,
+    _tree_schema,
     _validate_partition_inventory,
     check_columns,
 )
@@ -296,9 +296,10 @@ def _build_catalogue_plan(
     storage = open_storage(root)
     parts = _list_partitions(rel, storage)
     props = _read_hats_properties(storage, rel)
-    if not parts:
+    if is_anchor and not parts:
         raise CrossMatchError(
-            f"catalogue '{src.name}' has no HATS partitions under {root!r}/{rel!r}"
+            f"catalogue '{src.name}' has no HATS partitions under {root!r}/{rel!r}; the anchor "
+            "gives the rows of the master, so it cannot be empty"
         )
     # The anchor defines the master's rows: its footers are all read by the
     # planner anyway, so check them against hats_nrows too.  Survey footers
@@ -311,8 +312,7 @@ def _build_catalogue_plan(
     # Row estimates (one footer read each) are made lazily for the partitions a
     # plan actually selects, not for every partition of every input.
 
-    schema_rel = parts[0].rel
-    schema = _catalogue_schema(storage, schema_rel)
+    schema_rel, schema = _tree_schema(storage, rel, parts)
     if not schema:
         raise CrossMatchError(
             f"cannot read the HATS schema of catalogue '{src.name}' ({root!r}/{schema_rel!r})"

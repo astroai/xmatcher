@@ -38,6 +38,7 @@ from .common import (
     make_console,
     new_parser,
     positive_int,
+    reword_options,
     setup_logging,
     split_csv,
 )
@@ -708,33 +709,13 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     return parser
 
 
-_KEYWORD_RE = re.compile(
-    r"(?<![\w./\-])(?P<name>[a-z][a-z_]*[a-z])(?:_(?P<n>[1-9]\d*|N|<n>))?"
-    r"(?:=(?P<value>'[^']*'|\"[^\"]*\"|[\w.]*\w))?(?![\w(/]|\.\w)"
-)
-
-
 def as_options(message: str) -> str:
     """``message`` from the library with its keywords written as command-line options.
 
-    ``ra_column_2='RA'`` becomes ``--ra-column-2 RA``. A keyword that is also
-    a word (``matches``) is one only with a value.
+    ``ra_column_2='RA'`` becomes ``--ra-column-2 RA``, and ``ra_column``, for a
+    catalogue the message names, ``--ra-column-N``.
     """
-    options = {a.dest: a.option_strings[-1] for a in build_parser()._actions if a.option_strings}
-
-    def option(found: re.Match[str]) -> str:
-        name, n, value = found["name"], found["n"], found["value"]
-        if n and name in CATALOGUE_OPTIONS:
-            text = f"--{name.replace('_', '-')}-{'N' if n == '<n>' else n}"
-        elif not n and name in options and ("_" in name or value):
-            text = options[name]
-        else:
-            return found[0]
-        if value is None or value == "True":
-            return text
-        return f"{text} {value.strip(chr(39) + chr(34))}"
-
-    return _KEYWORD_RE.sub(option, message)
+    return reword_options(message, build_parser(), numbered=CATALOGUE_OPTIONS)
 
 
 def resolve_output_path(output_file: str | None) -> str | None:
@@ -987,6 +968,11 @@ def parse_args(
     ]
     if len(outputs) > 1:
         parser.error(f"{' and '.join(outputs)} are different outputs; choose one")
+    if args.summary_json and args.summary_json != "-":
+        summary = Path(args.summary_json).expanduser().resolve()
+        for what, name in (("-o", args.output_file), *(("the input", c) for c in args.catalogues)):
+            if name and Path(name).expanduser().resolve() == summary:
+                parser.error(f"--summary-json would replace {what} {name}")
     if args.summary_json == "-" and not (args.output_file or args.plan):
         parser.error("--summary-json - needs -o or --plan: the matched rows go to standard output")
     return args, catalogue_options

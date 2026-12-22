@@ -22,13 +22,15 @@ import logging
 import os
 import shutil
 import tempfile
-from collections.abc import Callable, Collection, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import polars as pl
 import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
 
 from .csv_input import CSV_SEPARATORS, scan_csv
 from .exceptions import InputError
@@ -86,12 +88,21 @@ def is_fits(path: str | Path) -> bool:
     return file_suffix(path) in FITS_SUFFIXES
 
 
-def fits_units(path: str | Path) -> dict[str, str]:
+def fits_units(path: str | Path, hdu: int | str | None = None) -> dict[str, str]:
     """The units (``TUNIT``) that the columns of a FITS table declare."""
-    _, header = fits_table_header(path)
+    _, header = fits_table_header(path, hdu)
     units = {
         str(header.get(f"TTYPE{i}", "")).strip(): str(header.get(f"TUNIT{i}", "")).strip()
         for i in range(1, header["TFIELDS"] + 1)
+    }
+    return {name: unit for name, unit in units.items() if unit}
+
+
+def parquet_units(path: str | Path) -> dict[str, str]:
+    """The FITS units that :func:`~xmatcher.convert.convert` kept with the columns of a file."""
+    units = {
+        field.name: (field.metadata or {}).get(b"fits_tunit", b"").decode()
+        for field in pq.read_schema(path)
     }
     return {name: unit for name, unit in units.items() if unit}
 
@@ -357,6 +368,7 @@ def read_fits_batches(
     Torchfits joins) or when Torchfits rejects the file.
     ``mask_invalid`` also turns NaN floats and empty strings into nulls, as
     Astropy's reader does by default; otherwise they are returned as stored.
+    An undefined logical (a zero byte) is null, which neither reader reports.
     """
     path = Path(path)
     cols = list(columns) if columns else None
@@ -385,13 +397,14 @@ def read_fits_batches(
             schema = _select_fields(full, cols, path)
 
             def scan(names: Sequence[str] | None = None) -> Iterator[pa.RecordBatch]:
-                for batch in fits_table.scan(
+                batches = fits_table.scan(
                     str(path),
                     hdu=hdu,
                     columns=list(names or schema.names),
                     batch_size=batch_rows,
                     include_fits_metadata=True,
-                ):
+                )
+                for batch in _null_logicals(batches, path, hdu, header):
                     yield _mask_invalid(batch) if mask_invalid else batch
 
             return schema, scan
@@ -411,9 +424,41 @@ def read_fits_batches(
     table = table.select(_select_fields(table.schema, cols, path).names)
 
     def from_memory(names: Sequence[str] | None = None) -> Iterator[pa.RecordBatch]:
-        yield from (table.select(list(names)) if names else table).to_batches(batch_rows)
+        batches = (table.select(list(names)) if names else table).to_batches(batch_rows)
+        yield from _null_logicals(batches, path, hdu, header)
 
     return table.schema, from_memory
+
+
+def _null_logicals(
+    batches: Iterable[pa.RecordBatch], path: Path, hdu: int | str, header: Any
+) -> Iterator[pa.RecordBatch]:
+    """``batches``, in file order from the first row, with undefined logicals as nulls.
+
+    FITS stores a logical as ``T``, ``F`` or, undefined, a zero byte.
+    """
+    logical = {
+        str(header[f"TTYPE{i}"]).strip(): i - 1
+        for i in range(1, header["TFIELDS"] + 1)
+        if str(header[f"TFORM{i}"]).strip() in ("L", "1L") and header.get(f"TTYPE{i}")
+    }
+    stored = None
+    start = 0
+    for batch in batches:
+        for name in logical.keys() & set(batch.schema.names):
+            if stored is None:
+                from astropy.io import fits
+
+                with fits.open(path, memmap=True) as hdus:
+                    stored = hdus[hdu].data.view(np.ndarray)
+            field = stored.dtype.names[logical[name]]
+            undefined = stored[field][start : start + batch.num_rows] == 0
+            if undefined.any():
+                index = batch.schema.get_field_index(name)
+                values = pc.if_else(pa.array(undefined), None, batch.column(index))
+                batch = batch.set_column(index, batch.schema.field(index), values)
+        start += batch.num_rows
+        yield batch
 
 
 def _is_string_array(field: pa.Field) -> bool:

@@ -17,7 +17,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ..exceptions import OptionError, UnknownOptionError
+from ..exceptions import InputError, OptionError, UnknownOptionError
 from .common import Console
 
 if TYPE_CHECKING:
@@ -74,7 +74,7 @@ def _output_schema(
         return None, f"engine {route} names its columns when it runs"
     if not all(src.is_local and src.path is not None for src in sources):
         return None, "remote and HATS inputs: the columns are known when the match runs"
-    schema_params = dict(params)
+    schema_params = {name: value for name, value in params.items() if name != "hats_split_rows"}
     if schema_params.get("engine") == "stilts":
         schema_params["engine"] = "fast"  # same columns; STILTS needs Java
     package_logger = logging.getLogger("xmatcher")
@@ -91,8 +91,8 @@ def _output_schema(
         package_logger.setLevel(logging.ERROR)
         try:
             result = run_match(cm, empties, op, schema_params, output_file=None)
-        except (OptionError, UnknownOptionError):
-            raise
+        except (OptionError, UnknownOptionError, InputError):
+            raise  # the run would fail in the same way
         except Exception as exc:  # noqa: BLE001 - reported in the plan
             return None, f"not derived: {exc}"
         finally:
@@ -146,17 +146,23 @@ def build_plan(
     *,
     output_file: str | None,
 ) -> dict[str, Any]:
-    """The plan of ``op`` on ``catalogues`` with ``params``: a JSON-ready record."""
-    from ..crossmatch import _side_overrides  # noqa: PLC0415
+    """The plan of ``op`` on ``catalogues`` with ``params``: a JSON-ready record.
+
+    What the run would refuse before it reads the catalogues' rows raises the same error here.
+    """
+    from ..crossmatch import (  # noqa: PLC0415
+        _around,
+        _check_ray_output,
+        _check_sources,
+        _region_needed,
+        _side_overrides,
+    )
+    from ..io_utils import check_output  # noqa: PLC0415
     from ..matchers import match_columns  # noqa: PLC0415
     from ..out_of_core import preflight_request, projected_input_bytes  # noqa: PLC0415
     from ..request import MatchRequest, SideOverrides, check_match_params  # noqa: PLC0415
 
-    check_match_params(
-        {k: v for k, v in params.items() if k not in ("radius_arcsec", "hats_split_rows")},
-        method=op,
-        n_catalogues=len(catalogues),
-    )
+    check_match_params(params, method=op, n_catalogues=len(catalogues), output_file=output_file)
     pair_params = {
         key: value
         for key, value in params.items()
@@ -170,19 +176,40 @@ def build_plan(
         cm.catalogues.resolve_source(cat, _side_overrides(params, i))
         for i, cat in enumerate(catalogues, 1)
     ]
+    region = params.get("cone_ra_deg") is not None
+    _check_sources(
+        sources,
+        output_file=output_file,
+        region=region,
+        endpoint=params.get("endpoint"),
+        target_epoch=req.spec.target_epoch,
+        id_join=req.id_join,
+        pairwise_epochs=req.spec.pairwise_epochs,
+    )
     route = _route(cm, op, params, req, catalogues, sources, output_file)
+    if route in ("ray-union", "ray-anchor"):
+        if output_file is None:
+            raise OptionError(f"engine={route!r} writes a HATS directory: give -o <out>.hats.")
+        _check_ray_output(output_file, route)
+    elif output_file is not None:
+        check_output(output_file)
+    if route in ("download", "sequential", "fof", "nway") and not region:
+        remote = [src for src in sources if src.access_method in ("tap", "cds_xmatch")]
+        if remote and not _around(sources, every=True):
+            raise _region_needed(remote[0])
 
     inputs = []
     for i, (cat, src) in enumerate(zip(catalogues, sources, strict=True), start=1):
         side = 0 if i == 1 else 1
         lr_column = params.get(f"lr_magnitude_column_{i}") or params.get("lr_magnitude_column")
         spec = replace(req.spec, lr_magnitude_column=lr_column) if side else req.spec
-        overrides = SideOverrides.from_params(params, i) if i <= 2 else SideOverrides()
+        overrides = SideOverrides.from_params(params, i)
         file_bytes = _file_bytes(src)
         read_bytes = file_bytes
         if src.is_local and src.path is not None and src.path.suffix.lower() in _FILE_SUFFIXES:
             # Parquet and CSV scans read only the selected columns.
             read_bytes = projected_input_bytes(src, overrides, spec, side=side)
+        id_column = overrides.id_column or src.id_column
         inputs.append(
             {
                 "catalogue": i,
@@ -193,11 +220,15 @@ def build_plan(
                 "tap_url": src.tap_url,
                 "ra_column": src.ra_column,
                 "dec_column": src.dec_column,
-                "id_column": src.id_column,
+                "id_column": id_column,
                 "frame": src.frame,
                 "epoch": src.epoch,
-                "match_columns": match_columns(src, spec, side=side),
-                "columns": overrides.columns,
+                "match_columns": (
+                    {id_column: "identifier"}
+                    if req.id_join and id_column
+                    else match_columns(src, spec, side=side)
+                ),
+                "columns": overrides.columns or (None if src.is_local else src.default_columns),
                 "rows": _rows(src),
                 "file_bytes": file_bytes,
                 "read_bytes": read_bytes,
@@ -257,7 +288,8 @@ def print_plan(plan: dict[str, Any], console: Console) -> None:
             f"{', ' + item['location'] if item['location'] else ''})"
         )
         line(f"    {rows}, {_size(item['file_bytes'])}; reads ~{_size(item['read_bytes'])}")
-        line(f"    position: {item['ra_column']}, {item['dec_column']}")
+        if "identifier" not in item["match_columns"].values():
+            line(f"    position: {item['ra_column']}, {item['dec_column']}")
         reads = ", ".join(f"{name} ({role})" for name, role in item["match_columns"].items())
         line(f"    match columns: {reads or 'none'}")
         line(f"    keeps: {', '.join(item['columns']) if item['columns'] else 'all columns'}")

@@ -51,6 +51,7 @@ the usage line and exits with status 2.
 | `1` | The operation failed: a catalogue could not be resolved, read or matched, a download failed, an output exists and is refused, or (for `search` and `discover`) nothing was found. |
 | `2` | Usage error: an unknown option, an invalid value or option combination (including those the library rejects as `OptionError`), or a configuration that cannot be loaded. |
 | `130` | Interrupted (Ctrl-C). |
+| `141` | The reader of standard output went away, as in `xmatcher ... \| head`. |
 
 The check commands use the same convention: `qa-hats`, `qa-match` and
 `doctor` exit `0` when the check passes (or warns), `1` when it fails, and
@@ -155,6 +156,7 @@ first catalogue. See its [engine limits](ray-anchor.md#limits).
 | Option | Default | Description |
 |---|---|---|
 | `--target-epoch JYEAR` | none | Propagate positions with available motion measurements to this Julian-year epoch, for example `2016.0`. |
+| `--require-motion` | off | Fail when a row cannot be moved to `--target-epoch` because it has no proper motion or no epoch. By default it keeps its catalogue position, with a warning. |
 | `--pairwise-epochs` | off | Instead of one target epoch, compare each pair at the epoch of its row in the catalogue without proper motions (for example 2MASS `jdate`), adding the annual parallax when that catalogue was observed from the Earth (`observer=earth`). Matcher `angular-separation`, two catalogues. |
 | `--pm-prior` | off | Add estimated drift uncertainty for sources lacking measured proper motions (Wilson 2023), including rows of a catalogue with proper motions whose motion is missing. Requires `--target-epoch`. |
 | `--pm-prior-magnitude-column COL` | none | Magnitude column used to refine the proper-motion drift dispersion. Requires `--pm-prior`. |
@@ -176,6 +178,9 @@ to select the region to retrieve from a remote catalogue.
 | `--cone-dec-deg DEG` | Declination of the search centre, in degrees. |
 | `--cone-radius-deg DEG` | Angular radius of the remote search region, in degrees. |
 | `--endpoint NAME_OR_URL` | TAP endpoint for ad-hoc table IDs, as a configured name or URL. |
+
+With no remote table among the catalogues these options are refused: they select what is
+downloaded, not which rows of a local file or HATS tree are matched.
 
 ### Catalogue options
 
@@ -219,7 +224,7 @@ xmatcher match xray.fits optical.parquet --match-method scaled-positional-errors
 |---|---|---|
 | `--lr-magnitude-column COL` | none | Magnitude column of every comparison catalogue for likelihood-ratio matching; `--lr-magnitude-column-N COL` names catalogue `N`'s. With `--match-method likelihood-ratio` and three or more inputs this runs one [N-way association](api.md#nway_match). Likelihood ratios need positional errors (or `--default-pos-error-arcsec-N`) on every catalogue. |
 | `--lr-primary-magnitude-column COL` | none | Use comparison magnitude minus primary magnitude as the likelihood-ratio photometric term (e.g. supply `G` for W1 − G). |
-| `--lr-counterpart-fraction FRACTION` | `0.8`; fitted with `--nway` | Prior fraction of primary sources expected to have a counterpart in a comparison catalogue (0–1). With `--nway` each catalogue's fraction is fitted by EM unless this is given. |
+| `--lr-counterpart-fraction FRACTION` | fitted | Prior fraction of primary sources expected to have a counterpart in a comparison catalogue (0–1). Without it the fraction is fitted by maximum likelihood, for each catalogue. |
 | `--ml-color-columns COLS` | none | Photometry columns for `ml` or `xgb` (required by both). |
 | `--ml-model-path PATH` | none | Random Forest model file: loaded when it exists, else written after training. An existing file must be an xmatcher model for the same matcher and feature list, or the match fails; a new one is written atomically with its matcher, features, radius and version. A pickle: use only files you trust. |
 | `--xgb-model-path PATH` | none | As `--ml-model-path`, for the XGBoost model. |
@@ -248,6 +253,8 @@ where the table says otherwise.
 | Option | Default | Description |
 |---|---|---|
 | `--no-sync` | off | Do not mirror remote inputs; require existing cached HATS copies. Local files are still converted to HATS. |
+| `--force-sync` | off | Mirror the remote inputs again, whatever the cache holds. |
+| `--sync-workers COUNT` | `8` | Parallel downloads while mirroring. |
 | `--rate-limit-rps FLOAT` | `cache.rate_limit_rps`, else `1.0` | Requests/sec rate limit when mirroring remote catalogues. |
 | `--cache-root PATH` | `XMATCHER_CACHE_ROOT`, then `cache.root`, then `~/.cache/xmatcher` | Durable cache root for mirrored HATS catalogues. |
 | `--task-rows INT` | `2000000` | Target rows per Ray chunk task. |
@@ -265,8 +272,8 @@ where the table says otherwise.
 
 | Option | Default | Description |
 |---|---|---|
-| `--plan` | off | Resolve the inputs as the match would and print what it would read and write, then exit 0 without matching or downloading. |
-| `--summary-json FILE` | none | Write a JSON record of the run (or of the `--plan`) to `FILE`; `-` writes it to stdout, which needs `-o` or `--plan` (the matched rows go to stdout otherwise). |
+| `--plan` | off | Resolve the inputs as the match would and print what it would read and write, without matching or downloading. A run that would be refused before it reads any rows (an output of unknown format, a remote catalogue without a region, a missing ID column) is refused here with the same message and status. |
+| `--summary-json FILE` | none | Write a JSON record of the run (or of the `--plan`) to `FILE`; `-` writes it to stdout, which needs `-o` or `--plan` (the matched rows go to stdout otherwise). `FILE` cannot be an input or the output. |
 | `-q`, `--quiet` | off | Print no progress and no summary line. Errors and warnings still print. |
 | `--no-clobber` | off | Refuse to replace an existing output: exit 1 before matching. |
 | `--help-all` | | Print the help with every option and exit. |

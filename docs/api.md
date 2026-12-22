@@ -667,13 +667,12 @@ against as a baseline. CI keeps each `pixi run bench-smoke` result as the
 
 ```python
 from xmatcher import (
-    FrameLike,
     scan_frame,
     write_frame,
-    is_hats_dir,
     astropy_table_to_polars,
     polars_to_astropy,
 )
+from xmatcher.io_utils import FrameLike, check_output, is_hats_dir
 ```
 
 | Name | Signature | Description |
@@ -1171,6 +1170,7 @@ CrossMatchError          (base class; matching and request errors)
 ├── ConfigError          (missing, malformed or invalid registry YAML)
 │   └── ReadOnlyRootError (a write inside a read-only community root)
 ├── InputError           (unreadable or unsupported input or output)
+│   ├── UnknownCatalogueError (no file, HATS directory or catalogue has this name)
 │   └── ReleaseError     (an invalid release, or an invalid record or table for
 │       │                 one; also a ValueError; in xmatcher.releases.release_io)
 │       └── ReleaseExistsError (the release path exists; also a FileExistsError)

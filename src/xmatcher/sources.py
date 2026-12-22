@@ -17,7 +17,7 @@ from typing import Any
 import polars as pl
 
 from . import io_utils
-from .exceptions import CrossMatchError, OptionError
+from .exceptions import OptionError
 
 #: URL schemes naming a remote HATS tree the mirror can read.
 REMOTE_HATS_SCHEMES = ("http://", "https://", "vos:", "s3://", "hf://")
@@ -47,7 +47,7 @@ def position_error_to_arcsec_factor(units: object) -> float:
     try:
         return _POSITION_ERROR_UNIT_TO_ARCSEC[unit]
     except KeyError as exc:
-        raise CrossMatchError(
+        raise OptionError(
             f"Unsupported positional-error unit {units!r}; use arcsec, mas, arcmin, or deg."
         ) from exc
 

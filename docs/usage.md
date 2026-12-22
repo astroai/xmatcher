@@ -55,6 +55,20 @@ flowchart LR
 | **S3 (HATS)** | `s3://bucket/prefix` | Anonymous HTTPS listing/GET (`s3.py`) into the local mirror | Not a write target | Streamed transfer |
 | **Hugging Face (HATS)** | `hf://datasets/owner/name` | Hub tree API listing + `/resolve` download (`hf.py`) into the local mirror | Not a write target | Streamed transfer |
 
+How values are read, the same in a match and in `xmatcher convert`:
+
+- **CSV and TSV**: a column's type is the narrowest that holds every value of
+  the file. Integers written with leading zeros (`00123`) are identifiers and
+  stay strings. Spaces around a value are ignored. Lines that start with `#`
+  are skipped above the header; below it they are refused, since they would be
+  read as rows.
+- **FITS**: an undefined logical value is null, not false.
+- **Units**: positions in radians or hours, or positional errors in another
+  unit than `pos_err_units`, are refused when a FITS table, an astropy table or
+  a Parquet file converted from one declares them.
+- **HATS output**: right ascensions are written in [0, 360), and the
+  `_healpix_29` index is computed from the positions of the tree itself.
+
 A remote HATS tree (HTTP(S), `vos:`, `s3://`, `hf://`) is matched from its
 local mirror: run `xmatcher sync` first
 ([§3](#3-local-mirroring--offline-caching-xmatcher-sync)), or use
@@ -1136,7 +1150,8 @@ several such catalogues). The in-memory union keeps the best counterpart by
 default (`matches="best"`), which `ray-union` does not offer: leave match
 selection unset or use `--matches all`. If `--max-combinations-per-source`
 would leave an eligible detection out of every row, the run fails and reports
-the cap and the catalogue.
+the cap and the catalogue. Below that, a source with more combinations than the
+cap keeps its closest ones, and the log says how many sources were capped.
 
 ```bash
 xmatcher sync gaia_hats allwise_hats twomass_hats

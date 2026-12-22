@@ -118,8 +118,42 @@ def takes_match_options(
     return decorate
 
 
-def check_match_params(params: dict[str, Any], *, method: str, n_catalogues: int) -> None:
-    """Reject keyword parameters no match method reads.
+def _check_spill_options(
+    memory_budget_bytes: int | None, scratch_dir: str | Path | None, partition_order: str | int
+) -> None:
+    """Raise when an option of bounded-memory matching is set without its budget."""
+    if memory_budget_bytes is not None:
+        return
+    for name, given in (
+        ("scratch_dir", scratch_dir is not None),
+        ("partition_order", partition_order != "auto"),
+    ):
+        if given:
+            raise OptionError(f"{name} has no effect without memory_budget_bytes.")
+
+
+def check_split_rows(
+    hats_split_rows: int | None, output_file: str | Path | None, engine: str | None = None
+) -> None:
+    """Raise when ``hats_split_rows`` is set and there are no partitions for it to size."""
+    if hats_split_rows in (None, MATCH_OPTIONS["hats_split_rows"][1]):
+        return
+    if str(engine or "").lower() in ("ray-union", "ray-anchor"):
+        return  # it sizes the mirrors of TAP tables
+    if Path(str(output_file or "").rstrip("/")).suffix.lower() != ".hats":
+        raise OptionError(
+            "hats_split_rows sizes the partitions of a HATS output; name the output '<name>.hats'."
+        )
+
+
+def check_match_params(
+    params: dict[str, Any],
+    *,
+    method: str,
+    n_catalogues: int,
+    output_file: str | Path | None = None,
+) -> None:
+    """Reject keyword parameters no match method reads, or not with this output.
 
     ``**params`` would otherwise swallow a misspelling (``radius=5`` instead of
     ``radius_arcsec=5``) and run with the default. Per-catalogue keys must name
@@ -138,6 +172,12 @@ def check_match_params(params: dict[str, Any], *, method: str, n_catalogues: int
             continue
         unknown.append(key)
     if not unknown:
+        _check_spill_options(
+            params.get("memory_budget_bytes"),
+            params.get("scratch_dir"),
+            params.get("partition_order", "auto"),
+        )
+        check_split_rows(params.get("hats_split_rows"), output_file, params.get("engine"))
         return
     known = [
         *MATCH_OPTIONS,
@@ -319,6 +359,7 @@ class MatchRequest:
                 raise OptionError(
                     f"cone_radius_deg must be in (0, 180], got {self.cone_radius_deg:g}"
                 )
+        _check_spill_options(self.memory_budget_bytes, self.scratch_dir, self.partition_order)
         if not isinstance(self.probabilistic, bool):
             raise OptionError("probabilistic must be a boolean")
         if self.probabilistic or self.spec.probabilistic:

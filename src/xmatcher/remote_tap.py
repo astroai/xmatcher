@@ -22,15 +22,13 @@ _REGULAR_TABLE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)*")
 
 
 def _quote_id(name: str) -> str:
-    """Quote an ADQL identifier (double-quoted per VO spec)."""
-    # If the name contains a dot, it might be a schema-qualified table name (e.g. gaiadr3.gaia_source).
-    # We should quote the parts separately so the database parser doesn't treat the dot as part of the name.
-    return ".".join('"' + part.replace('"', '""') + '"' for part in name.split("."))
-
-
-def _quote_alias(name: str) -> str:
-    """Quote an output column alias; unlike a table name it is never dot-split."""
+    """Quote a column name or alias (double-quoted per the VO's ADQL): a dot is part of it."""
     return '"' + name.replace('"', '""') + '"'
+
+
+def _quote_table(name: str) -> str:
+    """Quote a table name, each part of ``schema.table`` on its own."""
+    return ".".join(_quote_id(part) for part in name.split("."))
 
 
 def _select_columns(src: CatalogueSource, requested: list[str] | None) -> str:
@@ -56,7 +54,7 @@ def _table_ref(access_identifier: str) -> str:
     ``II/349/ps1``, need the quotes.
     """
     bare = access_identifier.strip().strip('"')
-    return bare if _REGULAR_TABLE.fullmatch(bare) else _quote_id(bare)
+    return bare if _REGULAR_TABLE.fullmatch(bare) else _quote_table(bare)
 
 
 def _cone_predicate(
@@ -234,10 +232,10 @@ def tap_self_join(
     # collisions suffixed, separation in ``sep_arcsec``.
     names1, names2 = result_names(list1, list2)
     cols1, cols2 = (
-        ", ".join(f"{table}.{_quote_id(c)} AS {_quote_alias(names.get(c, c))}" for c in columns)
+        ", ".join(f"{table}.{_quote_id(c)} AS {_quote_id(names.get(c, c))}" for c in columns)
         for table, columns, names in (("a", list1, names1), ("b", list2, names2))
     )
-    sep_col_q = _quote_alias(SEP_COLUMN)
+    sep_col_q = _quote_id(SEP_COLUMN)
     query = (
         f"SELECT {cols1}, {cols2}, "
         f"DISTANCE(POINT('ICRS', a.{a_ra_q}, a.{a_dec_q}),"

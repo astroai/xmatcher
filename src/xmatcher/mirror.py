@@ -1993,8 +1993,9 @@ def _write_hats_native(
 
     Every row's order-29 index is computed once (:func:`xmatcher.healpix.healpix29`,
     the cdshealpix rule HATS uses); its cell at each order is a shift of it.
+    Right ascensions are written in [0, 360).
     """
-    from .healpix import HEALPIX29, ORDER29, healpix29  # noqa: PLC0415
+    from .healpix import HEALPIX29, ORDER29, healpix29, wrapped_ra  # noqa: PLC0415
 
     out_dir = Path(out_dir)
     dataset = out_dir / "dataset"
@@ -2015,8 +2016,15 @@ def _write_hats_native(
                     frame[dec_column].cast(pl.Float64).to_numpy(),
                     label=f"catalogue to mirror ({ra_column}/{dec_column})",
                 ),
-            )
+            ),
+            pl.Series(ra_column, wrapped_ra(frame[ra_column].to_numpy())),
         )
+        if HEALPIX29 in frame.columns:
+            # The index of an input catalogue's positions, null in the rows it
+            # is missing from: this tree's index is that of its own positions.
+            frame = frame.with_columns(pl.col(index_column).alias(HEALPIX29)).sort(
+                HEALPIX29, maintain_order=True
+            )
 
     def split(sub: pl.DataFrame, order: int) -> list[tuple[int, int, pl.DataFrame]]:
         cells = sub[index_column].to_numpy() >> (2 * (ORDER29 - order))

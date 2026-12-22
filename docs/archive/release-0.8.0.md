@@ -1,6 +1,6 @@
 # xmatcher 0.8.0
 
-This release cleans up the interface and fixes what two full audits found. The
+This release cleans up the interface and fixes what three full audits found. The
 Python keywords and the command-line options now have the same names and take
 the same values, an option that has no effect is an error, and a match either
 does what was asked or says what is missing.
@@ -44,9 +44,11 @@ It breaks code written for 0.7: see [Upgrading](#upgrading-from-07).
 
 ## Files and HATS
 
-- FITS files keep their nulls, array columns and dates. A file with several
-  tables is refused with their list: `convert --hdu` picks one.
-- `.fits.gz`, `.csv.gz` and `.tsv.gz` files are read.
+- FITS files keep their nulls, array columns and dates, and their units in a
+  Parquet copy. A file with several tables is refused with their list:
+  `convert --hdu` picks one.
+- `.fits.gz`, `.csv.gz` and `.tsv.gz` files are read. Identifiers with leading
+  zeros in a CSV file stay as they are written.
 - A HATS tree with missing or damaged files is an error naming them. They were
   left out of the result without a word.
 - HATS trees are written for the HATS v1.0 standard and open in hats 0.12 and
@@ -59,6 +61,7 @@ It breaks code written for 0.7: see [Upgrading](#upgrading-from-07).
 - The bounded-memory path counts its candidate pairs before matching, stops
   when they do not fit on the disk, reports its progress and resumes an
   interrupted match from `scratch_dir`.
+- An interrupted `ray-union` run resumes when the same command is run again.
 - `ray-union` and `ray-anchor` size each task from the real row counts, check
   the cluster before any download, and keep the catalogue positions in their
   output at any `target_epoch`.
@@ -125,8 +128,9 @@ refused.
 
 ### Behaviour
 
-- An option that the chosen method or engine does not use is an error, and so
-  is an unknown keyword. `fallback_policy` is gone: nothing is replaced by
+- An option that the chosen method, engine, input or output does not use is an
+  error, and so is an unknown keyword. An output that is one of the inputs is
+  refused. `fallback_policy` is gone: nothing is replaced by
   another method or engine.
 - `lazy=` is gone. A match returns a `DataFrame`, or `None` when it writes
   `output_file`; scan that file with `polars` for a lazy result.

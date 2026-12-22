@@ -21,12 +21,13 @@ import math
 import os
 import re
 import secrets
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .exceptions import CrossMatchError
+from .exceptions import CrossMatchError, InputError
 from .healpix import ORDER29
 
 if TYPE_CHECKING:
@@ -252,6 +253,32 @@ def write_text_atomic(text: str, dest: Path) -> None:
 def properties_text(props: Mapping[str, str]) -> str:
     """A properties mapping as ``key=value`` lines, sorted by key."""
     return "".join(f"{k}={props[k]}\n" for k in sorted(props))
+
+
+@contextmanager
+def reading_partitions(files: Sequence[Path]) -> Iterator[None]:
+    """Name the damaged one of ``files`` when reading them fails in this context."""
+    import polars as pl  # noqa: PLC0415
+    import pyarrow as pa  # noqa: PLC0415
+    import pyarrow.parquet as pq  # noqa: PLC0415
+
+    errors = (pl.exceptions.PolarsError, pa.ArrowException, OSError)
+    try:
+        yield
+    except errors as exc:
+        for file in files:
+            try:
+                pq.read_metadata(file)
+            except errors:
+                break
+        else:
+            if len(files) != 1:
+                raise
+            file = files[0]
+        raise InputError(
+            f"Could not read the HATS partition {file}: the file is damaged or incomplete "
+            f"({str(exc).strip().splitlines()[0]})."
+        ) from exc
 
 
 def _pixel_parquet_files(path: Path) -> list[Path]:

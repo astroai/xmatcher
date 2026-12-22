@@ -12,7 +12,7 @@ from collections.abc import Sequence
 import numpy as np
 
 from . import _torchsky
-from .exceptions import CrossMatchError
+from .exceptions import CrossMatchError, OptionError
 
 logger = logging.getLogger(__name__)
 
@@ -305,18 +305,18 @@ _DAYS_PER_JULIAN_YEAR = 365.25
 
 
 def validate_epoch_unit(unit: object) -> str:
-    """Return the canonical spelling of an epoch unit, or raise :class:`CrossMatchError`."""
+    """Return the canonical spelling of an epoch unit, or raise :class:`OptionError`."""
     value = "jyear" if unit is None else str(unit).strip().lower()
     if value not in EPOCH_UNITS:
-        raise CrossMatchError(f"epoch_unit must be one of {', '.join(EPOCH_UNITS)}; got {unit!r}.")
+        raise OptionError(f"epoch_unit must be one of {', '.join(EPOCH_UNITS)}; got {unit!r}.")
     return value
 
 
 def validate_observer(observer: object) -> str:
-    """Return the canonical observer name, or raise :class:`CrossMatchError`."""
+    """Return the canonical observer name, or raise :class:`OptionError`."""
     value = "barycentric" if observer is None else str(observer).strip().lower()
     if value not in OBSERVERS:
-        raise CrossMatchError(f"observer must be one of {', '.join(OBSERVERS)}; got {observer!r}.")
+        raise OptionError(f"observer must be one of {', '.join(OBSERVERS)}; got {observer!r}.")
     return value
 
 

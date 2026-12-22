@@ -10,7 +10,7 @@ import math
 import os
 import shutil
 import tempfile
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 
 import numpy as np
@@ -18,7 +18,7 @@ import polars as pl
 
 from . import capabilities, io_utils
 from .alignment import _EPOCH_PREFIX, _EPOCH_SIGMA, _validate_sigma, align_to_epoch, epoch_source
-from .exceptions import CrossMatchError
+from .exceptions import CrossMatchError, InputError, OptionError
 from .matchers import (
     MatchSpec,
     _validate_coordinate_frames,
@@ -55,7 +55,7 @@ def preflight_request(req: MatchRequest) -> None:
         return
     budget = int(req.memory_budget_bytes)
     if budget < _MIN_BUDGET:
-        raise CrossMatchError(
+        raise OptionError(
             f"memory_budget_bytes must be at least {_MIN_BUDGET} bytes; got {budget}."
         )
     _resolve_order(req.partition_order, 1, budget)
@@ -96,7 +96,7 @@ def spill_required(req: MatchRequest, src1: CatalogueSource, src2: CatalogueSour
         return False
     budget = int(req.memory_budget_bytes)
     if budget < _MIN_BUDGET:
-        raise CrossMatchError(
+        raise OptionError(
             f"memory_budget_bytes must be at least {_MIN_BUDGET} bytes; got {budget}."
         )
     paths = (src1.path, src2.path)
@@ -155,6 +155,7 @@ def match_to_output(
     hats_split_rows: int = 100_000,
     progress_cb: Callable[[str], None] | None = None,
     resumable: bool = True,
+    stilts: Mapping[str, str | None] | None = None,
 ) -> dict[str, int]:
     """Partition, batch-match, canonicalize, and atomically stream one result.
 
@@ -164,6 +165,7 @@ def match_to_output(
     it. The directory is removed once the output is written. Without
     ``scratch_dir``, or with ``resumable=False`` (a scratch directory that
     does not outlive the call), the work goes to a temporary directory.
+    ``stilts`` are the settings of ``engine="stilts"`` (:func:`~xmatcher.matchers.sky_match`).
 
     A ``.hats`` output is the Parquet result converted by the streaming HATS
     writer of :func:`xmatcher.convert.convert`, with batches sized from the
@@ -314,6 +316,7 @@ def match_to_output(
                         budget,
                         right_suffix,
                         stats,
+                        stilts or {},
                     )
                 partial.rename(zone_dir)
 
@@ -391,7 +394,7 @@ def _validate_semantics(req: MatchRequest, src1: CatalogueSource, src2: Catalogu
     _validate_coordinate_frames([src1, src2], target_epoch=req.spec.target_epoch)
     capabilities.require("spill", capabilities.request_features(req))
     if req.spec.target_epoch is not None and req.spec.target_epoch <= 0:
-        raise CrossMatchError("target_epoch must be a finite positive Julian year.")
+        raise OptionError("target_epoch must be a finite positive Julian year.")
     for src in (src1, src2):
         require_positions(src, src.columns())
 
@@ -403,9 +406,9 @@ def _resolve_order(value: str | int, estimated: int, budget: int) -> int:
     try:
         order = int(value)
     except (TypeError, ValueError) as exc:
-        raise CrossMatchError("partition_order must be 'auto' or a non-negative integer.") from exc
+        raise OptionError("partition_order must be 'auto' or a non-negative integer.") from exc
     if order < 0 or order > 12:
-        raise CrossMatchError("partition_order must be between 0 and 12.")
+        raise OptionError("partition_order must be between 0 and 12.")
     return order
 
 
@@ -428,7 +431,10 @@ def _required_columns(
     selected_set = set(requested) | set(required)
     missing = selected_set - set(schema_names)
     if missing:
-        raise CrossMatchError(f"Requested columns not found in '{src.name}': {sorted(missing)}")
+        raise InputError(
+            f"columns_<n> names columns not in '{src.name}': {', '.join(sorted(missing))}",
+            source=src.name,
+        )
     selected = [name for name in schema_names if name in selected_set]
     reserved = [name for name in selected if name.startswith(_INTERNAL_PREFIX)]
     if reserved:
@@ -778,6 +784,7 @@ def _match_partition_pair(
     budget: int,
     right_suffix: str,
     stats: dict[str, int],
+    stilts: Mapping[str, str | None],
 ) -> int:
     left_rows = _row_count(left_path)
     right_rows = _row_count(right_path)
@@ -844,6 +851,7 @@ def _match_partition_pair(
                     candidate_spec,
                     engine=engine,
                     right_suffix=right_suffix,
+                    **stilts,
                 ).collect()
                 if spec.match_method == "scaled-positional-errors":
                     limit = spec.max_normalized_offset * (

@@ -23,8 +23,11 @@ Interface:
   `error-ellipse`, `likelihood-ratio`, `ml`, `xgb`, `auf` and `macauff`, and
   the kept rows `matched`, `all-sources`, `all-from-1`, `all-from-2`,
   `unmatched-1` and `unmatched-2`, in Python too.
-- An option that the chosen method, engine or command does not read is an
-  `OptionError` (exit status 2). Many were ignored.
+- An option that the chosen method, engine, command, output or input does not
+  read is an `OptionError` (exit status 2). Many were ignored: a region
+  (`cone_ra_deg`, …) given with local files only matched every row.
+- An output that is one of the inputs is refused, and so is a `--summary-json`
+  file that is an input or the output. They were overwritten.
 - `fallback_policy` is gone. A match never replaces the method or engine you
   asked for: what cannot run is an error that says what is missing.
 - `lazy=` is gone. A match returns a `DataFrame`, or `None` when it writes
@@ -123,7 +126,9 @@ Releases (`xmatcher.releases`):
   from `scratch_dir`, and accepts `pm_prior` and astrometric covariances.
 - HATS catalogues are matched by pixel whatever their orders, with positional
   errors, every choice of `keep_rows` and `matches`, and target epochs.
-- `columns_1` and `columns_2` also select the columns of local files.
+- `columns_N` selects the columns of every catalogue, local files included.
+- `UnknownCatalogueError`, an `InputError`, is raised for a name that is no file,
+  HATS directory or known catalogue. Only that error suggests similar names.
 - `xmatcher project-hats --overwrite`, `export-hats --overwrite`,
   `sync --max-rows`, `convert --epoch` and `--hdu`, `list --refresh`,
   `discover --json`, `search --json` and `--timeout`, `match --force-sync` and
@@ -189,6 +194,12 @@ Matching:
 - With `pairwise_epochs`, a row without an epoch takes the catalogue's, and a
   half-measured proper motion moves nothing.
 - The `astropy` engine compared `float32` coordinates in single precision.
+- With three or more catalogues, `post_match_filter` keeps the unmatched rows
+  that `keep_rows` asks for, and `extra_distance_columns` works in a union.
+- A catalogue whose errors are only in its astrometric covariance can be matched
+  at a `target_epoch`, and a radial velocity needs no uncertainty there.
+- The bounded-memory path runs the STILTS command, Java options and temporary
+  directory given to `CrossMatch`.
 - Every column a match reads must exist, and a missing one is named. The match
   returned nothing, or a poorer score.
 - The bounded-memory path ran thousands of batches for sparse catalogues, and
@@ -204,14 +215,22 @@ Files:
 - A table in any HDU of a FITS file is found.
 - Every column and hive key of a Parquet directory is read.
 - CSV types are read from the whole file, and the usual spellings of a missing
-  value are nulls.
+  value are nulls. Integers with leading zeros (`00123`) stay strings, spaces
+  around values are ignored, and a comment line below the header is refused.
+- An undefined logical value of a FITS table is null. It was false.
+- `convert` checks the units of the positions of a HATS output, and a Parquet
+  file made from a FITS table keeps the units of its columns, which a match
+  checks.
 - `convert` and `match` never delete or replace a directory that holds anything
   but a catalogue, and keep the old output until the new one is complete.
 
 HATS:
 
-- A local tree with missing partitions or files is an error naming them. They
-  were left out of the result.
+- A local tree with missing, damaged or truncated partitions is an error naming
+  them. Missing ones were left out of the result.
+- A match written to a `.hats` output kept the `_healpix_29` index of its input,
+  so other readers could not find its rows. Right ascensions are written in
+  [0, 360).
 - Trees whose partitions are directories or have another suffix than `.parquet`
   are read, locally and over HTTP.
 - A local tree's position columns and epoch come from its `hats.properties`.
@@ -235,6 +254,8 @@ Remote catalogues:
   and `gaia_noirlab` for `gaia`, `twomass.psc` for `twomass`. A match waited for
   minutes in silence.
 - A mirror is published only when it holds every row of its source.
+- A CDS X-Match of a table that has its own `angDist`, `ra` or `dec` column lost
+  that column, or returned it as the separation.
 - `sync` works with services that accept only ADQL 2.0, such as the ESA Gaia
   archive, and with CADC.
 - Credentials are sent only to the host of the service they belong to, over
@@ -246,6 +267,11 @@ Remote catalogues:
 
 Ray:
 
+- An interrupted or finished `ray-union` run can be resumed or repeated through
+  every method: `union_match` and `--union` refused its output directory.
+- `ray-anchor` accepts a survey without rows, whose columns are then null.
+- `ray-union` says how many sources have more combinations of counterparts than
+  `max_combinations_per_source`.
 - Relative paths work on a cluster whose workers run elsewhere.
 - `RAY_ADDRESS` pointing at nothing fails within 10 s. It hung for minutes.
 - `ray-anchor` at a `target_epoch` far from a catalogue's no longer stops at

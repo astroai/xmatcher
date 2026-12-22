@@ -38,7 +38,7 @@ import polars as pl
 from . import _torchsky, alignment, capabilities
 from .alignment import align_to_epoch, drop_epoch_columns, epoch_source
 from .exceptions import CrossMatchError, InputError
-from .hats_properties import _pixel_parquet_files
+from .hats_properties import _pixel_parquet_files, reading_partitions
 from .matchers import (
     _ONE_TO_ONE_MATCHES,
     MatchSpec,
@@ -311,7 +311,8 @@ def _load_pixel_path(path: Path) -> pl.DataFrame:
     files = _pixel_parquet_files(path)
     if not files:
         return pl.DataFrame()
-    return pl.read_parquet(files)
+    with reading_partitions(files):
+        return pl.read_parquet(files)
 
 
 def _empty_hats_metadata(root: Path) -> Path:
@@ -344,7 +345,8 @@ def _empty_hats_frame(root: Path) -> pl.DataFrame:
 def _pixel_schema(root: Path, pixels: Sequence[tuple[int, int, Path]]) -> pl.Schema:
     for _, _, path in pixels:
         if files := _pixel_parquet_files(path):
-            return pl.Schema(pl.read_parquet_schema(files[0]))
+            with reading_partitions(files[:1]):
+                return pl.Schema(pl.read_parquet_schema(files[0]))
     return _empty_hats_frame(root).schema
 
 

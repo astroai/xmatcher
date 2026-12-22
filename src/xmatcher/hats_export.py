@@ -29,6 +29,7 @@ import polars as pl
 
 from .exceptions import CrossMatchError, InputError
 from .hats_native import _empty_hats_frame, _hats_root, _pixel_parquet_files, list_hats_pixels
+from .hats_properties import reading_partitions
 from .io_utils import resolve_local_hats_root, select_columns, write_frame
 from .sources import CatalogueSource
 
@@ -119,7 +120,8 @@ def export_hats(
             "output": str(out),
         }
 
-    schema = pl.read_parquet_schema(files[0])
+    with reading_partitions(files[:1]):
+        schema = pl.read_parquet_schema(files[0])
     selected = (
         select_columns(schema, columns, source=source.name)
         if columns is not None
@@ -127,7 +129,8 @@ def export_hats(
     )
 
     if suffix == ".parquet":
-        write_frame(pl.scan_parquet(files).select(selected), out)
+        with reading_partitions(files):
+            write_frame(pl.scan_parquet(files).select(selected), out)
         rows = int(pl.scan_parquet(out).select(pl.len()).collect().item())
     else:
         from .convert import convert  # noqa: PLC0415 - FITS path only

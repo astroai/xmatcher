@@ -25,7 +25,11 @@ from .tap import (
 
 logger = logging.getLogger(__name__)
 
+# The uploaded columns and the separation the service adds, under names that no
+# column of either catalogue has.
 _XMATCH_KEY = "__xmatch_row_id__"
+_XMATCH_RA, _XMATCH_DEC = "__xmatch_ra__", "__xmatch_dec__"
+_XMATCH_SEP = "__xmatch_sep__"
 #: astroquery hands its timeout to requests: seconds to connect, seconds to read.
 _TIMEOUT = (CONNECT_TIMEOUT_S, READ_TIMEOUT_S)
 
@@ -178,7 +182,9 @@ def cds_xmatch_local_remote(
     if ra_col not in local.columns or dec_col not in local.columns:
         raise CrossMatchError(f"RA/Dec columns '{ra_col}'/'{dec_col}' not in local catalogue.")
 
-    upload = polars_to_astropy(local.select([key_col, ra_col, dec_col]))
+    upload = polars_to_astropy(
+        local.select(key_col, pl.col(ra_col).alias(_XMATCH_RA), pl.col(dec_col).alias(_XMATCH_DEC))
+    )
 
     service = XMatch()
     service.TIMEOUT = _TIMEOUT
@@ -187,8 +193,8 @@ def cds_xmatch_local_remote(
             cat1=upload,
             cat2=f"vizier:{remote_src.access_identifier}",
             max_distance=spec.radius_arcsec * u.arcsec,
-            colRA1=ra_col,
-            colDec1=dec_col,
+            colRA1=_XMATCH_RA,
+            colDec1=_XMATCH_DEC,
         ),
         remote_src,
         service="CDS X-Match",
@@ -201,15 +207,19 @@ def cds_xmatch_local_remote(
         raise CrossMatchError(f"The CDS XMatch result lacks its {missing} column(s).")
 
     # Join remote match columns back onto the full local rows via the surrogate id.
+    # CDS reports the separation as angDist.
     matched = matched.with_columns(pl.col(key_col).cast(local[key_col].dtype))
-    remote_only = matched.drop([c for c in (ra_col, dec_col) if c in matched.columns])
+    remote_only = matched.rename({"angDist": _XMATCH_SEP}).drop(
+        _XMATCH_RA, _XMATCH_DEC, strict=False
+    )
     left, right = (local, remote_only) if local_first else (remote_only, local)
-    # Same schema as the local engines: CDS reports the separation as angDist.
-    own = {key_col, "angDist"}
+    # Same schema as the local engines.
+    own = {key_col, _XMATCH_SEP}
     left_names, right_names = result_names(
-        [c for c in left.columns if c not in own], [c for c in right.columns if c not in own]
+        [c for c in left.columns if c not in own],
+        [c for c in right.columns if c not in own],
     )
     joined = left.rename(left_names).join(
         right.rename(right_names), on=key_col, how="inner", maintain_order="left"
     )
-    return joined.select(pl.exclude(key_col, "angDist"), pl.col("angDist").alias(SEP_COLUMN))
+    return joined.select(pl.exclude(key_col, _XMATCH_SEP), pl.col(_XMATCH_SEP).alias(SEP_COLUMN))

@@ -25,7 +25,7 @@ import os
 import shutil
 import tempfile
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, overload
@@ -57,6 +57,7 @@ from .request import (
     MatchSpec,
     _parse_columns,
     check_match_params,
+    check_split_rows,
     takes_match_options,
 )
 from .resolver import CatalogueResolver, FrameInput
@@ -160,6 +161,47 @@ def _check_ray_output(output_file: str | Path, engine: str) -> None:
             f"Output '{output_file}' is a file, and engine='{engine}' writes a HATS directory: "
             "choose another output."
         )
+
+
+def _check_sources(
+    sources: list[CatalogueSource],
+    *,
+    output_file: str | Path | None,
+    region: bool,
+    endpoint: str | None,
+    target_epoch: float | None = None,
+    id_join: bool = False,
+    pairwise_epochs: bool = False,
+) -> None:
+    """Refuse resolved catalogues that cannot be matched together with these options.
+
+    Their frames, units and epochs must agree; an option for remote tables
+    needs one; and the output must not be one of the inputs.
+    """
+    _validate_coordinate_frames(
+        sources, target_epoch=target_epoch, id_join=id_join, pairwise_epochs=pairwise_epochs
+    )
+    if not any(src.access_method in ("tap", "cds_xmatch") for src in sources):
+        if region:
+            raise OptionError(
+                "cone_ra_deg, cone_dec_deg and cone_radius_deg select the rows downloaded of a "
+                "remote table, and no catalogue here is one: every row of these would be "
+                "matched. Cut the inputs to the region first."
+            )
+        if endpoint:
+            raise OptionError(
+                f"endpoint={endpoint!r} has no effect here: it is where a table that is no file "
+                "and no configured catalogue is looked up, and no catalogue here is one."
+            )
+    if output_file is None or str(output_file).startswith("vos:"):
+        return
+    out = Path(output_file).expanduser()
+    for number_, src in enumerate(sources, start=1):
+        if src.path is not None and out.exists() and src.path.exists() and out.samefile(src.path):
+            raise OptionError(
+                f"The output '{output_file}' is catalogue {number_}: the match would replace it. "
+                "Name another output."
+            )
 
 
 def _check_ray_inputs(
@@ -515,6 +557,28 @@ def _source_columns(src: CatalogueSource) -> list[str]:
     return scan_hats(src).collect_schema().names()
 
 
+def _region_needed(src: CatalogueSource, names: Iterable[str] = ()) -> CrossMatchError:
+    """The error of a remote ``src`` that no region or local row says where to read."""
+    empty = ", ".join(names)
+    return CrossMatchError(
+        f"Downloading remote catalogue '{src.name}' needs a region: "
+        + (
+            f"'{empty}' has no rows with a position."
+            if empty
+            else "give cone_ra_deg, cone_dec_deg and cone_radius_deg."
+        )
+    )
+
+
+def _around(sources: Sequence[CatalogueSource], *, every: bool) -> list[CatalogueSource]:
+    """The local catalogues whose rows say where to download the remote ones.
+
+    Catalogue 1 when it is local, else the local ones; ``every`` local one for a union.
+    """
+    local = [src for src in sources if src.is_local or src.access_method == "hats"]
+    return local if every or sources[0] not in local else local[:1]
+
+
 def _regions_around(
     src: CatalogueSource, spec: MatchSpec, around: Iterable[CatalogueSource]
 ) -> list[tuple[float, float, float]]:
@@ -543,14 +607,7 @@ def _regions_around(
             halo += _motion_halo_arcsec(src, local, rows, spec)
         regions += _remote_regions(ra[placed], dec[placed], halo)
     if not regions:
-        raise CrossMatchError(
-            f"Downloading remote catalogue '{src.name}' needs a region: "
-            + (
-                f"'{', '.join(names)}' has no rows with a position."
-                if names
-                else "give cone_ra_deg, cone_dec_deg and cone_radius_deg."
-            )
-        )
+        raise _region_needed(src, names)
     return regions
 
 
@@ -811,7 +868,7 @@ class CrossMatch:
 
         >>> pairs = CrossMatch().crossmatch("targets.csv", "gaia", radius_arcsec=1.0)
         """
-        check_match_params(params, method="crossmatch", n_catalogues=2)
+        check_match_params(params, method="crossmatch", n_catalogues=2, output_file=output_file)
         engine_choice = (params.get("engine") or "auto").lower()
         capabilities.require_read(engine_choice, params)
         if engine_choice == "ray-union":
@@ -886,7 +943,9 @@ class CrossMatch:
         and ``cone_radius_deg`` from ``params``; later remote catalogues are downloaded
         around the first catalogue's sources, or over that region when given.
         """
-        check_match_params(params, method="crossmatch_multi", n_catalogues=len(catalogues))
+        check_match_params(
+            params, method="crossmatch_multi", n_catalogues=len(catalogues), output_file=output_file
+        )
         return self._multi_match_impl(catalogues, output_file, progress_cb=progress_cb, **params)
 
     @overload
@@ -972,9 +1031,14 @@ class CrossMatch:
         within the radius (``matches="all"``). A region or an explicit
         ``engine`` keeps the sequential in-process path.
         """
-        check_match_params(params, method="union_match", n_catalogues=len(catalogues))
-        if output_file is not None:
-            io_utils.check_output(output_file)
+        check_match_params(
+            params, method="union_match", n_catalogues=len(catalogues), output_file=output_file
+        )
+        if output_file is not None and params.get("engine") != "ray-union":
+            from .convert import detect_format  # noqa: PLC0415
+
+            # What stands there is checked once the engine is known: ray-union resumes its own.
+            detect_format(output_file, output=True)
         union_params = dict(params)
         keep_rows = params.get("keep_rows")
         if keep_rows is not None and keep_rows != "all-sources":
@@ -1045,7 +1109,9 @@ class CrossMatch:
         This is a distributed HATS pipeline: inputs are mirrored on demand and
         the output is a HATS directory.  It requires an output path.
         """
-        check_match_params(params, method="anchor_match", n_catalogues=len(catalogues))
+        check_match_params(
+            params, method="anchor_match", n_catalogues=len(catalogues), output_file=output_file
+        )
         self._multi_match_impl(
             catalogues,
             output_file,
@@ -1129,6 +1195,7 @@ class CrossMatch:
               original dtype.
         """
         check_match_params(params, method="fof_match", n_catalogues=len(catalogues))
+        check_split_rows(hats_split_rows, output_file)
         engine_choice = (params.get("engine") or "auto").lower()
         capabilities.require(
             "fof",
@@ -1170,8 +1237,13 @@ class CrossMatch:
                 self.catalogues.resolve_source(cat_input, _side_overrides(params, i), side=i)
             )
 
-        _validate_coordinate_frames(
-            sources, target_epoch=req.spec.target_epoch, id_join=req.id_join
+        _check_sources(
+            sources,
+            output_file=output_file,
+            region=req.cone_ra_deg is not None,
+            endpoint=req.side1.endpoint,
+            target_epoch=req.spec.target_epoch,
+            id_join=req.id_join,
         )
 
         n_total = len(sources)
@@ -1426,7 +1498,13 @@ class CrossMatch:
             self.catalogues.resolve_source(cat, _side_overrides(params, i), side=i)
             for i, cat in enumerate(catalogues, start=1)
         ]
-        _validate_coordinate_frames(sources, target_epoch=params.get("target_epoch"))
+        _check_sources(
+            sources,
+            output_file=output_file,
+            region=params.get("cone_ra_deg") is not None,
+            endpoint=params.get("endpoint"),
+            target_epoch=params.get("target_epoch"),
+        )
         if params.get("target_epoch") is not None and not any(
             (s.epoch is not None or s.epoch_column is not None)
             and ((s.pm_ra_column and s.pm_dec_column) or bool(params.get("pm_prior")))
@@ -1637,7 +1715,13 @@ class CrossMatch:
             self.catalogues.resolve_source(cat, _side_overrides(params, i), side=i)
             for i, cat in enumerate(catalogues, start=1)
         ]
-        _validate_coordinate_frames(sources, target_epoch=params.get("target_epoch"))
+        _check_sources(
+            sources,
+            output_file=output_file,
+            region=params.get("cone_ra_deg") is not None,
+            endpoint=params.get("endpoint"),
+            target_epoch=params.get("target_epoch"),
+        )
         _check_ray_inputs(
             sources, "ray-anchor", lambda src, _side: ray_anchor.required_columns(src)
         )
@@ -1774,8 +1858,13 @@ class CrossMatch:
                 preflight_request(req)
                 left = self.catalogues.resolve_source(req.cat1, req.side1.as_dict(), side=1)
                 right = self.catalogues.resolve_source(req.cat2, req.side2.as_dict(), side=2)
-                _validate_coordinate_frames(
-                    [left, right], target_epoch=req.spec.target_epoch, id_join=req.id_join
+                _check_sources(
+                    [left, right],
+                    output_file=output_file,
+                    region=req.cone_ra_deg is not None,
+                    endpoint=req.side1.endpoint,
+                    target_epoch=req.spec.target_epoch,
+                    id_join=req.id_join,
                 )
                 if left.is_local and right.is_local and spill_required(req, left, right):
                     spill_req = replace(req, output_file=output_file)
@@ -1786,6 +1875,7 @@ class CrossMatch:
                         source_tags=True,
                         hats_split_rows=int(params.get("hats_split_rows", DEFAULT_HATS_THRESHOLD)),
                         progress_cb=progress_cb,
+                        stilts=self._stilts_settings(),
                     )
                     return None
             else:
@@ -1830,8 +1920,13 @@ class CrossMatch:
                 self.catalogues.resolve_source(cat_input, _side_overrides(params, i), side=i)
             )
 
-        _validate_coordinate_frames(
-            sources, target_epoch=req.spec.target_epoch, id_join=req.id_join
+        _check_sources(
+            sources,
+            output_file=output_file,
+            region=req.cone_ra_deg is not None,
+            endpoint=req.side1.endpoint,
+            target_epoch=req.spec.target_epoch,
+            id_join=req.id_join,
         )
 
         columns = [
@@ -2002,6 +2097,7 @@ class CrossMatch:
             when ``output_file`` is set.
         """
         check_match_params(params, method="nway_match", n_catalogues=len(catalogues))
+        check_split_rows(hats_split_rows, output_file)
         unhonoured = _unhonoured_params(params, _NWAY_PARAMS)
         if unhonoured:
             raise OptionError(
@@ -2057,7 +2153,7 @@ class CrossMatch:
             raise OptionError("radius_arcsec must be positive")
         if matches not in _nway._NWAY_MATCHES:
             # Checked before the association, which build_nway_frame also checks.
-            raise CrossMatchError(
+            raise OptionError(
                 f"matches must be one of {sorted(_nway._NWAY_MATCHES)} for N-way "
                 f"association, got {matches!r}"
             )
@@ -2067,13 +2163,13 @@ class CrossMatch:
             for n in range(2, n_cats + 1)
         ]
         if require_magnitudes and not all(magnitude_columns):
-            raise CrossMatchError(
+            raise OptionError(
                 "match_method='likelihood-ratio' requires lr_magnitude_column (or lr_magnitude_column_<n>) "
                 "for every secondary catalogue"
             )
         color_column = params.get("lr_primary_magnitude_column")
         if color_column and not any(magnitude_columns):
-            raise CrossMatchError("lr_primary_magnitude_column needs lr_magnitude_column")
+            raise OptionError("lr_primary_magnitude_column needs lr_magnitude_column")
         if output_file:
             io_utils.check_output(output_file)
         engine_choice = (params.get("engine") or "auto").lower()
@@ -2099,7 +2195,13 @@ class CrossMatch:
             pm_prior_magnitude_column=params.get("pm_prior_magnitude_column"),
             require_motion=bool(params.get("require_motion")),
         )
-        _validate_coordinate_frames(sources, target_epoch=spec.target_epoch)
+        _check_sources(
+            sources,
+            output_file=output_file,
+            region=params.get("cone_ra_deg") is not None,
+            endpoint=params.get("endpoint"),
+            target_epoch=spec.target_epoch,
+        )
         req = MatchRequest(
             catalogues[0],
             catalogues[1],
@@ -2188,13 +2290,17 @@ class CrossMatch:
             from .out_of_core import preflight_request
 
             preflight_request(req)
+        check_split_rows(hats_split_rows, req.output_file)
         if req.output_file:
             io_utils.check_output(req.output_file)
         self.last_spill_stats = None
         src1 = self.catalogues.resolve_source(req.cat1, req.side1.as_dict(), side=1)
         src2 = self.catalogues.resolve_source(req.cat2, req.side2.as_dict(), side=2)
-        _validate_coordinate_frames(
+        _check_sources(
             [src1, src2],
+            output_file=req.output_file,
+            region=req.cone_ra_deg is not None,
+            endpoint=req.side1.endpoint,
             target_epoch=req.spec.target_epoch,
             id_join=req.id_join,
             pairwise_epochs=req.spec.pairwise_epochs,
@@ -2205,7 +2311,12 @@ class CrossMatch:
 
             if spill_required(req, src1, src2):
                 self.last_spill_stats = match_to_output(
-                    req, src1, src2, hats_split_rows=hats_split_rows, progress_cb=progress_cb
+                    req,
+                    src1,
+                    src2,
+                    hats_split_rows=hats_split_rows,
+                    progress_cb=progress_cb,
+                    stilts=self._stilts_settings(),
                 )
                 return None
         elif req.memory_budget_bytes is not None:
@@ -2245,6 +2356,14 @@ class CrossMatch:
             )
             return None
         return result_lf.collect()
+
+    def _stilts_settings(self) -> dict[str, str | None]:
+        """The command, Java options and temporary directory of the ``stilts`` engine."""
+        return {
+            "stilts_cmd_base": self.stilts_cmd_base,
+            "java_opts": self.stilts_java_opts,
+            "tmpdir": self.stilts_tmpdir,
+        }
 
     def match_route(self, req: MatchRequest, src1: CatalogueSource, src2: CatalogueSource) -> str:
         """The path :meth:`crossmatch_request` takes for ``req`` on the resolved sources.
@@ -2297,8 +2416,7 @@ class CrossMatch:
         ``load_hats`` or an ID join needs their rows.
         """
         columns = columns or [None] * len(sources)
-        local = [src for src in sources if src.is_local or src.access_method == "hats"]
-        around = local if around_all or sources[0] not in local else local[:1]
+        around = _around(sources, every=around_all)
         out = []
         for side, (src, names) in enumerate(zip(sources, columns, strict=True), start=1):
             keep: tuple[str, ...] = ()
@@ -2421,9 +2539,7 @@ class CrossMatch:
             src2.lazy(),
             req.spec,
             engine=req.engine,
-            stilts_cmd_base=self.stilts_cmd_base,
-            java_opts=self.stilts_java_opts,
-            tmpdir=self.stilts_tmpdir,
+            **self._stilts_settings(),
             right_suffix=right_suffix,
         )
 
