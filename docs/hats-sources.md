@@ -54,6 +54,12 @@ HTTPS, VOSpace, S3 or Hugging Face:
   with `collection.properties` beside the tree and its margin caches) resolves
   the same way, so `xmatcher match ./gaia_dr3 targets.parquet` uses
   `./gaia_dr3/gaia`.
+- A local tree is read whole or not at all: when files of a partition that
+  its index lists (`partition_info.parquet` or `.csv`, else
+  `dataset/_metadata`) are missing, the command stops and names them.
+  `xmatcher qa-hats` lists up to 20. Partitions are files or directories
+  named `Npix=N` plus the `hats_npix_suffix` of its properties; hidden files
+  (macOS `._*`) are ignored.
 - A local tree given as a path takes `hats_col_ra`/`hats_col_dec` and its
   coordinate epoch (`hats_coordinate_epoch`, or `hats_epoch`) from
   `hats.properties` unless they are given. A dated tree without motion

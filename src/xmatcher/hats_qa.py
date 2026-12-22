@@ -66,10 +66,15 @@ import pyarrow.parquet as pq
 
 from .astro_utils import epoch_to_jyear, propagate_proper_motion
 from .community import PROPERTIES_NAMES, read_properties
-from .exceptions import CrossMatchError
+from .exceptions import CrossMatchError, InputError
 from .hats_export import scan_hats
-from .hats_native import list_hats_pixels
-from .hats_properties import properties_epoch
+from .hats_native import (
+    PARTITION_INDEXES,
+    list_hats_pixels,
+    read_partition_index,
+    scan_hats_pixels,
+)
+from .hats_properties import _pixel_parquet_files, properties_epoch
 from .healpix import HEALPIX29, ORDER29, healpix29
 from .io_utils import is_hats_dir
 from .storage import assert_writable
@@ -461,28 +466,6 @@ def _select_sample_partitions(
     return chosen
 
 
-def _pixel_parquet_files(path: Path) -> list[Path]:
-    return [path] if path.is_file() else sorted(path.glob("*.parquet"))
-
-
-#: Partition indexes in the order readers prefer them.
-_PARTITION_INDEXES = (
-    "dataset/partition_info.parquet",
-    "partition_info.parquet",
-    "dataset/partition_info.csv",
-    "partition_info.csv",
-)
-_INDEX_NAMES = {
-    "norder": "Norder",
-    "npix": "Npix",
-    "dir": "Dir",
-    "nfiles": "Nfiles",
-    "count": "count",
-    "file_size": "file_size",
-    "file_loc": "file_loc",
-}
-
-
 def _read_partition_info(root: Path) -> tuple[str | None, pl.DataFrame | None, list[str]]:
     """The preferred partition index, its rows, and problems with every index.
 
@@ -494,31 +477,12 @@ def _read_partition_info(root: Path) -> tuple[str | None, pl.DataFrame | None, l
     """
     found: list[tuple[str, pl.DataFrame]] = []
     problems: list[str] = []
-    for rel in _PARTITION_INDEXES:
-        path = root / rel
-        if not path.is_file():
-            continue
-        try:
-            raw = pl.read_parquet(path) if path.suffix == ".parquet" else pl.read_csv(path)
-        except Exception as exc:  # noqa: BLE001
-            problems.append(f"Unreadable {rel}: {exc}")
-            continue
-        cols = {c.lower(): c for c in raw.columns}
-        if "norder" not in cols or "npix" not in cols:
-            problems.append(f"{rel} has no Norder/Npix columns")
-            continue
-        wanted = [k for k in _INDEX_NAMES if k in cols]
-        try:
-            table = raw.select(
-                pl.col(cols[k])
-                .cast(pl.String if k == "file_loc" else pl.Int64, strict=True)
-                .alias(_INDEX_NAMES[k])
-                for k in wanted
-            )
-        except Exception as exc:  # noqa: BLE001
-            problems.append(f"{rel} holds non-integer partition fields: {exc}")
-            continue
-        found.append((rel, table))
+    for rel in PARTITION_INDEXES:
+        if (root / rel).is_file():
+            try:
+                found.append((rel, read_partition_index(root / rel)))
+            except InputError as exc:
+                problems.append(str(exc))
     if not found:
         return None, None, problems
     rel, table = found[0]
@@ -777,7 +741,7 @@ def _run_layer1(
         else []
     )
 
-    disk_parts = list_hats_pixels(root)
+    disk_parts, strays = scan_hats_pixels(root)
     disk_cells = [(o, p) for o, p, _ in disk_parts]
     declared_set = set(declared_cells)
     disk_set = set(disk_cells)
@@ -787,6 +751,11 @@ def _run_layer1(
 
     if missing_on_disk:
         issues.append(f"{len(missing_on_disk)} partition(s) declared in {info_rel} missing on disk")
+    if strays:
+        issues.append(
+            f"{len(strays)} Npix= entries are not partitions of this tree "
+            f"(first: {strays[0].relative_to(root)})"
+        )
     if orphan_on_disk:
         issues.append(f"{len(orphan_on_disk)} orphan partition(s) on disk not in {info_rel}")
     if overlaps:
@@ -1010,6 +979,9 @@ def _run_layer1(
         "disk_partitions": len(disk_parts),
         "total_parquet_files": total_parquet_files,
         "missing_on_disk": len(missing_on_disk),
+        "missing_partitions": [
+            f"Norder={order}/Npix={pix}" for order, pix in missing_on_disk[:_MAX_LISTED]
+        ],
         "orphan_on_disk": len(orphan_on_disk),
         "overlaps": overlaps[:_MAX_LISTED],
         "n_overlaps": len(overlaps),

@@ -104,6 +104,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A local HATS tree with missing partitions or files is an error naming them
+  (match, `scan_hats`, `export-hats`, `convert`, `epoch_candidates`); they
+  were left out of the result without a word. The partition list is
+  `partition_info`, else `dataset/_metadata`.
+- Local HATS trees whose partitions have another `hats_npix_suffix` than
+  `.parquet` or `/` are read (`.snappy.parquet`, `.parq`), `Npix=` entries
+  that cannot be read as partitions are reported, and hidden files such as
+  macOS `._part0.parquet` no longer stop a match.
 - The CANFAR repair scripts never delete or replace what exists unless told
   to: a staging directory must be new (or `overwrite=True`,
   `--overwrite-staging`) and is left as it was when a rebuild fails, a backup
