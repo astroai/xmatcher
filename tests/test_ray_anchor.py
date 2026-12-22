@@ -428,8 +428,8 @@ def mixed_order_trees(tmp_path: Path):
 
 
 def test_anchor_cones_are_per_partition_and_select_by_overlap(mixed_order_trees: Path) -> None:
-    from xmatcher.ray_anchor import _cell_radius_deg, anchor_cone_radius_deg
-    from xmatcher.ray_union import _pixel_center_deg
+    from xmatcher.ray_anchor import anchor_cone_radius_deg
+    from xmatcher.ray_union import _cell_radii_deg, _pixel_center_deg
 
     root = mixed_order_trees
     plan = build_anchor_plan(
@@ -457,9 +457,8 @@ def test_anchor_cones_are_per_partition_and_select_by_overlap(mixed_order_trees:
                 s_ra, s_dec = _pixel_center_deg(sp.order, sp.pix)
                 # every selected survey cell overlaps the anchor partition's cone
                 # (cdshealpix's cone cover may add cells just beyond its edge)
-                assert _ang_deg(a_ra, a_dec, s_ra, s_dec) <= cone + 2.0 * _cell_radius_deg(
-                    sp.order, sp.pix
-                )
+                reach = cone + 2.0 * _cell_radii_deg([sp])[0]
+                assert _ang_deg(a_ra, a_dec, s_ra, s_dec) <= reach
         if part.order >= 3:
             # a deep anchor partition never reads the whole sky
             assert len(cand["s0"]) < len(plan.surveys[0].partitions)

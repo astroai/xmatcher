@@ -67,6 +67,7 @@ from .ray_union import (
     _atomic_write_text,
     _catalogue_root,
     _catalogue_schema,
+    _cell_radii_deg,
     _check_coords,
     _cone_ranges,
     _gather_rows,
@@ -420,35 +421,10 @@ def _survey_meta_columns(tag: str) -> list[str]:
     ]
 
 
-def _cell_radius_deg(order: int, pix: int) -> float:
-    """Largest angular distance from a HEALPix cell's centre to its boundary.
-
-    The boundary is sampled at the vertices of the cell's descendants three
-    orders deeper (eight points per edge), which bounds the curved HEALPix
-    edges far more tightly than the corner-to-corner diagonal.
-    """
-    from .ray_union import _cdshealpix, _pixel_center_deg
-
-    cds = _cdshealpix()
-    sub = min(int(order) + 3, 29)
-    shift = 2 * (sub - int(order))
-    children = np.arange(int(pix) << shift, (int(pix) + 1) << shift, dtype=np.uint64)
-    lon, lat = cds.vertices(children, sub)
-    lon_v = np.asarray(lon.value, dtype=float).ravel()
-    lat_v = np.asarray(lat.value, dtype=float).ravel()
-    c_lon, c_lat = (math.radians(v) for v in _pixel_center_deg(int(order), int(pix)))
-    cos_d = np.sin(lat_v) * math.sin(c_lat) + np.cos(lat_v) * math.cos(c_lat) * np.cos(
-        lon_v - c_lon
-    )
-    radius = float(np.degrees(np.max(np.arccos(np.clip(cos_d, -1.0, 1.0)))))
-    # Sampling error between boundary points is far below 1e-3 of the radius.
-    return radius * (1.0 + 1e-3)
-
-
 def anchor_cone_radius_deg(part: PartitionPlan, sep_arcsec: float, halo_deg: float) -> float:
     """Search-cone radius for one anchor partition: its own centre-to-boundary
     radius plus the match radius and the motion halo (never a global maximum)."""
-    return min(180.0, _cell_radius_deg(part.order, part.pix) + sep_arcsec / 3600.0 + halo_deg)
+    return min(180.0, _cell_radii_deg([part])[0] + sep_arcsec / 3600.0 + halo_deg)
 
 
 def _candidate_partitions(

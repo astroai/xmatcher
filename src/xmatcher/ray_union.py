@@ -21,12 +21,12 @@ the matcher's right-side rename convention).
 Chunking: each chunk owns exactly one centre partition (the template of a
 HATS output partition).  A partition ``Q`` of another catalogue is a
 candidate of centre partition ``P`` when ``Q``'s cell intersects a cone of
-radius ``2*delta + m_P + m_Q + max(2, N-1)*sep`` degrees around ``P``'s
-pixel centre: ``sep`` is the match radius (the hard ceiling of every
-matcher, so positional errors never widen it), ``delta`` the largest
-partition diagonal across all catalogues, ``N`` the number of catalogues and
-``m_P``/``m_Q`` the largest move of any row of ``P``/``Q`` to the target
-epoch (0 without one), measured per partition at planning time.  The margin
+radius ``r_P + m_P + m_Q + max(2, N-1)*sep`` degrees around ``P``'s
+pixel centre: ``r_P`` is the largest distance from that centre to ``P``'s
+boundary, ``sep`` the match radius (the hard ceiling of every
+matcher, so positional errors never widen it), ``N`` the number of
+catalogues and ``m_P``/``m_Q`` the largest move of any row of ``P``/``Q`` to
+the target epoch (0 without one), measured per partition at planning time.  The margin
 keeps the covering conservative: every mate row lies inside its chunk's
 pool, and so does every row on the chain of lower-catalogue mates that
 decides whether a centre row leads its own row set.
@@ -193,7 +193,6 @@ class RestPlan:
 class UnionPlan:
     catalogues: list[CataloguePlan]
     sep_arcsec: float
-    delta_deg: float
     max_tuples: int
     out_dir: str
     chunk_memory_gb: float = 8.0
@@ -217,36 +216,40 @@ def _cdshealpix():
     return cdshealpix
 
 
-def _pixel_diagonals_deg(order: int, pixels: np.ndarray) -> np.ndarray:
-    """Great-circle diameter of each cell's corners, degrees (one cdshealpix call)."""
-    cds = _cdshealpix()
-    lon, lat = cds.vertices(np.asarray(pixels, dtype=np.uint64).reshape(-1), int(order))
-    lon_v = np.asarray(lon.value, dtype=float)  # (n, 4)
-    lat_v = np.asarray(lat.value, dtype=float)
-    xyz = np.stack(
-        [np.cos(lat_v) * np.cos(lon_v), np.cos(lat_v) * np.sin(lon_v), np.sin(lat_v)], axis=-1
-    )  # (n, 4, 3)
-    dots = np.einsum("nik,njk->nij", xyz, xyz)
-    return np.degrees(np.arccos(np.clip(dots.min(axis=(1, 2)), -1.0, 1.0)))
-
-
 def _pixel_diagonal_deg(order: int, pix: int = 0) -> float:
     """Great-circle diameter of the cell's corners, degrees."""
-    return float(_pixel_diagonals_deg(order, np.asarray([pix]))[0])
+    lon, lat = _cdshealpix().vertices(np.asarray([pix], dtype=np.uint64), int(order))
+    corners = positions._radec_to_xyz(np.degrees(lon.value[0]), np.degrees(lat.value[0]))
+    return float(np.degrees(np.arccos(np.clip((corners @ corners.T).min(), -1.0, 1.0))))
 
 
-def _max_pixel_diagonal_deg(parts: Sequence[PartitionPlan]) -> float:
-    """Largest corner diameter of ``parts``' cells: one cdshealpix call per order."""
+#: Boundary points sampled per cell edge by :func:`_cell_radii_deg`.
+_EDGE_POINTS = 8
+
+
+def _cell_radii_deg(parts: Sequence[PartitionPlan]) -> list[float]:
+    """Largest angular distance from each cell's centre to its boundary.
+
+    The boundary is sampled at :data:`_EDGE_POINTS` points per edge, which
+    follows the curved HEALPix edges.  One cdshealpix call per order.
+    """
+    cds = _cdshealpix()
     by_order: dict[int, list[int]] = {}
-    for part in parts:
-        by_order.setdefault(part.order, []).append(part.pix)
-    return max(
-        (
-            float(_pixel_diagonals_deg(order, np.asarray(pix)).max())
-            for order, pix in by_order.items()
-        ),
-        default=0.0,
-    )
+    for i, part in enumerate(parts):
+        by_order.setdefault(part.order, []).append(i)
+    radii = [0.0] * len(parts)
+    for order, members in by_order.items():
+        pixels = np.asarray([parts[i].pix for i in members], dtype=np.uint64)
+        lon, lat = (np.asarray(v.value) for v in cds.vertices(pixels, order, step=_EDGE_POINTS))
+        c_lon, c_lat = (np.asarray(v.value)[:, None] for v in cds.healpix_to_lonlat(pixels, order))
+        # Haversine: exact for the small cells of deep orders.
+        half = np.sin((lat - c_lat) / 2) ** 2
+        half += np.cos(lat) * np.cos(c_lat) * np.sin((lon - c_lon) / 2) ** 2
+        distance = np.degrees(2.0 * np.arcsin(np.sqrt(np.clip(half, 0.0, 1.0))))
+        # Between two sampled points the boundary bulges by far less than 1e-3.
+        for i, radius in zip(members, distance.max(axis=1) * (1.0 + 1e-3), strict=True):
+            radii[i] = float(radius)
+    return radii
 
 
 def _ring_to_nested(parts: Sequence[PartitionPlan]) -> None:
@@ -659,7 +662,6 @@ def build_union_plan(
 
     catalogues: list[CataloguePlan] = []
     used: set[str] = set(_FIXED_COLS)
-    max_delta = 0.0
 
     for ci, src in enumerate(sources):
         root, rel = _catalogue_root(src, cache_root)
@@ -682,7 +684,6 @@ def build_union_plan(
             )
         parts.sort(key=lambda p: (p.order, p.pix))
         _prefetch_rows([(part, storage) for part in parts])
-        max_delta = max(max_delta, _max_pixel_diagonal_deg(parts))
         schema_rel = (
             parts[0].rel
             if parts
@@ -772,7 +773,6 @@ def build_union_plan(
         bounds_plan = UnionPlan(
             catalogues,
             sep_arcsec,
-            max_delta,
             max_tuples,
             out_dir,
             matcher=matcher,
@@ -797,10 +797,15 @@ def build_union_plan(
     # reach k radii beyond the row, not one.
     hops = max(2, len(catalogues) - 1)
 
-    def base_radius(part: PartitionPlan) -> float:
-        # the candidate partition's own motion is added per motion level
-        return 2.0 * max_delta + part.motion_deg + hops * sep_deg
-
+    # Each centre partition's cone, but for the candidate partition's own motion,
+    # which is added per motion level.
+    reach = [
+        [
+            radius + part.motion_deg + hops * sep_deg
+            for part, radius in zip(cat.partitions, _cell_radii_deg(cat.partitions), strict=True)
+        ]
+        for cat in catalogues
+    ]
     depths = [max((p.order for p in c.partitions), default=0) for c in catalogues]
 
     chunks: list[ChunkPlan] = []
@@ -826,7 +831,7 @@ def build_union_plan(
     for ci, cat in enumerate(catalogues):
         for pi, part in enumerate(cat.partitions):
             cand = _cone_candidate_idx(
-                part, catalogues, depths, base_radius(part), centre=ci, pix_index=pix_index
+                part, catalogues, depths, reach[ci][pi], centre=ci, pix_index=pix_index
             )
             rows = {ci: rows_of(ci, [pi])} | {j: rows_of(j, seen) for j, seen in cand.items()}
             for j, seen in cand.items():
@@ -861,7 +866,7 @@ def build_union_plan(
             if pi not in covered_set:
                 part = catalogues[ci].partitions[pi]
                 cand = _cone_candidate_idx(
-                    part, catalogues, depths, base_radius(part), centre=ci, pix_index=pix_index
+                    part, catalogues, depths, reach[ci][pi], centre=ci, pix_index=pix_index
                 )
                 # lower-indexed mates are provably absent (the coverage proof);
                 # only higher catalogues can hold a mate of a rest row.
@@ -880,7 +885,6 @@ def build_union_plan(
     return UnionPlan(
         catalogues=catalogues,
         sep_arcsec=sep_arcsec,
-        delta_deg=max_delta,
         max_tuples=max_tuples,
         chunk_memory_gb=chunk_memory_gb,
         out_dir=out_dir,
@@ -2537,7 +2541,7 @@ def _run_union(
     if progress_cb:
         progress_cb(
             f"plan: {len(plan.chunks)} chunks, {len(plan.rest)} rest runs, "
-            f"delta={plan.delta_deg:.4f} deg, radius={sep_arcsec} arcsec"
+            f"radius={sep_arcsec} arcsec"
         )
     writer = ray_cluster.writer_record()
     started_stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())

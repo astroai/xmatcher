@@ -397,15 +397,49 @@ def test_union_planner_computes_cell_geometry_per_order(tmp_path, monkeypatch):
             return getattr(cdshealpix, name)
 
         @staticmethod
-        def vertices(pixels, order):
+        def vertices(pixels, order, **kwargs):
             calls.append(len(pixels))
-            return cdshealpix.vertices(pixels, order)
+            return cdshealpix.vertices(pixels, order, **kwargs)
 
     monkeypatch.setattr(ray_union, "_cdshealpix", lambda: Counting())
-    plan = _plan([source, source], tmp_path / "out")
+    _plan([source, source], tmp_path / "out")
     assert calls == [24, 24]
-    expected = max(ray_union._pixel_diagonal_deg(4, p.pix) for p in plan.catalogues[0].partitions)
-    assert plan.delta_deg == pytest.approx(expected, rel=1e-12)
+
+
+def test_union_cone_follows_the_partition_not_the_coarsest_one(tmp_path):
+    """A deep partition reads its own surroundings even when another input has
+    an order-0 partition far away."""
+    ra, dec = np.meshgrid(np.linspace(40.0, 50.0, 21), np.linspace(-5.0, 5.0, 21))
+    field = pl.DataFrame({"ra": ra.ravel(), "dec": dec.ravel()})
+    deep = _pixeled_catalogue(tmp_path / "deep", "deep", field, 5)
+    coarse = _pixeled_catalogue(
+        tmp_path / "coarse", "coarse", pl.DataFrame({"ra": [200.0], "dec": [60.0]}), 0
+    )
+    plan = _plan([deep, deep, coarse], tmp_path / "out")
+    chunks = [chunk for chunk in plan.chunks if chunk.center == 0]
+    assert len(chunks) > 20
+    # The partition itself and at most its eight neighbours.
+    assert max(len(chunk.cand_idx[1]) for chunk in chunks) <= 9
+    assert all(2 not in chunk.cand_idx for chunk in chunks)
+
+
+def test_cell_radius_reaches_every_position_of_the_cell():
+    import cdshealpix
+
+    rng = np.random.default_rng(3)
+    for order in (0, 1, 3, 8, 20):
+        pixels = np.r_[0, 12 * 4**order - 1, rng.integers(0, 12 * 4**order, 20)]
+        parts = [ray_union.PartitionPlan(order, int(pix), "") for pix in pixels]
+        inside = (pixels[:, None] << 8) + np.arange(256)
+        lon, lat = cdshealpix.healpix_to_lonlat(inside.ravel().astype(np.uint64), order + 4)
+        lon0, lat0 = cdshealpix.healpix_to_lonlat(pixels.astype(np.uint64), order)
+        points = ray_union.positions._radec_to_xyz(lon.deg, lat.deg).reshape(len(pixels), 256, 3)
+        centres = ray_union.positions._radec_to_xyz(lon0.deg, lat0.deg)
+        chord = np.linalg.norm(points - centres[:, None], axis=2).max(axis=1)
+        reach = np.degrees(2.0 * np.arcsin(chord / 2.0))
+        radii = np.asarray(ray_union._cell_radii_deg(parts))
+        assert (radii >= reach).all()
+        assert (radii <= reach * 1.1).all()  # and no wider than the cell needs
 
 
 def test_native_hats_handles_different_partition_orders(tmp_path):

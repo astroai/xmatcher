@@ -200,6 +200,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   it measures each partition's largest move as Ray tasks and widens only that
   partition's candidate cone, so one fast or corrupt row cannot widen every
   chunk.
+- `ray-union` reads around each partition as far as that partition's own cell
+  reaches. The largest cell of any input set the reach of every chunk, so one
+  coarse partition made each task read most of the sky, or exceed
+  `--task-rows` whatever the tiling.
 - `ray-union` and `ray-anchor` size each task from its row counts and column
   types instead of a fixed 64/96 bytes per row. Each task reserves a 2 GiB
   worker baseline plus its estimate, never clamped to a node, and a run whose
