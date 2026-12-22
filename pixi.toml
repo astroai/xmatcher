@@ -13,7 +13,7 @@ install-git-hooks = "bash scripts/install-git-hooks.sh"
 # Correctness-checked engine timings (scripts/bench_engines.py --help); the
 # smoke run is the CI configuration.
 bench = "python scripts/bench_engines.py"
-bench-smoke = "python scripts/bench_engines.py --sizes 10k --engines fast,astropy --workloads identity,offset,crowded,skyerr,wide,cli --n-warmup 1 --n-timed 3"
+bench-smoke = "python scripts/bench_engines.py --sizes 10k --engines fast,astropy --workloads identity,offset,crowded,scaled-positional-errors,wide,cli --n-warmup 1 --n-timed 3"
 test = "python -m pytest"
 
 [dependencies]
@@ -34,7 +34,7 @@ mypy = "*"
 # and on Linux pulls the multi-GB CUDA toolkit. cpu_generic, not cpu_mkl: MKL
 # would switch the environment from OpenBLAS.
 pytorch = { version = "2.14.*", build = "cpu_generic*" }
-# matcher="ml" (scikit-learn) and "xgb" (XGBoost) run on their real
+# match_method="ml" (scikit-learn) and "xgb" (XGBoost) run on their real
 # classifiers in CI. The CPU build: the default resolves to CUDA on Linux.
 scikit-learn = "*"
 py-xgboost = { version = "*", build = "cpu*" }

@@ -1,8 +1,7 @@
 """Torchsky (>=0.6.0) integration.
 
 The version floor is checked with stand-in modules, so it runs everywhere.
-Everything else needs the real package and runs in the Torchsky pixi
-environment (``pixi run -e torchsky ci-local``), where
+Everything else needs the real package, which every Pixi environment has:
 ``test_torchsky_environment_is_complete`` makes sure none of it is skipped.
 Results are compared with Astropy, brute force or the default engines, never
 with Torchsky itself.
@@ -28,9 +27,7 @@ from xmatcher.exceptions import CrossMatchError
 from xmatcher.matchers import MatchSpec, sky_match
 from xmatcher.sources import CatalogueSource
 
-needs_torchsky = pytest.mark.skipif(
-    not _torchsky.installed(), reason="torchsky is not installed (pixi run -e torchsky ...)"
-)
+needs_torchsky = pytest.mark.skipif(not _torchsky.installed(), reason="torchsky is not installed")
 
 
 def _src(name: str, **kw) -> CatalogueSource:

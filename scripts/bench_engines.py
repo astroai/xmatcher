@@ -353,7 +353,9 @@ def main(argv: list[str] | None = None) -> int:
 
     records: list[dict[str, object]] = []
     failures = 0
-    header = f"{'Workload':>9} {'Size':>9} {'Engine':>15} {'Median':>9} {'Pairs':>9} {'Rows/s':>11}"
+    header = (
+        f"{'Workload':>24} {'Size':>9} {'Engine':>15} {'Median':>9} {'Pairs':>9} {'Rows/s':>11}"
+    )
     print(f'radius={args.radius:g}" density={args.density:g}/deg² n={args.n_timed}')
     print(header)
     print("-" * len(header))
@@ -370,12 +372,12 @@ def main(argv: list[str] | None = None) -> int:
                             new = _sky_workload(workload, size, engines, args)
                 except Exception as exc:  # noqa: BLE001 - report and count every failure
                     failures += 1
-                    print(f"{workload:>9} {size:>9,} FAILED: {exc}", file=sys.stderr)
+                    print(f"{workload:>24} {size:>9,} FAILED: {exc}", file=sys.stderr)
                     continue
                 for r in new:
                     recall = f"  recall={r['recall']:.4f}" if "recall" in r else ""
                     print(
-                        f"{r['workload']:>9} {r['size']:>9,} {r['engine']:>15} "
+                        f"{r['workload']:>24} {r['size']:>9,} {r['engine']:>15} "
                         f"{r['median_s']:>8.4f}s {r['pairs']:>9,} {r['rows_per_s']:>11,.0f}{recall}"
                     )
                 records += new

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shlex
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -31,6 +33,23 @@ def test_every_sky_workload_runs_and_is_checked(bench, tmp_path):
         for e in ("fast", "astropy")
     }
     assert all(r["recall"] > 0.9 for r in results if "recall" in r)
+
+
+def test_the_smoke_task_of_ci_names_real_workloads_and_engines(bench, monkeypatch):
+    tasks = tomllib.loads((_SCRIPT.parent.parent / "pixi.toml").read_text())["tasks"]
+    python, script, *argv = shlex.split(tasks["bench-smoke"])
+    assert (python, script) == ("python", "scripts/bench_engines.py")
+    ran = []
+
+    def sky(workload, size, engines, args):
+        ran.append(workload)
+        return []
+
+    monkeypatch.setattr(bench, "_sky_workload", sky)
+    monkeypatch.setattr(bench, "_wide_workload", lambda *_: ran.append("wide") or [])
+    monkeypatch.setattr(bench, "_cli_workload", lambda *_: ran.append("cli") or [])
+    assert bench.main(argv) == 0
+    assert tuple(ran) == bench.WORKLOADS
 
 
 def test_a_wrong_engine_result_fails_the_run(bench, monkeypatch):
