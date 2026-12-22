@@ -48,18 +48,19 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import polars as pl
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from .astro_utils import JYEAR_PLAUSIBLE_RANGE
+from .csv_input import CSV_SEPARATORS
 from .exceptions import InputError, OptionError
 from .hats_properties import declared_epoch, hats_properties, partition_rel, write_hats_metadata
 from .healpix import HEALPIX29, healpix29
 from .io_utils import FITS_SUFFIXES
 
 logger = logging.getLogger(__name__)
-_CSV_SUFFIXES = (".csv", ".tsv", ".tab")
 _RA_NAMES = ("ra", "RA", "ra_deg", "RAJ2000", "RA_ICRS", "raMean", "ALPHA_J2000", "ra_pm")
 _DEC_NAMES = (
     "dec",
@@ -100,7 +101,7 @@ def detect_format(path: str | Path, *, output: bool = False) -> str:
         return "fits"
     if p.suffix.lower() == ".parquet":
         return "parquet"
-    if p.suffix.lower() in _CSV_SUFFIXES:
+    if p.suffix.lower() in CSV_SEPARATORS:
         return "csv"
     if p.suffix.lower() == ".hats":
         return "hats"
@@ -203,32 +204,20 @@ def _open_source(
 
         return _Source("hats", schema, hats_batches, props)
     if fmt == "csv":
-        import pyarrow.csv as pacsv
+        from .csv_input import csv_batches, scan_csv
 
-        delim = "\t" if src.suffix.lower() in (".tsv", ".tab") else ","
-
-        def open_csv(names: Sequence[str] | None) -> pacsv.CSVStreamingReader:
-            return pacsv.open_csv(
-                str(src),
-                read_options=pacsv.ReadOptions(block_size=1 << 24),
-                parse_options=pacsv.ParseOptions(delimiter=delim),
-                convert_options=pacsv.ConvertOptions(
-                    include_columns=list(names) if names else None
-                ),
-            )
-
-        # The reader's schema comes from the header (and the first block's
-        # types), so a header-only file keeps its columns.
-        header = open_csv(None).schema
-        missing = [c for c in cols or [] if c not in header.names]
+        header = scan_csv(src).collect_schema()
+        missing = [c for c in cols or [] if c not in header]
         if missing:
             raise InputError(f"Columns {missing} are not in the CSV input {src}.")
-        schema = header if cols is None else pa.schema([header.field(c) for c in cols])
+        kept = cols if cols is not None else header.names()
+        schema = pl.DataFrame(schema={name: header[name] for name in kept}).to_arrow().schema
 
-        def csv_batches(names: Sequence[str] | None = None) -> Iterator[pa.RecordBatch]:
-            yield from open_csv(names or schema.names)
+        def arrow_batches(names: Sequence[str] | None = None) -> Iterator[pa.RecordBatch]:
+            for frame in csv_batches(src, list(names or kept), batch_rows):
+                yield from frame.to_arrow().to_batches()
 
-        return _Source("csv", schema, csv_batches)
+        return _Source("csv", schema, arrow_batches)
     raise InputError(f"Unsupported input format {fmt!r}.")
 
 

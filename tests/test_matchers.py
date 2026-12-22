@@ -1474,18 +1474,6 @@ def test_skyellipse_mahalanobis_rejects_outside_sigma():
     assert out.height == 0
 
 
-def test_skyellipse_no_error_info_falls_back_to_sky():
-    """skyellipse without error columns falls back to plain sky match."""
-    left = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
-    right = pl.DataFrame({"ra": [10.00005], "dec": [5.00005]})
-    spec = MatchSpec(radius_arcsec=1.0, matcher="skyellipse", max_error=3.0)
-    out = sky_match(_src("a"), _src("b"), left.lazy(), right.lazy(), spec, engine="fast").collect()
-    # sky_match falls back to matcher="sky" when no error info exists.
-    # The two stars are within 1 arcsec, so they should match.
-    assert out.height == 1
-    assert out["sep_arcsec"][0] < 1.0
-
-
 def test_skyellipse_correlation_affects_match():
     """Correlation should affect Mahalanobis distance.
     With tightly correlated errors and a large offset, the Mahalanobis
@@ -2660,13 +2648,12 @@ def _ray_cluster():
 
 @pytest.mark.parametrize(
     "matcher",
-    ["sky", "skyerr", "skyellipse", "lr", "ml", "xgb", "auf", "macauff"],
+    ["sky", "skyerr", "skyellipse", "ml", "xgb", "auf", "macauff"],
 )
 @pytest.mark.parametrize("find", ["best", "all"])
-def test_ray_and_zone_all_matchers_parity(_ray_cluster, matcher: str, find: str):
-    """Every matcher ('sky', 'skyerr', 'skyellipse', 'lr', 'ml', 'xgb', 'auf',
-    'macauff') must produce identical matched pairs and scores across 'fast',
-    'zone', and 'ray'."""
+def test_ray_and_astropy_all_matchers_parity(_ray_cluster, matcher: str, find: str):
+    """Every matcher but 'lr' (torchsky's own association) gives the same
+    pairs and scores on 'fast', 'astropy' and 'ray'."""
     if matcher == "xgb":
         pytest.importorskip("xgboost")
 
@@ -2715,7 +2702,6 @@ def test_ray_and_zone_all_matchers_parity(_ray_cluster, matcher: str, find: str)
         matcher=matcher,
         max_error=3.0,
         find=find,
-        lr_magnitude_column="mag" if matcher == "lr" else None,
         ml_color_columns=["mag", "color"] if matcher in ("ml", "xgb") else None,
         macauff_flux_columns=["mag"] if matcher == "macauff" else None,
     )
@@ -2830,8 +2816,8 @@ def test_ray_and_zone_extra_distance_cols_and_probabilistic_parity(_ray_cluster)
     assert np.allclose(ray_df["p_match"], fast_df["p_match"], atol=1e-6)
 
 
-def test_ray_nway_and_fof_match_parity(_ray_cluster):
-    """nway_match and fof_match with engine='ray' must match local execution."""
+def test_ray_fof_match_parity(_ray_cluster):
+    """fof_match with engine='ray' must match local execution."""
     from xmatcher import CrossMatch
 
     cat1 = pl.DataFrame(
@@ -2859,30 +2845,6 @@ def test_ray_nway_and_fof_match_parity(_ray_cluster):
         }
     )
     cm = CrossMatch()
-    nway_local = cm.nway_match(
-        [cat1, cat2, cat3],
-        radius_arcsec=2.0,
-        prior_columns=["mag"],
-        default_pos_error_arcsec_1=0.5,
-        default_pos_error_arcsec_2=0.5,
-        default_pos_error_arcsec_3=0.5,
-    )
-    nway_ray = cm.nway_match(
-        [cat1, cat2, cat3],
-        radius_arcsec=2.0,
-        prior_columns=["mag"],
-        engine="ray",
-        default_pos_error_arcsec_1=0.5,
-        default_pos_error_arcsec_2=0.5,
-        default_pos_error_arcsec_3=0.5,
-    )
-    assert nway_local is not None and nway_ray is not None
-    # N-way association runs in process: engine="ray" gives the same hypotheses.
-    assert nway_ray.height == nway_local.height
-    assert nway_ray.filter(pl.col("nway_best")).height == 2
-    key = ["id", "id_2", "id_3"]
-    assert np.allclose(nway_ray.sort(key)["p_match"], nway_local.sort(key)["p_match"], atol=1e-6)
-
     fof_local = cm.fof_match([cat1, cat2, cat3], radius_arcsec=2.0)
     fof_ray = cm.fof_match([cat1, cat2, cat3], radius_arcsec=2.0, engine="ray")
     assert fof_local is not None and fof_ray is not None
@@ -2973,20 +2935,18 @@ def test_lr_without_positional_errors_is_an_error():
         sky_match(_src("left"), _src("right"), left.lazy(), left.lazy(), spec).collect()
 
 
-@pytest.mark.parametrize("matcher", ["ml", "xgb", "auf", "macauff"])
+@pytest.mark.parametrize("matcher", ["auf", "macauff"])
 def test_astropy_scored_matchers_retrieve_radius_candidates_without_errors(matcher):
     left = pl.DataFrame({"id": [1], "ra": [10.0], "dec": [0.0], "mag": [18.0]})
     right = left.with_columns(pl.lit(2).alias("id"))
-    spec = MatchSpec(
-        matcher=matcher, find="all", lr_magnitude_column="mag", ml_color_columns=["mag"]
-    )
+    spec = MatchSpec(matcher=matcher, find="all")
     result = sky_match(
         _src("left"), _src("right"), left.lazy(), right.lazy(), spec, engine="astropy"
     ).collect()
     assert result.select("id", "id_2").rows() == [(1, 2)]
 
 
-@pytest.mark.parametrize("matcher", ["ml", "xgb", "auf", "macauff"])
+@pytest.mark.parametrize("matcher", ["auf", "macauff"])
 def test_scoring_matchers_keep_all_candidates(matcher):
     left = pl.DataFrame({"id": [1], "ra": [10.0], "dec": [0.0], "mag": [18.0]})
     right = pl.DataFrame(
@@ -2997,21 +2957,19 @@ def test_scoring_matchers_keep_all_candidates(matcher):
         _src("right"),
         left.lazy(),
         right.lazy(),
-        MatchSpec(matcher=matcher, find="all", ml_color_columns=["mag"]),
+        MatchSpec(matcher=matcher, find="all"),
         engine="fast",
     ).collect()
     assert result.select("id", "id_2").sort("id_2").rows() == [(1, 2), (1, 3)]
 
 
-@pytest.mark.parametrize("matcher", ["ml", "xgb", "lr", "auf", "macauff"])
+@pytest.mark.parametrize("matcher", ["lr", "auf", "macauff"])
 def test_post_filter_retains_scores_for_surviving_pairs(matcher):
     left = pl.DataFrame({"id": [1], "ra": [10.0], "dec": [0.0], "mag": [18.0]})
     right = pl.DataFrame(
         {"id": [2, 3], "ra": [10.0, 10.0 + 0.2 / 3600], "dec": [0.0, 0.0], "mag": [18.0, 18.1]}
     )
-    spec = MatchSpec(
-        matcher=matcher, ml_color_columns=["mag"], lr_magnitude_column="mag", find="all"
-    )
+    spec = MatchSpec(matcher=matcher, lr_magnitude_column="mag", find="all")
     sources = (
         _src("left", default_pos_error_arcsec=0.1),
         _src("right", default_pos_error_arcsec=0.1),

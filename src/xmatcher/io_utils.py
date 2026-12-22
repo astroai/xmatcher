@@ -28,12 +28,13 @@ import numpy as np
 import polars as pl
 import pyarrow as pa
 
+from .csv_input import CSV_SEPARATORS, scan_csv
 from .exceptions import InputError
 
 logger = logging.getLogger(__name__)
 
 FITS_SUFFIXES = (".fits", ".fit", ".fts")
-SUPPORTED_SUFFIXES = {".parquet", ".csv", ".tsv", ".tab", *FITS_SUFFIXES, ".hats"}
+SUPPORTED_SUFFIXES = {".parquet", *CSV_SEPARATORS, *FITS_SUFFIXES, ".hats"}
 #: Rows per Arrow batch read from a FITS table.
 FITS_BATCH_ROWS = 262_144
 
@@ -312,18 +313,17 @@ def _read_fits(path: Path) -> pl.DataFrame:
 def scan_frame(path: str | Path) -> pl.LazyFrame:
     """Return a ``LazyFrame`` for a local catalogue file.
 
-    Parquet and CSV are scanned lazily (projection/predicate push-down). FITS
+    Parquet and CSV are scanned lazily (projection/predicate push-down; CSV
+    types and nulls follow :mod:`xmatcher.csv_input`). FITS
     reads are eager and then exposed as a lazy frame (:func:`read_fits_batches`,
     with NaN floats and empty strings read as nulls).
     """
     p = Path(path)
     suffix = p.suffix.lower()
     if suffix == ".parquet":
-        return pl.scan_parquet(p)
-    if suffix == ".csv":
-        return pl.scan_csv(p)
-    if suffix in (".tsv", ".tab"):
-        return pl.scan_csv(p, separator="\t")
+        return pl.scan_parquet(p, glob=False)
+    if suffix in CSV_SEPARATORS:
+        return scan_csv(p)
     if suffix in FITS_SUFFIXES:
         return _read_fits(p).lazy()
     raise InputError(f"Unsupported file format '{suffix}'. Supported: {sorted(SUPPORTED_SUFFIXES)}")
