@@ -234,6 +234,8 @@ Remote catalogues:
 - Credentials are sent only to the host of the service they belong to, over
   `https`. `sync` uses them, as the other commands do.
 - A failed TAP job reports the service's own message.
+- A table is no longer reported as absent when the archive was only busy, and
+  its columns are found with one query in place of three or four.
 - `hats:NAME` refuses a name that several catalogues share, listing them.
 
 Ray:

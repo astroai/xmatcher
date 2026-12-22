@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
-from .exceptions import ArchiveUnreachableError, InputError
+from .exceptions import InputError, TapError
 from .tap import execute_tap_query, get_tap_service
 
 if TYPE_CHECKING:
@@ -290,7 +290,6 @@ def discover_columns(
     tap_url: str,
     table_name: str,
     *,
-    schema_name: str | None = None,
     auth_session: Any | None = None,
 ) -> pl.DataFrame:
     """Query ``TAP_SCHEMA.columns`` for a specific table.
@@ -300,10 +299,7 @@ def discover_columns(
     tap_url:
         TAP service URL.
     table_name:
-        Exact table name, or ``schema.table`` (schema is split automatically
-        when *schema_name* is omitted).
-    schema_name:
-        Optional schema name qualifier.
+        The table's full name, such as ``schema.table`` or ``II/246/out``.
     auth_session:
         Authenticated requests session.
 
@@ -312,55 +308,43 @@ def discover_columns(
     polars.DataFrame
         Columns: ``column_name``, ``datatype``, ``ucd``, ``unit``, ``description``.
     """
-    original = table_name.strip().strip('"')
-    if schema_name is None:
-        schema_name, table_name = split_table_id(table_name)
+    name = table_name.strip().strip('"')
+    schema_name, bare_name = split_table_id(name)
 
-    def query_for(name: str, schema: str | None) -> str:
-        safe = name.replace("'", "''")
+    def query_for(table: str, schema: str | None = None) -> str:
         text = (
             "SELECT column_name, datatype, ucd, unit, description "
             "FROM TAP_SCHEMA.columns "
-            f"WHERE table_name = '{safe}'"
+            f"WHERE table_name = '{table.replace("'", "''")}'"
         )
         if schema:
-            text += f" AND schema_name = '{schema.replace(chr(39), chr(39) * 2)}'"
+            text += f" AND schema_name = '{schema.replace("'", "''")}'"
         return text + " ORDER BY column_name"
 
-    # TAP_SCHEMA.columns is not required to carry ``schema_name`` (Data Lab
-    # errors on it) and VizieR stores slash-delimited ids with literal quotes.
-    # Try the most specific spelling first, then fall back to the others.
-    candidates = []
+    # The table name is qualified, as the TAP standard has it; VizieR's holds
+    # quotes. Some services store the bare name beside a ``schema_name``, a
+    # column that others reject: only that query may fail.
+    spellings = [name, f'"{name}"']
+    if "/" in name:
+        spellings.reverse()
+    queries = [(query_for(spelling), False) for spelling in spellings]
     if schema_name:
-        candidates.append(query_for(table_name, schema_name))
-    candidates.append(query_for(table_name, None))
-    if original != table_name:
-        candidates.append(query_for(original, None))
-    if not original.startswith('"'):
-        candidates.append(query_for(f'"{original}"', None))
+        queries.append((query_for(bare_name, schema_name), True))
 
     service = get_tap_service(tap_url, auth_session=auth_session)
     import polars as pl  # noqa: PLC0415 - discovery is imported by the CLI at startup
 
     from .io_utils import astropy_table_to_polars
 
-    last_error: Exception | None = None
-    answered = False
-    for query in candidates:
+    for query, may_fail in queries:
         try:
             df = astropy_table_to_polars(execute_tap_query(service, query))
-        except ArchiveUnreachableError:
+        except TapError:
+            if may_fail:
+                continue
             raise
-        except Exception as exc:  # noqa: BLE001 - try the next spelling
-            last_error = exc
-            continue
-        answered = True
         if df.height > 0:
-            if "column_name" in df.columns:
-                df = df.with_columns(pl.col("column_name").str.strip_chars('"'))
-            return df
-    if not answered and last_error is not None:
-        raise last_error
+            return df.with_columns(pl.col("column_name").str.strip_chars('"'))
     return pl.DataFrame()
 
 
@@ -434,10 +418,7 @@ def get_table_schema(
 
 def _query_table_schema(tap_url: str, table_name: str, auth_session: Any | None) -> dict[str, Any]:
     schema_name, bare_table = split_table_id(table_name)
-    cols = discover_columns(tap_url, bare_table, schema_name=schema_name, auth_session=auth_session)
-    # VizieR TAP_SCHEMA often stores the bare id; if empty, retry without schema.
-    if cols.height == 0 and schema_name is not None:
-        cols = discover_columns(tap_url, table_name.strip().strip('"'), auth_session=auth_session)
+    cols = discover_columns(tap_url, table_name, auth_session=auth_session)
     ra, dec = detect_radec_columns(cols)
     access = table_name.strip().strip('"')
     if schema_name and "." not in access and "/" not in access:
