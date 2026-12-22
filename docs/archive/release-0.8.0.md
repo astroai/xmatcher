@@ -31,7 +31,10 @@ It breaks code written for 0.7: see [Upgrading](#upgrading-from-07).
 ## Remote catalogues
 
 - A sparse target list downloads up to 32 small cones around groups of its
-  sources, not one region enclosing them all.
+  sources, four at a time, not one region enclosing them all.
+- An archive that is down is reported within about half a minute, with the
+  other archives that have the catalogue: `gaia_esa` and `gaia_noirlab` for
+  `gaia`, `twomass.psc` for `twomass`. A match used to wait in silence.
 - Archive requests time out, retry and wait as the service asks. A truncated
   answer is an error, never a short table.
 - A mirror is published only when it holds every row. `sync --max-rows` sets
