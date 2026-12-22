@@ -65,9 +65,9 @@ def _capped_combinations(
     )
     combinations = [
         tuple(int(selections[k][row]) for k in sorted(selections))
-        for row in range(len(separations))
+        for row in range(len(selections[0]))
     ]
-    return combinations, separations
+    return combinations, np.fmin.reduce(list(separations.values()))
 
 
 def _assert_capped_matches_oracle(

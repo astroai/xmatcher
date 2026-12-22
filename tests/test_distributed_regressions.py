@@ -75,14 +75,14 @@ def test_union_pairs_use_torchsky_separations_and_radius_rule():
         cat_labels=[2],
     )
     assert sels[0].tolist() == [0, 1]
-    assert got.tolist() == exact[:2].tolist()  # bit-identical separations
+    assert got[0].tolist() == exact[:2].tolist()  # bit-identical separations
 
 
 def test_union_cap_uses_actual_separations_with_sparse_pool_ids():
     ra = np.array([10.0, 2 / 3600, 20.0, 1 / 3600, 30.0, 3 / 3600])
     sels, seps, _, _ = _combos([(ra, np.zeros(6))], max_tuples=2)
     assert set(sels[0]) == {1, 3}
-    np.testing.assert_allclose(np.sort(seps), [1.0, 2.0], atol=1e-7)
+    np.testing.assert_allclose(np.sort(seps[0]), [1.0, 2.0], atol=1e-7)
 
 
 def test_union_rows_are_never_part_of_another_row():
@@ -94,7 +94,10 @@ def test_union_rows_are_never_part_of_another_row():
         rows = list(zip(*(sels[k].tolist() for k in range(3)), strict=True))
         assert rows == [(0, -1, 0), (0, -1, 1), (1, -1, 0), (1, -1, 1)][:cap]
         assert set(srcs) == {"1+2+4"}
-        np.testing.assert_allclose(seps, [1.0, 1.0, 1.0, 2.0][:cap], atol=1e-7)
+        # each catalogue's own separation, not the closest one's
+        np.testing.assert_allclose(seps[0], [1.0, 1.0, 2.0, 2.0][:cap], atol=1e-7)
+        assert np.isnan(seps[1]).all()
+        np.testing.assert_allclose(seps[2], [1.0, 2.0, 1.0, 2.0][:cap], atol=1e-7)
 
 
 def test_union_cap_is_exact_against_complete_product():
@@ -105,12 +108,13 @@ def test_union_cap_is_exact_against_complete_product():
     _, complete, _, _ = _combos(pools)
     sels, capped, _, _ = _combos(pools, max_tuples=5)
     assert len(set(zip(sels[0], sels[1], strict=True))) == 5
-    np.testing.assert_allclose(np.sort(capped), np.sort(complete)[:5], atol=1e-7)
+    closest, kept = (np.sort(np.fmin(seps[0], seps[1])) for seps in (complete, capped))
+    np.testing.assert_allclose(kept, closest[:5], atol=1e-7)
 
 
 def test_union_separation_preserves_sub_milliarcsecond_precision():
     _, seps, _, _ = _combos([(np.array([1e-7]), np.array([0.0]))])
-    np.testing.assert_allclose(seps, [0.00036], atol=1e-10)
+    np.testing.assert_allclose(seps[0], [0.00036], atol=1e-10)
 
 
 def test_union_ellipse_handles_ra_wrap():
@@ -121,7 +125,7 @@ def test_union_ellipse_handles_ra_wrap():
         pool_errs=[(np.ones(1), np.ones(1), np.zeros(1))],
     )
     assert sels[0].tolist() == [0]
-    np.testing.assert_allclose(seps, [0.36], atol=1e-8)
+    np.testing.assert_allclose(seps[0], [0.36], atol=1e-8)
 
 
 def _plan(sources, out, **kwargs):
@@ -225,7 +229,7 @@ def test_assemble_block_does_not_allocate_unused_null_frame(monkeypatch):
         (np.array([10.001]), np.array([0.0])),
         {1: pl.DataFrame({"ra_2": [10.0], "dec_2": [0.0], "id_2": [2]})},
         {1: np.array([0])},
-        np.array([0.0]),
+        {1: np.array([0.0])},
         ["1+2"],
         np.array([0]),
     )
@@ -857,7 +861,7 @@ def test_mirrored_cone_does_not_inflate_tiny_requested_radius():
 def test_union_tuple_cap_handles_products_larger_than_int64():
     pools = [(np.array([1 / 3600]), np.array([0.0])) for _ in range(70)]
     sels, seps, membership, _ = _combos(pools, max_tuples=1)
-    assert len(seps) == 1
+    assert all(sep.tolist() == pytest.approx([1.0]) for sep in seps.values())
     assert all(indices.tolist() == [0] for indices in sels.values())
     assert membership[0].count("+") == 70
 
@@ -1577,9 +1581,10 @@ def test_union_has_the_rows_of_the_in_memory_union(tmp_path, count):
 
     ids = ["id", *(f"id_{k}" for k in range(2, count + 1))]
     separations = [c for c in in_memory.columns if c.startswith("sep_arcsec")]
-    columns = ["_src_cats", *ids, pl.col("sep_arcsec").round(6)]
-    expected = in_memory.with_columns(pl.min_horizontal(separations).alias("sep_arcsec"))
-    assert Counter(distributed.select(columns).rows()) == Counter(expected.select(columns).rows())
+    assert separations == [c for c in distributed.columns if c.startswith("sep_arcsec")]
+    assert len(separations) == count - 1
+    columns = ["_src_cats", *ids, pl.col(separations).round(6)]
+    assert Counter(distributed.select(columns).rows()) == Counter(in_memory.select(columns).rows())
     # Every isolated source has one row.
     alone = distributed.with_columns(
         pl.coalesce(ids).str.split("-").list.last().cast(pl.Int64).alias("source")

@@ -11,9 +11,10 @@ A row set's position is the one of its *lowest-indexed* member, the centre:
 the row of catalogue 1 when it has one, else of the first catalogue that sees
 the source.  A source found in several catalogues is one row; it is several,
 one per combination of mates, only when a catalogue offers it several.  Each
-output row carries ``sep_arcsec`` = separation of the closest mate (null
-without one) and a ``_src_cats`` membership string (``"1+2+3"``, or ``"k"``
-for an unmatched row).  Catalogue 1 columns are unsuffixed; catalogue *k*
+output row carries the separation of every mate from the centre
+(``sep_arcsec_2``, ``sep_arcsec_3``, ...; one ``sep_arcsec`` in a union of two;
+null where the catalogue has no mate in the row) and a ``_src_cats``
+membership string (``"1+2+3"``, or ``"k"`` for an unmatched row).  Catalogue 1 columns are unsuffixed; catalogue *k*
 columns colliding with an earlier catalogue's names carry ``_k`` (mirroring
 the matcher's right-side rename convention).
 
@@ -84,6 +85,7 @@ from .hats_properties import (
 )
 from .healpix import HEALPIX29, healpix29
 from .matchers import MatchSpec
+from .results import SEP_COLUMN
 from .side_options import SIDE_SOURCE_OPTIONS
 from .sources import CatalogueSource
 from .storage import LocalStorage, Storage, durable_replace, open_storage
@@ -108,11 +110,12 @@ _BLOCK_ROWS_PER_CENTRE = 4
 #: Calibrated on the Gaia-master pilots of ray-anchor.
 _INDEX_BYTES_PER_ROW = 40
 _MOTION_BYTES_PER_ROW = 56
-#: Fixed union output columns: sep_arcsec, _src_cats, _union_ra/_union_dec, _healpix_29.
-_FIXED_OUTPUT_BYTES = 8 + 16 + 16 + 8
+#: Bytes per row of the union's own columns, besides the separations:
+#: _src_cats, _union_ra/_union_dec, _healpix_29.
+_FIXED_OUTPUT_BYTES = 16 + 16 + 8
 _GIB = 1024**3
 _STATE_NAME = "resume.state"
-_FIXED_COLS = {"sep_arcsec", "_src_cats", "_union_ra", "_union_dec", HEALPIX29}
+_FIXED_COLS = ("_src_cats", "_union_ra", "_union_dec", HEALPIX29)
 
 _LAST_PLAN: UnionPlan | None = None
 """Most recently built :class:`UnionPlan` (inspected by tests / ``doctor``)."""
@@ -211,6 +214,11 @@ class UnionPlan:
     target_epoch: float | None = None
     pm_prior: bool = False
     require_motion: bool = False
+
+
+def _sep_columns(n: int) -> list[str]:
+    """The separation column of each catalogue after the first, in a union of ``n``."""
+    return [SEP_COLUMN] if n == 2 else [f"{SEP_COLUMN}_{k}" for k in range(2, n + 1)]
 
 
 # --------------------------------------------------------------------------- #
@@ -732,7 +740,7 @@ def build_union_plan(
         pm_prior=pm_prior,
     )
     catalogues: list[CataloguePlan] = []
-    used: set[str] = set(_FIXED_COLS)
+    used = {SEP_COLUMN, *_FIXED_COLS, *_sep_columns(len(sources))}
 
     for ci, src in enumerate(sources):
         root, rel = _catalogue_root(src, cache_root)
@@ -1363,7 +1371,7 @@ def _output_row_bytes(catalogues: Sequence[CataloguePlan]) -> int:
     dtypes: dict[str, Any] = {}
     for cat in catalogues:
         dtypes.update(cat.dtypes)
-    return _row_bytes(dtypes) + _FIXED_OUTPUT_BYTES
+    return _row_bytes(dtypes) + 8 * (len(catalogues) - 1) + _FIXED_OUTPUT_BYTES
 
 
 def _block_rows(centre_rows: int, max_tuples: int) -> int:
@@ -1452,13 +1460,13 @@ def _block_combos(
     pool_leads: Sequence[np.ndarray | None] | None = None,
     require_source_coverage: bool = False,
     searches: Sequence[positions._SkySearch | None] | None = None,
-) -> tuple[dict[int, np.ndarray], np.ndarray, list[str], np.ndarray]:
+) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray], list[str], np.ndarray]:
     """Enumerate the row sets of one block of centre rows.
 
     ``pools[k]`` holds (ra, dec) of candidate rows of catalogue ``k``.
-    Returns (cat_sel, sep_arcsec, srcs, centre_ids):
+    Returns (cat_sel, cat_sep, srcs, centre_ids):
       * cat_sel[k] — per-output-row id in pool k (-1 = absent);
-      * sep_arcsec — separation of the closest mate (NaN = no mate);
+      * cat_sep[k] — its separation from the centre row, arcsec (NaN = absent);
       * srcs[i] — membership string like ``"1+3"``;
       * centre_ids — per-output-row centre row id (from ``centre_row``).
 
@@ -1504,8 +1512,8 @@ def _block_combos(
         found.append((li, rj, pair_sep, np.searchsorted(li, rows)))
 
     cat_sel: dict[int, list[int]] = {k: [] for k in range(n_partner)}
+    cat_sep: dict[int, list[float]] = {k: [] for k in range(n_partner)}
     centre_out: list[int] = []
-    sep_out: list[float] = []
     src_out: list[str] = []
     planned = 0
 
@@ -1553,16 +1561,6 @@ def _block_combos(
                 f"~{planned:,} output rows, above the block budget of {max_block_rows:,} rows"
             )
 
-        def sep_of(
-            combo: tuple[int, ...], nbrs: list[tuple[np.ndarray, np.ndarray]] = nbrs
-        ) -> float:
-            seps = [
-                float(seps_k[np.searchsorted(idx_k, mate)])
-                for mate, (idx_k, seps_k) in zip(combo, nbrs, strict=True)
-                if mate >= 0
-            ]
-            return min(seps, default=float("nan"))
-
         ordered: list[tuple[int, ...]]
         if total <= max_tuples:
             ordered = list(itertools.product(*[idx_k.tolist() or [-1] for idx_k, _ in nbrs]))
@@ -1609,20 +1607,21 @@ def _block_combos(
                             "reduce the angular radius."
                         )
 
-        for combo in ordered:
-            centre_out.append(int(centre_row[bi]))
-            for k in range(n_partner):
-                cat_sel[k].append(int(combo[k]))
-            labels = [centre_label] + [
-                int(cat_labels[k]) for k in range(n_partner) if combo[k] >= 0
-            ]
-            src_out.append("+".join(map(str, labels)))
-            sep_out.append(sep_of(combo))
+        centre_out.extend([int(centre_row[bi])] * len(ordered))
+        labels = [centre_label]
+        for k, (idx_k, seps_k) in enumerate(nbrs):
+            mates = [combo[k] for combo in ordered]
+            cat_sel[k].extend(mates)
+            if idx_k.size:  # then every set has one of them
+                labels.append(int(cat_labels[k]))
+                cat_sep[k].extend(seps_k[np.searchsorted(idx_k, mates)].tolist())
+            else:
+                cat_sep[k].extend([math.nan] * len(mates))
+        src_out.extend(["+".join(map(str, labels))] * len(ordered))
 
-    ksorted = sorted(cat_sel)
     return (
-        {k: np.asarray(cat_sel[k], dtype=np.int64) for k in ksorted},
-        np.asarray(sep_out, dtype=float),
+        {k: np.asarray(ids, dtype=np.int64) for k, ids in cat_sel.items()},
+        {k: np.asarray(seps, dtype=float) for k, seps in cat_sep.items()},
         src_out,
         np.asarray(centre_out, dtype=np.int64),
     )
@@ -1645,7 +1644,7 @@ def _assemble_block(
     centre_position: tuple[np.ndarray, np.ndarray],
     cat_frames: dict[int, pl.DataFrame],
     cat_sel: dict[int, np.ndarray],
-    seps: np.ndarray,
+    cat_sep: dict[int, np.ndarray],
     srcs: list[str],
     centre_ids: np.ndarray,
 ) -> pl.DataFrame:
@@ -1653,10 +1652,10 @@ def _assemble_block(
 
     Every catalogue contributes one column block: its rows selected by the
     per-row ids (``-1`` → all-null), or all-null when the catalogue is not
-    part of the row set.  ``_union_ra``/``_union_dec`` hold the position the
+    part of the row set, and its separations likewise.  ``_union_ra``/``_union_dec`` hold the position the
     centre row, the lowest-indexed member, was matched at.
     """
-    m = len(seps)
+    m = len(centre_ids)
     tables: list[pl.DataFrame] = []
     for k in range(len(plan.catalogues)):
         if k == centre:
@@ -1667,7 +1666,9 @@ def _assemble_block(
             if frame is None or frame.height == 0:
                 frame = _null_cat_frame(plan.catalogues[k], m)
             tables.append(_gather_rows(frame, idx))
-    tables.append(pl.Series("sep_arcsec", seps, dtype=pl.Float64).fill_nan(None).to_frame())
+    for k, name in enumerate(_sep_columns(len(plan.catalogues)), start=1):
+        seps = cat_sep.get(k, np.full(m, np.nan))
+        tables.append(pl.Series(name, seps, dtype=pl.Float64).fill_nan(None).to_frame())
     tables.append(pl.Series("_src_cats", srcs, dtype=pl.String).to_frame())
     for name, values in zip(("_union_ra", "_union_dec"), centre_position, strict=True):
         tables.append(pl.Series(name, values[centre_ids], dtype=pl.Float64).to_frame())
@@ -1678,9 +1679,8 @@ def _empty_union(plan: UnionPlan) -> pl.DataFrame:
     schema: dict[str, pl.DataType | type[pl.DataType]] = {
         col: dtype for cat in plan.catalogues for col, dtype in cat.dtypes.items()
     }
-    schema.update(
-        sep_arcsec=pl.Float64, _src_cats=pl.String, _union_ra=pl.Float64, _union_dec=pl.Float64
-    )
+    schema.update(dict.fromkeys(_sep_columns(len(plan.catalogues)), pl.Float64))
+    schema.update(_src_cats=pl.String, _union_ra=pl.Float64, _union_dec=pl.Float64)
     schema[HEALPIX29] = pl.Int64
     return pl.DataFrame(schema=schema)
 
@@ -1741,7 +1741,7 @@ def _run_chunk(plan: UnionPlan, chunk: ChunkPlan) -> dict[str, Any]:
                     centre_err[1][b0:b1],
                     centre_err[2][b0:b1],
                 )
-        cat_sel, seps, srcs, centre_ids = _block_combos(
+        cat_sel, cat_sep, srcs, centre_ids = _block_combos(
             centre_ra[b0:b1],
             centre_dec[b0:b1],
             np.arange(b0, b1, dtype=np.int64),
@@ -1762,19 +1762,18 @@ def _run_chunk(plan: UnionPlan, chunk: ChunkPlan) -> dict[str, Any]:
             require_source_coverage=True,
             searches=searches,
         )
-        if not len(seps):
+        if not len(centre_ids):
             return None
         # A centre row in more than one row set has several candidate mates.
         ambiguous += int((np.unique(centre_ids, return_counts=True)[1] > 1).sum())
-        sel_global = {partner_globals[kk]: cat_sel[kk] for kk in range(len(partner_globals))}
         return _assemble_block(
             plan,
             chunk.center,
             centre_frame,
             (centre_ra, centre_dec),
             cat_frames,
-            sel_global,
-            seps,
+            {k: cat_sel[kk] for kk, k in enumerate(partner_globals)},
+            {k: cat_sep[kk] for kk, k in enumerate(partner_globals)},
             srcs,
             centre_ids,
         )
@@ -1845,10 +1844,7 @@ def _atomic_write_parquet(
 def _run_rest(plan: UnionPlan, rest: RestPlan) -> dict[str, Any]:
     """Rows of a catalogue partition no earlier cone covers: single-``k`` rows.
 
-    Every row is emitted inside the *hub's* partition that contains it (the
-    output stays a single-tiling HATS tree); rows outside the hub's footprint
-    become fine-order partitions of their own, provably disjoint from every
-    hub cell.  Lower-indexed mates are impossible (the coverage proof), but a
+    :func:`_assemble` places the rows in output tiles.  Lower-indexed mates are impossible (the coverage proof), but a
     rest row CAN pair with a *higher*-indexed catalogue — those ``{j, k}``
     sets are emitted by the centre chunk of this partition, so rows with a
     mate are dropped here.
@@ -1909,7 +1905,7 @@ def _run_rest(plan: UnionPlan, rest: RestPlan) -> dict[str, Any]:
         (ra_full[kept_ids], dec_full[kept_ids]),
         {},
         {},
-        np.full(sub.height, float("nan"), dtype=float),
+        {},
         [str(rest.cat + 1)] * sub.height,
         np.arange(sub.height, dtype=np.int64),
     )

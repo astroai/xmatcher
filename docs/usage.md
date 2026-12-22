@@ -1087,8 +1087,11 @@ The output's order-29 index is computed from those routing coordinates. Any
 input index is kept under a catalogue suffix.
 The tree has the tiles of the first catalogue (the first with any rows). Rows
 outside them fill the largest cells that hold at most a million rows each.
-`_src_cats` records the contributing catalogues and `sep_arcsec` the
-separation of the closest counterpart (null in a row of one catalogue).
+`_src_cats` records the contributing catalogues. `sep_arcsec_2`,
+`sep_arcsec_3`, ... hold the separation of each later catalogue's member from
+the position the row was matched at, null where the catalogue has none in the
+row or holds that position itself; a union of two catalogues has one column,
+`sep_arcsec`.
 
 The rows are those of an in-memory `union_match(..., find="all")`. A source is
 one row, at its position in the first catalogue that holds it, with its

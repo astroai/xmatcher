@@ -65,13 +65,13 @@ def _sep_arcsec(r1, r2) -> float:
 
 def _oracle_union3(
     a: pl.DataFrame, b: pl.DataFrame, c: pl.DataFrame, sep_arcsec: float
-) -> list[tuple[str, tuple[str, ...], float]]:
+) -> list[tuple[str, tuple[str, ...], tuple[float, float]]]:
     """Sequential 3-way full-outer union: a row set sits at its member of the
-    lowest-indexed catalogue.
+    lowest-indexed catalogue, and holds the separation of each other member
+    from there (``(sep_arcsec_2, sep_arcsec_3)``).
 
     * An A row takes a mate within ``sep_arcsec`` in both B and C where they
-      have one, in every combination (B-C pairs need not match each other;
-      ``sep`` is the closest mate's).
+      have one, in every combination (B-C pairs need not match each other).
     * B rows that have NO A match lead their own sets (``2`` / ``2+3``) —
       a B row with an A match is folded into A's sets and never appears
       again, exactly the engine's chunk-ownership rule.
@@ -91,27 +91,27 @@ def _oracle_union3(
         return out
 
     nan = float("nan")
-    results: list[tuple[str, tuple[str, ...], float]] = []
+    results: list[tuple[str, tuple[str, ...], tuple[float, float]]] = []
     for ar in a_rows:
         bm = mates(ar, b_rows, sep_arcsec)
         cm = mates(ar, c_rows, sep_arcsec)
         if not bm and not cm:
-            results.append(("1", (ar["id"],), nan))
+            results.append(("1", (ar["id"],), (nan, nan)))
         if not cm:
-            results += [("1+2", (ar["id"], bo["id"]), bs) for bo, bs in bm]
+            results += [("1+2", (ar["id"], bo["id"]), (bs, nan)) for bo, bs in bm]
         if not bm:
-            results += [("1+3", (ar["id"], co["id"]), cs) for co, cs in cm]
+            results += [("1+3", (ar["id"], co["id"]), (nan, cs)) for co, cs in cm]
         for bo, bs in bm:
             for co, cs in cm:
-                results.append(("1+2+3", (ar["id"], bo["id"], co["id"]), min(bs, cs)))
+                results.append(("1+2+3", (ar["id"], bo["id"], co["id"]), (bs, cs)))
     for br in b_rows:
         if any(_sep_arcsec(ar, br) <= sep_arcsec for ar in a_rows):
             continue  # folded into A's sets
         cm = mates(br, c_rows, sep_arcsec)
         if not cm:
-            results.append(("2", (br["id"],), nan))
+            results.append(("2", (br["id"],), (nan, nan)))
         for co, cs in cm:
-            results.append(("2+3", (br["id"], co["id"]), cs))
+            results.append(("2+3", (br["id"], co["id"]), (nan, cs)))
     leading_b = [br for br in b_rows if not any(_sep_arcsec(ar, br) <= sep_arcsec for ar in a_rows)]
     for cr in c_rows:
         # A B row folded into an A set sits at the A position in the
@@ -120,8 +120,18 @@ def _oracle_union3(
             _sep_arcsec(br, cr) <= sep_arcsec for br in leading_b
         ):
             continue
-        results.append(("3", (cr["id"],), nan))
+        results.append(("3", (cr["id"],), (nan, nan)))
     return sorted(results)
+
+
+def _row_seps(row: dict[str, Any]) -> tuple[float, float]:
+    """A row's separations in a union of three, null exactly where it has no
+    member of the catalogue or is led by it."""
+    members = row["_src_cats"].split("+")
+    seps = row["sep_arcsec_2"], row["sep_arcsec_3"]
+    assert [sep is not None for sep in seps] == [str(k) in members[1:] for k in (2, 3)]
+    second, third = (math.nan if sep is None else float(sep) for sep in seps)
+    return second, third
 
 
 def _row_sep(row: dict[str, Any]) -> float:
@@ -131,22 +141,20 @@ def _row_sep(row: dict[str, Any]) -> float:
     return math.nan if sep is None else float(sep)
 
 
-def _ray_rows3(df: pl.DataFrame) -> list[tuple[str, tuple[str, ...], float]]:
-    def canonical(row) -> tuple[str, tuple[str, ...], float]:
+def _ray_rows3(df: pl.DataFrame) -> list[tuple[str, tuple[str, ...], tuple[float, float]]]:
+    def canonical(row) -> tuple[str, tuple[str, ...], tuple[float, float]]:
         ids = tuple(v for v in (row.get("id"), row.get("id_2"), row.get("id_3")) if v is not None)
-        return (row["_src_cats"], ids, _row_sep(row))
+        return (row["_src_cats"], ids, _row_seps(row))
 
     return sorted(canonical(r) for r in df.to_dicts())
 
 
-def _assert_matches_oracle(got: list[tuple[str, tuple[str, ...], float]], want: list) -> None:
+def _assert_matches_oracle(got: list, want: list) -> None:
     assert len(got) == len(want), (len(got), len(want))
     for g, w in zip(got, want, strict=True):
         assert g[0] == w[0], (g, w)
         assert g[1] == w[1], (g, w)
-        assert (
-            (g[2] == w[2]) or (math.isnan(g[2]) and math.isnan(w[2])) or (abs(g[2] - w[2]) < 1e-2)
-        ), (g, w)
+        assert np.allclose(g[2], w[2], atol=1e-2, equal_nan=True), (g, w)
 
 
 @pytest.mark.parametrize("case", ["empty_hub", "empty_side", "all_empty"])
@@ -628,7 +636,7 @@ def test_block_combos_gates_rows_with_lower_indexed_mate() -> None:
         cat_labels=[1, 3],
         centre_cat=1,
     )
-    assert len(seps) == 0, f"mated row must be skipped entirely, got {srcs}"
+    assert srcs == [], f"mated row must be skipped entirely, got {srcs}"
     # sanity: same row with NO lower mate keeps its {2,3} set + single handling
     cat_sel2, seps2, srcs2, _ = ray_union._block_combos(
         centre_ra,
@@ -644,7 +652,9 @@ def test_block_combos_gates_rows_with_lower_indexed_mate() -> None:
         cat_labels=[1, 3],
         centre_cat=1,
     )
-    assert len(seps2) == 1 and srcs2 == ["2+3"], (seps2, srcs2)
+    assert srcs2 == ["2+3"]
+    assert np.isnan(seps2[0]).all()  # no mate in catalogue 1
+    assert seps2[1] == pytest.approx([np.hypot(1.8, 3.6)], abs=1e-3)
 
 
 def test_max_tuples_cap_full_product_under_cap_and_sep_cut() -> None:
@@ -669,9 +679,9 @@ def test_max_tuples_cap_full_product_under_cap_and_sep_cut() -> None:
         centre_label=1,
         cat_labels=[2, 3],
     )
-    assert len(seps) == n, (len(seps), n)
+    assert len(seps[0]) == n
     assert all(s == "1+2" for s in srcs)
-    assert np.allclose(seps, np.sort(seps))  # index order == sep order here
+    assert np.allclose(seps[0], np.sort(seps[0]))  # index order == sep order here
 
     # product = 40 > cap 10: exactly the ten CLOSEST combos survive
     cat_sel, seps, srcs, _ = ray_union._block_combos(
@@ -684,9 +694,9 @@ def test_max_tuples_cap_full_product_under_cap_and_sep_cut() -> None:
         centre_label=1,
         cat_labels=[2, 3],
     )
-    assert len(seps) == 10, seps
+    assert len(seps[0]) == 10
     expected = 0.00002 * np.arange(10) * 3600.0  # includes the exact zero-distance match
-    assert np.allclose(np.sort(seps), expected, atol=0.01), (np.sort(seps), expected)
+    np.testing.assert_allclose(np.sort(seps[0]), expected, atol=0.01)
 
     with pytest.raises(CrossMatchError, match="would omit 30 eligible source"):
         ray_union._block_combos(

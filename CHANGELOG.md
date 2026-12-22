@@ -366,8 +366,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Breaking:** `ray-union` writes one row per source and combination of its
   counterparts, the rows of `union_match(..., find="all")`. It also wrote
   every partial combination: a source seen once in each of 6 surveys took 31
-  rows (`1+2`, `1+3`, `1+2+3`, …), now 1. `sep_arcsec` is null, not NaN, in a
-  row of one catalogue.
+  rows (`1+2`, `1+3`, `1+2+3`, …), now 1.
+- **Breaking:** `ray-union` of three or more catalogues writes one separation
+  per later catalogue (`sep_arcsec_2`, `sep_arcsec_3`, …), as the in-memory
+  union does, in place of the closest one. A separation is null, not NaN, where
+  the row has no member of the catalogue.
 - `ray-union` and `ray-anchor` planning reads Parquet footers concurrently and
   computes cell geometry once per order.
 - Union, anchor and HATS-native Ray tasks limit PyTorch to one thread, and
