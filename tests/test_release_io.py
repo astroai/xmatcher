@@ -65,6 +65,34 @@ def test_publish_directory_publishes_atomically_and_removes_its_lock(tmp_path):
         pass
 
 
+@pytest.mark.parametrize(("umask", "mode"), [(0o022, 0o755), (0o027, 0o750), (0o077, 0o700)])
+def test_published_directory_has_the_permissions_of_the_umask(tmp_path, umask, mode):
+    previous = os.umask(umask)
+    try:
+        with publish_directory(tmp_path / "release", what="test release") as temporary:
+            assert temporary.stat().st_mode & 0o777 == 0o700
+            (temporary / "shard").mkdir()
+    finally:
+        os.umask(previous)
+    assert (tmp_path / "release").stat().st_mode & 0o777 == mode
+    assert (tmp_path / "release" / "shard").stat().st_mode & 0o777 == mode
+
+
+def test_every_published_file_is_flushed_before_the_rename(tmp_path, monkeypatch):
+    from xmatcher.releases import release_io
+
+    flushed = []
+    monkeypatch.setattr(release_io, "_fsync", lambda path: flushed.append((path, path.exists())))
+    with publish_directory(tmp_path / "release", what="test release") as temporary:
+        (temporary / "shard").mkdir()
+        (temporary / "shard" / "table.parquet").write_text("x")
+        (temporary / "manifest.json").write_text("{}")
+    built = {path.relative_to(temporary).as_posix() for path, _ in flushed[:-1]}
+    assert built == {".", "shard", "shard/table.parquet", "manifest.json"}
+    assert all(exists for _, exists in flushed)
+    assert flushed[-1][0] == tmp_path
+
+
 def test_publish_directory_failure_publishes_nothing(tmp_path):
     target = tmp_path / "release"
     with (

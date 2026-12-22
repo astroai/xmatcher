@@ -257,6 +257,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `xmatcher` allowed. CI now installs the wheel with its oldest allowed and its
   newest dependencies and runs the README quickstart
   (`scripts/quickstart.sh`).
+- A published release directory has the permissions of the umask, so a group
+  can read it (it was private to its writer), and its Parquet files are flushed
+  to disk before it appears.
 - `write_candidate_release` defaults to a 1 GiB `memory_budget_bytes` (it was
   64 MiB), and a failed release no longer promises a resume from work it
   deleted.

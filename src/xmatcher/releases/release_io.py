@@ -23,6 +23,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 from collections.abc import Iterator, Mapping
 from json.encoder import encode_basestring_ascii
 from pathlib import Path
@@ -239,7 +240,8 @@ def write_durable(path: Path, data: bytes) -> None:
         os.fsync(handle.fileno())
 
 
-def _fsync_directory(path: Path) -> None:
+def _fsync(path: Path) -> None:
+    """Flush a file or directory to disk."""
     descriptor = os.open(path, os.O_RDONLY)
     try:
         os.fsync(descriptor)
@@ -281,7 +283,9 @@ def _exclusive_lock(path: Path, target: Path, what: str) -> Iterator[None]:
 def publish_directory(target: str | os.PathLike[str], *, what: str) -> Iterator[Path]:
     """Yield an empty private directory that becomes ``target`` on success.
 
-    Raises :class:`ReleaseExistsError` when ``target`` exists (before or after the
+    Every file is flushed to disk before the rename, and ``target`` gets the
+    permissions of any new directory there (the umask's).  Raises
+    :class:`ReleaseExistsError` when ``target`` exists (before or after the
     build) or another local writer holds its lock.  On any exception the
     temporary directory is removed and nothing is published.
     """
@@ -302,13 +306,19 @@ def publish_directory(target: str | os.PathLike[str], *, what: str) -> Iterator[
             if leftover.fullmatch(path.name):
                 shutil.rmtree(path, ignore_errors=True)
         temporary = target.parent / f"{prefix}{secrets.token_hex(8)}"
-        temporary.mkdir(mode=0o700)
+        temporary.mkdir()
         try:
+            mode = stat.S_IMODE(temporary.stat().st_mode)
+            temporary.chmod(0o700)
             yield temporary
             refuse_existing()
-            _fsync_directory(temporary)
+            for directory, _, names in os.walk(temporary):
+                for name in names:
+                    _fsync(Path(directory, name))
+                _fsync(Path(directory))
+            temporary.chmod(mode)
             temporary.rename(target)
         except BaseException:
             shutil.rmtree(temporary, ignore_errors=True)
             raise
-        _fsync_directory(target.parent)
+        _fsync(target.parent)
