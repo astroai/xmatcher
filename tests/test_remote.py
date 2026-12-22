@@ -681,6 +681,21 @@ def test_an_archive_that_is_down_names_the_other_copies(cm, monkeypatch):
     assert caught.value.host == "tapvizier.cds.unistra.fr"
 
 
+def test_a_failed_vizier_request_is_an_xmatcher_error(cm, monkeypatch):
+    """It was the client library's HTTPError, which no caller expects."""
+    import requests
+
+    def gone(center):
+        response = requests.Response()
+        response.status_code = 404
+        raise requests.HTTPError("404 Client Error: Not Found", response=response)
+
+    src = _vizier(monkeypatch, gone)
+    stars = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
+    with pytest.raises(CrossMatchError, match="VizieR request for 'viz' failed: 404 Client Error"):
+        cm.crossmatch(stars, src, radius_arcsec=1.0)
+
+
 def test_also_at_names_the_same_release_at_another_archive():
     config = CatalogueResolver().catalogues_config
     pairs = [(name, other) for name in config for other in config[name].get("also_at", [])]

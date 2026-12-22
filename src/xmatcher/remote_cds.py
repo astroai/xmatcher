@@ -41,7 +41,7 @@ def _ask_cds(request: Callable[[], Any], src: CatalogueSource, *, service: str) 
         if host := unreachable_host(exc):
             raise ArchiveUnreachableError(host, other_archives(src)) from exc
         raise CrossMatchError(
-            f"{service} refused the request for '{src.name}': {exc}.{other_archives(src)}"
+            f"The {service} request for '{src.name}' failed: {exc}.{other_archives(src)}"
         ) from exc
 
 
