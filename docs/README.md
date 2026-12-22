@@ -17,8 +17,8 @@ flowchart LR
     end
 
     subgraph SCORE["Scoring and association"]
-        M1["sky · scaled-positional-errors · error-ellipse"]
-        M2["lr · N-way Bayesian · ml / xgb · auf · macauff"]
+        M1["angular-separation<br/>scaled-positional-errors<br/>error-ellipse"]
+        M2["likelihood-ratio · N-way Bayesian · ml / xgb · auf · macauff"]
         M3["Friends-of-Friends"]
     end
 
@@ -76,6 +76,9 @@ flowchart LR
 
 ## Release notes and reports
 
+- [0.8.0](https://github.com/astroai/xmatcher/blob/main/docs/archive/release-0.8.0.md): one set of names for
+  Python and the command line, the fixes of two audits, and how to upgrade
+  from 0.7.
 - [0.7.3](https://github.com/astroai/xmatcher/blob/main/docs/archive/release-0.7.3.md): one-to-one matching, pairwise epochs
   with annual parallax, HATS checks and repair, Gaia DR4, the CANFAR Ray
   cluster.
