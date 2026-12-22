@@ -934,12 +934,12 @@ def export_hats(
 ## HATS quality checks
 
 `xmatcher.qa_hats` runs the checks of [`xmatcher qa-hats`](cli.md#xmatcher-qa-hats)
-and returns the report it writes:
+and returns the report, which it also writes to `output_dir` when given:
 
 ```python
 def qa_hats(
     hats_path: str | Path,
-    output_dir: str | Path,
+    output_dir: str | Path | None = None,
     *,
     id_cols: Sequence[str] | None = None,
     phot_cols: Sequence[str] | None = None,
@@ -959,18 +959,22 @@ def qa_hats(
 ```
 
 `report["overall_verdict"]` is `"PASS"`, `"WARN"` or `"FAIL"`, and the report
-holds each layer's checks.
+holds each layer's checks; `xmatcher.hats_qa.format_report(report)` is the text
+the command prints. A column name that is not in the files raises `OptionError`,
+and a path that is not a HATS catalogue `InputError`; damage inside the tree
+is a finding of the report, never an exception.
 
 - `err_cols` are photometric error or inverse-variance columns (layer 5).
   Positional errors (layer 4) are the first known RA/Dec error pair
   (`ra_error`/`dec_error`, `raMeanErr`/`decMeanErr`, ...) or the columns
-  `column_kinds` gives a positional kind.
+  `column_kinds` gives a positional kind. `e_RA_ICRS`/`e_DE_ICRS`, in mas or
+  arcsec depending on the VizieR catalogue, are summarised as stored.
 - `column_kinds` maps a column to what it is, overriding name detection,
   `phot_cols` and `err_cols` for that column: `mag` or `flux` (photometry;
   a `mag` column is also in the Gaia colour locus), `phot_error` (must be
   positive), `phot_ivar` (0 is no measurement), `pos_error_mas`,
   `pos_error_arcsec`, `pos_error_deg`, `pos_ivar_deg2`, or `ignore`
-  (`xmatcher.hats_qa.COLUMN_KINDS`). Another kind raises `CrossMatchError`.
+  (`xmatcher.hats_qa.COLUMN_KINDS`). Another kind raises `OptionError`.
 - `gaia_checks` (`xmatcher.GaiaChecks`, a frozen dataclass) holds the
   thresholds of the `gaia_ref` checks: `pm_min_mas_yr=50`,
   `pm_radius_arcsec=1.5`, `pm_unknown_epoch_radius_arcsec=5`,

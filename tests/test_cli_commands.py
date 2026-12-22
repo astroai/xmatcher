@@ -556,13 +556,10 @@ def _capture_qa_hats(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
 
     def fake(hats_path, output_dir, **kwargs):
         seen.update(kwargs)
-        return {
-            "overall_verdict": "PASS",
-            "layer_verdicts": {"1": "PASS"},
-            "runtime": {"elapsed_s": 0.0, "peak_rss_mb": 0.0},
-        }
+        return {"overall_verdict": "PASS"}
 
     monkeypatch.setattr(hats_qa, "qa_hats", fake)
+    monkeypatch.setattr(hats_qa, "format_report", str)
     return seen
 
 

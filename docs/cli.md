@@ -540,30 +540,39 @@ xmatcher export-hats ./gaia_core.hats gaia_core.fits --columns Source,RA_ICRS,DE
 
 ## `xmatcher qa-hats`
 
-Checks a local HATS v0 or v1.0 catalogue in bounded memory and writes
-`qa_report.json` and a Markdown summary, `QA_REPORT.md`, to `--output-dir`.
-Six layers each report PASS, WARN or FAIL:
+Checks a local HATS v0 or v1.0 catalogue (or the primary catalogue of a local
+collection) in bounded memory and prints the verdict of six layers, PASS, WARN
+or FAIL, with every finding. `--output-dir` also writes the full report, as
+`qa_report.json` and `QA_REPORT.md`; `--json` prints it instead.
 
 1. Structure: `hats.properties` or `properties`, NESTED ordering, and the
    partition index (`partition_info.parquet` or `.csv`) against the Parquet
    files: the same partitions, and each row's `Dir`, `Nfiles`, `count`,
    `file_size` and `file_loc` matching the files. When a tree has more than
-   one index, they must agree. Also one schema across all files (with the
+   one index, they must agree, and `dataset/_metadata` must list the same
+   partitions and rows. Also one schema across all files (with the
    exact number of files that differ; string-typed photometry is flagged),
    the row count against `hats_nrows`, and whether polars, xmatcher, `hats`
    and `lsdb` can open the tree. A reader error fails the layer; only a legacy
    tree with no `hats.properties`, which `hats` 0.12 and later cannot open,
-   is skipped.
+   is skipped. A file that is unreadable or lacks a column of the others is
+   reported here and left out of the layers below, which check the rest.
 2. Coordinates and HEALPix: finite RA/Dec in range, `_healpix_29` against
-   `cdshealpix`, rows outside their partition, and the footprint.
-3. Identifiers: the `--id-cols` key is non-null and unique within and across
-   partitions. Above 4 million rows the check across partitions samples the
-   identifiers, and the layer warns that it did.
-4. Astrometry and epochs: the epoch range and placeholder values, positional
-   error quantiles (from RA/Dec error column pairs, or the columns given a
-   positional `--column-kind`), positive-definite covariances and, with
-   `--gaia-ref`, the sign of high proper motions. The format of `--epoch-col`
-   is detected from the first real values, never from placeholders.
+   `cdshealpix`, rows outside their partition (allowed in a margin cache),
+   and the footprint.
+3. Identifiers: the key (`--id-cols`, else `hats_cols_survey_id`) is non-null
+   and unique within and across partitions. A column that only looks like an
+   identifier (`object_id`, ...) is a warning when it repeats. Above 4 million
+   rows the check across partitions samples the identifiers, and
+   `--sample-parts` leaves partitions out; the layer warns in both cases.
+4. Astrometry and epochs: epochs outside 1900 to 2100 and placeholder values,
+   positional error quantiles (from RA/Dec error column pairs, or the columns
+   given a positional `--column-kind`), positive-definite covariances and,
+   with `--gaia-ref`, the sign of high proper motions. The positions are dated
+   by `--epoch-col`, else `--epoch`, else `hats_coordinate_epoch`, else a
+   column named like an epoch (`mjd`, `ref_epoch`, ...), whose failure is only
+   a warning. The format of the epoch column is detected from the first real
+   values, never from placeholders.
 5. Photometry: finite fractions, quantiles and placeholder values for every
    band, and, with `--gaia-ref`, a bright-star colour check.
 6. Usability: a 60-arcsecond cone search through the partition index (the
@@ -573,16 +582,19 @@ Six layers each report PASS, WARN or FAIL:
 
 Layer 1 reads every partition; `--sample-parts` limits the row-level layers
 to a deterministic sample. The exit status is `0` for PASS or WARN, `1` when
-any layer fails, and `2` when the check cannot run (a missing tree, an
-unreadable file, a read-only output directory or invalid options). The same
+any layer fails, and `2` when the check cannot run: a directory that is not a
+HATS catalogue, a `--gaia-ref` that is not one or is incomplete, a read-only
+output directory, or an invalid option, such as a column name that is not in
+the files. The same
 checks run from Python as `xmatcher.qa_hats` (see the
 [API](api.md#hats-quality-checks)).
 
 ```bash
-xmatcher qa-hats <hats_dir> --output-dir DIR [options]
+xmatcher qa-hats <hats_dir> [options]
 ```
 
 ```bash
+xmatcher qa-hats ./survey.hats
 xmatcher qa-hats /arc/projects/hats/gaia/dr4 --output-dir ./qa/gaia_dr4 --expect-acl public
 xmatcher qa-hats /arc/projects/hats/ps1/otmo --output-dir ./qa/ps1 \
     --id-cols objID --epoch-col epochMean --epoch-format mjd \
@@ -593,13 +605,14 @@ xmatcher qa-hats /arc/projects/hats/ps1/otmo --output-dir ./qa/ps1 \
 
 | Option | Default | Description |
 |---|---|---|
-| `-o DIR`, `--output-dir DIR` | required | Directory for `qa_report.json` and `QA_REPORT.md`. |
-| `--id-cols COLS` | none | Comma-separated identifier column(s) for the layer 3 uniqueness check. |
-| `--phot-cols COLS` | none | Comma-separated photometric columns for the layer 1 type and layer 5 checks. |
-| `--err-cols COLS` | none | Comma-separated photometric error or inverse-variance columns for layer 5. Positional errors come from RA/Dec error column pairs or a positional `--column-kind`. |
+| `-o DIR`, `--output-dir DIR` | none | Also write `qa_report.json` and `QA_REPORT.md` to this directory. |
+| `--json` | off | Print the full report as JSON on stdout. |
+| `--id-cols COLS` | `hats_cols_survey_id` | Comma-separated identifier column(s) for the layer 3 uniqueness check. |
+| `--phot-cols COLS` | by name | Comma-separated photometric columns for the layer 1 type and layer 5 checks. |
+| `--err-cols COLS` | by name | Comma-separated photometric error or inverse-variance columns for layer 5. Positional errors come from RA/Dec error column pairs or a positional `--column-kind`. |
 | `--column-kind COL=KIND` | by name | What column `COL` holds, overriding its name, `--phot-cols` and `--err-cols`; repeatable. `KIND` is `mag` or `flux` (photometry), `phot_error` or `phot_ivar` (photometric error or inverse variance), `pos_error_mas`, `pos_error_arcsec`, `pos_error_deg` or `pos_ivar_deg2` (positional error in that unit, or inverse variance in 1/deg²), or `ignore` (no photometric or positional check). |
 | `--epoch JYEAR` | `hats_coordinate_epoch` | The catalogue's coordinate epoch in Julian years. |
-| `--epoch-col COL` | none | Per-row epoch column for the layer 4 checks. |
+| `--epoch-col COL` | none | Column with the epoch of each row's position. |
 | `--epoch-format jyear\|mjd\|jd` | detected | What `--epoch-col` holds. |
 | `--gaia-ref GAIA_HATS` | none | A local Gaia HATS catalogue for the proper-motion sign and colour checks. |
 | `--sample-parts N` | all | Check N partitions, chosen deterministically, in layers 2 to 6. |
@@ -610,7 +623,7 @@ xmatcher qa-hats /arc/projects/hats/ps1/otmo --output-dir ./qa/ps1 \
 ### Gaia reference checks
 
 The thresholds of the `--gaia-ref` checks, which they need. Each option is a
-field of `xmatcher.hats_qa.GaiaChecks` with a `gaia-` prefix and dashes:
+field of `xmatcher.GaiaChecks` with a `gaia-` prefix and dashes:
 `--gaia-pm-min-mas-yr` sets `pm_min_mas_yr`.
 
 | Option | Default | Description |
@@ -630,23 +643,25 @@ field of `xmatcher.hats_qa.GaiaChecks` with a `gaia-` prefix and dashes:
 
 ```bash
 xmatcher match a.parquet b.parquet -r 1.5 --diagnostics -o matches.parquet
-xmatcher qa-match matches.parquet --radius-arcsec 1.5
+xmatcher qa-match matches.parquet -r 1.5
 xmatcher qa-match matches.parquet --json > summary.json
 ```
 
-Reads any result with a `sep_arcsec` column (`.parquet`, `.csv`, `.fits`) and
-reports `rows`, `pairs` (rows with a separation), `matched_fraction` (their
-ratio: 1 for an inner join, the fraction of kept sources with a counterpart
-for a left or outer join), and the median, 95th percentile and largest
-separation. For a match run with `--diagnostics` it adds `crowded_fraction`
+Reads any result with a `sep_arcsec` column (`.parquet`, `.csv`, `.fits` or
+`.hats`) and reports `rows`, `pairs` (rows with a separation), and the median,
+95th percentile and largest separation. When the join kept unmatched sources,
+`matched_fraction` is the fraction of that catalogue's sources (the first
+catalogue's, for `--keep-rows all-sources`) that have a counterpart, each counted once;
+a result with matched pairs only cannot tell, and has none. For a match run with `--diagnostics` it adds `crowded_fraction`
 (pairs whose source had several candidates), `shared_counterpart_fraction`
 (pairs whose counterpart several sources admitted), `likely_chance_fraction`
 (`chance_match_prob` above 0.05) and the median `chance_match_prob`.
 
 | Check | FAIL or WARN when |
 |---|---|
+| `pairs` | WARN: the result holds no matched pair. |
 | `separations` | FAIL: a separation is negative or not finite. |
-| `radius` (with `--radius-arcsec`) | FAIL: a separation exceeds the radius. |
+| `radius` (with `-r`) | FAIL: a separation exceeds the radius. |
 | `diagnostics` | FAIL: a pair lacks its diagnostics or has one out of range. |
 | `crowding` | WARN: more than 10% of pairs had several candidates; position alone identifies counterparts poorly there (use `--match-method likelihood-ratio` or `--extra-distance-cols`). |
 
@@ -655,7 +670,7 @@ cannot run (an unreadable file, or a result without `sep_arcsec`).
 
 | Option | Default | Description |
 |---|---|---|
-| `--radius-arcsec R` | none | Check every separation against the match radius. |
+| `-r ARCSEC`, `--match-radius-arcsec ARCSEC` | none | Check every separation against the match radius. |
 | `--json` | off | Print the summary as JSON on stdout. |
 
 ---

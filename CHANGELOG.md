@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `xmatcher qa-hats TREE` prints each layer's verdict and every finding, or
+  the whole report with `--json`; `--output-dir` (`qa_hats(output_dir=)`) is
+  optional. It checks a collection's primary catalogue, `dataset/_metadata`
+  and `_common_metadata`, and names the missing partitions.
 - `epoch_candidates`: every reference source of a HATS catalogue with proper
   motions that comes within the radius of each measurement during its own
   epoch, or during the window it was taken in when the epoch is only bounded.
@@ -24,11 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   pair, counted over every admitted candidate before `find` keeps the best or
   one-to-one pairs. Two-catalogue in-memory matches only.
 - `xmatcher qa-match FILE` (`xmatcher.match_qa.summarize_match`) summarises a
-  match result (pairs, matched fraction, separation median/p95/max, and the
+  match result (`.parquet`, `.csv`, `.fits` or `.hats`: pairs, the fraction
+  of the kept sources with a counterpart, separation median/p95/max, and the
   crowded, shared-counterpart and likely-chance fractions with diagnostics)
-  and checks it: separations finite and within `--radius-arcsec`, diagnostics
-  in range (FAIL), crowding above 10% of pairs (WARN). `--json`; exit 1 on
-  FAIL.
+  and checks it: separations finite and within `-r`/`--match-radius-arcsec`,
+  diagnostics in range (FAIL), no pair at all or crowding above 10% of pairs
+  (WARN). `--json`; exit 1 on FAIL.
 - `xmatcher match --nway` runs the full Bayesian $N$-way association
   (`nway_match`) with `--priors`, the `lr` options and
   `--max-combinations-per-source`; other match options are an error.
@@ -104,6 +109,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `qa-hats` reports a tree with a damaged file (unreadable, truncated, or
+  without a column of the others) and checks the other files; it stopped with
+  a traceback and no report.
+- `qa-hats` no longer fails valid catalogues: empty ones, margin caches,
+  collections, epochs from 1900 on (was 1990), positional errors above 10″
+  and a repeated column that only looks like an identifier.
+- `qa-hats`: a column named like an epoch (`mjd`) no longer overrides
+  `--epoch` or `hats_coordinate_epoch` in the proper-motion sign check, which
+  then reported `flipped_pm_sign_detected`; `--sample-parts` no longer reports
+  the duplicate check as exact; placeholders are recognised before the unit
+  is converted; one null `_healpix_29` counts as one mismatch.
+- **Breaking:** a column name that is not in the files (`--phot-cols`,
+  `--err-cols`, `--column-kind`, `--id-cols`, `--epoch-col`, `--ra-col`,
+  `--dec-col`) and a `--gaia-ref` that is not a complete HATS catalogue are
+  usage errors of `qa-hats` (exit 2); most were ignored.
 - A local HATS tree with missing partitions or files is an error naming them
   (match, `scan_hats`, `export-hats`, `convert`, `epoch_candidates`); they
   were left out of the result without a word. The partition list is

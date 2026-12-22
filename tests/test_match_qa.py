@@ -1,4 +1,4 @@
-"""Summary and checks of a match result (``xmatcher qa-match``, audit S13)."""
+"""Summary and checks of a match result (``xmatcher qa-match``)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,9 @@ import pytest
 
 from xmatcher import CrossMatch
 from xmatcher.cli import main
+from xmatcher.convert import convert
 from xmatcher.exceptions import InputError
+from xmatcher.io_utils import write_frame
 from xmatcher.match_qa import summarize_match
 
 _ARCSEC = 1.0 / 3600.0
@@ -36,7 +38,8 @@ def _matched(diagnostics=True):
 def test_summary_of_a_match_with_diagnostics():
     summary = summarize_match(_matched(), radius_arcsec=1.0)
     assert summary["rows"] == 6 and summary["pairs"] == 5
-    assert summary["matched_fraction"] == pytest.approx(5 / 6)
+    # Three of the four sources, whatever the number of candidates of each.
+    assert summary["matched_fraction"] == pytest.approx(3 / 4)
     assert summary["max_sep_arcsec"] == pytest.approx(0.9)
     assert summary["crowded_fraction"] == pytest.approx(4 / 5)
     assert summary["shared_counterpart_fraction"] == pytest.approx(4 / 5)
@@ -74,10 +77,10 @@ def test_a_result_without_separations_is_not_a_match():
 def test_qa_match_command(tmp_path, capsys):
     path = tmp_path / "matches.parquet"
     _matched().write_parquet(path)
-    assert main(["qa-match", str(path), "--radius-arcsec", "1", "--json"]) == 0
+    assert main(["qa-match", str(path), "-r", "1", "--json"]) == 0
     summary = json.loads(capsys.readouterr().out)
     assert summary["status"] == "WARN" and summary["pairs"] == 5
-    assert main(["qa-match", str(path), "--radius-arcsec", "0.5"]) == 1
+    assert main(["qa-match", str(path), "--match-radius-arcsec", "0.5"]) == 1
     assert "[FAIL] radius" in capsys.readouterr().out
     plain = tmp_path / "plain.csv"
     pl.DataFrame({"ra": [1.0]}).write_csv(plain)
@@ -85,3 +88,51 @@ def test_qa_match_command(tmp_path, capsys):
     assert main(["qa-match", str(plain)]) == 2
     assert "not a pairwise match" in capsys.readouterr().err
     assert main(["qa-match", str(tmp_path / "missing.parquet")]) == 2
+
+
+@pytest.mark.parametrize("suffix", ["parquet", "csv", "fits", "hats"])
+@pytest.mark.parametrize(
+    "join_type, fraction", [("1and2", None), ("all1", 3 / 4), ("all2", 3 / 5), ("1or2", 3 / 4)]
+)
+def test_matched_fraction_counts_the_sources_the_join_keeps(tmp_path, suffix, join_type, fraction):
+    left = pl.DataFrame({"lid": [0, 1, 2, 3], "ra": [10.0, 40.0, 20.0, 30.0], "dec": [0.0] * 4})
+    right = pl.DataFrame(
+        {
+            "rid": range(5),
+            "ra": [10.0, 40.0, 20.0, 50.0, 60.0],
+            "dec": [0.1 * _ARCSEC, 0.1 * _ARCSEC, 0.1 * _ARCSEC, 0.0, 0.0],
+        }
+    )
+    frame = CrossMatch().crossmatch(left, right, radius_arcsec=1.0, join_type=join_type)
+    path = tmp_path / f"m.{suffix}"
+    if suffix == "hats":
+        if join_type in ("all2", "1or2"):
+            pytest.skip("rows without a first position have no HATS pixel")
+        convert_to_hats(frame, path)
+    else:
+        write_frame(frame, path)
+    summary = summarize_match(path, radius_arcsec=1.0)
+    assert (summary["pairs"], summary["status"]) == (3, "PASS")
+    if fraction is None:
+        assert "matched_fraction" not in summary
+    else:
+        assert summary["matched_fraction"] == pytest.approx(fraction)
+
+
+def test_a_result_without_pairs_warns():
+    far = CrossMatch().crossmatch(
+        pl.DataFrame({"ra": [1.0], "dec": [2.0]}),
+        pl.DataFrame({"ra": [50.0], "dec": [2.0]}),
+        radius_arcsec=1.0,
+    )
+    summary = summarize_match(far, radius_arcsec=1.0)
+    assert summary["status"] == "WARN"
+    assert {c["check"]: c["status"] for c in summary["checks"]} == {
+        "pairs": "WARN",
+        "separations": "PASS",
+    }
+
+
+def convert_to_hats(frame, path):
+    frame.write_parquet(path.with_suffix(".parquet"))
+    convert(path.with_suffix(".parquet"), path, ra_column="ra", dec_column="dec")
