@@ -489,8 +489,7 @@ def _explain_init_failure(
         return (
             f"engine='{engine}': {where} runs another Ray or Python than this session "
             f"(Ray {_ray_version()}, Python {_python_minor()}). Run the driver with the "
-            "cluster's Ray and Python minor (the CANFAR cluster pins ray[default]==2.61.0 on "
-            f"Python 3.13). ({text[:400]})"
+            f"cluster's versions of both. ({text[:400]})"
         )
     if not target.remote:
         return f"engine='{engine}' could not start {where}: {text}"

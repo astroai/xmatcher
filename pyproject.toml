@@ -50,16 +50,16 @@ cds = ["astroquery>=0.4.11"]
 # HATS / HiPSCat catalogue support.
 hats = ["hats>=0.12"]
 # Native HATS+Ray pixel matcher.
-hats-ray = ["hats>=0.12", "ray[default]==2.61.0"]
+hats-ray = ["hats>=0.12", "ray[default]>=2.61.0"]
 # Ray distributed engine (parallel HEALPix pixel-batch matching).
-ray = ["ray[default]==2.61.0"]
-# matcher="ml" (Random Forest) and matcher="xgb" (XGBoost).
+ray = ["ray[default]>=2.61.0"]
+# match_method="ml" (Random Forest) and match_method="xgb" (XGBoost).
 ml = ["scikit-learn>=1.4", "xgboost>=2", "joblib"]
 # Convenience bundle containing all optional runtime features.
 all = [
     "astroquery>=0.4.11",
     "hats>=0.12",
-    "ray[default]==2.61.0",
+    "ray[default]>=2.61.0",
     "scikit-learn>=1.4",
     "xgboost>=2",
     "joblib",

@@ -51,10 +51,11 @@ changed. For a cluster without token authentication, set
 
 ## Ray and Python versions
 
-xmatcher pins `ray[default]==2.61.0`, the version of the CANFAR cluster
-images, which run Python 3.13. Ray Client refuses a driver with another Ray
-or another Python minor version, and xmatcher reports that refusal with both
-versions.
+xmatcher works with Ray 2.61 and later. Ray Client refuses a driver whose Ray
+or Python minor version is not the cluster's, and xmatcher reports that refusal
+with both versions. Install the cluster's Ray beside xmatcher, for example
+`pip install "xmatcher[hats-ray]" "ray[default]==2.61.0"` with Python 3.13 for a
+cluster that runs those.
 
 ## Software on the workers
 
