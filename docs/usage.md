@@ -102,8 +102,10 @@ hold the result (a list column in CSV or FITS, more than 999 FITS columns) is
 refused by name. Compressed inputs are read; outputs are not compressed. FITS output is a standard
 binary table: integer nulls use `TNULL`, float nulls NaN, and a null string
 is written blank, so it reads back as null like an empty string. A `.hats`
-output of a match at `target_epoch` records that epoch as
-`hats_coordinate_epoch` in its `hats.properties`.
+output records the epoch of its positions as `hats_coordinate_epoch` in its
+`hats.properties`: the catalogue's own, also for a match at `target_epoch`,
+except for `ray-union`, which writes [the moved
+positions](#distributed-full-sky-union-ray-union).
 
 ### Converting and flattening catalogues
 
