@@ -13,10 +13,10 @@ import polars as pl
 import pytest
 from astropy.coordinates import SkyCoord, search_around_sky
 
-from xmatcher import bayes
+from xmatcher import CrossMatchError, InputError, OptionError, bayes
 from xmatcher.crossmatch import CrossMatch
 from xmatcher.matchers import MatchSpec, _skyellipse_d2, sky_match
-from xmatcher.sources import CatalogueSource
+from xmatcher.sources import ASTROMETRIC_COVARIANCE_KEYS, CatalogueSource
 
 ERRORS = {"ra_err_column": "e_ra", "dec_err_column": "e_dec", "corr_column": "rho"}
 GAIA_ID = 6_917_528_997_577_384_321  # > 2**53: not representable in float64
@@ -332,3 +332,128 @@ def test_fof_suffixes_never_overwrite_existing_columns():
     assert out["mag"].to_list() == [11.0]
     assert out["mag_2"].to_list() == [12.0]
     assert out["mag_2_2"].to_list() == [22.0]
+
+
+# ------------------------------------------ options of three or more catalogues
+def _three_fields():
+    """Rows at 10, 20, 30; the second catalogue misses 30, the third misses 20."""
+    a, b, c = ([10.0, 20.0, 30.0], [10.0, 20.0], [10.0, 30.0])
+    return [
+        pl.DataFrame({"ra": ra, "dec": [0.0] * len(ra), "g": [1.0, 2.0, 3.0][: len(ra)]})
+        for ra in (a, b, c)
+    ]
+
+
+@pytest.mark.parametrize("join", ["all-from-1", "unmatched-1", "all-sources"])
+def test_a_filter_of_three_catalogues_needs_matched_rows(join):
+    """On the finished table it would drop the primaries that ``join`` keeps."""
+    fields = _three_fields()
+    options = {"radius_arcsec": 1.0, "post_match_filter": "sep_arcsec_2 < 1", "keep_rows": join}
+    with pytest.raises(OptionError, match="filter the result instead"):
+        CrossMatch().crossmatch_multi(fields, **options)
+    options["keep_rows"] = "matched"
+    assert CrossMatch().crossmatch_multi(fields, **options).height == 1
+    # Two catalogues keep the primary whose pair the filter rejects.
+    pair = CrossMatch().crossmatch(
+        *fields[:2], radius_arcsec=1.0, post_match_filter="g < 1.5", keep_rows="all-from-1"
+    )
+    assert pair.height == 3 and pair["ra_2"].null_count() == 2
+
+
+def test_extra_distances_of_a_three_catalogue_union_are_refused():
+    options = {"radius_arcsec": 1.0, "extra_distance_columns": {"g": 1.0}}
+    with pytest.raises(OptionError, match="no value to compare"):
+        CrossMatch().union_match(_three_fields(), **options)
+    out = CrossMatch().crossmatch_multi(_three_fields(), keep_rows="all-from-1", **options)
+    assert out.height == 3
+
+
+@pytest.mark.parametrize("option", [{"diagnostics": True}, {"columns_3": ["ra", "dec"]}])
+def test_three_catalogue_likelihood_ratio_refuses_options_it_does_not_read(option):
+    with pytest.raises(OptionError, match="cannot honor " + next(iter(option))[:7]):
+        CrossMatch().crossmatch_multi(
+            _three_fields(),
+            radius_arcsec=1.0,
+            match_method="likelihood-ratio",
+            lr_magnitude_column="g",
+            default_pos_error_arcsec_1=0.1,
+            default_pos_error_arcsec_2=0.1,
+            default_pos_error_arcsec_3=0.1,
+            **option,
+        )
+
+
+def test_three_catalogue_chain_refuses_diagnostics():
+    with pytest.raises(OptionError, match="diagnostics"):
+        CrossMatch().crossmatch_multi(_three_fields(), radius_arcsec=1.0, diagnostics=True)
+
+
+def test_columns_are_selected_for_every_catalogue():
+    out = CrossMatch().crossmatch_multi(
+        _three_fields(),
+        radius_arcsec=1.0,
+        columns_1="ra,dec",
+        columns_2=["ra", "dec"],
+        columns_3="g",
+    )
+    assert [c for c in out.columns if c.startswith("g")] == ["g"]
+    assert out["g"].to_list() == [1.0]
+    with pytest.raises(InputError, match="columns_3 names columns not in"):
+        CrossMatch().crossmatch_multi(_three_fields(), radius_arcsec=1.0, columns_3="nope")
+    for match in (CrossMatch().fof_match, CrossMatch().nway_match):
+        with pytest.raises(CrossMatchError, match="columns_3"):
+            match(_three_fields(), radius_arcsec=1.0, columns_3="g")
+
+
+# ------------------------------------- target-epoch errors from the covariance
+def _moving(n=2, **columns):
+    """Rows with a five-parameter covariance (100 mas, 50 mas/yr) and no error columns."""
+    frame = {key: [0.0] * n for key in ASTROMETRIC_COVARIANCE_KEYS}
+    frame |= {key: [100.0] * n for key in ("ra_error", "dec_error", "parallax_error")}
+    frame |= {key: [50.0] * n for key in ("pmra_error", "pmdec_error")}
+    frame |= {"ra": [150.0, 151.0][:n], "dec": [10.0] * n, "pmra": [0.0] * n, "pmdec": [0.0] * n}
+    return pl.DataFrame(frame | columns)
+
+
+_COVARIANCE = {
+    "astrometric_covariance_columns_1": {key: key for key in ASTROMETRIC_COVARIANCE_KEYS},
+    "pm_ra_column_1": "pmra",
+    "pm_dec_column_1": "pmdec",
+    "epoch_column_1": "epoch",
+}
+
+
+def test_target_epoch_errors_of_a_row_that_does_not_move_come_from_the_covariance():
+    left = _moving(epoch=[2016.0, 2000.0])
+    right = pl.DataFrame({"ra": [150.0, 151.0], "dec": [10.0 + 0.25 / 3600] * 2})
+    out = CrossMatch().crossmatch(
+        left,
+        right,
+        radius_arcsec=5.0,
+        match_method="scaled-positional-errors",
+        target_epoch=2000.0,
+        epoch_2=2000.0,
+        default_pos_error_arcsec_2=1e-6,
+        max_normalized_offset=1.0,
+        **_COVARIANCE,
+    )
+    # sigma: hypot(0.1, 16 * 0.05) sqrt(2) = 1.14 for the row that moved, and
+    # 0.1 sqrt(2) = 0.14 < 0.25 for the one already at the epoch.
+    assert out["ra"].to_list() == [150.0]
+
+
+def test_target_epoch_errors_take_the_radial_velocity_as_exact():
+    left = _moving(epoch=[2016.0, 2016.0], parallax=[10.0] * 2, rv=[5.0] * 2)
+    out = CrossMatch().crossmatch(
+        left,
+        left.select("ra", "dec"),
+        radius_arcsec=5.0,
+        match_method="scaled-positional-errors",
+        target_epoch=2000.0,
+        epoch_2=2000.0,
+        default_pos_error_arcsec_2=0.1,
+        parallax_column_1="parallax",
+        radial_velocity_column_1="rv",
+        **_COVARIANCE,
+    )
+    assert out.height == 2

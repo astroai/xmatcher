@@ -49,15 +49,13 @@ if TYPE_CHECKING:
 
 #: The per-catalogue settings, ``--KEY-N VALUE`` on the command line and
 #: ``KEY_N`` in Python, with the caster applied to the value.  ``columns`` is
-#: the column selection of catalogue 1 or 2; ``lr_magnitude_column`` is a
-#: secondary catalogue's magnitude for ``--match-method likelihood-ratio``.
+#: the column selection; ``lr_magnitude_column`` is a secondary catalogue's
+#: magnitude for ``--match-method likelihood-ratio``.
 CATALOGUE_OPTIONS: dict[str, Callable[[str], object]] = {
     **{name: cast for name, cast in SIDE_SOURCE_OPTIONS.items() if cast is not None},
     "columns": str,
     "lr_magnitude_column": str,
 }
-#: Catalogue options only catalogues 1 and 2 have.
-_PAIR_ONLY_OPTIONS = frozenset({"columns"})
 
 _CATALOGUE_FLAG_RE = re.compile(r"^--(?P<key>[a-z][a-z0-9-]*?)-(?P<n>[1-9][0-9]*)$")
 
@@ -177,8 +175,6 @@ def split_catalogue_options(
         else:
             parser.error(f"argument {flag}: expected one argument")
         key, n = found
-        if key in _PAIR_ONLY_OPTIONS and n > 2:
-            parser.error(f"argument {flag}: --{key}-N applies to catalogues 1 and 2 only")
         try:
             options[found] = CATALOGUE_OPTIONS[key](raw)
         except ValueError:

@@ -350,7 +350,7 @@ def test_catalogue_options_are_python_keywords_for_any_catalogue():
     ("argv", "message"),
     [
         (["--ra-column-3", "RA"], "there is no catalogue 3"),
-        (["--columns-3", "x"], "catalogues 1 and 2 only"),
+        (["--columns-3", "x"], "there is no catalogue 3"),
         (["--epoch-1", "soon"], "invalid value"),
         (["--ra-column-1"], "expected one argument"),
     ],

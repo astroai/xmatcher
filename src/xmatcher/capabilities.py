@@ -49,6 +49,8 @@ _FEATURE_TEXT = {
     "probabilistic": "probabilistic scoring",
     "extra_distance_columns": "extra_distance_columns",
     "post_match_filter": "post_match_filter",
+    "filtered_unmatched": "post_match_filter with keep_rows other than 'matched'",
+    "distance_all_sources": "extra_distance_columns with keep_rows='all-sources'",
     "diagnostics": "diagnostics",
     "id_join": "id_join",
     "columns": "columns_N",
@@ -285,6 +287,16 @@ PATHS: dict[str, Path] = {
                     {"matched", "all-from-1", "unmatched-1", "all-sources"},
                     "each later catalogue is matched against the rows kept so far",
                 ),
+                "filtered_unmatched": _off(
+                    "it filters the finished rows, where a missing counterpart is null, and "
+                    "would drop rows that keep_rows keeps; filter the result instead"
+                ),
+                "distance_all_sources": _off(
+                    "a source missing from catalogue 1 has no value to compare in the later ones"
+                ),
+                "diagnostics": _off(
+                    "from the third catalogue on, only the rows kept so far would be counted"
+                ),
                 "memory_budget": _off(
                     "the chain has no spill; a two-catalogue crossmatch or union_match "
                     "spills, and ray-union joins N catalogues out of core"
@@ -306,6 +318,8 @@ PATHS: dict[str, Path] = {
                 "probabilistic": _off("it scores with likelihood ratios"),
                 "extra_distance_columns": _off("it scores with likelihood ratios"),
                 "post_match_filter": _off("it filters no pairs"),
+                "diagnostics": _off("it reports associations, not candidate counts"),
+                "columns": _off("it returns every column; select the columns of the result"),
             },
         ),
         Path(
@@ -403,6 +417,9 @@ def spec_features(spec: MatchSpec) -> dict[str, Any]:
         "probabilistic": spec.probabilistic,
         "extra_distance_columns": bool(spec.extra_distance_columns),
         "post_match_filter": bool(spec.post_match_filter),
+        "filtered_unmatched": bool(spec.post_match_filter) and spec.keep_rows != "matched",
+        "distance_all_sources": bool(spec.extra_distance_columns)
+        and spec.keep_rows == "all-sources",
         "diagnostics": spec.diagnostics,
     }
 

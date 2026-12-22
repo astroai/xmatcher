@@ -386,8 +386,9 @@ def _pm_drift_arcsec(
 def _sigma_expr(src: CatalogueSource, alias: str) -> pl.Expr:
     """Each row's declared radial positional error (arcsec), floored, as an expression.
 
-    The polars form of :func:`~xmatcher.positions._pos_sigma_arcsec` without a motion term: null
-    when the catalogue declares no error column and no default error.
+    The polars form of :func:`~xmatcher.positions._pos_sigma_arcsec` without a motion term, from
+    the error columns or else the errors of the astrometric covariance: null when the catalogue
+    declares neither, nor a default error.
     """
     factor = position_error_to_arcsec_factor(src.pos_err_units)
     floor = (
@@ -395,11 +396,13 @@ def _sigma_expr(src: CatalogueSource, alias: str) -> pl.Expr:
         if src.default_pos_error_arcsec is not None
         else None
     )
-    if src.ra_err_column and src.dec_err_column:
-        sigma = (
-            (pl.col(src.ra_err_column).cast(pl.Float64) * factor) ** 2
-            + (pl.col(src.dec_err_column).cast(pl.Float64) * factor) ** 2
-        ).sqrt()
+    errors = (src.ra_err_column, src.dec_err_column)
+    if not all(errors) and src.astrometric_covariance_columns:
+        errors = tuple(src.astrometric_covariance_columns[k] for k in ("ra_error", "dec_error"))
+        factor = position_error_to_arcsec_factor("mas")
+    if all(errors):
+        ra_error, dec_error = (pl.col(name).cast(pl.Float64) * factor for name in errors)
+        sigma = (ra_error**2 + dec_error**2).sqrt()
         if floor is not None:
             sigma = sigma.fill_nan(floor).fill_null(floor).clip(lower_bound=floor)
         return sigma.alias(alias)
@@ -727,13 +730,6 @@ def _require_epoch_covariance(rows: pl.DataFrame, src: CatalogueSource) -> None:
         parallax = rows[src.parallax_column].cast(pl.Float64).to_numpy()
         rv = rows[src.radial_velocity_column].cast(pl.Float64).to_numpy()
         complete = np.isfinite(parallax) & (parallax > 0) & np.isfinite(rv)
-    if complete.any() and src.release_metadata.get("radial_velocity_uncertainty") != (
-        "deterministic"
-    ):
-        raise CrossMatchError(
-            "target-epoch scaled-positional-errors radial-velocity uncertainty must be explicitly "
-            "deterministic; five-parameter covariance omits RV uncertainty."
-        )
     if not np.where(complete, valid_physical, valid_angular).all():
         raise CrossMatchError(
             f"'{src.name}' contains missing or invalid target-epoch astrometric covariance."

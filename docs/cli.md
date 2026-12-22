@@ -129,12 +129,12 @@ The coordinate columns of each catalogue are inferred, or named with
 | Option | Default | Description |
 |---|---|---|
 | `--matches best\|all\|unique\|mutual` | `best` for pairwise matching, `all` for `ray-union` | Keep the best-ranked eligible match per source of catalogue 1, all eligible matches, a one-to-one assignment (`unique`) in which each source of either catalogue appears at most once, or only the pairs that are the best match of both their sources (`mutual`, as STILTS `find=best`). The method determines the ranking. |
-| `--post-match-filter SQL` | none | SQL condition applied to selected matches. A rejected best match leaves the primary source without a retained counterpart. |
-| `--extra-distance-columns COLUMN:WEIGHT,...` | none | Rank eligible pairs using sky position and weighted column differences (e.g. `g:0.5,bp_rp:0.3`). |
+| `--post-match-filter SQL` | none | SQL condition applied to selected matches. A rejected best match leaves the primary source without a retained counterpart. With three or more catalogues, only with `--keep-rows matched`. |
+| `--extra-distance-columns COLUMN:WEIGHT,...` | none | Rank eligible pairs using sky position and weighted column differences (e.g. `g:0.5,bp_rp:0.3`). Not with `--keep-rows all-sources` or `--union` of three or more catalogues. |
 | `--keep-rows ROWS` | `matched` (`all-sources` with `--union`) | Select output rows after match selection. See the table below. |
 | `--union` | off | Include unmatched sources from all inputs. Use `--keep-rows all-sources` if you set row selection explicitly. |
 | `--fof` | off | Group sources linked by chains of matches (Friends-of-Friends). Retain groups containing a source from catalogue 1. Only `--matches all`. `--fof`, `--union` and `--nway` exclude each other (a usage error). |
-| `--nway` | off | Bayesian N-way association (`nway_match`): one row per counterpart hypothesis of each catalogue-1 source with `p_match`, `log_lr`, `p_any` and `nway_best` (`--matches best` keeps each source's best). Reads `--prior-columns`, `--lr-magnitude-column` (or `--lr-magnitude-column-N`), `--lr-primary-magnitude-column`, `--lr-counterpart-fraction` and `--max-combinations-per-source`; other match options are an error. |
+| `--nway` | off | Bayesian N-way association (`nway_match`): one row per counterpart hypothesis of each catalogue-1 source with `p_match`, `log_lr`, `p_any` and `nway_best` (`--matches best` keeps each source's best). Reads `--prior-columns`, `--lr-magnitude-column` (or `--lr-magnitude-column-N`), `--lr-primary-magnitude-column` and `--lr-counterpart-fraction`; other match options are an error. |
 | `--diagnostics` | off | Add each pair's ambiguity columns, counted over every admitted candidate: `n_within`, `second_sep_arcsec`, `shared_right_count` and `chance_match_prob` (see [algorithms §4](algorithms.md#4-score-columns)). Two catalogues, in-memory engines. |
 | `-o FILE`, `--output FILE` | CSV on stdout | Output path (`.parquet`, `.csv`, `.fits`, `.hats`). An existing file is overwritten unless `--no-clobber` is given. |
 
@@ -197,7 +197,7 @@ usage error.
 | `epoch-column`, `epoch-unit` | Per-row epoch column and what it holds (`jyear`, `jd` or `mjd`). |
 | `observer` | `barycentric`, or `earth` for positions seen from the Earth at each row's epoch (they carry the annual parallax). |
 | `pm-ra-column`, `pm-dec-column`, `parallax-column`, `radial-velocity-column` | Motion columns for epoch propagation (east component for RA). |
-| `columns` | Comma-separated columns to read and keep, catalogues 1 and 2 only (`--columns-1`, `--columns-2`). The columns the match reads are always kept; an unknown name is an error. Not yet supported for HATS inputs. |
+| `columns` | Comma-separated columns to read and keep. The columns the match reads are always kept; an unknown name is an error. Not yet supported for HATS inputs. |
 | `lr-magnitude-column` | Magnitude column of secondary catalogue `N` for likelihood-ratio matching and `--nway`. |
 
 ```bash

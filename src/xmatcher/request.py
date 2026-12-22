@@ -39,9 +39,9 @@ from .resolver import FrameInput
 _Method = TypeVar("_Method", bound=Callable[..., Any])
 
 # Per-catalogue keyword parameters, spelled ``<key>_<n>`` for catalogue n:
-# the source options, plus secondary catalogue n's magnitude column for
-# match_method="likelihood-ratio" / nway_match.
-_SIDE_PARAM_KEYS = frozenset({*SIDE_SOURCE_OPTIONS, "lr_magnitude_column"})
+# the source options, the columns to keep, and secondary catalogue n's magnitude
+# column for match_method="likelihood-ratio" / nway_match.
+_SIDE_PARAM_KEYS = frozenset({*SIDE_SOURCE_OPTIONS, "columns", "lr_magnitude_column"})
 _SPEC_TYPES = get_type_hints(MatchSpec)
 #: Every other keyword of the ``CrossMatch`` match methods, with its type and
 #: default: the :class:`MatchSpec` fields, then the options of the run.
@@ -81,7 +81,6 @@ MATCH_OPTIONS: dict[str, tuple[Any, Any]] = {
     "read_threads": (int | None, None),
     "task_memory_scale": (float | None, None),
 }
-_PAIR_COLUMNS = ("columns_1", "columns_2")
 _SIDE_PARAM_RE = re.compile(r"^(?P<key>[a-z_]+)_(?P<side>[1-9][0-9]*)$")
 
 
@@ -132,7 +131,7 @@ def check_match_params(params: dict[str, Any], *, method: str, n_catalogues: int
     )
     unknown = []
     for key in params:
-        if key in MATCH_OPTIONS or key in _PAIR_COLUMNS:
+        if key in MATCH_OPTIONS:
             continue
         side = _SIDE_PARAM_RE.match(key)
         if side and side["key"] in _SIDE_PARAM_KEYS and int(side["side"]) <= n_catalogues:
@@ -142,7 +141,6 @@ def check_match_params(params: dict[str, Any], *, method: str, n_catalogues: int
         return
     known = [
         *MATCH_OPTIONS,
-        *_PAIR_COLUMNS,
         *(f"{k}_{n}" for k in _SIDE_PARAM_KEYS for n in (1, 2)),
     ]
     details = []

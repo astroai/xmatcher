@@ -377,8 +377,8 @@ catalogues** runs the same association with these differences:
 - `matches` defaults to `"best"`;
 - `keep_rows="matched"` (default) keeps primaries with a counterpart,
   `"all-from-1"` adds primaries without one; other join types, `post_match_filter`,
-  `extra_distance_columns`, `prior_columns` and `probabilistic` raise
-  `CrossMatchError`.
+  `extra_distance_columns`, `prior_columns`, `probabilistic`, `diagnostics` and
+  `columns_<n>` raise `OptionError`.
 
 ---
 
@@ -512,7 +512,7 @@ non-finite or out-of-range numbers) raise `ValueError` at construction.
 | `pairwise_epochs` | `bool` | `False` | Compare each pair at the epoch of its row in the catalogue without proper motions, adding the annual parallax when that catalogue's `observer` is `"earth"`; see [algorithms §5C](algorithms.md#c-pairwise-epochs-and-annual-parallax-pairwise_epochstrue). `match_method="angular-separation"` only; excludes `target_epoch`, `pm_prior` and `extra_distance_columns`. Two-catalogue in-memory matches only (`crossmatch`, `crossmatch_request`). |
 | `pm_prior` | `bool` | `False` | Assumed proper-motion drift uncertainty model inspired by Wilson (2023), for catalogues without proper-motion columns and for rows whose motion is missing. |
 | `pm_prior_magnitude_column` | `str \| None` | `None` | Magnitude column for the Wilson (2023) distance-proxy scaling. |
-| `post_match_filter` | `str \| None` | `None` | Polars SQL `WHERE` clause applied after scoring and `matches` selection; a rejected best match is not replaced. Uses input column names with the result suffixes. Malformed expressions and unknown columns raise `CrossMatchError`. |
+| `post_match_filter` | `str \| None` | `None` | Polars SQL `WHERE` clause applied after scoring and `matches` selection; a rejected best match is not replaced. With three or more catalogues it filters the finished rows, and only with `keep_rows="matched"`. Uses input column names with the result suffixes. Malformed expressions and unknown columns raise `CrossMatchError`. |
 | `extra_distance_columns` | `dict[str, float]` | `{}` | Columns and nonnegative weights for $N$-dimensional `matches="best"` ranking. Columns must exist on both sides with finite numeric values, or `CrossMatchError` is raised. |
 | `diagnostics` | `bool` | `False` | Add `n_within`, `second_sep_arcsec`, `shared_right_count` and `chance_match_prob` to each pair, counted over every admitted candidate ([algorithms §4](algorithms.md#4-score-columns)). Two-catalogue in-memory matches only (`crossmatch`, `crossmatch_request`). |
 | `require_motion` | `bool` | `False` | Fail when a row cannot be moved to `target_epoch` (no proper motion or no epoch), instead of matching it at its catalogue position with a warning. |
@@ -544,13 +544,13 @@ decides.
 | `epoch_unit` | `str \| None` | What `epoch_column` holds: `"jyear"` (default), `"jd"` or `"mjd"`. |
 | `observer` | `str \| None` | `"barycentric"` (default) or `"earth"`: positions seen from the Earth at each row's epoch, which `pairwise_epochs` corrects for annual parallax. |
 | `pm_ra_column`, `pm_dec_column`, `parallax_column`, `radial_velocity_column` | `str \| None` | Astrometry columns for epoch propagation. |
-| `columns` | `list[str] \| None` | Columns to read and return (`columns_1`/`columns_2`: a list or a comma-separated string). The columns the match reads (coordinates, the errors, epochs and motions it uses, scoring columns) are always kept; names absent from the input raise `InputError`. Applied lazily to local and downloaded inputs; not yet to HATS inputs, where it raises `CrossMatchError`. |
+| `columns` | `list[str] \| None` | Columns to read and return (a list or a comma-separated string). The columns the match reads (coordinates, the errors, epochs and motions it uses, scoring columns) are always kept; names absent from the input raise `InputError`. Applied lazily to local and downloaded inputs; not yet to HATS inputs, where it raises `CrossMatchError`. |
 | `endpoint` | `str \| None` | TAP endpoint for a bare table id. |
 | `frame` | `str \| None` | Declared coordinate frame (registry default `"icrs"`). |
 
 On the CLI, each scalar setting of catalogue `N` is the flag `--KEY-N VALUE`,
-the keyword `KEY_N` with dashes (`--pos-err-units-2 mas`); `--columns-1` and
-`--columns-2` select the input columns and `--endpoint` names a TAP endpoint.
+the keyword `KEY_N` with dashes (`--pos-err-units-2 mas`, `--columns-1 ra,dec,g`); `--endpoint` names a TAP
+endpoint.
 Supply `astrometric_covariance_columns` through Python or YAML.
 
 ### `CatalogueSource`
@@ -626,8 +626,8 @@ the request features it limits, each with the allowed values and the reason:
 | `hats-native` (pixel tasks) | reroute to one global match | `angular-separation`/`scaled-positional-errors`/`error-ellipse`; no priors, probabilistic scoring, `extra_distance_columns`, diagnostics, `pairwise_epochs` |
 | `ray-union` | `OptionError` | no ID join; `angular-separation`/`scaled-positional-errors`/`error-ellipse`; `matches="all"`; joins `all-sources`; no `pairwise_epochs`, priors, probabilistic scoring, `extra_distance_columns`, `post_match_filter`, diagnostics, `columns_N`, region, `memory_budget_bytes` |
 | `ray-anchor` | `OptionError` | no ID join; `angular-separation`; `matches="best"`; join `all-from-1`; no `pm_prior`, `pairwise_epochs`, priors, probabilistic scoring, `extra_distance_columns`, `post_match_filter`, diagnostics, `columns_N`, region, `memory_budget_bytes` |
-| `sequential` (`crossmatch_multi`, `union_match`) | `OptionError` | no `pairwise_epochs`, diagnostics, target-epoch uncertainties (`scaled-positional-errors`/`error-ellipse` or `pm_prior` at a `target_epoch`), `memory_budget_bytes` (beyond a two-catalogue union) |
-| `lr-association` ($N \ge 3$, `match_method="likelihood-ratio"`) | `OptionError` | joins `matched`/`all-from-1`; no priors, probabilistic scoring, `extra_distance_columns`, `post_match_filter` |
+| `sequential` (`crossmatch_multi`, `union_match`) | `OptionError` | joins `matched`/`all-from-1`/`unmatched-1`/`all-sources`; no `pairwise_epochs`, `memory_budget_bytes` (beyond a two-catalogue union); with three or more catalogues no diagnostics, no `post_match_filter` unless the join is `matched`, no `extra_distance_columns` with `all-sources` |
+| `lr-association` ($N \ge 3$, `match_method="likelihood-ratio"`) | `OptionError` | joins `matched`/`all-from-1`; no priors, probabilistic scoring, `extra_distance_columns`, `post_match_filter`, diagnostics, `columns_N` |
 | `fof`, `nway` | `OptionError` | `fof`: `matches="all"`, `angular-separation`/`scaled-positional-errors`/`error-ellipse`; both: no `pairwise_epochs`, diagnostics |
 | `cds-server`, `tap-server` | reroute to a download | `angular-separation`, `matches="all"`, `matched`; no ID join, epoch options, priors, scoring, extra columns, filter, diagnostics, `columns_N`, region |
 

@@ -453,10 +453,10 @@ def _project(
     columns: list[str] | None,
     spec: MatchSpec,
     *,
-    side: int,
+    number: int,
     keep: Iterable[str] = (),
 ) -> pl.LazyFrame:
-    """Select the requested ``columns`` and every column the match reads.
+    """Select the requested ``columns`` of catalogue ``number`` and every column the match reads.
 
     The selection is lazy, so a Parquet or CSV scan reads only those columns.
     Requested names absent from the data are an error.
@@ -467,10 +467,10 @@ def _project(
     missing = [name for name in columns if name not in names]
     if missing:
         raise InputError(
-            f"columns_{side + 1} names columns not in '{src.name}': {', '.join(missing)}",
+            f"columns_{number} names columns not in '{src.name}': {', '.join(missing)}",
             source=src.name,
         )
-    wanted = {*columns, *match_columns(src, spec, side=side), *keep}
+    wanted = {*columns, *match_columns(src, spec, side=min(number, 2) - 1), *keep}
     if spec.pm_prior_magnitude_column:
         wanted.add(spec.pm_prior_magnitude_column)
     return lf.select([name for name in names if name in wanted])
@@ -1795,7 +1795,13 @@ class CrossMatch:
             # Likelihood ratios of three or more catalogues are one N-way
             # association (torchsky associate_many), not a chain of pairwise
             # matches against an accumulated position.
-            capabilities.require("lr-association", capabilities.spec_features(req.spec))
+            capabilities.require(
+                "lr-association",
+                capabilities.request_features(
+                    req,
+                    columns=any(params.get(f"columns_{i}") for i in range(1, len(catalogues) + 1)),
+                ),
+            )
             result = self._nway_impl(
                 catalogues,
                 output_file,
@@ -2300,7 +2306,7 @@ class CrossMatch:
                 key = {1: req.id_column_1, 2: req.id_column_2}.get(side) or src.id_column
                 keep = (key,) if key else ()
             if src.is_local:
-                rows = _project(src.lazy(), src, names, req.spec, side=min(side, 2) - 1, keep=keep)
+                rows = _project(src.lazy(), src, names, req.spec, number=side, keep=keep)
                 src = src.with_frame(rows)
             elif src.access_method == "hats":
                 capabilities.require("hats-input", {"columns": bool(names)})

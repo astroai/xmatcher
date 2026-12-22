@@ -167,17 +167,6 @@ def test_epoch_covariance_alignment_keeps_static_rows_without_motion_or_covarian
     assert result["ra"].to_list() == [10.0]
 
 
-def test_epoch_covariance_alignment_refuses_undeclared_rv_uncertainty():
-    frame = _covariance_frame().with_columns(
-        pl.lit(20.0).alias("parallax"), pl.lit(10.0).alias("rv")
-    )
-    source = _covariance_source(frame, parallax_column="parallax", radial_velocity_column="rv")
-    with pytest.raises(CrossMatchError, match="radial.velocity.*deterministic"):
-        align_to_epoch(
-            frame.lazy(), source, 2010.0, match_method="scaled-positional-errors"
-        ).collect()
-
-
 def test_epoch_covariance_mixed_rows_preserve_static_uncertainty_and_identity(monkeypatch):
     monkeypatch.setattr(astro_utils, "propagate_proper_motion_with_jacobian", _zero_motion_jacobian)
     moving = _covariance_frame().with_columns(pl.lit(2000.0).alias("epoch"))
@@ -201,7 +190,7 @@ def test_epoch_covariance_mixed_rows_preserve_static_uncertainty_and_identity(mo
     )
 
 
-def test_epoch_covariance_physical_path_accepts_explicit_deterministic_rv(monkeypatch):
+def test_epoch_covariance_physical_path_takes_the_radial_velocity_as_exact(monkeypatch):
     def zero_motion_space_jacobian(ra, dec, pmra, pmdec, parallax, rv, epochs, target):
         assert np.all(np.asarray(rv) == 0) and np.all(np.asarray(pmra) == 0)
         jacobian = np.broadcast_to(np.eye(6), (len(ra), 6, 6)).copy()
@@ -218,7 +207,6 @@ def test_epoch_covariance_physical_path_accepts_explicit_deterministic_rv(monkey
         frame,
         parallax_column="parallax",
         radial_velocity_column="rv",
-        release_metadata={"radial_velocity_uncertainty": "deterministic"},
     )
     result = align_to_epoch(
         frame.lazy(), source, 2010.0, match_method="scaled-positional-errors"
@@ -457,7 +445,6 @@ def test_epoch_skyerr_refuses_physically_inconsistent_velocity(monkeypatch):
         frame,
         parallax_column="parallax",
         radial_velocity_column="rv",
-        release_metadata={"radial_velocity_uncertainty": "deterministic"},
     )
     with pytest.raises(CrossMatchError, match="physically"):
         align_to_epoch(

@@ -732,8 +732,8 @@ magnitude term per secondary (`lr_magnitude_column`, or
 `lr_magnitude_column_<n>` for catalogue `n`). Every catalogue needs positional
 errors or an explicit `default_pos_error_arcsec`. Only `keep_rows="matched"`
 and `"all-from-1"` are accepted, and `post_match_filter`,
-`extra_distance_columns`, `prior_columns` and probabilistic scoring are
-rejected.
+`extra_distance_columns`, `prior_columns`, `diagnostics`, `columns_<n>` and
+probabilistic scoring are rejected.
 
 ```python
 result = cm.crossmatch_multi(
@@ -854,7 +854,9 @@ See [Bayesian score assumptions](algorithms.md#6-probabilistic--bayesian-matcher
 `post_match_filter` (CLI `--post-match-filter`) is a Polars SQL `WHERE` clause
 evaluated on the matched pairs after selection; second-catalogue columns that
 collide with the first carry the `_2` suffix. A `matches="best"` match rejected
-by the filter is not replaced by the next candidate.
+by the filter is not replaced by the next candidate. With three or more
+catalogues it filters the finished rows, so it needs `keep_rows="matched"`: for
+another join, filter the result.
 
 `extra_distance_columns` (CLI `--extra-distance-columns 'g:0.5,bp_rp:0.3'`) maps
 columns to nonnegative weights. The columns are z-scored over both catalogues

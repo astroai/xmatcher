@@ -28,7 +28,7 @@ flowchart TD
     M -->|"error-ellipse"| S3["Mahalanobis d² ≤ N²"]
     M -->|"likelihood-ratio"| S4["Sutherland & Saunders LR<br/>(torchsky associate / associate_many)"]
     M -->|"ml / xgb / auf / macauff"| S5["Score candidates"]
-    S1 --> OUT["find = best | all, keep_rows<br/>optional p_match, post_match_filter"]
+    S1 --> OUT["matches = best | all | unique | mutual, keep_rows<br/>optional p_match, post_match_filter"]
     S2 --> OUT
     S3 --> OUT
     S4 --> OUT
@@ -246,7 +246,7 @@ $$
 \mathbf{C}_{\text{pos}}(t) = \mathbf{J}\,\mathbf{C}_5\,\mathbf{J}^T
 $$
 
-  using the first four parameters on the angular path. Target-epoch `scaled-positional-errors` requires this covariance and, for the space-motion path, `release_metadata["radial_velocity_uncertainty"] = "deterministic"`; missing motion on rows away from the target epoch is an error.
+  using the first four parameters on the angular path. Target-epoch `scaled-positional-errors` requires this covariance; missing motion on rows away from the target epoch is an error.
 
 Epochs are Julian years $J$; an `epoch_column` in Julian Dates or Modified Julian Dates (`epoch_unit="jd"` or `"mjd"`) is converted with $J = 2000 + (\mathrm{JD} - 2451545)/365.25$ and $\mathrm{JD} = \mathrm{MJD} + 2400000.5$.
 
@@ -284,7 +284,7 @@ $$
 \sigma_{\text{drift}} = \sigma_\mu(b)\,S(m)\,\frac{|\Delta t|}{1000} \quad [\text{arcsec}]
 $$
 
-It is added in quadrature to the radial error used by `scaled-positional-errors`, `likelihood-ratio`, `ml`, `xgb`, `auf` and `p_match`, and as $\sigma_{\text{drift}}^2/2$ to each tangent-plane variance for `error-ellipse` and the $N$-way association. A catalogue whose baselines are all below 0.01 yr is left unchanged. The bounded-memory (spill) path and HATS-native pixel tasks apply the prior as the in-memory engines do (the drift widens errors; positions do not move).
+It is added in quadrature to the radial error used by `scaled-positional-errors`, `likelihood-ratio`, `ml`, `xgb`, `auf` and `p_match`, and as $\sigma_{\text{drift}}^2/2$ to each tangent-plane variance for `error-ellipse` and the $N$-way association. The bounded-memory (spill) path and HATS-native pixel tasks apply the prior as the in-memory engines do (the drift widens errors; positions do not move).
 
 ---
 
@@ -446,7 +446,7 @@ $$
 
 Candidates pass the same $\chi^2_2$ gate ($p = 10^{-4}$) and the `radius_arcsec` ceiling. A secondary catalogue with no gated pair is left out (completeness 0). Each secondary source is the counterpart of at most one primary (Bethe posteriors of that constraint). Every hypothesis is enumerated; more than the computer's memory holds is an error.
 
-`match_method="likelihood-ratio"` with three or more catalogues accepts `keep_rows="matched"` or `"all-from-1"` (which adds a null-score row for each primary without a counterpart) and rejects `post_match_filter`, `extra_distance_columns`, `prior_columns` and `probabilistic`.
+`match_method="likelihood-ratio"` with three or more catalogues accepts `keep_rows="matched"` or `"all-from-1"` (which adds a null-score row for each primary without a counterpart) and rejects `post_match_filter`, `extra_distance_columns`, `prior_columns`, `probabilistic`, `diagnostics` and `columns_<n>`.
 
 #### Outputs
 
