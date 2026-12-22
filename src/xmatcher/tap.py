@@ -248,6 +248,19 @@ def _poll_job(job: Any, progress_cb: Callable[[str], None] | None, *, end: float
         interval = min(interval * 1.5, _POLL_INTERVAL_MAX_S)
 
 
+def _job_failure(job: Any) -> str:
+    """The phase a failed job ended in, and the reason the service gives for it."""
+    import pyvo
+
+    phase = job.phase
+    try:
+        job.raise_if_error()
+    except pyvo.dal.DALQueryError as exc:
+        reason = str(exc).removeprefix("Query Error: ").strip()
+        return f"{phase}: {reason}" if reason else phase
+    return phase
+
+
 def _check_overflow(result: Any, maxrec: int | None) -> None:
     """Raise when the service truncated the result at its own row limit.
 
@@ -302,8 +315,7 @@ def execute_tap_query(
             job.run()
             _poll_job(job, progress_cb, end=end)
             if job.phase != "COMPLETED":
-                message = getattr(job, "message", None) or job.phase
-                raise TapError(f"TAP job did not complete: {message}")
+                raise TapError(f"TAP job did not complete: {_job_failure(job)}")
             result = job.fetch_result()
             if not allow_truncated:
                 _check_overflow(result, maxrec)

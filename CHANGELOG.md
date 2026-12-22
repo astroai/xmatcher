@@ -114,6 +114,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A failed TAP job reports the service's own message, not only `ERROR`.
 - `xmatcher sync` of a TAP table works on services that accept only ADQL 2.0,
   such as the ESA Gaia archive: pages use `TOP` and continue after the last key
   instead of `LIMIT`/`OFFSET`. CADC tables are found, and the `cadc` endpoint

@@ -73,6 +73,27 @@ def test_tap_overflow_raises_instead_of_returning_truncated_rows():
         server.shutdown()
 
 
+def test_tap_job_error_carries_the_service_message():
+    server = FakeTAPServer(make_rows(3))
+    try:
+        service = pyvo.dal.TAPService(server.url)
+        with pytest.raises(TapError, match=r"ERROR: Unknown column t\.\"id\""):
+            tap.execute_tap_query(service, 'SELECT t."id" FROM t AS t ORDER BY t."id"')
+        assert not server.jobs
+    finally:
+        server.shutdown()
+
+
+def test_quoted_result_columns_lose_their_quotes():
+    """CADC names a result column as the query wrote it."""
+    server = FakeTAPServer([{"&quot;id&quot;": 1}], cols=("&quot;id&quot;",))
+    try:
+        result = tap.execute_tap_query(pyvo.dal.TAPService(server.url), 'SELECT "id" FROM t')
+        assert result.colnames == ["id"]
+    finally:
+        server.shutdown()
+
+
 def test_tap_job_past_its_timeout_raises_and_is_deleted():
     server = FakeTAPServer(make_rows(3))
     try:

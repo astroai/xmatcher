@@ -480,7 +480,10 @@ def test_cds_xmatch_rejects_unsupported_semantics_before_importing_optional_clie
 
 
 def test_tap_without_projection_selects_all_columns():
-    from xmatcher.remote_tap import _select_columns
+    from xmatcher.remote_tap import _select_columns, _table_ref
+
+    assert _table_ref("gaiadr3.gaia_source") == "gaiadr3.gaia_source"
+    assert _table_ref("II/349/ps1") == '"II/349/ps1"'
 
     src = CatalogueSource(
         name="tap",
