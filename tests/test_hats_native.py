@@ -709,3 +709,74 @@ def test_whole_catalogue_requests_run_one_global_match(
     assert any(
         "global match" in r.getMessage() and reason in r.getMessage() for r in caplog.records
     )
+
+
+def _read_pixels(monkeypatch) -> list[int]:
+    """Record how many pixels each whole-tree load reads."""
+    seen: list[int] = []
+    real = hats_native._load_hats_pixels
+
+    def recorded(root, pixels):
+        seen.append(len(pixels))
+        return real(root, pixels)
+
+    monkeypatch.setattr(hats_native, "_load_hats_pixels", recorded)
+    return seen
+
+
+@pytest.mark.parametrize("fixture", ["clustered", "clustered_moving"])
+@pytest.mark.parametrize("find", ["best", "all", "unique", "mutual"])
+@pytest.mark.parametrize("join_type", ["1and2", "all1", "1not2"])
+def test_local_targets_read_only_the_right_pixels_in_reach(
+    request, monkeypatch, fixture, find, join_type
+):
+    src1, src2, _ = request.getfixturevalue(fixture)
+    epoch = 2000.0 if fixture == "clustered_moving" else None
+    spec = MatchSpec(radius_arcsec=2.0, find=find, join_type=join_type, target_epoch=epoch)
+    targets = hats_native.load_hats_all(src1).filter(pl.col("ra") > 151.2)
+    expected = hats_native._match_frames(
+        _local(src1), src2, targets, hats_native.load_hats_all(src2), spec, "fast", "_2"
+    )
+    read = _read_pixels(monkeypatch)
+    got = hats_native.hats_native_crossmatch(
+        _local(src1), src2, spec, local_lf1=targets.lazy(), engine="fast"
+    )
+    _assert_same_rows(got, expected)
+    assert got.height
+    assert 0 < sum(read) < len(hats_native.list_hats_pixels(src2.path)) / 2
+
+
+def test_a_join_keeping_right_rows_reads_the_whole_right_tree(clustered, monkeypatch):
+    src1, src2, right = clustered
+    targets = hats_native.load_hats_all(src1).head(3)
+    read = _read_pixels(monkeypatch)
+    got = hats_native.hats_native_crossmatch(
+        _local(src1),
+        src2,
+        MatchSpec(radius_arcsec=2.0, join_type="all2"),
+        local_lf1=targets.lazy(),
+    )
+    assert got["rid"].n_unique() == right.height
+    assert read == [len(hats_native.list_hats_pixels(src2.path))]
+
+
+def test_targets_away_from_the_tree_match_nothing(clustered):
+    src1, src2, _ = clustered
+    targets = pl.DataFrame({"id": [1], "ra": [10.0], "dec": [-60.0]})
+    got = hats_native.hats_native_crossmatch(
+        _local(src1), src2, MatchSpec(join_type="all1"), local_lf1=targets.lazy()
+    )
+    assert got["id"].to_list() == [1]
+    assert got["rid"].to_list() == [None]
+
+
+@pytest.mark.parametrize("join_type", ["1and2", "all1", "1or2", "2not1"])
+def test_local_right_rows_without_a_position_are_unmatched(clustered, join_type, caplog):
+    src1, src2, right = clustered
+    blank = right.with_columns(
+        pl.when(pl.col("rid") % 7 == 0).then(None).otherwise(pl.col("ra")).alias("ra")
+    )
+    spec = MatchSpec(radius_arcsec=2.0, join_type=join_type)
+    got = hats_native.hats_native_crossmatch(src1, _local(src2), spec, local_lf2=blank.lazy())
+    _assert_same_rows(got, _global(src1, src2, spec, blank))
+    assert "rows have no position" in caplog.text
