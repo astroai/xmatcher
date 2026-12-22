@@ -319,6 +319,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   is unchanged, and `CrossMatch.close()` closes its resolver's sessions. The
   `sync`, `list`, `describe`, `discover`, `search`, `adopt`, `project-hats`,
   `export-hats`, `completion` and `doctor` commands load only a resolver.
+- `docs/install.md` shows how to install the CPU build of PyTorch on Linux,
+  where pip takes the CUDA one with more than 2 GB of NVIDIA packages.
 - The package ships `py.typed`, so type checkers read its annotations. The
   source archive leaves out `docs/archive`, and the README's links also work on
   PyPI.
