@@ -410,8 +410,8 @@ def list_catalogues(
     Shows memorable survey names first. Archive/table details live in
     ``xmatcher describe`` so users are not nudged to paste ACCESS ids.
     """
-    widths = (20, 8, 56)
-    header = f"{'NAME':<{widths[0]}}  {'ROWS':>{widths[1]}}  DESCRIPTION"
+    widths = (max(map(len, resolver.catalogues_config), default=4), 6)
+    header = f"  {'NAME':<{widths[0]}}  {'SIZE':>{widths[1]}}  DESCRIPTION"
     console.header(header)
     console.dim_print("\u2500" * visible_len(header))
     # Prefer primary surveys; demote archive mirrors of the same survey.

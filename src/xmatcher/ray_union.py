@@ -440,7 +440,7 @@ def union_columns(src: CatalogueSource, number: int, spec: MatchSpec) -> list[st
     ) and not matchers._has_error_info(src):
         raise OptionError(
             f"match_method={spec.match_method!r} needs the positional errors of every catalogue; catalogue "
-            f"{number} ('{src.name}') has none. Set ra_err_column_{number}/dec_err_column_{number} "
+            f"{number} ('{src.name}') has none. Set ra_err_column_{number} and dec_err_column_{number} "
             f"(or default_pos_error_arcsec_{number})."
         )
     return list(matchers.match_columns(src, spec, side=min(number, 2) - 1))

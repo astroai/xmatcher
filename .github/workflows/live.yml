@@ -1,0 +1,57 @@
+name: Live archives and STILTS
+
+# What the release gate leaves out: queries to the archives, the comparison
+# with STILTS, and the slow tests. Start it by hand before a release:
+#   gh workflow run live.yml
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONNOUSERSITE: "1"
+
+jobs:
+  live:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Matches with the archives, tests: tests/test_live_matches.py }
+          - { name: Configured catalogues, tests: tests/test_catalogue_live.py }
+          - { name: STILTS and slow tests, tests: tests -m slow }
+          - name: STILTS engine
+            tests: >-
+              tests/test_matchers.py tests/test_results.py tests/test_find_unique.py
+              tests/test_match_options.py tests/test_pairwise_epochs.py -k stilts
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install the locked Pixi environment
+        uses: prefix-dev/setup-pixi@d3f436a425481402e6a95a1d1fc10331c708cd9e # v0.10.2
+        with:
+          pixi-version: v0.82.0
+          run-install: true
+          locked: true
+          cache: true
+          cache-write: false
+
+      - name: Install STILTS
+        if: contains(matrix.name, 'STILTS')
+        run: |
+          mkdir -p "$HOME/bin"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$HOME/bin/stilts.jar" https://www.star.bristol.ac.uk/mbt/stilts/stilts.jar
+          printf '#!/bin/sh\nexec java -jar "%s" "$@"\n' "$HOME/bin/stilts.jar" > "$HOME/bin/stilts"
+          chmod +x "$HOME/bin/stilts"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Run the tests
+        env:
+          XMATCHER_LIVE: "1"
+        run: pixi run --as-is python -m pytest -q -rs --strict-markers ${{ matrix.tests }}

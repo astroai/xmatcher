@@ -401,8 +401,8 @@ def require_error_columns(
             f"match_method={spec.match_method!r} needs the positional errors of both catalogues; "
             f"{' and '.join(f'catalogue {n} ({src.name!r})' for n, src in missing)} "
             f"{'has' if len(missing) == 1 else 'have'} none. Set "
-            + " and ".join(
-                f"ra_err_column_{n}/dec_err_column_{n} (or default_pos_error_arcsec_{n})"
+            + "; ".join(
+                f"ra_err_column_{n} and dec_err_column_{n} (or default_pos_error_arcsec_{n})"
                 for n, _ in missing
             )
             + "."

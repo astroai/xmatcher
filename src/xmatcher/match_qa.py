@@ -90,7 +90,9 @@ def summarize_match(
     lf = _frame(result)
     columns = set(lf.collect_schema().names())
     if "sep_arcsec" not in columns:
-        raise InputError("The result has no sep_arcsec column: it is not a pairwise match.")
+        raise InputError(
+            "The result has no sep_arcsec column: qa-match checks the matches of two catalogues."
+        )
     sep = pl.col("sep_arcsec").cast(pl.Float64)
     paired = sep.is_not_null()
     aggregates = [
@@ -142,7 +144,8 @@ def summarize_match(
         check(
             "radius",
             "FAIL" if over else "PASS",
-            f"largest separation {worst} arcsec, radius {radius_arcsec} arcsec",
+            f"largest separation {worst if worst is None else format(worst, '.4g')} arcsec, "
+            f"radius {radius_arcsec:g} arcsec",
         )
     if diagnostics:
         bad = summary.pop("invalid_counts") + summary.pop("invalid_chance")
