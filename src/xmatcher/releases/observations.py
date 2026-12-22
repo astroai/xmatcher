@@ -26,6 +26,7 @@ from .release_io import (
     json_text,
     publish_directory,
     sha256_hex,
+    table_digest,
     write_durable,
 )
 
@@ -724,7 +725,6 @@ def _manifest_entry(source: CatalogueSource) -> dict[str, Any]:
         if metadata[name] is not None:
             metadata[name] = float(metadata[name])
     entry = {
-        "name": source.name,
         "release_namespace": source.release_namespace,
         "release_metadata": source.release_metadata,
         "source_metadata": metadata,
@@ -746,8 +746,9 @@ def write_observation_release(
     """Stream per-namespace Parquet shards and atomically publish a manifest.
 
     The ``release_id`` is derived from the manifest content (schema version,
-    provenance, per-source metadata and every shard's path, checksum, row
-    count and Parquet schema), so a changed shard or manifest cannot keep it.
+    provenance, per-source metadata and every shard's path, row count and
+    content digest), so a changed shard or manifest cannot keep it, and
+    another Parquet writer of the same tables gives the same one.
     Never replace a release. Duplicate namespaces/native IDs fail publication.
     Provenance must supply real acquisition/checksum/software facts; this
     function records it without claiming independent verification of upstreams.
@@ -774,14 +775,11 @@ def write_observation_release(
                 count = pl.scan_parquet(destination).select(pl.len()).collect().item()
                 entry[f"{kind}_path"] = str(destination.relative_to(temporary))
                 entry[f"{kind}_count"] = count
+                entry[f"{kind}_content"] = table_digest(destination)
                 entry[f"{kind}_sha256"] = file_sha256(destination)
-                entry[f"{kind}_schema"] = {
-                    name: str(dtype)
-                    for name, dtype in pl.scan_parquet(destination).collect_schema().items()
-                }
             entry["source_count"] = entry["inventory_count"]
             manifest["sources"].append(entry)
-        manifest["release_id"] = content_id(OBSERVATION_RELEASE_SCHEMA_VERSION, manifest)
+        manifest["release_id"] = content_id(OBSERVATION_RELEASE_SCHEMA_VERSION, _identity(manifest))
         write_durable(
             temporary / "manifest.json",
             (json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n").encode(),
@@ -790,6 +788,16 @@ def write_observation_release(
 
 
 _MANIFEST_KEYS = {"schema_version", "release_id", "provenance", "sources"}
+
+
+def _identity(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """The manifest minus its ID and the checksums of the shards' bytes."""
+    kept = {key: value for key, value in manifest.items() if key != "release_id"}
+    kept["sources"] = [
+        {key: value for key, value in entry.items() if not key.endswith("_sha256")}
+        for entry in manifest["sources"]
+    ]
+    return kept
 
 
 def verify_observation_release(path: str | Path) -> dict[str, Any]:
@@ -817,16 +825,15 @@ def verify_observation_release(path: str | Path) -> dict[str, Any]:
                 raise ReleaseError("observation shard path escapes release directory")
             if file_sha256(candidate) != source[f"{kind}_sha256"]:
                 raise ReleaseError(f"checksum mismatch for {relative}")
-            frame = pl.scan_parquet(candidate)
-            schema = {name: str(dtype) for name, dtype in frame.collect_schema().items()}
-            if (
-                schema != source[f"{kind}_schema"]
-                or frame.select(pl.len()).collect().item() != source[f"{kind}_count"]
-            ):
-                raise ReleaseError(f"schema/count mismatch for {relative}")
+            rows = pl.scan_parquet(candidate).select(pl.len()).collect().item()
+            if rows != source[f"{kind}_count"]:
+                raise ReleaseError(f"row count mismatch for {relative}")
+            if table_digest(candidate) != source[f"{kind}_content"]:
+                raise ReleaseError(f"content digest mismatch for {relative}")
         if source["source_count"] != source["inventory_count"]:
             raise ReleaseError("observation release source_count mismatch")
-    identity = {key: value for key, value in manifest.items() if key != "release_id"}
-    if manifest["release_id"] != content_id(OBSERVATION_RELEASE_SCHEMA_VERSION, identity):
+    if manifest["release_id"] != content_id(
+        OBSERVATION_RELEASE_SCHEMA_VERSION, _identity(manifest)
+    ):
         raise ReleaseError("observation release identity mismatch")
     return manifest

@@ -30,6 +30,7 @@ from .release_io import (
     file_sha256,
     json_object,
     publish_directory,
+    table_digest,
     write_durable,
 )
 
@@ -46,6 +47,9 @@ _INVENTORY_COLUMNS = (
     "dec_deg",
     "epoch_jyear",
 )
+# A separation's last bits come from the platform's trigonometry, so the
+# identity leaves the column out and verification recomputes it.
+_OUTSIDE_IDENTITY = {"sources.parquet": (), "candidates.parquet": ("sep_arcsec",)}
 _PAIR_SCHEMA = {
     "source_id": pl.String,
     "candidate_id": pl.String,
@@ -240,13 +244,14 @@ def write_candidate_release(
         ).sort("source_id").sink_parquet(temporary / "sources.parquet", engine="streaming")
         files = {
             name: {
-                "sha256": file_sha256(temporary / name),
+                "content": table_digest(temporary / name, omit=_OUTSIDE_IDENTITY[name]),
                 "rows": pl.scan_parquet(temporary / name)
                 .select(pl.len())
                 .collect(engine="streaming")
                 .item(),
+                "sha256": file_sha256(temporary / name),
             }
-            for name in ("sources.parquet", "candidates.parquet")
+            for name in _OUTSIDE_IDENTITY
         }
         manifest = {
             "schema_version": _SCHEMA,
@@ -289,8 +294,13 @@ _MANIFEST_KEYS = {
 
 
 def _identity(manifest: dict) -> dict:
-    """The manifest minus its ID and the run's execution statistics."""
-    return {key: value for key, value in manifest.items() if key not in {"release_id", "execution"}}
+    """The manifest minus its ID, the run's statistics and the checksums of the files' bytes."""
+    kept = {key: value for key, value in manifest.items() if key not in {"release_id", "execution"}}
+    kept["files"] = {
+        name: {key: value for key, value in entry.items() if key != "sha256"}
+        for name, entry in manifest["files"].items()
+    }
+    return kept
 
 
 def _verified_parameters(manifest: dict) -> tuple[float, float | None, list[tuple[str, str]]]:
@@ -362,6 +372,8 @@ def verify_candidate_release(directory: str | Path) -> dict:
     for name, metadata in manifest["files"].items():
         if file_sha256(root / name) != metadata["sha256"]:
             raise ReleaseError(f"checksum mismatch for {name}")
+        if table_digest(root / name, omit=_OUTSIDE_IDENTITY[name]) != metadata["content"]:
+            raise ReleaseError(f"content digest mismatch for {name}")
         if (
             pl.scan_parquet(root / name).select(pl.len()).collect(engine="streaming").item()
             != metadata["rows"]

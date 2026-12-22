@@ -324,6 +324,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   bad argument. All are `CrossMatchError`s, as `docs/api.md` promises for every
   xmatcher error; they raised a bare `ValueError` or `FileExistsError`, and
   both still catch them.
+- **Breaking:** the release schemas are `xmatch.observations.release.v2` and
+  `xmatch.candidates.release.v2` (0.7.3 wrote v1 of both). Readers of a v1
+  manifest need these changes:
+  - `write_observation_release` takes no `release_id`: like a candidate
+    release's, it is derived from the content. Both use a content digest of
+    each table, `xmatch.table.v1:<hex>`, defined in
+    [docs/releases.md](docs/releases.md#release-identity), so the same inputs
+    give the same ID with every Polars version, whatever the input files are
+    called.
+  - Observation sources have `<kind>_content` and no longer `name` or
+    `<kind>_schema`; candidate `files` entries have `content`. Checksums are
+    spelled `sha256:<hex>`.
+  - Candidate manifests have no `score_semantics`. Separations are outside the
+    ID; without a `target_epoch`, verification recomputes them.
 - HATS works with hats 0.12 and later: the `hats`, `hats-ray` and `all`
   extras and the Pixi environment require `hats>=0.12`, with no upper bound.
   The HATS writer (`ray-union`, `ray-anchor`, `write_hats`, mirrored
@@ -412,8 +426,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Observation releases hash each source ID once, read each source once, and
   check inventory uniqueness with hash-partitioned Arrow spill files instead
   of SQLite: a 3-band release of 1M rows takes about 8 s instead of 16 s.
-  Candidate releases write each source inventory once. Release bytes and IDs
-  are unchanged.
+  Candidate releases write each source inventory once.
 - Association components are built from Polars columns with
   `scipy.sparse.csgraph.connected_components` instead of a Python
   union-find: at 1M edges, construction takes about 4 s instead of 16 s and

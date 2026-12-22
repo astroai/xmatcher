@@ -77,13 +77,13 @@ release directory holds:
   `sep_arcsec` and `evaluation_epoch_jyear`, sorted by (`source_id`,
   `candidate_id`); within each survey pair the source side is the
   lexicographically smaller namespace;
-- `manifest.json`: schema `xmatch.candidates.release.v2`, counts, file
-  checksums (`sha256:<hex>`), the sorted `input_release_ids`, the search
+- `manifest.json`: schema `xmatch.candidates.release.v2`, counts, each file's
+  content digest and byte checksum (`sha256:<hex>`), the sorted `input_release_ids`, the search
   parameters (`radius_arcsec`, `target_epoch`, sorted `survey_pairs`),
   `association_state: "unevaluated_candidates"`, the supplied provenance,
-  execution statistics, and a `release_id` (the schema name plus the SHA-256 of
-  the manifest without its execution statistics). Pairs carry no score, so the
-  manifest declares no score semantics.
+  execution statistics, and a `release_id` derived from the content (see
+  [Release identity](releases.md#release-identity)). Pairs carry no score, so
+  the manifest declares no score semantics.
 
 Namespaced source IDs distinguish identical native IDs in different releases.
 `candidate_count` is graph degree, not confidence or the number of physical objects.

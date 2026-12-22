@@ -320,11 +320,12 @@ def test_candidate_release_leaves_no_lock_after_a_failed_build(tmp_path):
 
 def _reseal(directory, manifest):
     """Re-record file hashes and the content identity after an edit."""
-    from xmatcher.releases.candidates import _SCHEMA, _identity
-    from xmatcher.releases.release_io import content_id, file_sha256
+    from xmatcher.releases.candidates import _OUTSIDE_IDENTITY, _SCHEMA, _identity
+    from xmatcher.releases.release_io import content_id, file_sha256, table_digest
 
     for name, metadata in manifest["files"].items():
         metadata["sha256"] = file_sha256(directory / name)
+        metadata["content"] = table_digest(directory / name, omit=_OUTSIDE_IDENTITY[name])
         metadata["rows"] = pl.read_parquet(directory / name).height
     manifest["candidate_count"] = manifest["files"]["candidates.parquet"]["rows"]
     manifest["release_id"] = content_id(_SCHEMA, _identity(manifest))
@@ -349,6 +350,21 @@ def three_survey_release(tmp_path):
     assert "score_semantics" not in manifest
     assert manifest["files"]["sources.parquet"]["sha256"].startswith("sha256:")
     return directory, json.loads((directory / "manifest.json").read_text())
+
+
+def test_candidate_identity_leaves_out_separations_and_file_bytes(three_survey_release):
+    directory, manifest = three_survey_release
+    release_id = manifest["release_id"]
+    path = directory / "candidates.parquet"
+    pairs = pl.read_parquet(path)
+    # Another writer, and another platform's last bit.
+    pairs.with_columns(pl.col("sep_arcsec") * (1 + 1e-15)).write_parquet(path, compression="lz4")
+    _reseal(directory, manifest)
+    assert manifest["release_id"] == release_id
+    assert verify_candidate_release(directory)["release_id"] == release_id
+    pairs.with_columns(pl.col("candidate_id").str.replace("v1", "v2")).write_parquet(path)
+    _reseal(directory, manifest)
+    assert manifest["release_id"] != release_id
 
 
 def test_candidate_release_rejects_reversed_namespace_order(three_survey_release):

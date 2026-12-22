@@ -3,17 +3,14 @@
 Releases are content addressed: a refactor or a faster implementation must
 reproduce every record ID, component ID, file checksum and release ID. The
 JSON Lines releases (association, component, equivalence, delta) are pinned
-byte for byte. Parquet releases are pinned by their row content everywhere and
-byte for byte under the Polars version that wrote the pins, because the Parquet
-footer records the writer's version.
+byte for byte. Parquet releases are pinned by the content digest of each table
+and the release ID built from them, which no Polars version or platform changes.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-import sys
-from pathlib import Path
 from typing import Any
 
 import polars as pl
@@ -37,31 +34,6 @@ from xmatcher.releases.association import (
 from xmatcher.releases.candidates import write_candidate_release
 from xmatcher.releases.observations import write_observation_release
 from xmatcher.sources import CatalogueSource
-
-# The Parquet writer whose bytes the literal file checksums below pin.
-_PINNED_POLARS = "2.1.0"
-
-
-def _rows_digest(path: Path, float_decimals: int | None = None) -> str:
-    """SHA-256 of a Parquet file's schema and rows, independent of the writer.
-
-    ``float_decimals`` rounds float columns first: a separation's last bits
-    come from the platform's trigonometry (macOS and Linux differ).
-    """
-    frame = pl.read_parquet(path)
-    if float_decimals is not None:
-        frame = frame.with_columns(pl.selectors.float().round(float_decimals))
-    payload = {
-        "schema": {name: str(dtype) for name, dtype in frame.schema.items()},
-        "rows": frame.rows(),
-    }
-    return hashlib.sha256(json.dumps(payload, default=repr).encode()).hexdigest()
-
-
-def _require_pinned_writer() -> None:
-    if pl.__version__ != _PINNED_POLARS:
-        pytest.skip(f"Parquet bytes are pinned for the Polars {_PINNED_POLARS} writer")
-
 
 # --- observation release ---------------------------------------------------------------
 
@@ -178,29 +150,21 @@ _OBSERVATION_FIRST_IDS = {
     "evidence_ids": "xmatch.property.evidence.v1:"
     "e21c08cec3801d97b3f86ad90764ff7fe1c0fb2e8479527f847979fe6a6ae38f",
 }
-_OBSERVATION_ROWS = {
-    "source-0000/inventory.parquet": "f17fb3539e4294703b912bd702a2eea990733ae4b941df8a85dbd78ce67784f6",
-    "source-0000/photometry.parquet": "53eb930cf04f173dd4930e4001ecf66f916df59104a01a2c1799374ed04d5993",
-    "source-0000/evidence.parquet": "073c5d01dbbd05eb7a50fc681a3cf59fb7f5a86355d4352914645b508189b03e",
-    "source-0001/inventory.parquet": "d88a1b8558bdd888d72006f8c7fc593c0845897474b56223bf25802f6c361db7",
-    "source-0001/photometry.parquet": "28d4900b33677256b005ccdb5fd7ab5872a34452139baddeb86264b622ce5f76",
-    "source-0001/evidence.parquet": "000ce697de19323b35fe6e719d4597d55ffccc890305ee00e0e7743f6b7bd40d",
-}
-_OBSERVATION_BYTES = {
-    "source-0000/inventory.parquet": "sha256:"
-    "e8bfb8ce52319ce705a21ddb3d1c5e277adbf3ac83824f6bd6d131cebd0ec492",
-    "source-0000/photometry.parquet": "sha256:"
-    "10e1acecbd1ca4e0f0c702a2de0ffa2e39300241827563df7d3c33ea2864951d",
-    "source-0000/evidence.parquet": "sha256:"
-    "23cce7f7d0f5cbce1d34ca39f63ca3180881ddbd0666364a094bdb4c31686563",
-    "source-0001/inventory.parquet": "sha256:"
-    "de9fa8f5529d4e50a967b90c99514b5e2f2bd452caae98c2e0d286c076a549a1",
-    "source-0001/photometry.parquet": "sha256:"
-    "ba8c6da28c4c39359493655d35029116ce42d0a254fde5f91748f78dbb71af8f",
-    "source-0001/evidence.parquet": "sha256:"
-    "2ba57a742339daed82592d99dc41edd1f98b8ac6c8eb8ea995fc677068073fe6",
+_OBSERVATION_CONTENT = {
     "release_id": "xmatch.observations.release.v2:"
-    "da623afa50c1a03251de73aa9afc40bcc348bc8ee4760556d0039270e86706cb",
+    "21e4f8951519faa35d5ee66ec3f7a6ad769d62e33ec06d9a80ed45dbaa113ace",
+    "source-0000/inventory.parquet": "xmatch.table.v1:"
+    "02545179a69d3b30fa99834e72d9b019830f10f12e812fb7df89b76f8cfd72d6",
+    "source-0000/photometry.parquet": "xmatch.table.v1:"
+    "998dec16599eed2b8f2717c2ac667cd0751e4683b8f237d87fb77e850c9cc111",
+    "source-0000/evidence.parquet": "xmatch.table.v1:"
+    "b5a4d49f690eca2b981a60af675abfc044894fdd67bae9b8e5409a37105209d9",
+    "source-0001/inventory.parquet": "xmatch.table.v1:"
+    "9f79f6d4bea79401985587775056f11f78bd5c18d532114c4bef0a3084a9ba80",
+    "source-0001/photometry.parquet": "xmatch.table.v1:"
+    "e181f17267cfdffe9dc050ccb3fba8ec77659441b1891b63b4d47d0bd1111dca",
+    "source-0001/evidence.parquet": "xmatch.table.v1:"
+    "b25c854941d9a50b04518b59b345fb58cea554f9429c2503f4b6edda0ccc40ee",
 }
 
 
@@ -213,13 +177,10 @@ def observation_release(tmp_path_factory) -> dict[str, Any]:
         provenance={"software_version": "pinned", "upstream_checksum": "none"},
     )
     ids: dict[str, list[str]] = {"source_ids": [], "measurement_ids": [], "evidence_ids": []}
-    rows: dict[str, str] = {}
-    files: dict[str, str] = {}
+    content: dict[str, str] = {"release_id": manifest["release_id"]}
     for entry in manifest["sources"]:
         for kind in ("inventory", "photometry", "evidence"):
-            path = root / entry[f"{kind}_path"]
-            rows[entry[f"{kind}_path"]] = _rows_digest(path)
-            files[entry[f"{kind}_path"]] = entry[f"{kind}_sha256"]
+            content[entry[f"{kind}_path"]] = entry[f"{kind}_content"]
         ids["source_ids"] += pl.read_parquet(root / entry["inventory_path"])["source_id"].to_list()
         ids["measurement_ids"] += pl.read_parquet(root / entry["photometry_path"])[
             "measurement_id"
@@ -227,21 +188,15 @@ def observation_release(tmp_path_factory) -> dict[str, Any]:
         ids["evidence_ids"] += pl.read_parquet(root / entry["evidence_path"])[
             "evidence_id"
         ].to_list()
-    files["release_id"] = manifest["release_id"]
-    _report("observation", ids=ids, rows=rows, files=files)
-    return {"ids": ids, "rows": rows, "files": files}
+    _report("observation", ids=ids, content=content)
+    return {"ids": ids, "content": content}
 
 
-def test_observation_release_rows_are_pinned(observation_release) -> None:
+def test_observation_release_is_pinned(observation_release) -> None:
     ids = observation_release["ids"]
     assert {kind: values[0] for kind, values in ids.items()} == _OBSERVATION_FIRST_IDS
     assert [len(values) for values in ids.values()] == [10, 20, 10]
-    assert observation_release["rows"] == _OBSERVATION_ROWS
-
-
-def test_observation_release_bytes_are_pinned(observation_release) -> None:
-    _require_pinned_writer()
-    assert observation_release["files"] == _OBSERVATION_BYTES
+    assert observation_release["content"] == _OBSERVATION_CONTENT
 
 
 # --- candidate release -----------------------------------------------------------------
@@ -260,16 +215,15 @@ def _candidate_source(name: str, ids: list[Any], ra: list[float], dec: list[floa
     )
 
 
-_CANDIDATE_ROWS = {
-    "sources.parquet": "75a2ffbd9c936a6ea987ee4b4060253bf981f1f86ded93bcaf673a219583140d",
-    "candidates.parquet": "cbd08c0e75c186f990ab04882d8c5210a0624fc64d282a81b5903aef158a976d",
-}
-_CANDIDATE_BYTES = {
-    "candidates.parquet": "sha256:512972618d7bc7e2e86b143f15614f4ed96c1cb060ec358c999463561a52a385",
-    "sources.parquet": "sha256:7f0e33e965e53e180bdddc72f103c7e91384747dd21da5e5b059872c918fb8cc",
+_CANDIDATE_CONTENT = {
+    "candidates.parquet": "xmatch.table.v1:"
+    "e6880f15502f40d59a2e77f7b76033dbbaa3a74792d4ad349a7246c7900b8d57",
+    "sources.parquet": "xmatch.table.v1:"
+    "863a118830fffd1b348d8c5b4dfe847e6da710282af69d7e1f668e008126c502",
     "release_id": "xmatch.candidates.release.v2:"
-    "97d647f555d2ece7c3f84e8b3b8010ffce457ef5b7b18a772e183b98ed75c881",
+    "428394629872f2e77750c01738406ec68c1487c6819d5dc5ffdc90cd1fc0c48f",
 }
+_SEPARATIONS = [0.072, 0.179315046, 0.179315046, 0.358630091, 0.358630091, 0.036, 0.537945137]
 
 
 @pytest.fixture(scope="module")
@@ -290,29 +244,17 @@ def candidate_release(tmp_path_factory) -> dict[str, Any]:
         partition_order=3,
         provenance={"observation_release_id": "pinned"},
     )
-    rows = {
-        name: _rows_digest(root / name, float_decimals=9)
-        for name in ("sources.parquet", "candidates.parquet")
-    }
-    files = {name: value["sha256"] for name, value in manifest["files"].items()}
-    files["release_id"] = manifest["release_id"]
-    _report("candidate", rows=rows, files=files)
-    return {"count": manifest["candidate_count"], "rows": rows, "files": files}
+    content = {name: value["content"] for name, value in manifest["files"].items()}
+    content["release_id"] = manifest["release_id"]
+    _report("candidate", content=content)
+    separations = pl.read_parquet(root / "candidates.parquet")["sep_arcsec"].to_list()
+    return {"separations": separations, "content": content}
 
 
-def test_candidate_release_rows_are_pinned(candidate_release) -> None:
-    assert candidate_release["count"] == 7
-    assert candidate_release["rows"] == _CANDIDATE_ROWS
-
-
-@pytest.mark.skipif(
-    sys.platform != "darwin",
-    reason="candidates.parquet stores sep_arcsec at full precision, whose last bits "
-    "differ between platforms' trigonometry; the bytes were captured on macOS",
-)
-def test_candidate_release_bytes_are_pinned(candidate_release) -> None:
-    _require_pinned_writer()
-    assert candidate_release["files"] == _CANDIDATE_BYTES
+def test_candidate_release_is_pinned(candidate_release) -> None:
+    assert candidate_release["content"] == _CANDIDATE_CONTENT
+    # Outside the identity: their last bits depend on the platform.
+    assert candidate_release["separations"] == pytest.approx(_SEPARATIONS, abs=1e-8)
 
 
 # --- association, component, equivalence and delta releases ----------------------------

@@ -24,16 +24,19 @@ import re
 import secrets
 import shutil
 import stat
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from json.encoder import encode_basestring_ascii
 from pathlib import Path
 from typing import Any, Self
 
+import numpy as np
 import polars as pl
 
 from ..exceptions import InputError, OptionError
 
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+_TABLE_DIGEST = "xmatch.table.v1"
+_BLOCK_ROWS = 65536  # part of the table digest's definition
 # Non-empty printable ASCII without quotes, backslashes or surrounding spaces:
 # its JSON spelling is the text in quotes, and it passes the identifier check.
 _PLAIN_TEXT = (
@@ -240,6 +243,127 @@ def file_sha256(path: Path) -> str:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
     return f"sha256:{digest.hexdigest()}"
+
+
+def table_digest(path: Path, *, omit: Collection[str] = ()) -> str:
+    """``xmatch.table.v1:<hex>`` of a Parquet table's columns, types and values.
+
+    The digest is over the values, not the file: the Parquet writer, its
+    compression, row groups and Arrow string layout do not change it. The
+    hashed bytes are specified in ``docs/releases.md``; ``omit`` leaves out
+    top-level columns.
+    """
+    import pyarrow.parquet as pq
+    from pyarrow import ArrowException
+
+    try:
+        with pq.ParquetFile(path) as table:
+            fields = [field for field in table.schema_arrow if field.name not in omit]
+            columns = [[field.name, _type_name(field.type, field.name)] for field in fields]
+            header = [_TABLE_DIGEST, table.metadata.num_rows, columns]
+            digest = hashlib.sha256(canonical_json(header))
+            for block in _table_blocks(table, [field.name for field in fields]):
+                for column in block.columns:
+                    _hash_values(digest, column.combine_chunks())
+    except ArrowException as exc:
+        raise ReleaseError(f"cannot read {path}: {exc}") from exc
+    return f"{_TABLE_DIGEST}:{digest.hexdigest()}"
+
+
+def _type_name(dtype: Any, column: str) -> Any:
+    """The JSON spelling of an Arrow type; storage variants of a type share one."""
+    from pyarrow import types
+
+    if types.is_dictionary(dtype):  # categorical and enum columns
+        return _type_name(dtype.value_type, column)
+    if types.is_struct(dtype):
+        return ["struct", [[field.name, _type_name(field.type, column)] for field in dtype]]
+    if types.is_list(dtype) or types.is_large_list(dtype) or types.is_fixed_size_list(dtype):
+        return ["list", _type_name(dtype.value_type, column)]
+    if types.is_string(dtype) or types.is_large_string(dtype) or types.is_string_view(dtype):
+        return "string"
+    if types.is_binary(dtype) or types.is_large_binary(dtype) or types.is_binary_view(dtype):
+        return "binary"
+    if types.is_timestamp(dtype):
+        return ["datetime", dtype.unit, dtype.tz]
+    if types.is_time(dtype):
+        return ["time", dtype.unit]
+    if types.is_duration(dtype):
+        return ["duration", dtype.unit]
+    if types.is_decimal128(dtype):
+        return ["decimal", dtype.precision, dtype.scale]
+    if types.is_integer(dtype):
+        return f"{'int' if types.is_signed_integer(dtype) else 'uint'}{dtype.bit_width}"
+    if types.is_floating(dtype):
+        return f"float{dtype.bit_width}"
+    for name, is_type in (
+        ("bool", types.is_boolean),
+        ("date", types.is_date32),
+        ("null", types.is_null),
+    ):
+        if is_type(dtype):
+            return name
+    raise ReleaseError(f"column {column!r} has type {dtype}, which a release cannot record")
+
+
+def _table_blocks(table: Any, names: list[str]) -> Iterator[Any]:
+    """The table in blocks of ``_BLOCK_ROWS`` rows, whatever its row groups."""
+    import pyarrow as pa
+
+    held = None
+    for batch in table.iter_batches(batch_size=_BLOCK_ROWS, columns=names):
+        part = pa.Table.from_batches([batch]).select(names)
+        held = part if held is None else pa.concat_tables([held, part])
+        while held.num_rows >= _BLOCK_ROWS:
+            yield held.slice(0, _BLOCK_ROWS)
+            held = held.slice(_BLOCK_ROWS)
+    if held is not None and held.num_rows:
+        yield held
+
+
+def _hash_values(digest: Any, values: Any) -> None:
+    """Hash one Arrow array: a validity byte per value, then the values."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    from pyarrow import types
+
+    if types.is_dictionary(values.type):
+        values = values.dictionary_decode()
+    dtype = values.type
+    valid = values.is_valid().to_numpy(zero_copy_only=False)
+    digest.update(valid.astype(np.uint8).tobytes())
+    if types.is_struct(dtype):
+        # flatten() makes the fields of a null struct null.
+        for field in values.flatten():
+            _hash_values(digest, field)
+    elif types.is_nested(dtype):
+        lengths = pc.fill_null(pc.list_value_length(values), 0)
+        digest.update(lengths.to_numpy(zero_copy_only=False).astype("<i8").tobytes())
+        _hash_values(digest, values.flatten())
+    elif _type_name(dtype, "") in ("string", "binary"):
+        text = _type_name(dtype, "") == "string"
+        raw = values.cast(pa.large_string()) if text else values
+        raw = pc.fill_null(raw.cast(pa.large_binary()), b"")
+        digest.update(pc.binary_length(raw).to_numpy(zero_copy_only=False).astype("<i8").tobytes())
+        _, offsets, data = raw.buffers()
+        if data is not None and len(raw):
+            ends = np.frombuffer(offsets, np.int64, len(raw) + 1, raw.offset * 8)
+            digest.update(memoryview(data)[ends[0] : ends[-1]])
+    elif types.is_boolean(dtype):
+        bits = pc.fill_null(values, False).to_numpy(zero_copy_only=False)
+        digest.update(bits.astype(np.uint8).tobytes())
+    elif len(values) and not types.is_null(dtype):
+        width = dtype.bit_width // 8
+        words = max(1, width // 8)  # a decimal is two 64-bit words
+        code = f"{'f' if types.is_floating(dtype) else 'u'}{width // words}"
+        numbers = np.frombuffer(
+            values.buffers()[1], code, len(values) * words, values.offset * width
+        ).reshape(-1, words)
+        numbers = np.where(valid[:, None], numbers, np.zeros(1, code))
+        if types.is_floating(dtype):
+            # One spelling of zero and of NaN, whose sign and payload vary by platform.
+            numbers = np.where(np.isnan(numbers), np.array(np.nan, code), numbers + 0.0)
+        digest.update(numbers.astype(f"<{code}").tobytes())
 
 
 def write_durable(path: Path, data: bytes) -> None:

@@ -214,13 +214,14 @@ mapping, in mapping order. The release directory holds:
   source-0001/...              # one directory per input source, in input order
 ```
 
-The manifest records the supplied provenance and, per source, paths, row
-counts, Parquet schemas, SHA-256 checksums, registry mappings,
-`release_metadata` and frame/motion/error metadata. Its `release_id` is derived
-from that content: the schema version followed by the SHA-256 of the canonical
-JSON of the rest of the manifest. Identical inputs and provenance give the same
-ID; any change to a shard, its recorded checksum or the provenance gives
-another.
+The manifest records the supplied provenance and, per source, registry
+mappings, `release_metadata`, frame/motion/error metadata, and each shard's
+`<kind>_path`, `<kind>_count`, `<kind>_content` (its content digest) and
+`<kind>_sha256` (the checksum of its bytes). Its `release_id` is derived from
+all of that except the byte checksums: see
+[Release identity](releases.md#release-identity). Identical inputs in the same
+order with identical provenance give the same ID, whatever the input files are
+called; any change to a shard's rows, a mapping or the provenance gives another.
 
 Publication builds the release in a sibling temporary directory under an
 exclusive `flock` on `.<name>.lock`, then renames it into place. Existing
