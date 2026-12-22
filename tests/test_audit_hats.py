@@ -365,7 +365,7 @@ def _local_collection(tmp_path: Path, primary: str) -> Path:
 def test_local_collection_resolves_to_its_primary_tree(tmp_path: Path, spelling: str) -> None:
 
     collection = _local_collection(tmp_path, "gaia")
-    source = CatalogueResolver().resolve_source(spelling.format(p=collection), {})
+    source = CatalogueResolver().resolve_source(spelling.format(p=collection))
     assert Path(source.path) == collection / "gaia"
     assert hats_native.load_hats_all(source).height == 200
 
@@ -378,4 +378,4 @@ def test_local_collection_without_a_readable_primary_is_refused(
 
     collection = _local_collection(tmp_path, primary)
     with pytest.raises(InputError, match="does not name a readable primary"):
-        CatalogueResolver().resolve_source(str(collection), {})
+        CatalogueResolver().resolve_source(str(collection))

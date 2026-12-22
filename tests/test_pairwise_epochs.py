@@ -659,7 +659,7 @@ def test_filled_motion_moves_rows_at_target_epoch():
 # Registry, configuration and CLI
 # --------------------------------------------------------------------------- #
 def test_registry_dates_each_twomass_row():
-    source = CatalogueResolver().resolve_source("twomass_psc_hats", {})
+    source = CatalogueResolver().resolve_source("twomass_psc_hats")
     assert (source.epoch_column, source.epoch_unit, source.observer) == ("jdate", "jd", "earth")
     assert "jdate" in (source.default_columns or [])
     # A user's own epoch column is in Julian years unless they say otherwise;

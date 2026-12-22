@@ -303,10 +303,10 @@ def test_bundled_new_survey_aliases():
     assert resolver.resolve_name("desi") == "desi"
     assert resolver.resolve_name("cosmos-web") == "cosmos_web"
     assert resolver.resolve_name("z-cosmos") == "zcosmos"
-    src = resolver.resolve_source("ps1", {})
+    src = resolver.resolve_source("ps1")
     assert src.access_identifier == "II/349/ps1"
     assert src.ra_column == "RAJ2000"
-    src_cw = resolver.resolve_source("cosmos-web", {})
+    src_cw = resolver.resolve_source("cosmos-web")
     assert src_cw.access_identifier == "J/A+A/704/A339/phot"
     assert src_cw.ra_column == "RAJ2000"
 
@@ -314,12 +314,12 @@ def test_bundled_new_survey_aliases():
 def test_resolve_access_identifier_uses_bundled_catalogue():
     """Pasting ACCESS from `xmatcher list` must resolve to the short-name entry."""
     resolver = CatalogueResolver()
-    src = resolver.resolve_source("II/349/ps1", {})
+    src = resolver.resolve_source("II/349/ps1")
     assert src.name == "ps1_dr1"
     assert src.default_columns is not None
     assert "gmag" in src.default_columns
     # Data Lab tractor id → legacy_dr10, not a raw TAP_SCHEMA probe.
-    src2 = resolver.resolve_source("ls_dr10.tractor", {})
+    src2 = resolver.resolve_source("ls_dr10.tractor")
     assert src2.name == "legacy_dr10"
     assert src2.access_identifier == "ls_dr10.tractor"
 
@@ -339,11 +339,11 @@ def test_source_from_table_id_uses_mock_schema(monkeypatch):
 
     monkeypatch.setattr("xmatcher.resolver.get_table_schema", fake_schema)
     # Unknown VizieR id (not in bundled config) → ad-hoc TAP path.
-    src = resolver.resolve_source("II/999/not_a_real_cat", {})
+    src = resolver.resolve_source("II/999/not_a_real_cat")
     assert not src.is_local
     assert src.access_method == "tap"
     assert src.access_identifier == "II/999/not_a_real_cat"
     assert src.ra_column == "RAJ2000"
 
     with pytest.raises(InputError):
-        resolver.resolve_source("not_a_catalogue_or_table", {})
+        resolver.resolve_source("not_a_catalogue_or_table")

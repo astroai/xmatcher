@@ -25,7 +25,7 @@ def test_resolve_source_hats_dir(resolver, tmp_path):
     hats_dir.mkdir()
     (hats_dir / "properties").write_text("hats")
 
-    src = resolver.resolve_source(str(hats_dir), {})
+    src = resolver.resolve_source(str(hats_dir))
     assert src.access_method == "hats"
     assert src.access_identifier == str(hats_dir)
     assert not src.is_local

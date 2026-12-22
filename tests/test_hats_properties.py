@@ -346,12 +346,12 @@ def test_a_local_hats_tree_resolves_with_its_declared_columns_and_epoch(tmp_path
         epoch=2016.0,
     )
     resolver = CatalogueResolver()
-    src = resolver.resolve_source(str(tmp_path / "cat.hats"), {})
+    src = resolver.resolve_source(str(tmp_path / "cat.hats"))
     assert (src.ra_column, src.dec_column, src.epoch) == ("RAdeg", "DEdeg", 2016.0)
     assert resolver.resolve_source(str(tmp_path / "cat.hats"), {"epoch": 2000.0}).epoch == 2000.0
     # A declared epoch that is not a Julian year needs an explicit one.
     props = tmp_path / "cat.hats" / "hats.properties"
     props.write_text(props.read_text().replace("hats_coordinate_epoch=J2016.0", "hats_epoch=B1950"))
     with pytest.raises(InputError, match="B1950"):
-        resolver.resolve_source(str(tmp_path / "cat.hats"), {})
+        resolver.resolve_source(str(tmp_path / "cat.hats"))
     assert resolver.resolve_source(str(tmp_path / "cat.hats"), {"epoch": 1950.0}).epoch == 1950.0

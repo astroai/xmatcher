@@ -285,7 +285,7 @@ def test_local_paths_verified_and_metadata_kept(tmp_path: Path, monkeypatch) -> 
         "default_columns": ["designation", "ra", "decl", "j_m"],
     }
     resolver = CatalogueResolver(config_file=_config_with_entry(tmp_path, entry))
-    src = resolver.resolve_source("local_cat", {})
+    src = resolver.resolve_source("local_cat")
     assert src.local_paths[-1] == str(good)
     assert src.expected_hats_nrows == 3
     before = _snapshot(tmp_path / "trees")
@@ -317,7 +317,7 @@ def test_local_paths_cover_an_unset_environment_variable(tmp_path: Path, monkeyp
         "dec_column": "decl",
     }
     resolver = CatalogueResolver(config_file=_config_with_entry(tmp_path, entry))
-    assert resolver.resolve_source("local_cat", {}).access_identifier == str(tree)
+    assert resolver.resolve_source("local_cat").access_identifier == str(tree)
 
 
 def test_invalid_local_paths_rejected(tmp_path: Path) -> None:
@@ -574,7 +574,7 @@ def test_a_match_reads_the_mirror_under_the_configured_cache_root(tmp_path, monk
     config = tmp_path / "xmatcher.yaml"
     config.write_text(f"cache:\n  root: {tmp_path / 'store'}\narchives: {{}}\ncatalogues: {{}}\n")
     cm = CrossMatch(config_file=config)
-    src = cm.catalogues.resolve_source(URL, {})
+    src = cm.catalogues.resolve_source(URL)
     tree = _fake_tree(
         tmp_path / "store" / mirror._safe_name(src.name) / _version_dir(src), real=True
     )

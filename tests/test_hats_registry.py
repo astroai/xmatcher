@@ -188,7 +188,7 @@ def test_a_registry_name_resolves_to_a_remote_hats_source(monkeypatch):
     monkeypatch.setattr(
         resolver_module, "resolve_hats_short_name", lambda name: "https://example.org/hats/x/"
     )
-    source = resolver_module.CatalogueResolver().resolve_source("hats:two_mass", {})
+    source = resolver_module.CatalogueResolver().resolve_source("hats:two_mass")
     assert source.access_method == "hats"
     assert source.access_identifier.rstrip("/") == "https://example.org/hats/x"
     assert source.is_local is False

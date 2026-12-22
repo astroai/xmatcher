@@ -430,7 +430,7 @@ resolution is needed; a `CrossMatch` holds one as `cm.catalogues`.
 from xmatcher import CatalogueResolver
 
 with CatalogueResolver() as resolver:  # bundled xmatcher.yaml plus the overlays
-    source = resolver.resolve_source("gaia", {})
+    source = resolver.resolve_source("gaia")
 ```
 
 ```python
@@ -448,7 +448,7 @@ archive sessions' pooled connections.
 
 | Member | Purpose |
 |---|---|
-| `resolve_source(value, overrides)` | Build a `CatalogueSource` from a frame, path, configured name or alias, remote HATS URI, or `vizier:` / `tap:` / `hats:` identifier. `overrides` is a dict of `SideOverrides` keys. A local HATS tree takes its position columns and coordinate epoch from its `hats.properties` where `overrides` leaves them unset. |
+| `resolve_source(value, overrides=None)` | Build a `CatalogueSource` from a frame, path, configured name or alias, remote HATS URI, or `vizier:` / `tap:` / `hats:` identifier. `overrides` is a dict of `SideOverrides` keys. A local HATS tree takes its position columns and coordinate epoch from its `hats.properties` where `overrides` leaves them unset. |
 | `source_from_table_id(table_id, *, endpoint, overrides=None)` | Describe a TAP or VizieR table from its TAP_SCHEMA, without writing it to the registry. |
 | `resolve_name(name)` | Canonical catalogue key for a name or alias (case-insensitive, follows alias chains). Unknown names are returned lower-cased. |
 | `get_catalogue_config(name)` | Registry entry for a name or alias merged with its archive service settings. Raises `CrossMatchError` for an unknown catalogue, archive or service. |
@@ -883,9 +883,8 @@ def project_hats(
   reuses finished partitions.
 - The output's properties keep the source's name, epoch and description,
   and a column key (`hats_col_ra`, `hats_cols_survey_id`, ...) only when its
-  columns are selected. A projection without the position columns (an ID
-  sidecar) is written, but `hats` and the spatial engines cannot open it as
-  an object catalogue.
+  columns are selected. The columns must include the positions: a
+  HATS catalogue without them cannot be opened or matched.
 - Returns a dict with `rows`, `columns` and `partitions`.
 
 ### `export_hats` and `scan_hats`

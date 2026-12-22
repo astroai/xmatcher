@@ -123,7 +123,7 @@ def test_an_explicit_endpoint_wins_over_the_table_id_heuristic(monkeypatch):
 def test_a_home_relative_path_resolves(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     pl.DataFrame({"ra": [1.0], "dec": [2.0]}).write_parquet(tmp_path / "x.parquet")
-    src = CatalogueResolver().resolve_source("~/x.parquet", {})
+    src = CatalogueResolver().resolve_source("~/x.parquet")
     assert src.is_local and src.path == tmp_path / "x.parquet"
 
 
@@ -177,11 +177,11 @@ def test_tap_identifiers_resolve_configured_archives_and_their_credentials(monke
         },
     )
     # A configured archive name, which the public-endpoint table did not know.
-    src = resolver.resolve_source("tap:noao_datalab/my_schema.my_table", {})
+    src = resolver.resolve_source("tap:noao_datalab/my_schema.my_table")
     assert src.tap_url == "https://datalab.noirlab.edu/tap"
     assert sessions == ["noao_datalab"]
     with pytest.raises(InputError, match="Unknown TAP endpoint"):
-        resolver.resolve_source("tap:nowhere/my_schema.my_table", {})
+        resolver.resolve_source("tap:nowhere/my_schema.my_table")
 
 
 def test_crossmatch_closes_its_archive_sessions(monkeypatch):

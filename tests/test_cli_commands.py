@@ -520,7 +520,7 @@ def test_project_hats_library_rejects_a_plain_file(tmp_path):
 
     plain = tmp_path / "plain.parquet"
     pl.DataFrame({"ra": [1.0], "dec": [2.0]}).write_parquet(plain)
-    source = CatalogueResolver().resolve_source(str(plain), {})
+    source = CatalogueResolver().resolve_source(str(plain))
     with pytest.raises(InputError, match="plain file.*xmatcher convert"):
         project_hats(source, tmp_path / "out", ["ra", "dec"])
     assert not (tmp_path / "out").exists()

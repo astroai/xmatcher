@@ -366,7 +366,11 @@ class CatalogueResolver:
 
     # ----------------------------------------------------------------- sources
     def resolve_source(
-        self, value: FrameInput, overrides: dict[str, Any], *, side: int | None = None
+        self,
+        value: FrameInput,
+        overrides: Mapping[str, Any] | None = None,
+        *,
+        side: int | None = None,
     ) -> CatalogueSource:
         """Build a CatalogueSource from a path/name/table plus per-side overrides.
 
@@ -378,6 +382,7 @@ class CatalogueResolver:
         endpoint can be guessed or is passed as ``overrides['endpoint']`` /
         ``CatalogueResolver(endpoint=…)``.
         """
+        overrides = dict(overrides or {})
         if isinstance(value, CatalogueSource):
             source = replace(value, **_source_metadata(overrides))
             use_units(source, _source_metadata(overrides))

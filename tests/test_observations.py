@@ -223,7 +223,7 @@ def test_resolution_preserves_observation_metadata_for_config_and_local_sources(
         "photometry": [mapping],
         "release_metadata": {"citation": "explicit upstream reference"},
     }
-    remote = resolver.resolve_source("pilot", {})
+    remote = resolver.resolve_source("pilot")
     local = _source({"id": [1], "f": [1.0]}, photometry=[mapping])
     assert remote.release_namespace == local.release_namespace == "pilot:dr1"
     assert remote.photometry == local.photometry == [mapping]

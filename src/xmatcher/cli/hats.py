@@ -467,7 +467,7 @@ def run_project_hats(argv: Sequence[str]) -> int:
     def body() -> int:
         from ..hats_project import project_hats  # noqa: PLC0415 - keeps --help light
 
-        source = resolver.resolve_source(args.source, {})
+        source = resolver.resolve_source(args.source)
         progress = Progress(f"Projecting {args.source}", enabled=console.enabled)
         with progress:
             stats = project_hats(
@@ -502,7 +502,7 @@ def run_export_hats(argv: Sequence[str]) -> int:
     def body() -> int:
         from ..hats_export import export_hats  # noqa: PLC0415 - keeps --help light
 
-        source = resolver.resolve_source(args.source, {})
+        source = resolver.resolve_source(args.source)
         progress = Progress(f"Exporting {args.source}", enabled=console.enabled)
         with progress:
             stats = export_hats(

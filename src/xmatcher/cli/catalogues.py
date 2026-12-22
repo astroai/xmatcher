@@ -506,7 +506,7 @@ def describe(resolver: CatalogueResolver, name: str, console: Console) -> bool:
     """
     prefix, sep, _ = name.partition(":")
     if sep and prefix.casefold() in _EXPLICIT_PREFIXES:
-        source = resolver.resolve_source(name, {})
+        source = resolver.resolve_source(name)
         if source.name in resolver.catalogues_config:
             _describe_entry(resolver, source.name, name, console)
         else:
@@ -514,7 +514,7 @@ def describe(resolver: CatalogueResolver, name: str, console: Console) -> bool:
         return True
     resolved = resolver.resolve_name(name)
     if resolved not in resolver.catalogues_config and Path(name).expanduser().exists():
-        _describe_local(resolver.resolve_source(name, {}), name, console)
+        _describe_local(resolver.resolve_source(name), name, console)
         return True
     if resolved not in resolver.catalogues_config:
         console.error(f"  Catalogue '{name}' not found.")
@@ -1079,7 +1079,7 @@ def run_sync(argv: Sequence[str]) -> int:
         for name in args.catalogues:
             resolved = resolver.resolve_name(name)
             cat_cfg = resolver.catalogues_config.get(resolved, {})
-            src = resolver.resolve_source(name, {})
+            src = resolver.resolve_source(name)
             if cache_root is not None:
                 in_place = resolve_in_place(src, read_roots=read_roots, cache_root=cache_root)
                 if in_place is not None:

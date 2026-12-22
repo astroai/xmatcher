@@ -30,7 +30,7 @@ def test_missing_path_is_not_offered_catalogue_names(name, tmp_path, monkeypatch
 
     monkeypatch.chdir(tmp_path)
     with pytest.raises(InputError, match="No such file") as info:
-        CatalogueResolver().resolve_source(name, {})
+        CatalogueResolver().resolve_source(name)
     assert info.value.source is None
 
 

@@ -77,7 +77,7 @@ def test_target_epoch_forces_remote_space_motion_columns(cm, monkeypatch):
         return pl.DataFrame()
 
     monkeypatch.setattr(rt, "download_from_tap", fake_download)
-    src = cm.catalogues.resolve_source("gaia_esa", {})
+    src = cm.catalogues.resolve_source("gaia_esa")
     req = MatchRequest(
         "gaia_esa",
         "gaia_esa",
@@ -111,7 +111,7 @@ def test_target_epoch_skyellipse_forces_remote_astrometric_covariance(cm, monkey
         return pl.DataFrame()
 
     monkeypatch.setattr(rt, "download_from_tap", fake_download)
-    src = cm.catalogues.resolve_source("gaia_esa", {})
+    src = cm.catalogues.resolve_source("gaia_esa")
     req = MatchRequest(
         "gaia_esa",
         "gaia_esa",
@@ -175,7 +175,7 @@ def test_target_epoch_bypasses_unpropagated_tap_self_join(cm, monkeypatch):
 def test_target_epoch_bypasses_unpropagated_cds_xmatch(cm, monkeypatch):
     import xmatcher.remote_cds as rc
 
-    remote = cm.catalogues.resolve_source("gaia_cds", {})
+    remote = cm.catalogues.resolve_source("gaia_cds")
     row = (10.0, 5.0, 0.0, 0.0, 1.0, 0.0)
     request = MatchRequest(
         pl.DataFrame({"ra": [10.0], "dec": [5.0]}),
@@ -214,7 +214,7 @@ def test_target_epoch_bypasses_unpropagated_cds_xmatch(cm, monkeypatch):
 def test_download_remote_requires_region_when_no_local(cm):
     from xmatcher.exceptions import CrossMatchError
 
-    src = cm.catalogues.resolve_source("gaia_esa", {})
+    src = cm.catalogues.resolve_source("gaia_esa")
     req = MatchRequest("gaia", "gaia")  # no ra/dec/radius set
     with pytest.raises(CrossMatchError):
         cm._download_remote(src, req, side=1)  # no ra/dec/radius and no local extent
@@ -525,7 +525,7 @@ def _write_fake_mirror(cm, tmp_path, rows):
     """Build a minimal mirrored HATS copy for ``gaia_dr3_cds`` under tmp_path cache."""
     from xmatcher.mirror import _safe_name, _version_dir
 
-    src = cm.catalogues.resolve_source("gaia_cds", {})
+    src = cm.catalogues.resolve_source("gaia_cds")
     hats = Path(tmp_path / "cache") / f"{_safe_name(src.name)}/{_version_dir(src)}"
     part = hats / "dataset" / "Norder=0" / "Dir=2" / "Npix=0"
     part.mkdir(parents=True)
@@ -780,7 +780,7 @@ def test_unsynced_remote_hats_input_says_how_to_get_a_copy(cm):
         dec_column="dec",
     )
     req = MatchRequest(cat1="a", cat2="b", spec=MatchSpec(radius_arcsec=1.0))
-    local = cm.catalogues.resolve_source(pl.DataFrame({"ra": [10.0], "dec": [5.0]}), {})
+    local = cm.catalogues.resolve_source(pl.DataFrame({"ra": [10.0], "dec": [5.0]}))
     with pytest.raises(CrossMatchError, match="xmatcher sync far_hats.*ray-union"):
         cm._download_remote(remote, req, side=2, around=[local])
 
@@ -799,7 +799,7 @@ def _cone_radii(cm, monkeypatch, spec, rows, **remote_overrides):
     monkeypatch.setattr(crossmatch, "_try_mirrored_cone", fake_cone)
     frame = pl.DataFrame({"ra": [42.0], "dec": [5.0]})
     remote = cm.catalogues.resolve_source("gaia_esa", remote_overrides)
-    local = cm.catalogues.resolve_source(frame, {})
+    local = cm.catalogues.resolve_source(frame)
     req = MatchRequest("a", "b", spec=spec)
     cm._download_remote(remote, req, side=2, around=[local])
     return radii

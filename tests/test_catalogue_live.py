@@ -46,7 +46,7 @@ def _cases() -> list[tuple[str, object]]:
     cases: list[tuple[str, object]] = []
     for name in sorted(resolver.catalogues_config):
         try:
-            source = resolver.resolve_source(name, {})
+            source = resolver.resolve_source(name)
         except ConfigError:
             # Local HATS aliases require an environment variable that may be
             # unset on a laptop; they are not TAP catalogues anyway.

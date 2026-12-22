@@ -309,10 +309,10 @@ def test_hats_aliases_resolve_without_network() -> None:
     }
     for alias, target in expected.items():
         assert resolver.resolve_name(alias) == target
-    source = resolver.resolve_source("gaia_hats", {})
+    source = resolver.resolve_source("gaia_hats")
     assert source.access_method == "hats"
     assert source.access_identifier.startswith("https://vizcat.cds.unistra.fr/hats/gaia_dr3")
-    local = resolver.resolve_source("gaia_lsdb", {})
+    local = resolver.resolve_source("gaia_lsdb")
     assert local.access_identifier == "https://data.lsdb.io/hats/gaia_dr3/gaia"
     assert local.id_column == "source_id"
 
@@ -320,7 +320,7 @@ def test_hats_aliases_resolve_without_network() -> None:
 def test_allwise_motion_fit_is_not_used_to_move_positions() -> None:
     # The AllWISE motion fit is not astrometry: propagating by it moved a
     # source by 1630" over 2010->2016 (Gaia-master pilot). It stays as data.
-    source = CatalogueResolver().resolve_source("allwise_hats", {})
+    source = CatalogueResolver().resolve_source("allwise_hats")
     assert source.pm_ra_column is None and source.pm_dec_column is None
     assert {"pmra", "pmdec"} <= set(source.default_columns or [])
 

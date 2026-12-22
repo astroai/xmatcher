@@ -307,7 +307,7 @@ def test_gaia_dr4_registry_entries_and_community_relative_paths(
         ),
     }
     for name, (url, rel_path, ra_c, dec_c) in expected.items():
-        src = resolver.resolve_source(name, {})
+        src = resolver.resolve_source(name)
         assert src.access_method == "hats"
         assert src.access_identifier == url
         assert src.epoch == 2017.5
@@ -331,7 +331,7 @@ def test_gaia_dr4_registry_entries_and_community_relative_paths(
     (dr4_tree / "partition_info.csv").write_text("Norder,Npix\n0,0\n", encoding="utf-8")
     monkeypatch.setenv("XMATCHER_COMMUNITY_ROOTS", str(comm_root))
 
-    src_dr4 = resolver.resolve_source("gaia_dr4", {})
+    src_dr4 = resolver.resolve_source("gaia_dr4")
     found = community.find_read_only_copy(src_dr4, read_roots=[str(comm_root)])
     assert found is not None
     assert found.path == dr4_tree

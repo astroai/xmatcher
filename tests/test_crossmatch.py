@@ -48,7 +48,7 @@ def test_alias_chain_to_a_former_key_still_resolves(tmp_path, resolver):
 
     upgraded = CatalogueResolver(config_file=path)
     assert upgraded.resolve_name("my_gaia") == "gaia_dr3_cds"
-    assert upgraded.resolve_source("my_gaia", {}).access_identifier == "I/355/gaiadr3"
+    assert upgraded.resolve_source("my_gaia").access_identifier == "I/355/gaiadr3"
 
 
 def test_config_rejects_alias_cycles(tmp_path, resolver):
@@ -87,7 +87,7 @@ def test_former_catalogue_keys_remain_valid_aliases(resolver):
         "ukidss": "ukidss_dr11plus.lassource",
     }
     for alias, table in legacy.items():
-        src = resolver.resolve_source(alias, {})
+        src = resolver.resolve_source(alias)
         assert src.access_identifier == table, f"{alias} -> {src.access_identifier}"
         assert src.name not in legacy, f"{alias} still resolves to a former key"
 
@@ -178,19 +178,19 @@ def test_validate_rejects_missing_keys(tmp_path):
 # ------------------------------------------------------------------ sources
 def test_resolve_source_local_frame(resolver):
     df = pl.DataFrame({"ra": [1.0], "dec": [2.0]})
-    src = resolver.resolve_source(df, {})
+    src = resolver.resolve_source(df)
     assert src.is_local and src.ra_column == "ra" and src.dec_column == "dec"
 
 
 def test_resolve_source_remote_alias(resolver):
-    src = resolver.resolve_source("gaia", {})
+    src = resolver.resolve_source("gaia")
     assert not src.is_local
     assert src.access_method == "tap"
     assert src.name == "gaia_dr3_cds"
 
 
 def test_galex_access_identifier_and_columns_match_the_table(resolver):
-    src = resolver.resolve_source("galex", {})
+    src = resolver.resolve_source("galex")
     assert src.access_identifier == "II/335/galex_ais"
     # VizieR spells the GALEX primary key "objid"; a wrong id/default column
     # makes every TAP cone query fail server-side.
@@ -212,7 +212,7 @@ def test_galex_access_identifier_and_columns_match_the_table(resolver):
 )
 def test_configured_columns_match_the_live_tables(resolver, catalogue, expected, forbidden):
     """These tables rejected the configured names with a server-side ADQL error."""
-    src = resolver.resolve_source(catalogue, {})
+    src = resolver.resolve_source(catalogue)
     known = set(src.default_columns or []) | {
         src.id_column,
         src.ra_err_column,
@@ -224,7 +224,7 @@ def test_configured_columns_match_the_live_tables(resolver, catalogue, expected,
 
 def test_des_has_no_position_error_columns(resolver):
     """DES DR2 publishes no ra_err/dec_err; the declared floor is the model."""
-    src = resolver.resolve_source("des", {})
+    src = resolver.resolve_source("des")
     assert src.ra_err_column is None
     assert src.dec_err_column is None
     assert src.default_pos_error_arcsec == 0.1
@@ -232,7 +232,7 @@ def test_des_has_no_position_error_columns(resolver):
 
 def test_gaia_source_exposes_complete_space_motion_metadata(resolver):
     # `gaia` defaults to CDS VizieR (`I/355/gaiadr3`)
-    src = resolver.resolve_source("gaia", {})
+    src = resolver.resolve_source("gaia")
     assert src.parallax_column == "Plx"
     assert src.radial_velocity_column == "RV"
     assert "Plx" in src.default_columns
@@ -242,7 +242,7 @@ def test_gaia_source_exposes_complete_space_motion_metadata(resolver):
     assert src.corr_column == "RADEcor"
     assert src.astrometric_covariance_columns is None
     # the ESA mirror keeps the archive schema + covariance block
-    esa = resolver.resolve_source("gaia_esa", {})
+    esa = resolver.resolve_source("gaia_esa")
     assert esa.parallax_column == "parallax"
     assert esa.astrometric_covariance_columns is not None
     assert esa.astrometric_covariance_columns["pmra_pmdec_corr"] == "pmra_pmdec_corr"
@@ -286,7 +286,7 @@ def test_resolve_source_datalab_alias(resolver):
         ("unwise", "unwise_dr1", "unwise_dr1.object", "ra", "dec"),
         ("allwise_dl", "allwise", "allwise.source", "ra", "dec"),
     ]:
-        src = resolver.resolve_source(alias, {})
+        src = resolver.resolve_source(alias)
         assert not src.is_local, f"{alias} should be remote"
         assert src.access_method == "tap", f"{alias} should use TAP"
         assert src.name == expected_name, f"{alias} → {expected_name}"
@@ -300,14 +300,14 @@ def test_resolve_source_datalab_alias(resolver):
 def test_resolve_source_datalab_aliases_point_to_tractor_not_object(resolver):
     """decals and ls_dr10 resolve to the tractor table (with photometry)."""
     for alias in ("decals", "decals_dr10", "desils", "ls_dr10"):
-        src = resolver.resolve_source(alias, {})
+        src = resolver.resolve_source(alias)
         assert src.access_identifier == "ls_dr10.tractor", (
             f"{alias} should resolve to tractor table, got {src.access_identifier}"
         )
 
     # The object table is accessible via decals_objects / ls_dr10_objects
     for alias in ("decals_objects", "ls_dr10_objects"):
-        src = resolver.resolve_source(alias, {})
+        src = resolver.resolve_source(alias)
         assert src.access_identifier == "ls_dr10.object", (
             f"{alias} should resolve to object table, got {src.access_identifier}"
         )
@@ -315,18 +315,18 @@ def test_resolve_source_datalab_aliases_point_to_tractor_not_object(resolver):
 
 def test_resolve_source_unknown_raises(resolver):
     with pytest.raises(InputError):
-        resolver.resolve_source("totally_unknown_thing", {})
+        resolver.resolve_source("totally_unknown_thing")
 
 
 def test_resolve_source_explicit_vizier_id_uses_configured_entry(resolver):
-    src = resolver.resolve_source("vizier:II/349/ps1", {})
+    src = resolver.resolve_source("vizier:II/349/ps1")
     assert src.name == "ps1_dr1"
     assert src.access_method == "tap"
     assert src.access_identifier == "II/349/ps1"
 
 
 def test_resolve_source_explicit_tap_id_uses_configured_entry(resolver):
-    src = resolver.resolve_source("tap:noirlab/nsc_dr2.object", {})
+    src = resolver.resolve_source("tap:noirlab/nsc_dr2.object")
     assert src.name == "nsc_dr2"
     assert src.access_method == "tap"
     assert src.access_identifier == "nsc_dr2.object"
@@ -334,11 +334,11 @@ def test_resolve_source_explicit_tap_id_uses_configured_entry(resolver):
 
 def test_resolve_source_explicit_tap_rejects_unknown_endpoint(resolver):
     with pytest.raises(InputError, match="Unknown TAP endpoint"):
-        resolver.resolve_source("tap:not_an_endpoint/foo.bar", {})
+        resolver.resolve_source("tap:not_an_endpoint/foo.bar")
 
 
 def test_resolve_source_hats_url_and_registry_name(resolver, monkeypatch):
-    src = resolver.resolve_source("hats:https://example.org/hats/survey/", {})
+    src = resolver.resolve_source("hats:https://example.org/hats/survey/")
     assert src.access_method == "hats"
     assert src.name == "survey"
     # The tree probe normalises the URL (a trailing slash is optional).
@@ -355,7 +355,7 @@ def test_resolve_source_hats_url_and_registry_name(resolver, monkeypatch):
         lambda name: "https://example.org/hats/two_mass/",
     )
     monkeypatch.setattr(mirror_module, "resolve_hats_tree_root", lambda url: url)
-    src = resolver.resolve_source("hats:two_mass", {})
+    src = resolver.resolve_source("hats:two_mass")
     assert src.access_method == "hats"
     assert src.name == "two_mass"
     assert src.access_identifier.rstrip("/") == "https://example.org/hats/two_mass"
@@ -363,7 +363,7 @@ def test_resolve_source_hats_url_and_registry_name(resolver, monkeypatch):
 
 def test_resolve_source_needs_coords_when_undetectable(resolver):
     df = pl.DataFrame({"object_id": [1, 2, 3], "mag_g": [1.0, 2.0, 3.0]})
-    src = resolver.resolve_source(df, {})
+    src = resolver.resolve_source(df)
     assert src.is_local
     assert src.ra_column is None
     assert src.dec_column is None
@@ -510,7 +510,7 @@ def test_input_error_carries_source(resolver):
     from xmatcher.exceptions import InputError
 
     with pytest.raises(InputError) as info:
-        resolver.resolve_source("gaia_typo_xyz", {})
+        resolver.resolve_source("gaia_typo_xyz")
     assert info.value.source == "gaia_typo_xyz"
 
 
@@ -1192,7 +1192,7 @@ def test_ray_union_no_sync_reads_surviving_replica(tmp_path):
     cm = CrossMatch()
     primary = tmp_path / "primary"
     replica = tmp_path / "replica"
-    src = cm.catalogues.resolve_source("gaia_cds", {})
+    src = cm.catalogues.resolve_source("gaia_cds")
     rel = f"{_safe_name(src.name)}/{_version_dir(src)}"
     part = replica / rel / "dataset" / "Norder=0" / "Dir=2" / "Npix=0"
     part.mkdir(parents=True)
