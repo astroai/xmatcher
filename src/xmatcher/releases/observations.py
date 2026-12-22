@@ -16,14 +16,13 @@ from typing import Any
 import polars as pl
 
 from ..astro_utils import epoch_jyear_expr
-from ..exceptions import OptionError
 from ..sources import CatalogueSource
 from .release_io import (
     DistinctKeys,
     ReleaseError,
-    canonical_json,
     content_id,
     file_sha256,
+    json_object,
     json_text,
     publish_directory,
     sha256_hex,
@@ -695,6 +694,49 @@ def _write_source_shards(source: CatalogueSource, shard: Path) -> dict[str, Path
     return paths
 
 
+def _manifest_entry(source: CatalogueSource) -> dict[str, Any]:
+    """One source's manifest entry before its shards, with its mappings checked."""
+    _, schema = _native(source)
+    metadata = {
+        name: getattr(source, name)
+        for name in (
+            "id_column",
+            "ra_column",
+            "dec_column",
+            "epoch",
+            "epoch_column",
+            "epoch_unit",
+            "observer",
+            "frame",
+            "pm_ra_column",
+            "pm_dec_column",
+            "parallax_column",
+            "radial_velocity_column",
+            "ra_err_column",
+            "dec_err_column",
+            "corr_column",
+            "astrometric_covariance_columns",
+            "pos_err_units",
+            "default_pos_error_arcsec",
+        )
+    }
+    for name in ("epoch", "default_pos_error_arcsec"):
+        if metadata[name] is not None:
+            metadata[name] = float(metadata[name])
+    entry = {
+        "name": source.name,
+        "release_namespace": source.release_namespace,
+        "release_metadata": source.release_metadata,
+        "source_metadata": metadata,
+        "photometry": source.photometry,
+        "property_evidence": source.property_evidence,
+    }
+    entry = json_object(entry, f"the metadata of source {source.release_namespace!r}")
+    _photometry(source, schema, "source_id")
+    _evidence(source, schema, "source_id")
+    return entry
+
+
 def write_observation_release(
     path: str | Path,
     sources: Iterable[CatalogueSource],
@@ -710,54 +752,24 @@ def write_observation_release(
     Provenance must supply real acquisition/checksum/software facts; this
     function records it without claiming independent verification of upstreams.
     """
-    if not isinstance(provenance, Mapping):
-        raise OptionError("provenance must be a mapping")
+    checked = json_object(provenance, "provenance")
+    catalogues = [(source, _manifest_entry(source)) for source in sources]
+    if not catalogues:
+        raise ReleaseError("sources must contain at least one explicit catalogue")
+    namespaces = [entry["release_namespace"] for _, entry in catalogues]
+    if len(set(namespaces)) != len(namespaces):
+        raise ReleaseError(
+            "each release_namespace must occur once; concatenate same-release inputs explicitly"
+        )
     with publish_directory(path, what="observation release") as temporary:
         manifest: dict[str, Any] = {
             "schema_version": OBSERVATION_RELEASE_SCHEMA_VERSION,
-            "provenance": dict(provenance),
+            "provenance": checked,
             "sources": [],
         }
-        namespaces: set[str] = set()
-        for index, source in enumerate(sources):
-            namespace = _text(source.release_namespace, "release_namespace")
-            if namespace in namespaces:
-                raise ReleaseError(
-                    "each release_namespace must occur once; concatenate same-release inputs explicitly"
-                )
-            namespaces.add(namespace)
+        for index, (source, entry) in enumerate(catalogues):
             shard = temporary / f"source-{index:04d}"
             shard.mkdir()
-            entry = {
-                "name": source.name,
-                "release_namespace": namespace,
-                "release_metadata": source.release_metadata,
-                "source_metadata": {
-                    name: getattr(source, name)
-                    for name in (
-                        "id_column",
-                        "ra_column",
-                        "dec_column",
-                        "epoch",
-                        "epoch_column",
-                        "epoch_unit",
-                        "observer",
-                        "frame",
-                        "pm_ra_column",
-                        "pm_dec_column",
-                        "parallax_column",
-                        "radial_velocity_column",
-                        "ra_err_column",
-                        "dec_err_column",
-                        "corr_column",
-                        "astrometric_covariance_columns",
-                        "pos_err_units",
-                        "default_pos_error_arcsec",
-                    )
-                },
-                "photometry": source.photometry,
-                "property_evidence": source.property_evidence,
-            }
             for kind, destination in _write_source_shards(source, shard).items():
                 count = pl.scan_parquet(destination).select(pl.len()).collect().item()
                 entry[f"{kind}_path"] = str(destination.relative_to(temporary))
@@ -769,10 +781,6 @@ def write_observation_release(
                 }
             entry["source_count"] = entry["inventory_count"]
             manifest["sources"].append(entry)
-        if not manifest["sources"]:
-            raise ReleaseError("sources must contain at least one explicit catalogue")
-        # Round-trip through JSON so the identity hashes what verification reads.
-        manifest = json.loads(canonical_json(manifest))
         manifest["release_id"] = content_id(OBSERVATION_RELEASE_SCHEMA_VERSION, manifest)
         write_durable(
             temporary / "manifest.json",

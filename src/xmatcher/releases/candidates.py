@@ -28,6 +28,7 @@ from .release_io import (
     canonical_json,
     content_id,
     file_sha256,
+    json_object,
     publish_directory,
     write_durable,
 )
@@ -103,6 +104,10 @@ def write_candidate_release(
         or target_epoch <= 0
     ):
         raise OptionError("target_epoch must be a finite positive Julian year")
+    # JSON spells 3 and 3.0 differently, and the identity hashes JSON.
+    radius_arcsec = float(radius_arcsec)
+    target_epoch = None if target_epoch is None else float(target_epoch)
+    provenance = json_object(provenance or {}, "provenance")
     raw_namespaces = [source.release_namespace for source in sources]
     if any(not isinstance(value, str) or not value.strip() for value in raw_namespaces):
         raise ReleaseError("every source needs a release_namespace")
@@ -255,7 +260,7 @@ def write_candidate_release(
                 "survey_pairs": combinations,
             },
             "association_state": "unevaluated_candidates",
-            "provenance": provenance or {},
+            "provenance": provenance,
             "execution": statistics,
         }
         manifest = json.loads(canonical_json(manifest))

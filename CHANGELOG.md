@@ -260,6 +260,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A published release directory has the permissions of the umask, so a group
   can read it (it was private to its writer), and its Parquet files are flushed
   to disk before it appears.
+- Release writers check the provenance, metadata and mappings of every source
+  before they start: a date in the provenance failed after all the matching.
+  `radius_arcsec=3` and `3.0` give the same `release_id`.
 - `write_candidate_release` defaults to a 1 GiB `memory_budget_bytes` (it was
   64 MiB), and a failed release no longer promises a resume from work it
   deleted.

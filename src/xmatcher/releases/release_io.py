@@ -31,7 +31,7 @@ from typing import Any, Self
 
 import polars as pl
 
-from ..exceptions import InputError
+from ..exceptions import InputError, OptionError
 
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 # Non-empty printable ASCII without quotes, backslashes or surrounding spaces:
@@ -216,6 +216,16 @@ class _Partitions:
 def canonical_json(data: Mapping[str, Any] | list[Any]) -> bytes:
     """Sorted-key, separator-free JSON; non-finite numbers are refused."""
     return json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def json_object(value: Mapping[str, Any], name: str) -> dict[str, Any]:
+    """``value`` as JSON reads it back, or :class:`OptionError` naming ``name``."""
+    if not isinstance(value, Mapping):
+        raise OptionError(f"{name} must be a mapping; got {type(value).__name__}.")
+    try:
+        return json.loads(canonical_json(dict(value)))
+    except (TypeError, ValueError) as exc:
+        raise OptionError(f"{name} must hold only JSON values: {exc}.") from exc
 
 
 def content_id(schema_version: str, identity: Mapping[str, Any]) -> str:

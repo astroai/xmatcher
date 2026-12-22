@@ -297,3 +297,50 @@ def test_release_failures_are_crossmatch_errors(tmp_path):
     with pytest.raises(CrossMatchError, match="proper motion"):
         write_candidate_release(tmp_path / "new", [source, blank], target_epoch=2016.0)
     assert sorted(path.name for path in tmp_path.iterdir()) == ["taken"]
+
+
+def test_release_metadata_is_checked_before_any_work(tmp_path, monkeypatch):
+    import datetime
+
+    from xmatcher.exceptions import OptionError
+    from xmatcher.releases import candidates, observations
+
+    def no_work(*args, **kwargs):
+        pytest.fail("the release was started")
+
+    monkeypatch.setattr(observations, "publish_directory", no_work)
+    monkeypatch.setattr(candidates, "publish_directory", no_work)
+    source, dated = _observation_source(), _observation_source()
+    dated.release_namespace = "pilot:dr2"
+    dated.release_metadata = {"retrieved": datetime.date(2026, 1, 1)}
+    for provenance in ({"retrieved": datetime.date(2026, 1, 1)}, {"snr": float("nan")}):
+        with pytest.raises(OptionError, match="provenance must hold only JSON values"):
+            observations.write_observation_release(tmp_path / "o", [source], provenance=provenance)
+        with pytest.raises(OptionError, match="provenance must hold only JSON values"):
+            candidates.write_candidate_release(tmp_path / "c", [source], provenance=provenance)
+    with pytest.raises(OptionError, match="metadata of source 'pilot:dr2' must hold only JSON"):
+        observations.write_observation_release(tmp_path / "o", [source, dated], provenance={})
+    dated.release_metadata = {}
+    dated.photometry = [{"passband": "g", "value_column": "absent", "unit": "Jy"}]
+    with pytest.raises(ValueError, match="absent"):
+        observations.write_observation_release(tmp_path / "o", [source, dated], provenance={})
+    with pytest.raises(ValueError, match="release_namespace must occur once"):
+        observations.write_observation_release(tmp_path / "o", [source, source], provenance={})
+
+
+def test_release_identity_does_not_depend_on_int_or_float_spelling(tmp_path):
+    from xmatcher.releases.candidates import write_candidate_release
+    from xmatcher.releases.observations import write_observation_release
+
+    ids = set()
+    for index, (radius, epoch) in enumerate([(3, 2016), (3.0, 2016.0)]):
+        sources = [_observation_source(), _observation_source()]
+        sources[1].release_namespace = "pilot:dr2"
+        for source in sources:
+            source.epoch = epoch
+        candidates = write_candidate_release(
+            tmp_path / f"c{index}", sources, radius_arcsec=radius, target_epoch=epoch
+        )
+        observations = write_observation_release(tmp_path / f"o{index}", sources, provenance={})
+        ids.add((candidates["release_id"], observations["release_id"]))
+    assert len(ids) == 1
