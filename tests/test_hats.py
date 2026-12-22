@@ -1,9 +1,9 @@
 """Tests for HATS source resolution and CrossMatch dispatch."""
 
-from unittest import mock
-
+import numpy as np
 import polars as pl
 import pytest
+from polars.testing import assert_frame_equal
 
 from xmatcher import CatalogueResolver, CrossMatch, hats_native, io_utils
 from xmatcher.exceptions import CrossMatchError
@@ -114,75 +114,43 @@ def test_hats_match_uses_declared_errors_and_units(cm, tmp_path):
     assert {"sigma", "sigma_2", "sep_arcsec"} <= set(result.columns)
 
 
-def test_crossmatch_multi_hats_at_position_3_routes_via_hats_native(cm, tmp_path):
-    """crossmatch_multi routes a HATS catalogue at position 3 to hats_native_crossmatch."""
-    hats1 = tmp_path / "hats_cat1"
-    hats1.mkdir()
-    (hats1 / "properties").write_text("hats")
-
-    hats3 = tmp_path / "hats_cat3"
-    hats3.mkdir()
-    (hats3 / "properties").write_text("hats")
-
-    local2_path = tmp_path / "local2.csv"
-    pl.DataFrame({"ra": [10.0, 20.0], "dec": [5.0, 6.0]}).write_csv(local2_path)
-
-    with mock.patch.object(
-        hats_native,
-        "hats_native_crossmatch",
-        return_value=pl.DataFrame(
-            {
-                "ra": [10.0, 20.0],
-                "dec": [5.0, 6.0],
-                "ra_2": [10.0001, 20.0001],
-                "dec_2": [5.0001, 6.0001],
-                "sep_arcsec": [0.5, 0.7],
-            }
-        ),
-    ) as mock_hats_xm:
-        cm.crossmatch_multi(
-            [str(hats1), str(local2_path), str(hats3)],
-            radius_arcsec=1.0,
-            ra=10.0,
-            dec=5.0,
-            radius_deg=0.01,
-        )
-
-    assert mock_hats_xm.call_count == 2
-    second_call_kwargs = mock_hats_xm.call_args_list[1].kwargs
-    assert second_call_kwargs["right_suffix"] == "_3"
+def _stars(n, offset_arcsec, *, name):
+    rng = np.random.default_rng(6)
+    ra, dec = rng.uniform(40, 60, 1000)[:n], rng.uniform(-10, 10, 1000)[:n]
+    return pl.DataFrame({name: np.arange(n), "ra": ra, "dec": dec + offset_arcsec / 3600.0})
 
 
-def test_crossmatch_two_hats_via_dispatch(cm, tmp_path):
-    """Two HATS catalogues route through _dispatch -> hats_native_crossmatch."""
-    hats1 = tmp_path / "hats1"
-    hats1.mkdir()
-    (hats1 / "properties").write_text("hats")
-    hats2 = tmp_path / "hats2"
-    hats2.mkdir()
-    (hats2 / "properties").write_text("hats")
+@pytest.mark.parametrize("join_type", ["1and2", "all1", "1not2", "1or2"])
+@pytest.mark.parametrize("trees", [(0,), (1,), (2,), (0, 1, 2)])
+def test_multi_of_hats_trees_equals_the_match_of_frames(cm, tmp_path, join_type, trees):
+    frames = [
+        _stars(300, 0.0, name="a"),
+        _stars(400, 0.2, name="b").tail(350),
+        _stars(350, 0.4, name="c").tail(250),
+    ]
+    inputs = list(frames)
+    for k in trees:
+        inputs[k] = tmp_path / f"cat{k}.hats"
+        io_utils.write_hats(frames[k], inputs[k], threshold=100)
+    options = {"radius_arcsec": 1.0, "join_type": join_type, "find": "all"}
+    expected = cm.crossmatch_multi(frames, **options)
+    got = cm.crossmatch_multi(inputs, **options)
+    order = [c for c in ("a", "b", "c") if c in expected.columns]
+    assert expected.height > 0
+    assert_frame_equal(got.select(expected.columns).sort(order), expected.sort(order), abs_tol=1e-9)
 
-    with mock.patch.object(
-        hats_native,
-        "hats_native_crossmatch",
-        return_value=pl.DataFrame(
-            {
-                "ra": [10.0],
-                "dec": [5.0],
-                "ra_2": [10.0001],
-                "dec_2": [5.0001],
-                "sep_arcsec": [0.5],
-            }
-        ),
-    ) as mock_hats_xm:
-        cm.crossmatch_multi(
-            [str(hats1), str(hats2)],
-            radius_arcsec=1.0,
-        )
 
-    mock_hats_xm.assert_called_once()
-    kwargs = mock_hats_xm.call_args.kwargs
-    assert kwargs["right_suffix"] == "_2"
+def test_an_inner_multi_match_does_not_read_a_hats_catalogue_whole(cm, tmp_path, monkeypatch):
+    root = tmp_path / "a.hats"
+    io_utils.write_hats(_stars(300, 0.0, name="a"), root, threshold=100)
+
+    def refuse(src):
+        raise AssertionError(f"{src.name} was read whole")
+
+    monkeypatch.setattr(hats_native, "load_hats_all", refuse)
+    others = [_stars(300, 0.2, name="b"), _stars(300, 0.4, name="c")]
+    assert cm.crossmatch_multi([root, others[0]], radius_arcsec=1.0).height == 300
+    assert cm.crossmatch_multi([root, *others], radius_arcsec=1.0).height == 300
 
 
 def test_is_hats_dir_multiple_markers(tmp_path):

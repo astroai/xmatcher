@@ -210,7 +210,7 @@ def test_right_only_join_with_differently_named_columns_writes_hats(tmp_path: Pa
     CrossMatch().crossmatch(str(a), str(b), radius_arcsec=1.0, join_type="2not1", output_file=out)
     back = _read_hats(out, tmp_path)
     assert back["bid"].to_list() == [8]
-    assert back.select("_union_ra", "_union_dec").rows() == [(50.0, 5.0)]
+    assert back.select("RA_ICRS", "DE_ICRS").rows() == [(50.0, 5.0)]
 
 
 def test_existing_union_columns_are_kept(tmp_path: Path) -> None:

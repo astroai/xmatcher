@@ -398,6 +398,14 @@ def _position_columns(src: CatalogueSource) -> tuple[str, str]:
     return src.ra_column or "ra", src.dec_column or "dec"
 
 
+def _with_position_columns(src: CatalogueSource) -> CatalogueSource:
+    """``src`` with the RA/Dec columns of a HATS tree named."""
+    if src.is_local:
+        return src
+    ra, dec = _position_columns(src)
+    return replace(src, ra_column=ra, dec_column=dec)
+
+
 def _is_hats_output(output_file: str | Path) -> bool:
     return Path(str(output_file).rstrip("/")).suffix.lower() == ".hats"
 
@@ -1524,6 +1532,12 @@ class CrossMatch:
             lazy=True,
             **params,
         )
+        if len(catalogues) == 2 and not union_match:
+            return self.crossmatch_request(
+                replace(req, output_file=output_file, lazy=lazy),
+                hats_threshold=params.get("hats_threshold", 100_000),
+                progress_cb=progress_cb,
+            )
         if req.memory_budget_bytes is not None:
             if union_match and len(catalogues) == 2:
                 from .out_of_core import match_to_output, preflight_request, spill_required
@@ -1627,20 +1641,34 @@ class CrossMatch:
 
         filter_expr = req.spec.filter_expr if len(sources) > 2 else None
         spec = replace(req.spec, filter_expr=None) if filter_expr else req.spec
-        first = sources[0]
-        if first.access_method == "hats" and not first.is_local:
+        first = _with_position_columns(sources[0])
+        start = 2
+        id_column = (req.id_column_1 or first.id_column) if req.id_join else None
+        if first.is_local:
+            rows = AccumulatedRows(first.lazy().collect(), first, spec, id_column=id_column)
+        elif spec.join_type == "1and2" and not req.id_join:
+            # Only the matched rows of a HATS catalogue 1 go on, so match it
+            # pixel by pixel instead of reading it whole.
+            second = _with_position_columns(sources[1])
+            columns = _source_columns(first)
+            pairs = self._match(first, second, replace(req, spec=spec)).collect()
+            names, _ = result_names(columns, _source_columns(second), pair_columns(spec))
+            left = pairs.select(pl.col(names.get(name, name)).alias(name) for name in columns)
+            rows = AccumulatedRows(left, first, spec, id_column=None)
+            rows.join(
+                pairs.hstack(rows.frame.drop(columns)),
+                second,
+                _source_columns(second),
+                last=len(sources) == 2,
+            )
+            start = 3
+        else:
             from .hats_native import load_hats_all  # noqa: PLC0415
 
-            ra, dec = _position_columns(first)
-            first = replace(
-                first.with_frame(load_hats_all(first).lazy()), ra_column=ra, dec_column=dec
-            )
-        id_column = (req.id_column_1 or first.id_column) if req.id_join else None
-        rows = AccumulatedRows(first.lazy().collect(), first, spec, id_column=id_column)
-        for k, src in enumerate(sources[1:], start=2):
-            if not src.is_local:
-                ra, dec = _position_columns(src)
-                src = replace(src, ra_column=ra, dec_column=dec)
+            frame = load_hats_all(first)
+            rows = AccumulatedRows(frame, first, spec, id_column=id_column)
+        for k, src in enumerate(sources[start - 1 :], start=start):
+            src = _with_position_columns(src)
             step = replace(
                 req,
                 spec=spec,
