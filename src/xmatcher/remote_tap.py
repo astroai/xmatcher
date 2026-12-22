@@ -2,6 +2,7 @@
 
 import logging
 import math
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -15,6 +16,8 @@ from .sources import CatalogueSource
 from .tap import execute_tap_query, get_tap_service
 
 logger = logging.getLogger(__name__)
+
+_REGULAR_TABLE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)*")
 
 
 def _quote_id(name: str) -> str:
@@ -44,16 +47,15 @@ def _uses_box_cone(tap_url: str) -> bool:
     return "datalab.noirlab.edu" in (tap_url or "").lower()
 
 
-def _table_ref(access_identifier: str, *, tap_url: str) -> str:
-    """Format a FROM target for *tap_url*.
+def _table_ref(access_identifier: str) -> str:
+    """A table name as a query's FROM target.
 
-    NOIRLab Data Lab rejects quoted ``"schema"."table"`` (TAP job ERROR);
-    VizieR needs quoting for slash ids like ``II/349/ps1``.
+    Regular identifiers (``schema.table``) are written bare: Data Lab and CADC
+    do not find a quoted ``"schema"."table"``.  Others, like VizieR's
+    ``II/349/ps1``, need the quotes.
     """
     bare = access_identifier.strip().strip('"')
-    if _uses_box_cone(tap_url):
-        return bare
-    return _quote_id(bare)
+    return bare if _REGULAR_TABLE.fullmatch(bare) else _quote_id(bare)
 
 
 def _cone_predicate(
@@ -135,7 +137,7 @@ def download_from_tap(
     # query. Numeric values are floats; safe to interpolate.
     ra_q = _quote_id(src.ra_column)
     dec_q = _quote_id(src.dec_column)
-    table_q = _table_ref(src.access_identifier, tap_url=src.tap_url)
+    table_q = _table_ref(src.access_identifier)
     select = _select_columns(src, columns)
     query = f"SELECT {select} FROM {table_q} AS t"
     if ra is not None:
@@ -213,8 +215,8 @@ def tap_self_join(
     a_dec_q = _quote_id(src1.dec_column)
     b_ra_q = _quote_id(src2.ra_column)
     b_dec_q = _quote_id(src2.dec_column)
-    a_table_q = _table_ref(src1.access_identifier, tap_url=src1.tap_url)
-    b_table_q = _table_ref(src2.access_identifier, tap_url=src2.tap_url)
+    a_table_q = _table_ref(src1.access_identifier)
+    b_table_q = _table_ref(src2.access_identifier)
     # Same schema as the local engines: left names unchanged, right-hand
     # collisions suffixed, separation in ``sep_arcsec``.
     taken = set(list1)

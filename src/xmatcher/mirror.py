@@ -14,15 +14,14 @@ are incremental:
   → ``dataset/Norder=*/Dir=*/Npix=*.parquet``), and falls back to an HTML
   directory walk (``http.server``-style listings) with per-file HEAD probes
   for sizes.
-* **TAP full table** — keyset/``OFFSET`` pages (``--page-size``, default
-  100 000).  Incremental key windows require a stable, unique, non-null
-  ordering key. Re-sync uses ``COUNT(*)`` probes, which detect row-count
-  changes but cannot detect same-count value edits; use ``--force`` for mutable
-  tables or pin an immutable upstream release. Appended higher keys are fetched
-  from the tail.
-  A hard ceiling (1.5 x ``estimated_size``, default 500 000) guards against
-  accidental full-table pulls of giant TAP tables — those must be ingested
-  as HATS.
+* **TAP full table** — pages of :data:`DEFAULT_PAGE_SIZE` rows in the order of
+  a unique, non-null key column (the id column, else RA), each continuing after
+  the last key of the one before.  The table is counted first and refused above
+  ``max_rows`` (:data:`DEFAULT_MAX_ROWS`), and the mirror is published only when
+  it holds every counted row.  A re-sync counts the rows of each stored page's
+  key range and fetches the ranges whose count changed; it cannot see edits
+  that keep the count, so use ``--force`` for mutable tables or pin an
+  immutable upstream release.
 
 Rate limiting: one :class:`TokenBucket` per remote host, shared across worker
 threads.  HTTP 429/503 → wait ``Retry-After`` (or 1 s) + exponential backoff
@@ -77,13 +76,15 @@ from .storage import LocalStorage, Storage, open_storage
 logger = logging.getLogger(__name__)
 
 DEFAULT_PAGE_SIZE = 100_000
-DEFAULT_ESTIMATED_SIZE = 500_000
-_TAP_CEILING_FACTOR = 1.5
+#: Rows above which a TAP table is refused by default (``--max-rows``).
+DEFAULT_MAX_ROWS = 1_000_000
 _MANIFEST_NAME = "sync.json"
 #: Version of the HATS layout ``_write_hats_native`` produces (see there).
 #: 3: the root properties file is ``hats.properties`` (hats 0.12 reads no
 #: other name); trees of layout 2 carry only the legacy ``properties``.
 _HATS_LAYOUT = 3
+#: Version of the stored TAP pages and their registry (:func:`_mirror_tap`).
+_TAP_PAGES_LAYOUT = 2
 #: The same for local files converted into the cache (:func:`_local_tree`).
 _LOCAL_LAYOUT = 5
 #: HATS properties file names, in lookup order: HATS v1.0 first, so a tree
@@ -227,21 +228,6 @@ def _version_dir(src: CatalogueSource) -> str:
     else:
         scheme = "http"
     return f"hats-{scheme}-{_sha1_str(ident, 12)}"
-
-
-def _parse_estimated_size(value: Any) -> int:
-    """Catalogue ``estimated_size`` (int, numeric str, or None) -> int rows."""
-    if isinstance(value, bool) or value is None:
-        return DEFAULT_ESTIMATED_SIZE
-    if isinstance(value, int):
-        return value if value > 0 else DEFAULT_ESTIMATED_SIZE
-    if isinstance(value, float):
-        return int(value) if math.isfinite(value) and value > 0 else DEFAULT_ESTIMATED_SIZE
-    try:
-        parsed = float(str(value))
-        return int(parsed) if math.isfinite(parsed) and parsed > 0 else DEFAULT_ESTIMATED_SIZE
-    except (OverflowError, ValueError):
-        return DEFAULT_ESTIMATED_SIZE
 
 
 # --------------------------------------------------------------------------- #
@@ -1709,38 +1695,48 @@ def _tap_service(src: CatalogueSource, auth_session: Any):
 
 
 def _tap_run(src: CatalogueSource, service, query: str, maxrec: int | None = None) -> pl.DataFrame:
+    """The rows of ``query``, or the first of them when the service caps its results."""
     from .io_utils import astropy_table_to_polars
     from .tap import execute_tap_query
 
-    return astropy_table_to_polars(execute_tap_query(service, query, maxrec=maxrec))
+    return astropy_table_to_polars(
+        execute_tap_query(service, query, maxrec=maxrec, allow_truncated=True)
+    )
+
+
+def _tap_key(src: CatalogueSource) -> str:
+    """The column a TAP table is paged by."""
+    return src.id_column or src.ra_column or "ra"
+
+
+def _tap_range(src: CatalogueSource, after: Any, upto: Any) -> str:
+    """``FROM`` and ``WHERE`` clauses of the rows with ``after < key <= upto``."""
+    key = f"t.{_quote_id(_tap_key(src))}"
+    bounds = [
+        f"{key} {op} {_tap_literal(value)}"
+        for op, value in ((">", after), ("<=", upto))
+        if value is not None
+    ]
+    where = f" WHERE {' AND '.join(bounds)}" if bounds else ""
+    return f"FROM {_table_ref(src.access_identifier or '')} AS t{where}"
 
 
 def _tap_page_query(
-    src: CatalogueSource,
-    *,
-    offset: int | None = None,
-    window: tuple[Any, Any] | None = None,
-    after_key: Any = None,
-    key: str | None = None,
-    limit: int | None = None,
+    src: CatalogueSource, *, limit: int, after: Any = None, upto: Any = None
 ) -> str:
-    """Build ``SELECT cols FROM tbl AS t [WHERE …] ORDER BY key [LIMIT]``."""
-    table_q = _table_ref(src.access_identifier or "", tap_url=src.tap_url or "")
-    select = _select_columns(src, None)
-    key = key or src.id_column or src.ra_column
-    q = f"SELECT {select} FROM {table_q} AS t"
-    if window is not None and key:
-        lo, hi = window
-        q += f" WHERE t.{_quote_id(key)} >= {_tap_literal(lo)} AND t.{_quote_id(key)} <= {_tap_literal(hi)}"
-    elif after_key is not None and key:
-        q += f" WHERE t.{_quote_id(key)} > {_tap_literal(after_key)}"
-    if key:
-        q += f" ORDER BY t.{_quote_id(key)}"
-    if offset is not None:
-        q += f" LIMIT {limit or DEFAULT_PAGE_SIZE} OFFSET {offset}"
-    elif limit is not None:
-        q += f" LIMIT {limit}"
-    return q
+    """The first ``limit`` rows of a key range, in key order.
+
+    ADQL 2.0: ``TOP`` rather than ``LIMIT``, and ``ORDER BY`` takes a column
+    name without its table.
+    """
+    return (
+        f"SELECT TOP {limit} {_select_columns(src, None)} "
+        f"{_tap_range(src, after, upto)} ORDER BY {_quote_id(_tap_key(src))}"
+    )
+
+
+def _tap_count_query(src: CatalogueSource, *, after: Any = None, upto: Any = None) -> str:
+    return f"SELECT COUNT(*) AS n {_tap_range(src, after, upto)}"
 
 
 def _tap_literal(value: Any) -> str:
@@ -1749,24 +1745,6 @@ def _tap_literal(value: Any) -> str:
     if isinstance(value, (int, float)):
         return str(value)
     return "'" + str(value).replace("'", "''") + "'"
-
-
-def _tap_key_query(src: CatalogueSource, *, max_key: bool = False) -> str:
-    key = src.id_column or src.ra_column
-    table_q = _table_ref(src.access_identifier or "", tap_url=src.tap_url or "")
-    direction = "DESC" if max_key else "ASC"
-    return f"SELECT t.{_quote_id(key)} FROM {table_q} AS t ORDER BY t.{_quote_id(key)} {direction} LIMIT 1"
-
-
-def _tap_count_query(fetch: CatalogueSource, window: tuple[Any, Any] | None = None) -> str:
-    key = fetch.id_column or fetch.ra_column
-    table_q = _table_ref(fetch.access_identifier or "", tap_url=fetch.tap_url or "")
-    if window is not None and key:
-        lo, hi = window
-        where = f" WHERE t.{_quote_id(key)} >= {_tap_literal(lo)} AND t.{_quote_id(key)} <= {_tap_literal(hi)}"
-    else:
-        where = ""
-    return f"SELECT COUNT(*) AS n FROM {table_q} AS t{where}"
 
 
 def _file_sha256(cache: Storage, rel: str) -> str:
@@ -1795,7 +1773,7 @@ def _mirror_tap(
     force: bool,
     page_size: int,
     hats_threshold: int,
-    estimated_size: int,
+    max_rows: int,
     auth_session: Any,
     progress_cb: Callable[[str], None] | None,
     stats: SyncStats,
@@ -1808,229 +1786,156 @@ def _mirror_tap(
     a mirror served by a different archive still lands where
     ``locate_mirrored(src)`` looks.
 
-    Cold sync fetches sequential OFFSET pages and requires a unique,
-    non-null ordering key when one is available. Re-sync probes stored windows
-    with ``COUNT(*)`` and refetches changed windows when each still fits one
-    page (append-only sources additionally fetch the new tail). Counts cannot
-    detect same-count value edits; use ``force`` for mutable tables. The page
-    Parquet files under ``<cache>/<name>/raw/pages/`` are the incremental
-    store; the HATS catalogue under ``<cache>/<name>/<version>/`` is rebuilt
-    whenever a page changed.
+    The stored pages (Parquet files under ``<cache>/<name>/raw/pages/``) split
+    the key range at their last keys; the rows after the last one are a range
+    too, which is the whole table on a first sync.  A page is kept when its
+    file is intact and its range still counts as many rows, and its range is
+    fetched again otherwise.  The HATS catalogue under
+    ``<cache>/<name>/<version>/`` is rebuilt when a page changed.  An
+    interrupted first sync continues from the pages it stored.
     """
     fetch = endpoint or src
     name = _safe_name(src.name)
-    version = _version_dir(src)
-    prefix = f"{name}/{version}"
+    prefix = f"{name}/{_version_dir(src)}"
     raw = f"{name}/raw"
     manifest_rel = f"{raw}/{_MANIFEST_NAME}"
-    manifest = _read_json(cache, manifest_rel)
-    key = src.id_column or src.ra_column
-    ceiling = int(_TAP_CEILING_FACTOR * estimated_size)
+    key = _tap_key(src)
     service = _tap_service(fetch, auth_session)
-    fetched_page_files: dict[int, str] = {}
+    # What the stored pages hold: pages of another table, column selection or
+    # key are not reused.
+    content = {
+        "layout": _TAP_PAGES_LAYOUT,
+        "version": _version_dir(src),
+        "source": src.access_identifier,
+        "columns": _select_columns(src, None),
+        "ordering": key,
+    }
+    stored = _read_json(cache, manifest_rel)
+    if any(stored.get(field) != value for field, value in content.items()):
+        stored = {}
+    # A limit raised once holds for later syncs of the same table.
+    max_rows = max(max_rows, int(stored.get("max_rows") or 0))
+    first_sync = not stored.get("fetched_at")
+    manifest: dict[str, Any] = {**content, "max_rows": max_rows, "page_size": page_size}
 
-    def page_rel(idx: int, entry: dict[str, Any] | None = None) -> str:
-        filename = (entry or {}).get("file", f"page_{idx:04d}.parquet")
-        if not isinstance(filename, str) or Path(filename).name != filename:
-            raise CrossMatchError(f"TAP page registry contains an invalid file name: {filename!r}")
-        return f"{raw}/pages/{filename}"
-
-    def fetch_page(query: str, idx: int, *, previous_key: Any = None) -> pl.DataFrame:
-        bucket.acquire()
-        df = _tap_run(fetch, service, query, maxrec=page_size)
-        if df.height:
-            if key:
-                keys = df[key]
-                if keys.null_count() or keys.is_duplicated().any():
-                    raise CrossMatchError(
-                        f"TAP table '{src.name}' needs a unique, non-null ordering key "
-                        "for incremental sync."
-                    )
-                if previous_key is not None and keys[0] <= previous_key:
-                    raise CrossMatchError(
-                        f"TAP table '{src.name}' needs a unique, non-null ordering key "
-                        "for incremental sync."
-                    )
-            filename = f"page_{idx:04d}.{secrets.token_hex(8)}.parquet"
-            fetched_page_files[idx] = filename
-            cache.write_parquet(df, f"{raw}/pages/{filename}")
-            stats.pages += 1
-            stats.files_downloaded += 1
-            stats.bytes_downloaded += cache.size(f"{raw}/pages/{filename}")
-            if progress_cb:
-                progress_cb(
-                    f"sync {src.name}: page {idx:04d} fetched "
-                    f"({df.height} rows, {stats.pages} page(s) so far)"
-                )
-        return df
-
-    def record_page(idx: int, df: pl.DataFrame) -> None:
-        if not df.height:
-            return
-        file = fetched_page_files[idx]
-        entry: dict[str, Any] = {
-            "rows": df.height,
-            "sha256": _file_sha256(cache, f"{raw}/pages/{file}"),
-            "file": file,
-        }
-        if key:
-            keys = df[key].to_list()
-            entry["first_key"] = keys[0]
-            entry["last_key"] = keys[-1]
-        manifest.setdefault("pages", {})[str(idx)] = entry
-
-    pages_manifest = manifest.get("pages")
-    if not pages_manifest or force:
-        # ---------------- cold (or forced) fetch: OFFSET pages ------------
-        manifest["pages"] = {}
+    def report(message: str) -> None:
         if progress_cb:
-            progress_cb(f"sync {src.name}: fetching full table")
-        offset = 0
-        rows_fetched = 0
-        previous_key = None
-        while True:
-            df = fetch_page(
-                _tap_page_query(fetch, offset=offset, limit=page_size),
-                offset // page_size,
-                previous_key=previous_key,
-            )
+            progress_cb(f"sync {src.name}: {message}")
+
+    def run(query: str, maxrec: int) -> pl.DataFrame:
+        bucket.acquire()
+        return _tap_run(fetch, service, query, maxrec=maxrec)
+
+    def count(after: Any = None, upto: Any = None) -> int:
+        return int(run(_tap_count_query(fetch, after=after, upto=upto), 1).item(0, 0))
+
+    def store(df: pl.DataFrame) -> dict[str, Any]:
+        rel = f"{raw}/pages/page_{secrets.token_hex(8)}.parquet"
+        cache.write_parquet(df, rel)
+        stats.pages += 1
+        stats.files_downloaded += 1
+        stats.bytes_downloaded += cache.size(rel)
+        return {
+            "rows": df.height,
+            "sha256": _file_sha256(cache, rel),
+            "file": Path(rel).name,
+            "last_key": df[key][-1],
+        }
+
+    def intact(page: dict[str, Any]) -> bool:
+        """The page's file is there; on a local cache, with the bytes it was stored with."""
+        rel = f"{raw}/pages/{page['file']}"
+        return cache.exists(rel) and (
+            not isinstance(cache, LocalStorage) or _file_sha256(cache, rel) == page["sha256"]
+        )
+
+    def rows_in(pages: list[dict[str, Any]]) -> int:
+        return sum(int(page["rows"]) for page in pages)
+
+    def fetch_range(after: Any, upto: Any, rows: int) -> None:
+        """Append to ``pages`` the ``rows`` rows with ``after < key <= upto``."""
+        while rows > 0:
+            df = run(_tap_page_query(fetch, limit=page_size, after=after, upto=upto), page_size)
             if df.is_empty():
-                break
-            rows_fetched += df.height
-            if rows_fetched > ceiling:
-                for filename in fetched_page_files.values():
-                    cache.rm(f"{raw}/pages/{filename}")
+                return
+            keys = df[key]
+            repeated = after is not None and (keys == after).any()
+            if repeated or keys.null_count() or keys.is_duplicated().any():
                 raise CrossMatchError(
-                    f"TAP table '{src.name}' exceeds the sync ceiling of {ceiling} rows "
-                    f"(fetched at least {rows_fetched}; estimated_size {estimated_size} "
-                    f"x {_TAP_CEILING_FACTOR}). Ingest this catalogue as HATS instead."
+                    f"'{key}' is not a unique, non-null ordering key of TAP table '{src.name}'; "
+                    "set id_column to a column that is, so the table can be read in pages."
                 )
-            record_page(offset // page_size, df)
-            if key:
-                previous_key = df[key][-1]
-            if df.height < page_size:
-                break
-            offset += page_size
-        changed = True
-    else:
-        # ---------------- incremental: probe stored windows -------------
-        changed = False
-        pages = pages_manifest
-        if key:
-            # tail probe: did the highest key move (append-only sources)?
-            tail_df = _tap_run(fetch, service, _tap_key_query(fetch, max_key=True), maxrec=1)
-            new_last = tail_df[key][0] if tail_df.height else None
-            last_idx = str(max(int(i) for i in pages))
-            last_key = pages[last_idx].get("last_key")
-            tail_changed = last_key is None or new_last != last_key
+            pages.append(store(df))
+            if first_sync:
+                _write_json(cache, manifest_rel, {**manifest, "pages": pages})
+            rows -= df.height
+            after = keys[-1]
+            report(f"{rows_in(pages):,} of {total:,} rows")
 
-            for idx_str in sorted(pages, key=int):
-                entry = pages[idx_str]
-                window = (entry.get("first_key"), entry.get("last_key"))
-                if window[0] is None or window[1] is None:
-                    continue
-                probe = _tap_run(fetch, service, _tap_count_query(fetch, window=window), maxrec=1)
-                n = probe["n"][0] if probe.height else 0
-                if int(n) != int(entry["rows"]):
-                    if int(n) > page_size:
-                        raise CrossMatchError(
-                            f"TAP table '{src.name}' changed so an ordering-key window now "
-                            f"contains more than {page_size} rows; re-run with --force to "
-                            "refresh the complete mirror safely."
-                        )
-                    if progress_cb:
-                        progress_cb(f"sync {src.name}: page {idx_str} changed")
-                    df = fetch_page(
-                        _tap_page_query(fetch, window=window, key=key, limit=page_size),
-                        int(idx_str),
-                    )
-                    if df.height:
-                        record_page(int(idx_str), df)
-                    else:
-                        # window vanished: drop the stored page + registry entry
-                        pages.pop(idx_str, None)
-                    changed = True
+    report("counting rows")
+    total = count()
+    if total == 0:
+        raise CrossMatchError(f"TAP table '{src.name}' has no rows; nothing was mirrored.")
+    if total > max_rows:
+        raise CrossMatchError(
+            f"TAP table '{src.name}' has {total:,} rows, above the limit of {max_rows:,} for a "
+            "TAP mirror: raise it with --max-rows, or sync the survey's HATS copy "
+            "('xmatcher list --hats' names them)."
+        )
 
-            if tail_changed:
-                # appended rows: keyset continuation past the stored last key
-                cont_idx = int(last_idx) + 1
-                lo = last_key
-                while True:
-                    df = fetch_page(
-                        _tap_page_query(fetch, after_key=lo, key=key, limit=page_size),
-                        cont_idx,
-                        previous_key=lo,
-                    )
-                    if df.is_empty():
-                        break
-                    record_page(cont_idx, df)
-                    changed = True
-                    cont_idx += 1
-                    lo = df[key][-1]
-                    if _manifest_total_rows(manifest) > ceiling:
-                        raise CrossMatchError(
-                            f"TAP table '{src.name}' exceeds the sync ceiling of {ceiling} rows."
-                        )
-            if not changed and progress_cb:
-                progress_cb(f"sync {src.name}: table unchanged, nothing to fetch")
+    pages: list[dict[str, Any]] = []
+    previous = [] if force else stored.get("pages") or []
+    counted = 0
+    after = None
+    for page in previous:
+        rows = count(after, page["last_key"])
+        if rows == page["rows"] and intact(page):
+            pages.append(page)
         else:
-            probe = _tap_run(fetch, service, _tap_count_query(fetch), maxrec=1)
-            n = probe["n"][0] if probe.height else 0
-            if int(n) != int(manifest.get("total_rows", 0)):
-                raise CrossMatchError(
-                    f"TAP table '{src.name}' has no ordering key; row count changed from "
-                    f"{manifest.get('total_rows')} to {n}. Re-run with --force to re-sync."
-                )
+            fetch_range(after, page["last_key"], rows)
+        counted += rows
+        after = page["last_key"]
+    fetch_range(after, None, total - counted)
+    changed = pages != previous
 
-    # Layout 2: rows start from the twelve order-0 base cells (layout 1 put a
-    # frame below the threshold entirely into pixel 0); rebuild older trees.
-    stale_layout = manifest.get("hats_layout") != _HATS_LAYOUT
-    if changed or force or stale_layout or not _has_hats_properties(cache, prefix):
-        page_rels = [
-            page_rel(int(index), entry)
-            for index, entry in sorted(
-                manifest.get("pages", {}).items(), key=lambda item: int(item[0])
-            )
-        ]
+    # The rows received must be the rows there are (again, if the table grew).
+    if rows_in(pages) != total and rows_in(pages) != (total := count()):
+        raise CrossMatchError(
+            f"TAP table '{src.name}' has {total:,} rows but reading it in the order of '{key}' "
+            f"returned {rows_in(pages):,}: either '{key}' is not a unique, non-null ordering key "
+            "(set id_column to one), or the table changed meanwhile (sync again)."
+        )
+
+    tree = [_HATS_LAYOUT, src.ra_column, src.dec_column, src.epoch, src.id_column]
+    if changed or force or stored.get("tree") != tree or not _has_hats_properties(cache, prefix):
         _rebuild_tap_hats(
             cache,
             src,
-            page_rels,
+            [f"{raw}/pages/{page['file']}" for page in pages],
             prefix,
             hats_threshold=hats_threshold,
-            stats=stats,
         )
-    manifest["version"] = version
-    manifest["source"] = src.access_identifier
-    manifest["page_size"] = page_size
-    manifest["hats_layout"] = _HATS_LAYOUT
-    manifest["ordering"] = key
-    manifest["total_rows"] = _manifest_total_rows(manifest)
-    manifest["fetched_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    _write_json(cache, manifest_rel, manifest)
-    live_pages = {
-        Path(page_rel(int(index), entry)).name for index, entry in manifest.get("pages", {}).items()
+        stats.converted = True
+    else:
+        report("table unchanged, nothing to fetch")
+    manifest |= {
+        "pages": pages,
+        "tree": tree,
+        "total_rows": total,
+        "fetched_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+    _write_json(cache, manifest_rel, manifest)
+    live_pages = {page["file"] for page in pages}
     for old_page in cache.list(f"{raw}/pages"):
         if old_page.endswith(".parquet") and old_page not in live_pages:
             cache.rm(f"{raw}/pages/{old_page}")
     logger.info(
-        "sync %s: %d bytes, %d files (%d skipped, %d failed, %d pages)",
+        "sync %s: %d rows, %d bytes, %d pages fetched",
         src.name,
+        total,
         stats.bytes_downloaded,
-        stats.files_downloaded,
-        stats.files_skipped,
-        stats.failed,
         stats.pages,
     )
-
-
-def _manifest_total_rows(manifest: dict[str, Any]) -> int:
-    """Rows implied by the page registry (single source of truth)."""
-    total = 0
-    for entry in (manifest.get("pages") or {}).values():
-        total += int(entry.get("rows", 0))
-    return total
 
 
 def _write_hats_native(
@@ -2143,25 +2048,17 @@ def _rebuild_tap_hats(
     prefix: str,
     *,
     hats_threshold: int,
-    stats: SyncStats,
 ) -> None:
-    """Re-convert the page store into the ``cache/<name>/<version>`` HATS cat."""
+    """Convert the page store into the ``cache/<name>/<version>`` HATS catalogue."""
     frames = []
     for page_rel in page_rels:
         try:
-            frame = cache.read_parquet(page_rel)
-        except Exception as exc:  # noqa: BLE001
-            # An unreadable page (torn write, corrupted transfer) must not
-            # silently shrink the converted catalogue while the manifest
-            # still counts its rows: surface it and count the failure.
-            stats.failed += 1
-            logger.warning("sync %s: ignoring unreadable TAP page %s: %s", src.name, page_rel, exc)
-            continue
-        if frame.height:
-            frames.append(frame)
-    if not frames:
-        cache.mkdir(prefix)
-        return
+            frames.append(cache.read_parquet(page_rel))
+        except Exception as exc:
+            raise CrossMatchError(
+                f"The stored page {page_rel} of '{src.name}' cannot be read ({exc}); fetch the "
+                f"table again with 'xmatcher sync --force {src.name}'."
+            ) from exc
     frame = pl.concat(frames, how="diagonal_relaxed")
     tmpdir = Path(tempfile.mkdtemp(prefix="xmatcher-hats-"))
     try:
@@ -2174,10 +2071,7 @@ def _rebuild_tap_hats(
             **_mirror_identity(src),
         )
         _copy_tree_up(cache, tmpdir / "cat", prefix)
-        stats.converted = True
     finally:
-        import shutil
-
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
@@ -2234,7 +2128,7 @@ def _sync_with_failover(
     workers: int,
     page_size: int,
     hats_threshold: int,
-    estimated_size: int,
+    max_rows: int,
     auth_session: Any,
     progress_cb: Callable[[str], None] | None,
     stats: SyncStats,
@@ -2299,7 +2193,7 @@ def _sync_with_failover(
                     force=force,
                     page_size=page_size,
                     hats_threshold=hats_threshold,
-                    estimated_size=estimated_size,
+                    max_rows=max_rows,
                     auth_session=auth_session,
                     progress_cb=progress_cb,
                     stats=stats,
@@ -2473,6 +2367,7 @@ def _check_sync_options(
     workers: int,
     page_size: int,
     hats_threshold: int,
+    max_rows: int,
     fresh_after: float | None,
     min_free_gb: float | None,
 ) -> None:
@@ -2481,6 +2376,7 @@ def _check_sync_options(
         ("workers", workers),
         ("page_size", page_size),
         ("hats_threshold", hats_threshold),
+        ("max_rows", max_rows),
     ):
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError(f"{name} must be a positive integer, got {value!r}")
@@ -2513,7 +2409,7 @@ def sync_catalogue(
     auth_session: Any = None,
     page_size: int = DEFAULT_PAGE_SIZE,
     hats_threshold: int = 100_000,
-    estimated_size: int | None = None,
+    max_rows: int = DEFAULT_MAX_ROWS,
     fresh_after: float | None = None,
     min_free_gb: float | None = None,
     read_roots: list[str] | None = None,
@@ -2532,8 +2428,13 @@ def sync_catalogue(
     and every replica root must be writable; one inside a read-only root raises
     :class:`~xmatcher.exceptions.ReadOnlyRootError` before anything is written.
 
-    ``workers``, ``page_size`` and ``hats_threshold`` must be positive
-    integers; ``rate_limit_rps``, ``fresh_after`` and ``min_free_gb`` finite
+    A TAP table is counted first and refused, before any row is fetched, when
+    it has more than ``max_rows`` rows; a larger limit is remembered for later
+    syncs of the same table.  Its columns are read in pages ordered by the id
+    column (else RA), which must be unique and non-null.
+
+    ``workers``, ``page_size``, ``hats_threshold`` and ``max_rows`` must be
+    positive integers; ``rate_limit_rps``, ``fresh_after`` and ``min_free_gb`` finite
     and non-negative (:class:`ValueError` otherwise).
 
     ``replica_roots``: after a complete sync, best-effort copies of the
@@ -2560,6 +2461,7 @@ def sync_catalogue(
         workers=workers,
         page_size=page_size,
         hats_threshold=hats_threshold,
+        max_rows=max_rows,
         fresh_after=fresh_after,
         min_free_gb=min_free_gb,
     )
@@ -2634,7 +2536,7 @@ def sync_catalogue(
             workers=workers,
             page_size=page_size,
             hats_threshold=hats_threshold,
-            estimated_size=estimated_size or DEFAULT_ESTIMATED_SIZE,
+            max_rows=max_rows,
             auth_session=auth_session,
             progress_cb=progress_cb,
             stats=stats,
@@ -2748,7 +2650,7 @@ def ensure_mirrored(
     progress_cb: Callable[[str], None] | None = None,
     auth_session: Any = None,
     hats_threshold: int = 100_000,
-    estimated_size: int | None = None,
+    max_rows: int = DEFAULT_MAX_ROWS,
     fresh_after: float | None = None,
     min_free_gb: float | None = None,
     read_roots: list[str] | None = None,
@@ -2761,7 +2663,7 @@ def ensure_mirrored(
     returned unchanged; other local inputs (plain parquet/csv/fits) are
     converted into the cache as HATS, once per version of the file.  ``replica_roots`` forwards to
     :func:`sync_catalogue` (best-effort replicated copies for the multi-root
-    union reader).
+    union reader), as do the other options.
     """
     from .community import resolve_in_place
     from .storage import assert_headroom, default_cache_root
@@ -2815,7 +2717,7 @@ def ensure_mirrored(
         progress_cb=progress_cb,
         auth_session=auth_session,
         hats_threshold=hats_threshold,
-        estimated_size=estimated_size,
+        max_rows=max_rows,
         fresh_after=fresh_after,
         min_free_gb=min_free_gb,
         read_roots=[],  # already checked above

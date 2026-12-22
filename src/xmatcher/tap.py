@@ -272,6 +272,7 @@ def execute_tap_query(
     *,
     progress_cb: Callable[[str], None] | None = None,
     timeout_s: float = DEFAULT_QUERY_TIMEOUT_S,
+    allow_truncated: bool = False,
 ):
     """Execute an ADQL query (async) and return the result as an astropy Table.
 
@@ -280,7 +281,8 @@ def execute_tap_query(
     the query itself (submission, polling and result download); every HTTP
     request inside it carries a timeout and is retried under the
     :mod:`xmatcher.http_retry` policy.  A result the service truncated at its
-    row limit raises :class:`TapError`.
+    row limit raises :class:`TapError`, unless ``allow_truncated`` (for a
+    caller that asks for the rest).
 
     ``progress_cb`` is invoked with short status strings at three points:
     on submission ("submitting TAP job"), every poll iteration
@@ -303,8 +305,13 @@ def execute_tap_query(
                 message = getattr(job, "message", None) or job.phase
                 raise TapError(f"TAP job did not complete: {message}")
             result = job.fetch_result()
-            _check_overflow(result, maxrec)
+            if not allow_truncated:
+                _check_overflow(result, maxrec)
             table = result.to_table()
+            for column in table.colnames:
+                # CADC names a column as the query wrote it, quotes included.
+                if len(column) > 2 and column[0] == column[-1] == '"':
+                    table.rename_column(column, column[1:-1])
             if progress_cb is not None:
                 progress_cb(f"fetching {len(table)} rows")
             return table

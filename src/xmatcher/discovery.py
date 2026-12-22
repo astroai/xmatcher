@@ -51,7 +51,7 @@ _PUBLIC_TAP_ENDPOINTS: dict[str, dict[str, Any]] = {
         "service_id": "tap_service",
     },
     "cadc": {
-        "url": "https://ws.cadc-ccda.hia-iha.nrc-cnrc.gc.ca/tap",
+        "url": "https://ws.cadc-ccda.hia-iha.nrc-cnrc.gc.ca/argus",
         "description": "Canadian Astronomy Data Centre TAP service",
         # Not in bundled archives yet — ad-hoc still works via tap_url override.
         "archive": None,

@@ -259,11 +259,6 @@ def test_csv_only_http_hats_fallback_mirrors_catalogue_metadata(
         thread.join(timeout=5)
 
 
-@pytest.mark.parametrize("value", [float("inf"), float("nan"), "inf"])
-def test_nonfinite_estimated_size_uses_safe_default(value):
-    assert mirror._parse_estimated_size(value) == mirror.DEFAULT_ESTIMATED_SIZE
-
-
 def test_mirrored_source_preserves_measurement_and_motion_metadata(tmp_path):
     from xmatcher.storage import LocalStorage
 
@@ -340,7 +335,6 @@ def _sync(src: CatalogueSource, cache_root: str, **kw) -> mirror.SyncStats:
         src,
         cache_root=cache_root,
         page_size=100,
-        estimated_size=300,
         rate_limit_rps=0.0,
         **kw,
     )
@@ -365,40 +359,105 @@ def test_tap_cold_then_incremental_zero_download(tmp_path: Path, tap_server) -> 
     assert again.pages == 0
     assert again.bytes_downloaded == 0
     assert again.converted is False
-    # only key/count probes went out (no LIMIT page fetches)
-    assert any('ORDER BY t."id" DESC' in q for q in tap_server.queries[snap_len:])
-    assert tap_server.count_queries("COUNT(*)") >= 2
+    # only the table and its two page ranges were counted
+    probes = tap_server.queries[snap_len:]
+    assert len(probes) == 3 and all("COUNT(*)" in q for q in probes)
 
 
-def test_tap_short_final_page_may_exceed_estimate_ceiling(tmp_path: Path, tap_server) -> None:
-    """A short final page is valid even when page_size is larger than the ceiling."""
-    tap_server.update(make_rows(1))
-    stats = mirror.sync_catalogue(
-        _tap_source(tap_server),
-        cache_root=str(tmp_path / "cache"),
-        page_size=4,
-        estimated_size=2,
-        rate_limit_rps=0.0,
-    )
-
-    assert stats.pages == 1
-    assert _mirror_rows(str(tmp_path / "cache"), _tap_source(tap_server)).height == 1
-
-
-def test_tap_rejects_rows_above_estimate_ceiling(tmp_path: Path) -> None:
-    """The final short page must still be counted against the actual row ceiling."""
+def test_tap_table_above_the_row_limit_is_refused_before_download(tmp_path: Path) -> None:
     server = FakeTAPServer(make_rows(4))
     try:
-        with pytest.raises(CrossMatchError, match="exceeds the sync ceiling"):
-            mirror.sync_catalogue(
-                _tap_source(server),
-                cache_root=str(tmp_path / "cache"),
-                page_size=2,
-                estimated_size=2,
-                rate_limit_rps=0.0,
-            )
+        src, cache = _tap_source(server), str(tmp_path / "cache")
+        with pytest.raises(CrossMatchError, match=r"has 4 rows, above the limit of 3 .*--max-rows"):
+            _sync(src, cache, max_rows=3)
+        assert server.queries == ["SELECT COUNT(*) AS n FROM tap.probe AS t"]
+        assert _sync(src, cache, max_rows=4).pages == 1
+        # The raised limit holds for the next syncs of the table.
+        assert _sync(src, cache, max_rows=1).pages == 0
     finally:
         server.shutdown()
+
+
+def test_tap_pages_continue_after_a_service_cap(tmp_path: Path, tap_server) -> None:
+    """A service that returns fewer rows than a page asks for is read to the end."""
+    tap_server.cap = 30
+    src, cache = _tap_source(tap_server), str(tmp_path / "cache")
+    for status in ("OK", "OVERFLOW"):
+        tap_server.status = status
+        assert _sync(src, cache, force=True).pages == 7
+        assert _mirror_rows(cache, src)["id"].sort().to_list() == list(range(200))
+
+
+def test_tap_sync_refuses_fewer_rows_than_the_table_has(tmp_path: Path, tap_server) -> None:
+    """Rows no page returns (here: without a key) fail the sync; nothing is published."""
+    rows = make_rows(200)
+    rows[150]["id"] = rows[149]["id"] = rows[148]["id"]
+    tap_server.update(rows)
+    tap_server.cap = 149
+    src, cache = _tap_source(tap_server), str(tmp_path / "cache")
+    with pytest.raises(CrossMatchError, match="has 200 rows but .* returned 198"):
+        mirror.sync_catalogue(src, cache_root=cache, page_size=149, rate_limit_rps=0.0)
+    with pytest.raises(CrossMatchError, match="not mirrored"):
+        mirror.locate_mirrored(src, cache_root=cache)
+
+
+def test_tap_rows_inserted_between_and_before_pages_are_fetched(tmp_path: Path, tap_server) -> None:
+    rows = make_rows(200)
+    for row in rows:
+        row["id"] = 10 * (row["id"] + 1)
+    tap_server.update(rows)
+    src, cache = _tap_source(tap_server), str(tmp_path / "cache")
+    _sync(src, cache)
+    # Page 1 ends at key 1000 and page 2 starts at 1010.
+    extra = [{**rows[0], "id": 5}, {**rows[0], "id": 1005}]
+    tap_server.update(rows + extra)
+    _sync(src, cache)
+    assert sorted(_mirror_rows(cache, src)["id"]) == sorted(r["id"] for r in rows + extra)
+
+
+def test_tap_table_without_rows_is_an_error_and_keeps_the_mirror(
+    tmp_path: Path, tap_server
+) -> None:
+    src, cache = _tap_source(tap_server), str(tmp_path / "cache")
+    _sync(src, cache)
+    tap_server.update([])
+    with pytest.raises(CrossMatchError, match="has no rows"):
+        _sync(src, cache)
+    assert _mirror_rows(cache, src).height == 200
+
+
+def test_tap_damaged_stored_page_is_fetched_again(tmp_path: Path, tap_server) -> None:
+    src, cache = _tap_source(tap_server), str(tmp_path / "cache")
+    _sync(src, cache)
+    page = min((tmp_path / "cache").glob("probe/raw/pages/*.parquet"))
+    page.write_bytes(page.read_bytes()[:100])
+    tap_server.update(make_rows(201))
+    assert _sync(src, cache).pages == 2  # the damaged page and the appended row
+    assert _mirror_rows(cache, src)["id"].sort().to_list() == list(range(201))
+
+
+def test_tap_interrupted_first_sync_continues(tmp_path: Path, tap_server, monkeypatch) -> None:
+    src, cache = _tap_source(tap_server), str(tmp_path / "cache")
+    real = mirror._tap_run
+
+    def drop(source, service, query, maxrec=None):
+        if "TOP" in query and ">" in query:
+            raise KeyboardInterrupt
+        return real(source, service, query, maxrec=maxrec)
+
+    monkeypatch.setattr(mirror, "_tap_run", drop)
+    with pytest.raises(KeyboardInterrupt):
+        _sync(src, cache)
+    monkeypatch.setattr(mirror, "_tap_run", real)
+    assert _sync(src, cache).pages == 1
+    assert _mirror_rows(cache, src).height == 200
+
+
+def test_tap_mirror_follows_a_change_of_columns(tmp_path: Path, tap_server) -> None:
+    src, cache = _tap_source(tap_server), str(tmp_path / "cache")
+    _sync(src, cache)
+    src.default_columns = ["id", "ra", "dec", "mag"]
+    assert _sync(src, cache).pages == 2
 
 
 def test_tap_force_refetches(tmp_path: Path, tap_server) -> None:
@@ -406,8 +465,7 @@ def test_tap_force_refetches(tmp_path: Path, tap_server) -> None:
     cache = str(tmp_path / "cache")
     _sync(src, cache)
     forced = _sync(src, cache, force=True)
-    # 200 rows @ page_size=100 -> two non-empty pages (the OFFSET 200 probe
-    # returns an empty frame and is not counted)
+    # 200 rows @ page_size=100
     assert forced.pages == 2
     assert forced.files_downloaded == 2
     assert forced.converted is True
@@ -446,7 +504,7 @@ def test_failed_tap_force_refresh_preserves_previous_pages_and_manifest(
     original_tap_run = mirror._tap_run
 
     def fail_on_second_page(source, service, query, maxrec=None):
-        if "OFFSET 100" in query:
+        if "TOP" in query and ">" in query:
             raise RuntimeError("simulated refresh interruption")
         return original_tap_run(source, service, query, maxrec=maxrec)
 
@@ -472,7 +530,7 @@ def test_tap_sync_rejects_non_unique_ordering_key_across_page_boundary(tmp_path:
     server = FakeTAPServer(rows)
     try:
         src = _tap_source(server)
-        with pytest.raises(CrossMatchError, match="unique.*ordering key"):
+        with pytest.raises(CrossMatchError, match="unique, non-null ordering key"):
             _sync(src, str(tmp_path / "cache"))
     finally:
         server.shutdown()
@@ -483,8 +541,8 @@ def test_tap_window_shrink_refetches_only_changed_page(tmp_path: Path, tap_serve
     cache = str(tmp_path / "cache")
     _sync(src, cache)
 
-    # shrink the table: [0..199] -> [0..179]; the stored [100,199] window probe
-    # (COUNT(*)) returns 80 != 100, so exactly that window is refetched
+    # shrink the table: [0..199] -> [0..179]; the second page's key range now
+    # counts 80 rows, not 100, so exactly that range is refetched
     tap_server.update(make_rows(180))
     st = _sync(src, cache)
     assert st.pages == 1  # single refetch of the shrunk window

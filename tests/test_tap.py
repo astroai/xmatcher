@@ -16,9 +16,9 @@ def test_tap_success_deletes_only_its_own_job():
     server = FakeTAPServer(make_rows(3))
     try:
         service = pyvo.dal.TAPService(server.url)
-        unrelated = service.submit_job("SELECT id FROM t ORDER BY id LIMIT 1")
+        unrelated = service.submit_job("SELECT TOP 1 id FROM t ORDER BY id")
         try:
-            result = tap.execute_tap_query(service, "SELECT id FROM t ORDER BY id LIMIT 3")
+            result = tap.execute_tap_query(service, "SELECT TOP 3 id FROM t ORDER BY id")
             assert list(result["id"]) == [0, 1, 2]
             assert set(server.jobs) == {unrelated.job_id}
         finally:
@@ -32,7 +32,7 @@ def test_tap_server_error_deletes_its_job():
     try:
         service = pyvo.dal.TAPService(server.url)
         with (
-            patch.object(tap_fake, "_JOB_XML", tap_fake._JOB_XML.replace("COMPLETED", "ERROR")),
+            patch.object(tap_fake, "_JOB_XML", tap_fake._JOB_XML.replace("{phase}", "ERROR")),
             pytest.raises(TapError, match="did not complete: ERROR"),
         ):
             tap.execute_tap_query(service, "SELECT id FROM t")
@@ -66,7 +66,7 @@ def test_tap_overflow_raises_instead_of_returning_truncated_rows():
         with pytest.raises(TapError, match="truncated by the service at 3 rows"):
             tap.execute_tap_query(service, "SELECT id FROM t")
         # Exactly the cap the caller asked for is not a truncation.
-        result = tap.execute_tap_query(service, "SELECT id FROM t ORDER BY id LIMIT 3", maxrec=3)
+        result = tap.execute_tap_query(service, "SELECT TOP 3 id FROM t ORDER BY id", maxrec=3)
         assert len(result) == 3
         assert server.jobs == {}
     finally:
@@ -78,7 +78,7 @@ def test_tap_job_past_its_timeout_raises_and_is_deleted():
     try:
         service = pyvo.dal.TAPService(server.url)
         with (
-            patch.object(tap_fake, "_JOB_XML", tap_fake._JOB_XML.replace("COMPLETED", "EXECUTING")),
+            patch.object(tap_fake, "_JOB_XML", tap_fake._JOB_XML.replace("{phase}", "EXECUTING")),
             pytest.raises(TapError, match="still EXECUTING"),
         ):
             tap.execute_tap_query(service, "SELECT id FROM t", timeout_s=0.3)

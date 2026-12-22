@@ -305,6 +305,8 @@ def build_adopt_parser():
 
 def build_sync_parser():
     """Standalone parser for the ``sync`` subcommand."""
+    from ..mirror import DEFAULT_MAX_ROWS
+
     parser = new_parser(
         "xmatcher sync",
         description=(
@@ -313,9 +315,10 @@ def build_sync_parser():
         ),
         epilog=(
             "Examples:\n"
-            "  xmatcher sync gaia allwise twomass\n"
+            "  xmatcher sync gaia_hats allwise_hats twomass_hats\n"
             "  xmatcher sync my_tap_table --rate-limit 2 --workers 4 --cache-root /data/xmatcher-cache\n"
-            "  xmatcher sync --force allwise        # refetch everything\n"
+            "  xmatcher sync vizier:VII/118/ngc2000 # a TAP table, up to --max-rows rows\n"
+            "  xmatcher sync --force allwise_hats   # refetch everything\n"
         ),
     )
     parser.add_argument(
@@ -366,6 +369,16 @@ def build_sync_parser():
         type=positive_int,
         default=100_000,
         help="Subdivide a HEALPix cell above this row count when converting to HATS.",
+    )
+    parser.add_argument(
+        "--max-rows",
+        dest="max_rows",
+        metavar="N",
+        type=positive_int,
+        default=DEFAULT_MAX_ROWS,
+        help="Refuse a TAP table with more rows than this before downloading any "
+        f"(default {DEFAULT_MAX_ROWS:,}). Survey-size tables are better synced from their "
+        "HATS copy (xmatcher list --hats).",
     )
     parser.add_argument(
         "--fresh-after",
@@ -1062,6 +1075,7 @@ def run_sync(argv: Sequence[str]) -> int:
                     force=bool(args.force_sync),
                     progress_cb=progress.update,
                     hats_threshold=int(args.hats_threshold),
+                    max_rows=int(args.max_rows),
                     fresh_after=args.fresh_after,
                     min_free_gb=args.min_free_gb,
                     read_roots=[],  # checked above

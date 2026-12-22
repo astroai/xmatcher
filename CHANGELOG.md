@@ -7,8 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Breaking
+
+- `sync_catalogue` and `ensure_mirrored` take `max_rows` instead of
+  `estimated_size`; the hidden limit of 750,000 rows, met only after
+  downloading that many, is gone. TAP mirrors made before 0.8 are fetched again
+  on their next sync.
+
 ### Added
 
+- `xmatcher sync --max-rows N` (`sync_catalogue(max_rows=)`): the largest TAP
+  table to mirror, 1,000,000 rows by default. The table is counted first and
+  refused with its size before any row is downloaded.
 - `epoch_candidates`: every reference source of a HATS catalogue with proper
   motions that comes within the radius of each measurement during its own
   epoch, or during the window it was taken in when the epoch is only bounded.
@@ -104,6 +114,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `xmatcher sync` of a TAP table works on services that accept only ADQL 2.0,
+  such as the ESA Gaia archive: pages use `TOP` and continue after the last key
+  instead of `LIMIT`/`OFFSET`. CADC tables are found, and the `cadc` endpoint
+  is the archive's current one.
+- A TAP mirror is published only when it holds as many rows as the table: a
+  service that returns short pages, a damaged stored page, rows inserted
+  between stored pages and an emptied table left a short or stale mirror marked
+  complete. A damaged page is fetched again, and an interrupted first sync
+  continues where it stopped.
+- A TAP mirror follows changes of the entry's `default_columns`, `id_column`,
+  coordinate columns and epoch.
 - A local file matched through `ray-union` or `ray-anchor` is converted again
   when its content, coordinate columns, epoch or id column change, and files
   of the same name in different directories no longer share one cached copy:

@@ -308,14 +308,17 @@ entries for community trees with no other alias (`sdss_dr16_photoprimary`,
 tree from its properties and schema.
 
 ```bash
-# Mirror three configured catalogues
-xmatcher sync gaia allwise twomass
+# Mirror three surveys from their HATS copies
+xmatcher sync gaia_hats allwise_hats twomass_hats
 
-# Re-sync: checks TAP page windows or advertised remote HATS partition sizes
-xmatcher sync gaia
+# Mirror a TAP table (here from VizieR), up to --max-rows rows
+xmatcher sync vizier:VII/118/ngc2000
+
+# Re-sync: compares row counts (TAP) or advertised partition sizes (HATS)
+xmatcher sync gaia_hats
 
 # Refetch everything, ignoring the incremental manifest
-xmatcher sync gaia --force
+xmatcher sync gaia_hats --force
 
 # Mirror a catalogue the registry publishes only on S3 (anonymous read)
 xmatcher sync hats:euclid_q1_ipac
@@ -340,10 +343,16 @@ What a mirror provides:
 3. **Distributed matching.** Mirrored HATS trees feed `engine="ray-union"` and
    `engine="ray-anchor"`; the cache path must be visible to the Ray workers.
 
-TAP resume requires a stable, unique, non-null key. The page-window row-count
-check does not detect edits that preserve a page's row count; use `--force`
-after such changes or when expanding the page window. Append-only growth is
-checked with a maximum-key probe. Remote HATS synchronization compares
+A TAP table is counted before anything is downloaded, and refused above
+`--max-rows` (default 1,000,000; a raised limit is remembered for that table).
+`gaia`, `allwise`, `twomass` and most configured surveys name TAP tables of
+hundreds of millions of rows: sync their HATS copies instead
+(`xmatcher list --hats`). The table is read in pages ordered by its id column
+(RA when it has none), which must be unique and non-null, and the mirror is
+published only when it holds every counted row. An interrupted first sync
+continues from the pages it stored. A re-sync counts the rows in each stored
+page's key range and fetches the ranges whose count changed, so it misses edits
+that keep the count: use `--force` after those. Remote HATS synchronization compares
 advertised partition sizes with the mirror manifest; use `--force` to pick up
 upstream edits that keep the same size.
 
@@ -1093,8 +1102,8 @@ occurrence of an eligible detection from a centre's rows, the run fails and
 reports the cap and affected catalogue.
 
 ```bash
-xmatcher sync gaia allwise twomass
-xmatcher match gaia allwise twomass \
+xmatcher sync gaia_hats allwise_hats twomass_hats
+xmatcher match gaia_hats allwise_hats twomass_hats \
   --union --engine ray-union \
   -o ./master_union.hats
 ```
