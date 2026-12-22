@@ -1193,7 +1193,7 @@ def ray_anchor_match(
     scale = 1.0 if task_memory_scale is None else float(task_memory_scale)
     if not math.isfinite(scale) or scale < 0:
         raise CrossMatchError(f"task_memory_scale must be >= 0, got {task_memory_scale}")
-    out = Path(str(output_file))
+    out = Path(str(output_file)).absolute()  # workers run in another directory
     out.mkdir(parents=True, exist_ok=True)
     with _output_lock(out, "ray-anchor"):
         for source in (anchor, *surveys):

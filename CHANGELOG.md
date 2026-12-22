@@ -272,6 +272,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A `ray-anchor` tree's `_metadata` and `_common_metadata` no longer carry one
   partition's dropped-row counts and writer record as if they described the
   tree; each partition keeps its own.
+- `ray-union` and `ray-anchor` accept relative input and output paths on a
+  cluster whose workers run in another directory: the driver resolves them.
 
 ### Changed
 

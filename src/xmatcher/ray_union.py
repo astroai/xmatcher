@@ -348,8 +348,17 @@ def _row_count(storage: Storage, rel: str) -> int:
         ) from exc
 
 
+def _absolute_root(root: str) -> str:
+    if root.startswith("vos:"):
+        return root
+    return str(Path(os.path.expandvars(root)).expanduser().absolute())
+
+
 def _catalogue_root(src: CatalogueSource, cache_root: str | None) -> tuple[str, str]:
     """(storage root URI, HATS rel) for a local HATS catalogue.
+
+    A local root is absolute, with ``~`` and variables expanded here: Ray
+    workers run in another directory, and may have another home.
 
     Mirrored sources (``hats_cache_rel`` set) live under a cache root —
     their own ``hats_cache_root`` when it is known (a replica copy found
@@ -359,14 +368,13 @@ def _catalogue_root(src: CatalogueSource, cache_root: str | None) -> tuple[str, 
     if src.hats_cache_rel:
         from .storage import default_cache_root
 
-        return (
-            src.hats_cache_root or cache_root or default_cache_root(),
-            src.hats_cache_rel,
-        )
+        root = str(src.hats_cache_root or cache_root or default_cache_root())
+        return _absolute_root(root), src.hats_cache_rel
     root = str(src.path or src.access_identifier or "")
     if root and not root.startswith("vos:"):
         from .community import assert_sync_complete  # noqa: PLC0415
 
+        root = _absolute_root(root)
         assert_sync_complete(Path(root))
     return root, ""
 
@@ -2400,7 +2408,7 @@ def ray_union_match(
     under ``task_stats`` in ``resume.state``.
     """
     matchers._validate_coordinate_frames(list(sources), target_epoch=target_epoch)
-    out = Path(str(output_file))
+    out = Path(str(output_file)).absolute()  # workers run in another directory
     for source in sources:
         root, rel = _catalogue_root(source, cache_root)
         if not root.startswith("vos:"):

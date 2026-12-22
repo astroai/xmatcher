@@ -1,6 +1,7 @@
 """Adversarial checks for distributed matching, independent of a Ray cluster."""
 
 import dataclasses
+from pathlib import Path
 
 import numpy as np
 import polars as pl
@@ -8,6 +9,7 @@ import pytest
 
 from tests.test_ray_union import _pixeled_catalogue
 from xmatcher import alignment, hats_native, matchers, positions, ray_union
+from xmatcher.exceptions import CrossMatchError
 from xmatcher.hats_properties import hats_dir
 from xmatcher.healpix import healpix
 
@@ -137,7 +139,6 @@ def test_union_memory_estimates_read_the_column_types(tmp_path):
     """Each task's estimate comes from its own rows and column types, not a
     fixed 64 bytes per row: a wide schema costs more, and the guard compares
     the estimate with --chunk-memory-gb in GiB."""
-    from xmatcher.exceptions import CrossMatchError
 
     narrow = _plan(_wide_pair(tmp_path, 0), tmp_path / "out")
     wide = _plan(_wide_pair(tmp_path, 400), tmp_path / "out")
@@ -340,7 +341,6 @@ def test_union_motion_bounds_read_only_the_propagation_columns(tmp_path, monkeyp
 def test_union_rejects_positions_that_propagation_makes_non_finite(tmp_path, monkeypatch):
     """A non-finite propagated position is an error (as before propagation),
     never a NaN that the motion bound or the matcher skips."""
-    from xmatcher.exceptions import CrossMatchError
 
     real = alignment._propagate_rows
 
@@ -482,7 +482,6 @@ def test_ray_union_honors_error_and_motion_side_overrides():
 
 def test_ray_union_rejects_ignored_semantic_options(tmp_path):
     from xmatcher import CrossMatch
-    from xmatcher.exceptions import CrossMatchError
 
     with pytest.raises(CrossMatchError, match="filter_expr"):
         CrossMatch().union_match(
@@ -494,7 +493,6 @@ def test_ray_union_rejects_ignored_semantic_options(tmp_path):
 
 
 def test_ray_union_rejects_output_overlapping_input(tmp_path):
-    from xmatcher.exceptions import CrossMatchError
 
     src = _pixeled_catalogue(tmp_path / "a", "a", pl.DataFrame({"ra": [0.0], "dec": [0.0]}), 2)
     with pytest.raises(CrossMatchError, match="overlap"):
@@ -503,7 +501,6 @@ def test_ray_union_rejects_output_overlapping_input(tmp_path):
 
 @pytest.mark.parametrize("radius", [float("nan"), float("inf"), -1.0, 0.0])
 def test_union_plan_rejects_nonfinite_or_nonpositive_radius(tmp_path, radius):
-    from xmatcher.exceptions import CrossMatchError
 
     src = _pixeled_catalogue(tmp_path / "a", "a", pl.DataFrame({"ra": [0.0], "dec": [0.0]}), 2)
     with pytest.raises(CrossMatchError, match="radius_arcsec"):
@@ -663,7 +660,6 @@ def test_union_rejects_overlapping_input_tiles():
         "dec",
         partitions=[ray_union.PartitionPlan(1, 0, ""), ray_union.PartitionPlan(2, 1, "")],
     )
-    from xmatcher.exceptions import CrossMatchError
 
     with pytest.raises(CrossMatchError, match="overlap"):
         ray_union._partition_index(cat, 2)
@@ -834,7 +830,6 @@ def test_shared_endpoint_is_applied_to_multi_source_resolution():
 
 def test_nway_requires_declared_scoring_uncertainties():
     from xmatcher import CrossMatch
-    from xmatcher.exceptions import CrossMatchError
 
     frame = pl.DataFrame({"ra": [42.0], "dec": [5.0]})
     with pytest.raises(CrossMatchError, match="positional.*error"):
@@ -1039,7 +1034,6 @@ def test_mirrored_cone_honours_ring_partition_ordering(tmp_path, monkeypatch):
 )
 def test_cached_remote_download_validates_region_before_cache(monkeypatch, ra, dec, radius):
     from xmatcher import CrossMatch, MatchRequest, crossmatch
-    from xmatcher.exceptions import CrossMatchError
 
     cm = CrossMatch()
     source = cm.catalogues.resolve_source("gaia_esa", {})
@@ -1284,7 +1278,6 @@ def test_native_hats_ray_preflight_checks_the_input_trees(tmp_path, monkeypatch)
         pair_ids=False,
         rank=False,
     )
-    from xmatcher.exceptions import CrossMatchError
 
     with pytest.raises(CrossMatchError, match="execution failed"):  # no task ran
         hats_native._pixel_tasks_on_ray(tasks, plan, {}, paths=[src1.path])
@@ -1298,7 +1291,6 @@ def test_strict_ray_preserves_failed_explicit_address(monkeypatch, tmp_path, bac
     import ray
 
     from xmatcher import ray_engine
-    from xmatcher.exceptions import CrossMatchError
     from xmatcher.sources import CatalogueSource
 
     address = "unreachable-test-address:6379"
@@ -1325,3 +1317,39 @@ def test_strict_ray_preserves_failed_explicit_address(monkeypatch, tmp_path, bac
             )
     assert calls == [address]
     assert os.environ["RAY_ADDRESS"] == address
+
+
+@pytest.mark.parametrize("engine", ["ray-union", "ray-anchor"])
+def test_ray_engines_give_workers_absolute_paths(tmp_path, monkeypatch, engine):
+    """Workers run in another directory than the driver: relative inputs and
+    outputs are resolved by the driver, which hands on absolute paths."""
+    from xmatcher import ray_anchor, ray_cluster
+
+    monkeypatch.chdir(tmp_path)
+    frame = pl.DataFrame({"source_id": [1], "ra": [10.0], "dec": [0.0]})
+    sources = [_pixeled_catalogue(Path(name), name, frame, 1) for name in ("a", "b")]
+    checked: dict = {}
+    monkeypatch.setattr(
+        ray_cluster,
+        "connect",
+        lambda ray, *, engine: ray_cluster.RaySession(
+            ray_cluster.ClusterTarget("", "caller"), ray_cluster.RaySettings(), owns=False
+        ),
+    )
+    monkeypatch.setattr(ray_cluster, "preflight", lambda *args, **kwargs: checked.update(kwargs))
+    planned = []
+
+    def stop(plan, *args, **kwargs):
+        planned.append(plan)
+        raise CrossMatchError("planned")
+
+    monkeypatch.setattr(ray_union, "_input_fingerprint", stop)
+    monkeypatch.setattr(ray_anchor, "_input_fingerprint", stop)
+    with pytest.raises(CrossMatchError, match="planned"):
+        if engine == "ray-union":
+            ray_union.ray_union_match(sources, sep_arcsec=1.0, output_file="out")
+        else:
+            ray_anchor.ray_anchor_match(sources[0], sources[1:], sep_arcsec=1.0, output_file="out")
+    assert checked["out_dir"] == tmp_path / "out"
+    assert checked["paths"] == [tmp_path / "a", tmp_path / "b"]
+    assert [cat.root for cat in planned[0]] == [str(tmp_path / "a"), str(tmp_path / "b")]
