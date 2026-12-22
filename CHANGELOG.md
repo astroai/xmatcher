@@ -62,7 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   checking every run against the true pairs or `fast`'s, plus wide tables and
   the CLI end to end; it writes JSON and compares against a baseline. CI keeps
   each `pixi run bench-smoke` result.
-- `qa_hats(column_kinds=...)` (`QAConfig.column_kinds`) names what a column
+- `qa_hats(column_kinds=...)` names what a column
   holds (`mag`, `flux`, `phot_error`, `phot_ivar`, `pos_error_mas`,
   `pos_error_arcsec`, `pos_error_deg`, `pos_ivar_deg2`, `ignore`), and
   `qa_hats(gaia_checks=GaiaChecks(...))` sets the Gaia proper-motion-sign and
@@ -104,6 +104,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- The CANFAR repair scripts never delete or replace what exists unless told
+  to: a staging directory must be new (or `overwrite=True`,
+  `--overwrite-staging`) and is left as it was when a rebuild fails, a backup
+  path must not exist, and permissions change only with `chmod_public=True`
+  and never in a dry run.
+- HATS deduplication keeps rows whose identifier is null, NaN or blank; it
+  dropped all but one of them. `rows_without_id` counts them.
+- The string-photometry repair refuses text its cast would lose (`"<21.5"`,
+  `"9.7"` in an integer column) unless `null_text` lists it; it stored nulls.
+- The surgical HATS repair checks every schema, index and backup before its
+  first write, finishes an interrupted run's metadata on the next run, and no
+  longer takes a file's schema from an old backup, which could drop columns.
 - `qa-hats` no longer takes columns whose names start with a band letter
   and `m` for magnitudes: VizieR's element reference columns (`r_Mg1`,
   `r_Mn1`, `r_Mo1` in Gaia-ESO) failed layer 5 as text magnitudes. A band
@@ -393,6 +405,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Removed
 
+- **Breaking:** the HATS repair functions (`repair_string_photometry_tree`,
+  `deduplicate_hats_tree`, `fix_acl_public`, `upgrade_hats_metadata_additive`,
+  `repair_partitions_surgical`, `verify_and_swap_staged_tree`) are no longer
+  part of the package: they maintain the shared CANFAR trees and live in
+  `scripts/canfar/repair_hats.py`, beside the script that runs them.
+- **Breaking:** `xmatcher.QAConfig` is no longer exported (`qa_hats` takes the
+  same settings as arguments); `xmatcher.GaiaChecks` is.
 - The `zone` engine and the `batch_size` option.
 - `nway_match(chunk_size=...)`, which was ignored.
 - `xmatcher.bayes.compute_nway_bayes_factor`, `compute_nway_p_match` and the

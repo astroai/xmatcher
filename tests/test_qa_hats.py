@@ -828,11 +828,10 @@ def test_acl_check_covers_every_sampled_file(tmp_path: Path) -> None:
 
 
 def test_the_package_name_is_the_function_whatever_is_imported_first() -> None:
-    """PR #234 follow-up: the module is ``hats_qa``, so importing it (as repair_hats and the
-    CLI do) never replaces the package's ``qa_hats`` function with a module."""
+    """Importing the module ``hats_qa`` first (as the CLI does) never replaces the package's
+    ``qa_hats`` function with a module."""
     code = (
-        "from xmatcher.hats_qa import QAConfig\n"
-        "import xmatcher.repair_hats\n"
+        "from xmatcher.hats_qa import GaiaChecks\n"
         "from xmatcher import qa_hats\n"
         "assert callable(qa_hats), qa_hats\n"
         "import xmatcher\n"

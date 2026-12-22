@@ -1,6 +1,8 @@
-"""Atomic, memory-bounded HATS v1.0 repair utilities.
+"""Memory-bounded repairs of the shared HATS trees (``repair_upstream_hats.py`` runs them).
 
-Supports safe, stage-and-verify repairs for upstream HATS catalogues:
+A repair never deletes or replaces a file or directory that it was not told
+to: staging directories, backup paths and backed-up files must be new, and an
+existing staged tree is replaced only with ``overwrite=True``.
 
 * **String photometry/morphology numeric rebuild**
   (:func:`repair_string_photometry_tree`): converts scalar or space/comma-
@@ -18,7 +20,7 @@ Supports safe, stage-and-verify repairs for upstream HATS catalogues:
 * **Purely additive public ACL repair** (:func:`fix_acl_public`): adds
   ``o+rX`` without altering owner, group, or setgid bits.
 * **Zero-rewrite additive HATS v1.0 metadata upgrade**
-  (:func:`upgrade_hats_metadata_additive`): atomically writes
+  (:func:`upgrade_hats_metadata_additive`): writes
   ``hats.properties`` (preserving legacy ``properties`` untouched), adds
   ``hats_coordinate_epoch`` / ``hats_cols_survey_id``, and optionally generates
   ``dataset/_common_metadata`` + ``dataset/_metadata`` from Parquet footers.
@@ -27,14 +29,15 @@ Supports safe, stage-and-verify repairs for upstream HATS catalogues:
   the handful of files with a wrong or null ``_healpix_29`` or IDs duplicated
   within one partition (across its files), leaving untouched TB partitions
   unmodified. Duplicates across partitions need :func:`deduplicate_hats_tree`.
-* **Atomic stage-verify-swap** (:func:`verify_and_swap_staged_tree`): runs
-  :func:`xmatcher.hats_qa.qa_hats` on the staged directory and only performs a
-  same-filesystem atomic swap (with rollback backup) if QA passes.
+* **Stage-verify-swap** (:func:`verify_and_swap_staged_tree`): runs
+  :func:`xmatcher.hats_qa.qa_hats` on the staged directory and renames it into
+  place, keeping the old tree as a backup, only if QA passes.
 """
 
 from __future__ import annotations
 
 import errno
+import filecmp
 import logging
 import os
 import secrets
@@ -42,7 +45,9 @@ import shutil
 import stat
 import tempfile
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
@@ -51,24 +56,24 @@ import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from .community import read_properties
-from .exceptions import CrossMatchError
-from .hats_native import list_hats_pixels
-from .hats_properties import (
+from xmatcher.community import read_properties
+from xmatcher.exceptions import CrossMatchError
+from xmatcher.hats_native import _pixel_parquet_files, list_hats_pixels
+from xmatcher.hats_properties import (
     format_epoch,
     partition_info,
     write_dataset_metadata,
     write_text_atomic,
 )
-from .hats_qa import (
+from xmatcher.hats_qa import (
     _TEXT_TOKENS,
     _is_arrow_string_or_binary,
     _is_string_photometry,
     _name_tokens,
     qa_hats,
 )
-from .healpix import HEALPIX29, ORDER29, healpix
-from .storage import assert_writable
+from xmatcher.healpix import HEALPIX29, ORDER29, healpix
+from xmatcher.storage import assert_writable
 
 logger = logging.getLogger(__name__)
 
@@ -92,37 +97,33 @@ def _fsync_file(path: Path) -> None:
         os.close(fd)
 
 
-def _normalize_parquet_version(version: str | None) -> str:
-    if version in {"1.0", "2.4", "2.6"}:
-        return version
-    return "2.6"
+def _replace_parquet(df: pl.DataFrame, target: Path) -> None:
+    """Replace the Parquet file ``target`` with ``df``, keeping its schema, version and mode.
 
-
-def _atomic_write_parquet(
-    df: pl.DataFrame,
-    target: Path,
-    *,
-    arrow_schema: pa.Schema | None = None,
-    parquet_version: str | None = None,
-) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
+    Every file of a tree has one Parquet schema: a rewrite that would change
+    it raises and leaves ``target`` as it was.
+    """
+    old = pq.ParquetFile(target)
+    schema, version = old.schema_arrow, old.metadata.format_version
+    paths = [old.schema.column(i).path for i in range(len(old.schema))]
     tmp = target.parent / f".{target.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     try:
-        if arrow_schema is not None:
-            table = df.select(arrow_schema.names).to_arrow().cast(arrow_schema)
-            table = table.replace_schema_metadata(arrow_schema.metadata)
-            pq.write_table(table, tmp, version=_normalize_parquet_version(parquet_version))
-        else:
-            df.write_parquet(tmp)
+        table = df.select(schema.names).to_arrow().cast(schema)
+        pq.write_table(
+            table.replace_schema_metadata(schema.metadata),
+            tmp,
+            version=version if version in {"1.0", "2.4", "2.6"} else "2.6",
+            # Older writers name the elements of a list ``item``, newer ones ``element``.
+            use_compliant_nested_type=not any(path.endswith(".list.item") for path in paths),
+        )
+        if not pq.ParquetFile(tmp).schema.equals(old.schema):
+            raise CrossMatchError(f"rewriting {target} would change its Parquet schema")
+        os.chmod(tmp, stat.S_IMODE(os.stat(target).st_mode))
         _fsync_file(tmp)
         os.replace(tmp, target)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
-
-
-def _pixel_parquet_files(path: Path) -> list[Path]:
-    return [path] if path.is_file() else sorted(path.glob("*.parquet"))
 
 
 def _parse_properties_lines(path: Path) -> list[tuple[str | None, str]]:
@@ -184,6 +185,21 @@ def _atomic_write_index(frame: pl.DataFrame, target: Path) -> None:
         raise
 
 
+def _read_index(path: Path, cells: Sequence[tuple[int, int]]) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """A partition index and its ``Norder``/``Npix`` keys; it must list exactly ``cells``."""
+    index = pl.read_parquet(path) if path.suffix == ".parquet" else pl.read_csv(path)
+    names = {c.lower(): c for c in index.columns}
+    if "norder" not in names or "npix" not in names:
+        raise CrossMatchError(f"{path} has no Norder/Npix columns; cannot update it")
+    keys = index.select(
+        pl.col(names["norder"]).cast(pl.Int64).alias("Norder"),
+        pl.col(names["npix"]).cast(pl.Int64).alias("Npix"),
+    )
+    if sorted(keys.rows()) != sorted(cells):
+        raise CrossMatchError(f"{path} does not list the partitions on disk; cannot update it")
+    return index, keys
+
+
 def _update_partition_indexes(root: Path, parts: list[tuple[int, int, Path]]) -> list[str]:
     """Rewrite every partition index ``root`` has, each in its own format and columns.
 
@@ -200,18 +216,10 @@ def _update_partition_indexes(root: Path, parts: list[tuple[int, int, Path]]) ->
     if not present:
         _atomic_write_index(stats, root / "partition_info.csv")
         return ["partition_info.csv"]
+    cells = stats.select("Norder", "Npix").rows()
     for rel in present:
         path = root / rel
-        old = pl.read_parquet(path) if path.suffix == ".parquet" else pl.read_csv(path)
-        names = {c.lower(): c for c in old.columns}
-        if "norder" not in names or "npix" not in names:
-            raise CrossMatchError(f"{path} has no Norder/Npix columns; cannot update it")
-        keys = old.select(
-            pl.col(names["norder"]).cast(pl.Int64).alias("Norder"),
-            pl.col(names["npix"]).cast(pl.Int64).alias("Npix"),
-        )
-        if sorted(keys.rows()) != sorted(stats.select("Norder", "Npix").rows()):
-            raise CrossMatchError(f"{path} does not list the partitions on disk; cannot update it")
+        old, keys = _read_index(path, cells)
         joined = keys.with_row_index("_row").join(stats, on=["Norder", "Npix"]).sort("_row")
         refreshed = {"nfiles": "Nfiles", "file_size": "file_size", "count": "count"}
         _atomic_write_index(
@@ -234,6 +242,36 @@ def _stage_partition_indexes(src: Path, dst: Path, dst_parts: list[tuple[int, in
     _update_partition_indexes(dst, dst_parts)
 
 
+def _stage_properties(
+    src: Path, dst: Path, rows: int, *, epoch: float | None, survey_id: Sequence[str] | None
+) -> None:
+    """The properties of a staged rebuild: those of ``src``, with what the rebuild changes.
+
+    The staged tree is new: HATS v1.0 names its properties ``hats.properties``
+    (hats >= 0.12 reads no other name), so no legacy copy is written.
+    """
+    source = src / "hats.properties"
+    if not source.is_file():
+        source = src / "properties"
+    base_lines = _parse_properties_lines(source) if source.is_file() else []
+    updates = {
+        "hats_nrows": str(rows),
+        "hats_ordering": "NESTED",
+        **_v1_update(base_lines),
+    }
+    if epoch is not None:
+        updates["hats_coordinate_epoch"] = format_epoch(epoch)
+    if survey_id:
+        updates["hats_cols_survey_id"] = " ".join(survey_id)
+    write_text_atomic(_render_properties(base_lines, updates), dst / "hats.properties")
+
+
+def _v1_update(base_lines: list[tuple[str | None, str]]) -> dict[str, str]:
+    """``hats_version=v1.0`` for a tree with no version or a v0 one; later versions stay."""
+    version = dict(base_lines).get("hats_version", "")
+    return {"hats_version": "v1.0"} if version.lstrip("v").split(".")[0] in ("", "0") else {}
+
+
 def _copy_aux_files(src: Path, dst: Path) -> None:
     for name in _AUX_COPY_FILES:
         p = src / name
@@ -246,13 +284,11 @@ def _overlap(a: Path, b: Path) -> bool:
     return a == b or a.is_relative_to(b) or b.is_relative_to(a)
 
 
-def _prepare_staging(src: Path, dst: Path, label: str) -> None:
-    """Create an empty staging directory ``dst`` for a rebuild of ``src``.
+def _check_staging(src: Path, dst: Path, label: str, *, overwrite: bool) -> None:
+    """Refuse a staging directory ``dst`` whose use could lose data.
 
-    Both paths are resolved. The staging directory may not be the source,
-    lie inside it or contain it: clearing it would delete the source tree.
-    An existing staging directory is replaced only when it is empty or a
-    HATS tree (an earlier staged rebuild), never an arbitrary directory.
+    It may not be the source ``src``, lie inside it or contain it, and it may
+    not exist already, unless it is empty or, with ``overwrite``, a HATS tree.
     """
     if _overlap(src, dst):
         raise CrossMatchError(
@@ -260,16 +296,43 @@ def _prepare_staging(src: Path, dst: Path, label: str) -> None:
             f"the source tree {src}"
         )
     assert_writable(dst, f"{label} staging directory")
-    if dst.exists():
-        if not dst.is_dir():
-            raise CrossMatchError(f"{label}: the staging path {dst} is not a directory")
-        if any(dst.iterdir()) and read_properties(dst) is None:
-            raise CrossMatchError(
-                f"{label}: the staging directory {dst} is not empty and holds no HATS tree; "
-                "choose a new directory"
-            )
-        shutil.rmtree(dst)
-    dst.mkdir(parents=True)
+    if not dst.exists():
+        return
+    if not dst.is_dir():
+        raise CrossMatchError(f"{label}: the staging path {dst} is not a directory")
+    if not any(dst.iterdir()):
+        return
+    if read_properties(dst) is None:
+        raise CrossMatchError(
+            f"{label}: the staging directory {dst} is not empty and holds no HATS tree; "
+            "choose a new directory"
+        )
+    if not overwrite:
+        raise CrossMatchError(
+            f"{label}: the staging directory {dst} already holds a HATS tree; choose a new "
+            "directory, or pass overwrite=True to replace that tree"
+        )
+
+
+@contextmanager
+def _staged(src: Path, dst: Path, label: str, *, overwrite: bool) -> Iterator[Path]:
+    """A new directory beside ``dst`` to build in; it becomes ``dst`` when the block ends.
+
+    A block that fails leaves ``dst`` as it was and removes only what it built.
+    """
+    _check_staging(src, dst, label, overwrite=overwrite)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    work = dst.parent / f".{dst.name}.building-{os.getpid()}-{secrets.token_hex(4)}"
+    work.mkdir()
+    try:
+        yield work
+        _check_staging(src, dst, label, overwrite=overwrite)
+        if dst.exists():
+            shutil.rmtree(dst)
+        os.replace(work, dst)
+    except BaseException:
+        shutil.rmtree(work, ignore_errors=True)
+        raise
 
 
 # --------------------------------------------------------------------------- #
@@ -336,10 +399,36 @@ def _cleaned_text(col: str) -> pl.Expr:
 
 
 def _int_expr(text: pl.Expr, dtype: pl.DataType | type[pl.DataType]) -> pl.Expr:
-    """Integer text exactly (no float round trip for 64-bit ids); ``"9.0"`` via float."""
+    """Integer text exactly (no float round trip for 64-bit ids); ``"9.0"`` via float.
+
+    Text that is no whole number of the type (``"9.7"``, an overflow) becomes null.
+    """
     num = text.cast(pl.Float64, strict=False)
-    via_float = pl.when(num.is_finite()).then(num.round(0)).otherwise(None)
+    via_float = pl.when(num.is_finite() & (num == num.round(0))).then(num).otherwise(None)
     return pl.coalesce(text.cast(dtype, strict=False), via_float.cast(dtype, strict=False))
+
+
+def _number_expr(text: pl.Expr, kind: str, float_dtype: pl.DataType | type[pl.DataType]) -> pl.Expr:
+    """The number that ``text`` spells, before any cleaning; null when it spells none."""
+    if kind.endswith("_int"):
+        return _int_expr(text, pl.Int64 if kind == "scalar_int" else pl.Int32)
+    return text.cast(float_dtype, strict=False)
+
+
+def _lost_text(frame: pl.DataFrame, col: str, kind: str, null_text: frozenset[str]) -> str | None:
+    """The first value of ``col`` that the cast would drop although it is not a "no value" text."""
+    text = frame.select(_cleaned_text(col).alias("text").drop_nulls()).lazy()
+    if kind in _LIST_KINDS:
+        text = text.select(pl.col("text").str.split(" ").explode())
+    lost = (
+        text.filter(
+            _number_expr(pl.col("text"), kind, pl.Float64).is_null()
+            & ~pl.col("text").str.to_lowercase().is_in(list(null_text))
+        )
+        .head(1)
+        .collect()
+    )
+    return lost.item() if lost.height else None
 
 
 def _build_cast_expr(
@@ -359,15 +448,13 @@ def _build_cast_expr(
 
     text = _cleaned_text(col)
     if kind == "scalar_int":
-        return _int_expr(text, pl.Int64).alias(col)
+        return _number_expr(text, kind, float_dtype).alias(col)
     if kind == "scalar_float":
-        return clean(text.cast(float_dtype, strict=False)).alias(col)
+        return clean(_number_expr(text, kind, float_dtype)).alias(col)
     if kind in _LIST_KINDS:
-        element = (
-            _int_expr(pl.element(), pl.Int32)
-            if kind == "list_int"
-            else clean(pl.element().cast(float_dtype, strict=False))
-        )
+        element = _number_expr(pl.element(), kind, float_dtype)
+        if kind == "list_float":
+            element = clean(element)
         return (
             pl.when(text.str.len_bytes() > 0)
             .then(text.str.split(" ").list.eval(element))
@@ -429,9 +516,13 @@ def _scalar_violations(frame: pl.DataFrame, scalar_cols: Sequence[str]) -> str |
 
 
 def _cast_strings(
-    src: Path, exprs: Sequence[pl.Expr], scalar_cols: Sequence[str]
+    src: Path, exprs: Sequence[pl.Expr], col_kinds: dict[str, str], null_text: frozenset[str]
 ) -> Callable[[pa.RecordBatch, int], pa.Table]:
-    """A ``_stream_file`` converter applying the cast ``exprs`` to each batch of ``src``."""
+    """A ``_stream_file`` converter applying the cast ``exprs`` to each batch of ``src``.
+
+    A value that the cast of its column would lose raises.
+    """
+    scalar_cols = [col for col, kind in col_kinds.items() if kind not in _LIST_KINDS]
 
     def convert(batch: pa.RecordBatch, offset: int) -> pa.Table:
         frame = cast(pl.DataFrame, pl.from_arrow(batch))
@@ -440,6 +531,15 @@ def _cast_strings(
                 f"column {bad!r} of {src} holds several numbers in one value; "
                 "pass it in list_float_cols or list_int_cols"
             )
+        for col, kind in col_kinds.items():
+            lost = _lost_text(frame, col, kind, null_text)
+            if lost is not None:
+                number = "a number" if kind.endswith("_float") else "an integer of its type"
+                raise CrossMatchError(
+                    f"column {col!r} of {src} holds {lost!r}, which is not {number}; add it to "
+                    "null_text if it means 'no value', or pass auto_detect_string_cols=False "
+                    "and name only the columns to cast"
+                )
         return frame.with_columns(exprs).to_arrow() if exprs else frame.to_arrow()
 
     return convert
@@ -497,6 +597,8 @@ def repair_string_photometry_tree(
     auto_detect_string_cols: bool = True,
     float_precision: str = "float32",
     sentinels: Sequence[float] = _DEFAULT_FLOAT_SENTINELS,
+    null_text: Sequence[str] = (),
+    overwrite: bool = False,
 ) -> dict[str, Any]:
     """Rebuild a HATS tree into ``staging_dir`` with string phot/morph cols cast to numeric.
 
@@ -514,8 +616,13 @@ def repair_string_photometry_tree(
     or it is a ``FLAGS``-like, ``TILE_ID`` or ``NUMBER`` column, and only when
     values sampled across the tree are numbers; a column whose sample holds
     several numbers per value becomes a list. A scalar column that turns out
-    to hold several numbers in one value raises instead of losing them.
+    to hold several numbers in one value raises instead of losing them, and
+    so does text that is neither a number nor a "no value" spelling (``""``,
+    ``nan``, ``null``, ``--``, ... and those in ``null_text``, any case).
     Files are rewritten batch by batch.
+
+    ``staging_dir`` must be new or empty; ``overwrite`` lets it replace an
+    earlier staged HATS tree. It appears only once the rebuild is complete.
     """
     src = Path(src_path).expanduser().resolve()
     dst = Path(staging_dir).expanduser().resolve()
@@ -524,7 +631,7 @@ def repair_string_photometry_tree(
     parts = list_hats_pixels(src)
     if not parts:
         raise CrossMatchError(f"No HATS partitions found under {src}")
-    _prepare_staging(src, dst, "repair_string_photometry_tree")
+    _check_staging(src, dst, "repair_string_photometry_tree", overwrite=overwrite)
 
     f_dtype = pl.Float64 if float_precision == "float64" else pl.Float32
     files = [f for _, _, ppath in parts for f in _pixel_parquet_files(ppath)]
@@ -574,47 +681,31 @@ def repair_string_photometry_tree(
         _build_cast_expr(col, kind=kind, float_dtype=f_dtype, sentinels=sentinels)
         for col, kind in col_kinds.items()
     ]
-    scalar_cols = [col for col, kind in col_kinds.items() if kind not in _LIST_KINDS]
+    no_value = _NULL_TEXT | {t.strip().lower() for t in null_text}
 
-    dst_parts: list[tuple[int, int, Path]] = []
     total_rows = 0
     t0 = time.perf_counter()
-    for order, pix, ppath in parts:
-        out_path = dst / ppath.relative_to(src)
-        for f in _pixel_parquet_files(ppath):
-            target = out_path if ppath.is_file() else out_path / f.name
-            total_rows += _stream_file(f, target, _cast_strings(f, exprs, scalar_cols))
-        if not ppath.is_file():
-            out_path.mkdir(parents=True, exist_ok=True)
-        dst_parts.append((order, pix, out_path))
+    with _staged(src, dst, "repair_string_photometry_tree", overwrite=overwrite) as work:
+        dst_parts: list[tuple[int, int, Path]] = []
+        for order, pix, ppath in parts:
+            out_path = work / ppath.relative_to(src)
+            for f in _pixel_parquet_files(ppath):
+                target = out_path if ppath.is_file() else out_path / f.name
+                total_rows += _stream_file(f, target, _cast_strings(f, exprs, col_kinds, no_value))
+            if not ppath.is_file():
+                out_path.mkdir(parents=True, exist_ok=True)
+            dst_parts.append((order, pix, out_path))
 
-    if (src / "dataset").is_dir():
-        (dst / "dataset").mkdir(exist_ok=True)
-    footer_rows, n_files = write_dataset_metadata(dst, dst_parts)
-    if footer_rows != total_rows:
-        raise CrossMatchError(
-            f"Staged row mismatch during string repair: {footer_rows} != {total_rows}"
-        )
-    _stage_partition_indexes(src, dst, dst_parts)
-    _copy_aux_files(src, dst)
-
-    # The staged tree is new: HATS v1.0 names its properties hats.properties
-    # (hats >= 0.12 reads no other name), so no legacy copy is written.
-    src_props_path = (
-        src / "hats.properties" if (src / "hats.properties").is_file() else src / "properties"
-    )
-    base_lines = _parse_properties_lines(src_props_path) if src_props_path.is_file() else []
-    updates: dict[str, str] = {
-        "hats_nrows": str(total_rows),
-        "hats_ordering": "NESTED",
-        "hats_version": "v1.0",
-    }
-    if epoch is not None:
-        updates["hats_coordinate_epoch"] = format_epoch(epoch)
-    if survey_id:
-        updates["hats_cols_survey_id"] = " ".join(survey_id)
-    props_text = _render_properties(base_lines, updates)
-    write_text_atomic(props_text, dst / "hats.properties")
+        if (src / "dataset").is_dir():
+            (work / "dataset").mkdir(exist_ok=True)
+        footer_rows, n_files = write_dataset_metadata(work, dst_parts)
+        if footer_rows != total_rows:
+            raise CrossMatchError(
+                f"Staged row mismatch during string repair: {footer_rows} != {total_rows}"
+            )
+        _stage_partition_indexes(src, work, dst_parts)
+        _copy_aux_files(src, work)
+        _stage_properties(src, work, total_rows, epoch=epoch, survey_id=survey_id)
 
     return {
         "action": "repair_string_photometry_tree",
@@ -653,12 +744,40 @@ _DEDUP_BUCKET_ROWS = 4_000_000
 _DEDUP_MAX_BUCKETS = 128
 
 
+@dataclass(frozen=True)
+class _Duplicates:
+    """The rows a deduplication drops: ``{(partition, file): sorted row indices}``."""
+
+    losers: dict[tuple[int, int], np.ndarray]
+    within: int
+    """Drops whose kept row is in the same partition."""
+    cross: int
+    """Drops whose kept row is in another partition."""
+    without_id: int
+    """Rows without a complete key, all kept."""
+
+
+def _incomplete_key(schema: pl.Schema) -> pl.Expr:
+    """True for a row whose key has a null, NaN or blank part: it identifies no source."""
+    parts = []
+    for name, dtype in schema.items():
+        part = pl.col(name).is_null()
+        if dtype.is_float():
+            part = part | pl.col(name).is_nan()
+        elif dtype == pl.String:
+            part = part | (pl.col(name).str.strip_chars().str.len_bytes() == 0)
+        elif dtype == pl.Binary:
+            part = part | (pl.col(name).bin.size() == 0)
+        parts.append(part)
+    return pl.any_horizontal(parts).fill_null(True)
+
+
 def _dedup_losers(
     files: Sequence[Sequence[Path]],
     id_list: list[str],
     exclude_score: set[str],
     work_dir: Path,
-) -> tuple[dict[tuple[int, int], np.ndarray], int, int]:
+) -> _Duplicates:
     """Rows to drop so that one row per ``id_list`` key remains across ``files``.
 
     ``files[p]`` lists the Parquet files of partition ``p``. The row with the
@@ -666,15 +785,15 @@ def _dedup_losers(
     and row. An external hash partition keeps memory bounded: pass one
     streams every file and writes each row's key, score and position to one
     of several bucket files in ``work_dir`` by key hash; pass two sorts one
-    bucket at a time. Only the losing positions stay in memory. Returns
-    ``({(partition, file): sorted row indices}, dropped_within, dropped_cross)``
-    where a drop is "within" when the winner is in the same partition.
+    bucket at a time. Only the losing positions stay in memory. Rows without
+    a complete key are never dropped.
     """
     total = sum(pq.ParquetFile(f).metadata.num_rows for fs in files for f in fs)
     n_buckets = min(_DEDUP_MAX_BUCKETS, max(1, -(-total // _DEDUP_BUCKET_ROWS)))
     first = next(f for fs in files for f in fs)
     id_types = {c: pq.read_schema(first).field(c).type for c in id_list}
     work_dir.mkdir(parents=True)
+    without_id = 0
     writers: dict[int, pq.ParquetWriter] = {}
     try:
         for p_idx, part_files in enumerate(files):
@@ -692,6 +811,8 @@ def _dedup_losers(
                         (pl.int_range(pl.len(), dtype=pl.Int64) + offset).alias("__row__"),
                     )
                     offset += frame.height
+                    keys = keys.filter(~_incomplete_key(keys.select(id_list).schema))
+                    without_id += frame.height - keys.height
                     bucket = keys.select(id_list).hash_rows(seed=0) % n_buckets
                     keyed = keys.with_columns(bucket.alias("__bucket__"))
                     for (b,), chunk in keyed.partition_by(
@@ -735,7 +856,7 @@ def _dedup_losers(
             writer.close()
         shutil.rmtree(work_dir, ignore_errors=True)
     merged = {key: np.sort(np.concatenate(arrays)) for key, arrays in losers.items()}
-    return merged, within, cross
+    return _Duplicates(merged, within, cross, without_id)
 
 
 def _drop_rows(drop: np.ndarray) -> Callable[[pa.RecordBatch, int], pa.Table]:
@@ -759,16 +880,22 @@ def deduplicate_hats_tree(
     *,
     id_cols: Sequence[str],
     epoch: float | None = None,
+    overwrite: bool = False,
 ) -> dict[str, Any]:
     """Deterministically deduplicate a HATS tree on ``id_cols`` into ``staging_dir``.
 
     Handles both within-partition and cross-partition duplicates in bounded
     memory, keeping the row with the most finite science values (tie-breaking
     deterministically by first occurrence). Keys are compared exactly, after
-    an external hash partition of the whole tree (see ``_dedup_losers``);
-    data files are copied batch by batch, keeping their names and schema.
+    an external hash partition of the whole tree (see ``_dedup_losers``); a
+    row without a complete key (a null, NaN or blank part) is no duplicate of
+    any other and is kept, counted in ``rows_without_id``. Data files are
+    copied batch by batch, keeping their names and schema.
     Updates ``hats_nrows``, ``partition_info.csv``,
     ``_common_metadata``/``_metadata``, and ``hats.properties``.
+
+    ``staging_dir`` must be new or empty; ``overwrite`` lets it replace an
+    earlier staged HATS tree. It appears only once the rebuild is complete.
     """
     src = Path(src_path).expanduser().resolve()
     dst = Path(staging_dir).expanduser().resolve()
@@ -785,7 +912,7 @@ def deduplicate_hats_tree(
         missing = [c for c in id_list if c not in pq.read_schema(f).names]
         if missing:
             raise CrossMatchError(f"{f} has no ID column(s) {missing}")
-    _prepare_staging(src, dst, "deduplicate_hats_tree")
+    _check_staging(src, dst, "deduplicate_hats_tree", overwrite=overwrite)
 
     props = read_properties(src) or {}
     ra_col = props.get("hats_col_ra") or "ra"
@@ -795,40 +922,26 @@ def deduplicate_hats_tree(
 
     t0 = time.perf_counter()
     rows_before = sum(pq.ParquetFile(f).metadata.num_rows for fs in files for f in fs)
-    losers, dropped_within, dropped_cross = _dedup_losers(
-        files, id_list, exclude_score, dst / ".dedup-keys"
-    )
     no_drop = np.empty(0, dtype=np.int64)
-    dst_parts: list[tuple[int, int, Path]] = []
-    for p_idx, (order, pix, ppath) in enumerate(parts):
-        out_path = dst / ppath.relative_to(src)
-        for f_idx, f in enumerate(files[p_idx]):
-            target = out_path if ppath.is_file() else out_path / f.name
-            _stream_file(f, target, _drop_rows(losers.get((p_idx, f_idx), no_drop)))
-        dst_parts.append((order, pix, out_path))
+    with _staged(src, dst, "deduplicate_hats_tree", overwrite=overwrite) as work:
+        found = _dedup_losers(files, id_list, exclude_score, work / ".dedup-keys")
+        dst_parts: list[tuple[int, int, Path]] = []
+        for p_idx, (order, pix, ppath) in enumerate(parts):
+            out_path = work / ppath.relative_to(src)
+            for f_idx, f in enumerate(files[p_idx]):
+                target = out_path if ppath.is_file() else out_path / f.name
+                _stream_file(f, target, _drop_rows(found.losers.get((p_idx, f_idx), no_drop)))
+            dst_parts.append((order, pix, out_path))
 
-    rows_after, n_files = write_dataset_metadata(dst, dst_parts)
-    if rows_after != rows_before - dropped_within - dropped_cross:
-        raise CrossMatchError(
-            f"Dedup conservation violated: {rows_after} != {rows_before} - {dropped_within} - {dropped_cross}"
-        )
-    _stage_partition_indexes(src, dst, dst_parts)
-    _copy_aux_files(src, dst)
-
-    src_props_path = (
-        src / "hats.properties" if (src / "hats.properties").is_file() else src / "properties"
-    )
-    base_lines = _parse_properties_lines(src_props_path) if src_props_path.is_file() else []
-    updates: dict[str, str] = {
-        "hats_nrows": str(rows_after),
-        "hats_ordering": "NESTED",
-        "hats_version": "v1.0",
-        "hats_cols_survey_id": " ".join(id_list),
-    }
-    if epoch is not None:
-        updates["hats_coordinate_epoch"] = format_epoch(epoch)
-    props_text = _render_properties(base_lines, updates)
-    write_text_atomic(props_text, dst / "hats.properties")
+        rows_after, n_files = write_dataset_metadata(work, dst_parts)
+        if rows_after != rows_before - found.within - found.cross:
+            raise CrossMatchError(
+                f"Dedup conservation violated: {rows_after} != "
+                f"{rows_before} - {found.within} - {found.cross}"
+            )
+        _stage_partition_indexes(src, work, dst_parts)
+        _copy_aux_files(src, work)
+        _stage_properties(src, work, rows_after, epoch=epoch, survey_id=id_list)
 
     return {
         "action": "deduplicate_hats_tree",
@@ -837,8 +950,9 @@ def deduplicate_hats_tree(
         "id_cols": id_list,
         "rows_before": rows_before,
         "rows_after": rows_after,
-        "dropped_within_partition": dropped_within,
-        "dropped_cross_partition": dropped_cross,
+        "dropped_within_partition": found.within,
+        "dropped_cross_partition": found.cross,
+        "rows_without_id": found.without_id,
         "partitions": len(dst_parts),
         "parquet_files": n_files,
         "elapsed_s": round(time.perf_counter() - t0, 2),
@@ -958,8 +1072,7 @@ def upgrade_hats_metadata_additive(
         base_lines = _parse_properties_lines(source_props)
         existing_map = {k: v for k, v in base_lines if k is not None}
 
-        if existing_map.get("hats_version") != "v1.0":
-            updates["hats_version"] = "v1.0"
+        updates.update(_v1_update(base_lines))
         if "hats_ordering" not in existing_map:
             updates["hats_ordering"] = "NESTED"
         if epoch is not None and not existing_map.get("hats_coordinate_epoch"):
@@ -1055,6 +1168,103 @@ def _healpix_fix(
     return bad, fixed.cast(frame.schema[hp_col])
 
 
+#: Present in a tree while a surgical repair rewrites it; a run that finds one
+#: finishes the metadata that the interrupted run left behind.
+_REPAIR_MARKER = ".repair-in-progress"
+_METADATA_FILES = (
+    "hats.properties",
+    "properties",
+    *_PARTITION_INDEXES,
+    "_metadata",
+    "_common_metadata",
+    "dataset/_metadata",
+    "dataset/_common_metadata",
+)
+
+
+@dataclass(frozen=True)
+class _FileRepair:
+    """What a surgical repair changes in one file."""
+
+    path: Path
+    order: int
+    pixel: int
+    hp_bad: int
+    drop: np.ndarray
+
+
+def _scan_partition(
+    files: Sequence[Path],
+    columns: tuple[str, str, str],
+    hp_order: int,
+    id_list: list[str],
+    *,
+    recompute_hp29: bool,
+) -> tuple[list[int], bool]:
+    """Wrong or null index values per file, and whether the partition may hold duplicate keys."""
+    ra_col, dec_col, hp_col = columns
+    wrong: list[int] = []
+    hashes: set[int] = set()
+    n_keys = 0
+    for f in files:
+        pf = pq.ParquetFile(f)
+        names = set(pf.schema_arrow.names)
+        check_hp = recompute_hp29 and {ra_col, dec_col, hp_col} <= names
+        scan_cols = list(dict.fromkeys([*(columns if check_hp else ()), *id_list]))
+        bad = 0
+        if scan_cols:
+            for batch in pf.iter_batches(batch_size=_BATCH_SIZE, columns=scan_cols):
+                frame = cast(pl.DataFrame, pl.from_arrow(batch))
+                if check_hp:
+                    bad += int(_healpix_fix(frame, ra_col, dec_col, hp_col, hp_order)[0].sum())
+                if id_list:
+                    # Hash candidates only: the dedup itself compares the real keys.
+                    keys = frame.select(id_list)
+                    keys = keys.filter(~_incomplete_key(keys.schema))
+                    n_keys += keys.height
+                    hashes.update(keys.hash_rows(seed=0).to_list())
+        wrong.append(bad)
+    return wrong, len(hashes) < n_keys
+
+
+def _check_one_schema(files: Sequence[Path]) -> None:
+    """Raise unless all ``files`` have one schema: a tree's ``_metadata`` needs it."""
+    first: tuple[Path, pq.ParquetFile] | None = None
+    for f in files:
+        pf = pq.ParquetFile(f)
+        if first is None:
+            first = (f, pf)
+        elif not (
+            pf.schema.equals(first[1].schema) and pf.schema_arrow.equals(first[1].schema_arrow)
+        ):
+            raise CrossMatchError(
+                f"{f} has a different schema from {first[0]}; give the tree one schema first"
+            )
+
+
+def _check_backup(src: Path, dst: Path) -> None:
+    """Raise if ``dst`` exists and is not a copy of ``src``: a backup is never replaced."""
+    if dst.exists() and not filecmp.cmp(src, dst, shallow=False):
+        raise CrossMatchError(
+            f"the backup {dst} holds another version of {src}; choose a new backup_dir"
+        )
+
+
+def _copy_new(src: Path, dst: Path) -> None:
+    """Copy ``src`` to ``dst`` unless it exists; ``dst`` appears only once complete."""
+    if dst.exists():
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.parent / f".{dst.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    try:
+        shutil.copy2(src, tmp)
+        _fsync_file(tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def repair_partitions_surgical(
     root_path: str | Path,
     *,
@@ -1072,8 +1282,15 @@ def repair_partitions_surgical(
     null ``_healpix_29`` counts as wrong. Duplicates are found across all
     files of an ``Npix=N/`` partition directory, not only within one file,
     but not across partitions: use :func:`deduplicate_hats_tree` for those.
-    Every partition index the tree has (``partition_info.csv``,
-    ``partition_info.parquet``) is updated in its own format.
+    Rows without a complete key are kept. Every partition index the tree has
+    (``partition_info.csv``, ``partition_info.parquet``) is updated in its
+    own format.
+
+    Nothing is written before the whole tree has been scanned and found
+    repairable: one schema in every file, indexes that list the partitions on
+    disk, and a ``backup_dir`` whose files, if any, are copies of the current
+    ones. A run that is interrupted after that leaves a marker file, and the
+    next run finishes its work.
     """
     root = Path(root_path).expanduser().resolve()
     if not root.is_dir():
@@ -1102,199 +1319,104 @@ def repair_partitions_surgical(
             assert_writable(bdir, "repair_partitions_surgical backup directory")
     t0 = time.perf_counter()
 
-    touched_files: list[dict[str, Any]] = []
-    total_hp29_fixed = 0
-    total_dups_dropped = 0
-    total_schema_fixed = 0
+    files = [_pixel_parquet_files(ppath) for _, _, ppath in parts]
+    _check_one_schema([f for fs in files for f in fs])
+    missing = [c for c in id_list if c not in pq.read_schema(files[0][0]).names]
+    if missing:
+        raise CrossMatchError(f"{root} has no ID column(s) {missing}")
+    cells = [(order, pix) for (order, pix, _), fs in zip(parts, files, strict=True) if fs]
+    for rel in _PARTITION_INDEXES:
+        if (root / rel).is_file():
+            _read_index(root / rel, cells)
 
-    # Resolve canonical reference Parquet/Arrow schema (from _common_metadata if it matches
-    # untouched leaf partitions) so any previously-aborted Polars rewrite with nullable mismatch
-    # is also healed automatically without touching clean partitions.
-    ref_arrow_schema: pa.Schema | None = None
-    ref_pq_schema: pq.ParquetSchema | None = None
-    ref_format_version: str | None = None
-    cm_candidates = (root / "dataset" / "_common_metadata", root / "_common_metadata")
-    for cm_path in cm_candidates:
-        if cm_path.is_file():
-            cm_pf = pq.ParquetFile(cm_path)
-            sample_files: list[Path] = []
-            for idx in (0, len(parts) - 1):
-                for sf in _pixel_parquet_files(parts[idx][2])[:1]:
-                    if sf not in sample_files:
-                        sample_files.append(sf)
-            if any(pq.ParquetFile(sf).schema.equals(cm_pf.schema) for sf in sample_files):
-                ref_arrow_schema = cm_pf.schema_arrow
-                ref_pq_schema = cm_pf.schema
-                ref_format_version = cm_pf.metadata.format_version
-            break
-
-    for order, pix, ppath in parts:
-        files = _pixel_parquet_files(ppath)
-        plans: list[dict[str, Any]] = []
-        part_hashes: set[int] = set()
-        dup_found = False
-        check_dup = bool(id_list) and bool(files)
-        for f in files:
-            pf = pq.ParquetFile(f)
-            rel_str = f.relative_to(root).as_posix()
-            b_file = (bdir / rel_str) if bdir is not None else None
-
-            if b_file is not None and b_file.is_file():
-                bpf = pq.ParquetFile(b_file)
-                target_schema = bpf.schema_arrow
-                target_version = bpf.metadata.format_version
-                schema_mismatch = not pf.schema.equals(bpf.schema)
-            elif (
-                ref_arrow_schema is not None
-                and ref_pq_schema is not None
-                and set(ref_arrow_schema.names) == set(pf.schema_arrow.names)
-            ):
-                target_schema = ref_arrow_schema
-                target_version = ref_format_version
-                schema_mismatch = not pf.schema.equals(ref_pq_schema)
-            else:
-                target_schema = pf.schema_arrow
-                target_version = pf.metadata.format_version
-                schema_mismatch = False
-
-            col_names = set(pf.schema_arrow.names)
-            check_hp = (
-                recompute_hp29
-                and hp_col in col_names
-                and ra_col in col_names
-                and dec_col in col_names
-            )
-            check_dup = check_dup and all(c in col_names for c in id_list)
-            scan_cols = list(
-                dict.fromkeys(
-                    [
-                        *((ra_col, dec_col, hp_col) if check_hp else ()),
-                        *(id_list if check_dup else ()),
-                    ]
-                )
-            )
-            hp_bad_count = 0
-            if scan_cols:
-                for batch in pf.iter_batches(batch_size=_BATCH_SIZE, columns=scan_cols):
-                    bdf = cast(pl.DataFrame, pl.from_arrow(batch))
-                    if bdf.height == 0:
-                        continue
-                    if check_hp:
-                        hp_bad_count += int(
-                            _healpix_fix(bdf, ra_col, dec_col, hp_col, hp_order)[0].sum()
-                        )
-                    if check_dup and not dup_found:
-                        # Hash candidates only: the dedup itself compares the real keys.
-                        hashes = np.unique(bdf.select(id_list).hash_rows(seed=0).to_numpy())
-                        before = len(part_hashes)
-                        part_hashes.update(hashes.tolist())
-                        dup_found = len(part_hashes) - before < hashes.size or (
-                            hashes.size < bdf.height
-                        )
-            plans.append(
-                {
-                    "file": f,
-                    "rel": rel_str,
-                    "backup": b_file,
-                    "schema": target_schema,
-                    "version": target_version,
-                    "schema_mismatch": schema_mismatch,
-                    "check_hp": check_hp,
-                    "hp_bad": hp_bad_count,
-                }
-            )
-
-        drops: dict[tuple[int, int], np.ndarray] = {}
-        if check_dup and dup_found:
-            with tempfile.TemporaryDirectory(prefix="xmatcher-dedup-") as tmp:
-                drops = _dedup_losers([files], id_list, exclude_score, Path(tmp) / "keys")[0]
-        for f_idx, plan in enumerate(plans):
-            drop = drops.get((0, f_idx), np.empty(0, dtype=np.int64))
-            n_drop = int(drop.size)
-            if plan["hp_bad"] == 0 and n_drop == 0 and not plan["schema_mismatch"]:
-                continue
-            entry_info: dict[str, Any] = {
-                "file": plan["rel"],
-                "order": order,
-                "pixel": pix,
-                "hp29_fixed": plan["hp_bad"],
-                "dups_dropped": n_drop,
-                "schema_fixed": plan["schema_mismatch"],
-            }
-            touched_files.append(entry_info)
-            total_hp29_fixed += plan["hp_bad"]
-            total_dups_dropped += n_drop
-            total_schema_fixed += int(plan["schema_mismatch"])
-            if dry_run:
-                continue
-
-            f = plan["file"]
-            b_file = plan["backup"]
-            if b_file is not None:
-                b_file.parent.mkdir(parents=True, exist_ok=True)
-                if not b_file.exists():
-                    shutil.copy2(f, b_file)
-
-            df = pl.read_parquet(f)
-            orig_mode = stat.S_IMODE(os.stat(f).st_mode)
-            if plan["hp_bad"]:
-                df = df.with_columns(_healpix_fix(df, ra_col, dec_col, hp_col, hp_order)[1])
-            if n_drop:
-                keep = np.ones(df.height, dtype=bool)
-                keep[drop] = False
-                df = df.filter(pl.Series(keep))
-            _atomic_write_parquet(
-                df,
-                f,
-                arrow_schema=plan["schema"],
-                parquet_version=plan["version"],
-            )
-            os.chmod(f, orig_mode)
-
-    # Refresh metadata if any file was modified and not dry_run.
-    new_nrows: int | None = None
-    if touched_files and not dry_run:
-        if bdir is not None:
-            for mf in ("hats.properties", "properties", *_PARTITION_INDEXES):
-                mp = root / mf
-                if mp.is_file() and not (bdir / mf).exists():
-                    (bdir / mf).parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(mp, bdir / mf)
-        new_nrows, _ = write_dataset_metadata(root, parts)
-        # Rewritten files change size (and counts, after a dedup): every index follows.
-        _update_partition_indexes(root, parts)
-
-        src_props_path = (
-            root / "hats.properties"
-            if (root / "hats.properties").is_file()
-            else root / "properties"
+    repairs: list[_FileRepair] = []
+    for (order, pix, _), part_files in zip(parts, files, strict=True):
+        wrong, may_repeat = _scan_partition(
+            part_files, (ra_col, dec_col, hp_col), hp_order, id_list, recompute_hp29=recompute_hp29
         )
-        base_lines = _parse_properties_lines(src_props_path) if src_props_path.is_file() else []
-        updates: dict[str, str] = {"hats_nrows": str(new_nrows), "hats_version": "v1.0"}
+        drops: dict[tuple[int, int], np.ndarray] = {}
+        if may_repeat:
+            with tempfile.TemporaryDirectory(prefix="xmatcher-dedup-") as tmp:
+                drops = _dedup_losers(
+                    [part_files], id_list, exclude_score, Path(tmp) / "keys"
+                ).losers
+        for i, f in enumerate(part_files):
+            drop = drops.get((0, i), np.empty(0, dtype=np.int64))
+            if wrong[i] or drop.size:
+                repairs.append(_FileRepair(f, order, pix, wrong[i], drop))
+
+    marker = root / _REPAIR_MARKER
+    unfinished = marker.is_file()
+    new_nrows: int | None = None
+    if (repairs or unfinished) and not dry_run:
+        if bdir is not None:
+            data = [(r.path, bdir / r.path.relative_to(root)) for r in repairs]
+            meta = [(root / m, bdir / m) for m in _METADATA_FILES if (root / m).is_file()]
+            for src, dst in data if unfinished else [*data, *meta]:
+                _check_backup(src, dst)
+            for src, dst in [*data, *meta]:
+                _copy_new(src, dst)
+        marker.touch()
+        replaced = 0
+        try:
+            for r in repairs:
+                df = pl.read_parquet(r.path)
+                if r.hp_bad:
+                    df = df.with_columns(_healpix_fix(df, ra_col, dec_col, hp_col, hp_order)[1])
+                if r.drop.size:
+                    keep = np.ones(df.height, dtype=bool)
+                    keep[r.drop] = False
+                    df = df.filter(pl.Series(keep))
+                _replace_parquet(df, r.path)
+                replaced += 1
+        except BaseException:
+            if not (replaced or unfinished):
+                marker.unlink()
+            raise
+
+        # Rewritten files change size (and counts, after a dedup): all metadata follows.
+        new_nrows, _ = write_dataset_metadata(root, parts)
+        _update_partition_indexes(root, parts)
+        legacy = root / "properties"
+        source = root / "hats.properties"
+        if not source.is_file():
+            source = legacy
+        base_lines = _parse_properties_lines(source) if source.is_file() else []
+        updates = {"hats_nrows": str(new_nrows), **_v1_update(base_lines)}
         if epoch is not None:
             updates["hats_coordinate_epoch"] = format_epoch(epoch)
         props_text = _render_properties(base_lines, updates)
+        if legacy.is_file():
+            write_text_atomic(props_text, legacy)
         write_text_atomic(props_text, root / "hats.properties")
-        if (root / "properties").is_file():
-            write_text_atomic(props_text, root / "properties")
+        marker.unlink()
 
     return {
         "action": "repair_partitions_surgical",
         "path": str(root),
         "dry_run": dry_run,
         "partitions_scanned": len(parts),
-        "partitions_modified": len(touched_files),
-        "hp29_rows_fixed": total_hp29_fixed,
-        "duplicate_rows_dropped": total_dups_dropped,
-        "schema_files_fixed": total_schema_fixed,
+        "partitions_modified": len({(r.order, r.pixel) for r in repairs}),
+        "hp29_rows_fixed": sum(r.hp_bad for r in repairs),
+        "duplicate_rows_dropped": sum(int(r.drop.size) for r in repairs),
+        "resumed": unfinished,
         "new_nrows": new_nrows,
-        "touched_files": touched_files,
+        "touched_files": [
+            {
+                "file": r.path.relative_to(root).as_posix(),
+                "order": r.order,
+                "pixel": r.pixel,
+                "hp29_fixed": r.hp_bad,
+                "dups_dropped": int(r.drop.size),
+            }
+            for r in repairs
+        ],
         "elapsed_s": round(time.perf_counter() - t0, 2),
     }
 
 
 # --------------------------------------------------------------------------- #
-# 6. Atomic stage-verify-swap
+# 6. Stage-verify-swap
 # --------------------------------------------------------------------------- #
 def _can_atomic_rename(src_parent: Path, dst_parent: Path) -> bool:
     """Return True iff ``os.replace`` works directly between ``src_parent`` and ``dst_parent``.
@@ -1334,17 +1456,23 @@ def verify_and_swap_staged_tree(
     id_cols: Sequence[str] | None = None,
     epoch: float | None = None,
     sample_parts: int | None = None,
-    chmod_public: bool = True,
+    chmod_public: bool = False,
     allow_warn: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Run 6-layer ``qa_hats`` on ``staged_path`` and atomically swap into ``target_path``.
+    """Run 6-layer ``qa_hats`` on ``staged_path`` and swap it into ``target_path``.
 
     Refuses to swap if any QA layer reports ``FAIL`` (and unless
     ``allow_warn=True``, requires strict ``PASS`` on all 6 layers L1–L6).
     Handles cross-filesystem staging cleanly by copying onto a hidden sibling
-    under ``target_path.parent`` before executing the same-filesystem atomic
-    ``os.replace`` swap with automatic rollback on error.
+    under ``target_path.parent`` before the swap, which is two renames on one
+    filesystem: the target to the backup, then the new tree into its place
+    (the backup is renamed back if that fails).
+
+    An existing target is kept at ``backup_path`` (by default a dated sibling
+    of the target), which must not exist yet. ``chmod_public`` makes the
+    staged tree world-readable first. A dry run only runs the QA: it changes
+    no file and no permission.
     """
     staged = Path(staged_path).expanduser().resolve()
     target = Path(target_path).expanduser().resolve()
@@ -1365,13 +1493,18 @@ def verify_and_swap_staged_tree(
             f"verify_and_swap_staged_tree: the backup {backup} must not be, lie inside or "
             f"contain the target {target} or the staged tree {staged}"
         )
-    assert_writable(staged, "verify_and_swap_staged_tree staged tree")
     if not dry_run:
+        assert_writable(staged, "verify_and_swap_staged_tree staged tree")
         assert_writable(target, "verify_and_swap_staged_tree target")
         assert_writable(backup, "verify_and_swap_staged_tree backup")
+    if backup.exists() or backup.is_symlink():
+        raise CrossMatchError(
+            f"verify_and_swap_staged_tree: the backup path {backup} already exists; "
+            "choose a new one"
+        )
 
-    if chmod_public:
-        fix_acl_public(staged, dry_run=False)
+    if chmod_public and not dry_run:
+        fix_acl_public(staged)
 
     report = qa_hats(
         staged,
@@ -1380,7 +1513,7 @@ def verify_and_swap_staged_tree(
         epoch=epoch,
         gaia_ref=gaia_ref,
         sample_parts=sample_parts,
-        expect_acl="public" if chmod_public else None,
+        expect_acl="public" if chmod_public and not dry_run else None,
     )
     verdict = report["overall_verdict"]
     qa_ok = verdict == "PASS" or (allow_warn and verdict == "WARN")
@@ -1402,6 +1535,14 @@ def verify_and_swap_staged_tree(
         }
 
     target.parent.mkdir(parents=True, exist_ok=True)
+    had_target = target.exists()
+    if had_target and not (
+        backup.parent.is_dir() and _can_atomic_rename(target.parent, backup.parent)
+    ):
+        raise CrossMatchError(
+            f"verify_and_swap_staged_tree: {target} cannot be renamed to the backup {backup}; "
+            "choose a backup path in an existing directory of the same filesystem"
+        )
 
     # Ensure the directory we rename into `target` can be atomically os.replace()'d
     # into `target.parent` (guards against CephFS cross-quota EXDEV even when st_dev matches).
@@ -1410,18 +1551,14 @@ def verify_and_swap_staged_tree(
         temp_sibling: Path | None = None
     else:
         temp_sibling = target.parent / f".{target.name}.new-{os.getpid()}-{secrets.token_hex(4)}"
-        if temp_sibling.exists():
-            shutil.rmtree(temp_sibling)
-        shutil.copytree(staged, temp_sibling)
-        if chmod_public:
-            fix_acl_public(temp_sibling, dry_run=False)
         ready_src = temp_sibling
 
-    had_target = target.exists()
     try:
+        if temp_sibling is not None:
+            shutil.copytree(staged, temp_sibling)
+            if chmod_public:
+                fix_acl_public(temp_sibling)
         if had_target:
-            if backup.exists():
-                shutil.rmtree(backup)
             os.replace(target, backup)
         try:
             os.replace(ready_src, target)

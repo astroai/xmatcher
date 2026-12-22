@@ -196,7 +196,7 @@ def _is_ivar(name: str) -> bool:
 def _is_string_photometry(name: str) -> bool:
     """True when a string column named ``name`` looks like photometry stored as text.
 
-    Layer 1 flags these columns, and ``repair_string_photometry_tree`` casts them.
+    Layer 1 flags these columns.
     """
     tokens = _name_tokens(name)
     phot = "class_star" in name.lower() or any(

@@ -576,7 +576,7 @@ to a deterministic sample. The exit status is `0` for PASS or WARN, `1` when
 any layer fails, and `2` when the check cannot run (a missing tree, an
 unreadable file, a read-only output directory or invalid options). The same
 checks run from Python as `xmatcher.qa_hats` (see the
-[API](api.md#hats-quality-checks-and-repair)).
+[API](api.md#hats-quality-checks)).
 
 ```bash
 xmatcher qa-hats <hats_dir> --output-dir DIR [options]
