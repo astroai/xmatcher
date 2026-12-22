@@ -274,6 +274,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   tree; each partition keeps its own.
 - `ray-union` and `ray-anchor` accept relative input and output paths on a
   cluster whose workers run in another directory: the driver resolves them.
+- `ray-union` and `ray-anchor` report a missing coordinate, error or motion
+  column, or `skyerr`/`skyellipse` without positional errors, before mirroring
+  any input and without creating the output directory, naming the catalogue and
+  the option. It was a traceback from the conversion or from a worker.
+- `ray-union` with `pm_prior_magnitude_column` ignored the magnitude of every
+  catalogue but the first when both had a column of that name. A name no
+  catalogue has is an error.
 
 ### Changed
 

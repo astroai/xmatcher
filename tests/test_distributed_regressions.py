@@ -9,7 +9,7 @@ import pytest
 
 from tests.test_ray_union import _pixeled_catalogue
 from xmatcher import alignment, hats_native, matchers, positions, ray_union
-from xmatcher.exceptions import CrossMatchError
+from xmatcher.exceptions import CrossMatchError, InputError
 from xmatcher.hats_properties import hats_dir
 from xmatcher.healpix import healpix
 
@@ -1353,3 +1353,109 @@ def test_ray_engines_give_workers_absolute_paths(tmp_path, monkeypatch, engine):
     assert checked["out_dir"] == tmp_path / "out"
     assert checked["paths"] == [tmp_path / "a", tmp_path / "b"]
     assert [cat.root for cat in planned[0]] == [str(tmp_path / "a"), str(tmp_path / "b")]
+
+
+@pytest.mark.parametrize("engine", ["ray-union", "ray-anchor"])
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"ra_column_3": "RAJ"}, r"Catalogue 3 \('c'\) has no column 'RAJ': set ra_column_3 to"),
+        (
+            {"epoch_column_1": "t", "id_column_1": "id"},
+            r"Catalogue 1 \('a'\) .* 't': set epoch_col",
+        ),
+    ],
+)
+def test_ray_engines_check_columns_before_mirroring(
+    tmp_path, monkeypatch, engine, options, message
+):
+    """A wrong column name is reported at once: no input is mirrored and no
+    output directory is made."""
+    from xmatcher import CrossMatch, mirror
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("mirrored before the columns were checked")
+
+    monkeypatch.setattr(mirror, "ensure_mirrored", unexpected)
+    paths = []
+    for name in "abc":
+        paths.append(tmp_path / f"{name}.parquet")
+        pl.DataFrame({"id": [1], "ra": [10.0], "dec": [0.0]}).write_parquet(paths[-1])
+    out = tmp_path / "out.hats"
+    with pytest.raises(InputError, match=message + ".*Its columns are: id, ra, dec"):
+        CrossMatch().crossmatch_multi(
+            paths, output_file=out, engine=engine, target_epoch=2000.0, epoch_1=2016.0,
+            pm_prior=engine == "ray-union", **options
+        )  # fmt: skip
+    assert not out.exists()
+
+
+def test_ray_union_checks_what_each_input_offers_before_mirroring(tmp_path, monkeypatch):
+    from xmatcher import CrossMatch, mirror
+    from xmatcher.exceptions import OptionError
+
+    monkeypatch.setattr(mirror, "ensure_mirrored", None)
+    good, bare = tmp_path / "good.parquet", tmp_path / "bare.csv"
+    frame = pl.DataFrame({"id": [1], "ra": [10.0], "dec": [0.0], "e": [0.1]})
+    frame.write_parquet(good)
+    pl.DataFrame({"name": ["x"], "foo": [10.0], "bar": [5.0]}).write_csv(bare)
+
+    def union(*inputs, **options):
+        CrossMatch().union_match(
+            list(inputs), output_file=tmp_path / "out.hats", engine="ray-union", **options
+        )
+
+    with pytest.raises(InputError, match=r"set ra_column_2, dec_column_2 to .*name, foo, bar\."):
+        union(good, bare)
+    with pytest.raises(OptionError, match=r"catalogue 2 \('good'\) has none. Set ra_err_column_2"):
+        union(good, good, matcher="skyerr", ra_err_column_1="e", dec_err_column_1="e")
+    with pytest.raises(InputError, match=r"catalogue 2 \('.*'\) is an in-memory table"):
+        union(good, frame)
+    assert not (tmp_path / "out.hats").exists()
+
+
+def test_union_planner_checks_the_columns_of_a_tree(tmp_path):
+    """The schema of a remote catalogue is known once it is mirrored."""
+    frame = pl.DataFrame({"ra": [10.0], "dec": [0.0], "g": [15.0]})
+    good = _pixeled_catalogue(tmp_path / "a", "a", frame, 1)
+    wrong = dataclasses.replace(good, pm_ra_column="pmra", pm_dec_column="pmdec", epoch=2016.0)
+    with pytest.raises(InputError, match=r"'pmra', 'pmdec': set pm_ra_column_2, pm_dec_column_2"):
+        _plan([good, wrong], tmp_path / "out", target_epoch=2000.0)
+    _plan([good, wrong], tmp_path / "out")  # without a target epoch it is not read
+    with pytest.raises(InputError, match="pm_prior_magnitude_column 'z' is in none of"):
+        _plan(
+            [good, good],
+            tmp_path / "out",
+            target_epoch=2000.0,
+            pm_prior=True,
+            pm_prior_magnitude_column="z",
+        )
+
+
+def test_union_magnitude_prior_reads_a_renamed_column(tmp_path):
+    """Both catalogues hold ``g``: the second's is ``g_2`` in the output, and its
+    drift prior still depends on it."""
+    sources = [
+        dataclasses.replace(
+            _pixeled_catalogue(
+                tmp_path / name, name, pl.DataFrame({"ra": [10.0], "dec": [0.0], "g": [g]}), 1
+            ),
+            epoch=2016.0,
+            default_pos_error_arcsec=0.001,
+        )
+        for name, g in (("bright", 10.0), ("faint", 22.0))
+    ]
+    plan = _plan(
+        sources,
+        tmp_path / "out",
+        matcher="skyerr",
+        target_epoch=2000.0,
+        pm_prior=True,
+        pm_prior_magnitude_column="g",
+    )
+    bright, faint = (
+        ray_union._extract_matcher_err(ray_union._cat_frame(cat, [0], plan), cat, "skyerr")[0]
+        for cat in plan.catalogues
+    )
+    assert bright == pytest.approx(10.0 * faint, rel=0.01)
+    assert "g_2" in ray_union._alignment_columns(plan.catalogues[1])

@@ -87,6 +87,7 @@ from .ray_union import (
     _row_count,
     _sweep_temporaries,
     _validate_partition_inventory,
+    check_columns,
 )
 from .sources import CatalogueSource
 from .storage import LocalStorage, open_storage
@@ -222,7 +223,8 @@ def _safe_tag(name: str, used: set[str]) -> str:
     return tag
 
 
-def _required_columns(src: CatalogueSource) -> list[str]:
+def required_columns(src: CatalogueSource) -> list[str]:
+    """The columns ``src`` declares: the output carries them all."""
     out: list[str] = []
     for value in (
         src.id_column,
@@ -245,30 +247,25 @@ def _required_columns(src: CatalogueSource) -> list[str]:
 
 
 def _selected_columns(
-    src: CatalogueSource, schema: dict[str, pl.DataType], *, label: str
+    src: CatalogueSource, number: int, schema: dict[str, pl.DataType]
 ) -> list[str]:
     columns = list(src.default_columns or schema)
     missing = sorted({c for c in columns if c not in schema})
     if missing:
         raise CrossMatchError(
-            f"catalogue '{label}': default_columns name columns missing from the HATS "
+            f"catalogue '{src.name}': default_columns name columns missing from the HATS "
             f"schema: {', '.join(missing)}"
         )
-    for column in _required_columns(src):
-        if column not in columns:
-            if column not in schema:
-                raise CrossMatchError(
-                    f"catalogue '{label}': required column '{column}' is missing from the "
-                    "HATS schema"
-                )
-            columns.append(column)
+    required = required_columns(src)
+    check_columns(src, number, schema, required)
     # Keep the source order after the requested/default projection.
-    selected = set(columns)
+    selected = {*columns, *required}
     return [c for c in schema if c in selected]
 
 
 def _build_catalogue_plan(
     src: CatalogueSource,
+    number: int,
     *,
     tag: str,
     is_anchor: bool,
@@ -312,13 +309,9 @@ def _build_catalogue_plan(
     if not inferred_ra or not inferred_dec:
         from .astro_utils import find_coord_columns
 
-        try:
-            inferred_ra, inferred_dec = find_coord_columns(list(schema))
-        except Exception as exc:  # noqa: BLE001 - name the catalogue below
-            raise CrossMatchError(
-                f"catalogue '{src.name}': cannot infer RA/Dec columns; pass ra_column_<n>/dec_column_<n> "
-                "(CLI: --ra-column-<n>/--dec-column-<n>) or a configured catalogue entry"
-            ) from exc
+        found_ra, found_dec = find_coord_columns(list(schema))
+        inferred_ra = inferred_ra or found_ra or "ra"
+        inferred_dec = inferred_dec or found_dec or "dec"
     inferred_id = src.id_column
     if inferred_id is None:
         for candidate in (
@@ -345,7 +338,7 @@ def _build_catalogue_plan(
         dec_column=inferred_dec,
         id_column=inferred_id,
     )
-    cols = _selected_columns(src, schema, label=src.name)
+    cols = _selected_columns(src, number, schema)
     schema = {c: schema[c] for c in cols}
 
     final_cols: list[str] = []
@@ -362,24 +355,10 @@ def _build_catalogue_plan(
     mapping = dict(zip(cols, final_cols, strict=True))
 
     def mapped(value: str | None) -> str | None:
-        return mapping.get(value, value) if value else None
-
-    ra = mapped(src.ra_column or "ra")
-    dec = mapped(src.dec_column or "dec")
-    if ra not in final_cols or dec not in final_cols:
-        raise CrossMatchError(
-            f"catalogue '{src.name}': RA/Dec columns '{src.ra_column}'/'{src.dec_column}' "
-            "are not in the selected projection"
-        )
-    id_col = mapped(src.id_column)
-    if is_anchor and src.id_column is not None and id_col != anchor_id_name:
-        raise CrossMatchError(
-            f"catalogue '{src.name}': anchor id column '{src.id_column}' did not map to "
-            f"'{anchor_id_name}'"
-        )
+        return mapping[value] if value else None
 
     cov = (
-        {k: mapping.get(v, v) for k, v in src.astrometric_covariance_columns.items()}
+        {k: mapping[v] for k, v in src.astrometric_covariance_columns.items()}
         if src.astrometric_covariance_columns
         else None
     )
@@ -387,8 +366,8 @@ def _build_catalogue_plan(
         name=src.name,
         root=str(storage.root) if isinstance(storage, LocalStorage) else root,
         rel=rel,
-        ra=ra,
-        dec=dec,
+        ra=mapping[inferred_ra],
+        dec=mapping[inferred_dec],
         partitions=parts,
         cols=cols,
         final_cols=final_cols,
@@ -503,6 +482,7 @@ def build_anchor_plan(
         )
     anchor_plan = _build_catalogue_plan(
         anchor,
+        1,
         tag="anchor",
         is_anchor=True,
         anchor_id_name=anchor_id_name,
@@ -524,13 +504,14 @@ def build_anchor_plan(
     survey_plans = [
         _build_catalogue_plan(
             source,
+            number,
             tag=tag,
             is_anchor=False,
             anchor_id_name=anchor_id_name,
             cache_root=cache_root,
             used=names,
         )
-        for source, tag in zip(surveys, tags, strict=True)
+        for number, (source, tag) in enumerate(zip(surveys, tags, strict=True), start=2)
     ]
 
     if motion_halo_arcsec is None:

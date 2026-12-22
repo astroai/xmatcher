@@ -1104,6 +1104,11 @@ types (on local and `vos:` roots); an unreadable footer is an error naming the
 file. A partition too large for `--task-rows`/`--chunk-memory-gb` stops
 planning: re-tile that input with `xmatcher convert --hats-split-rows`.
 
+Inputs and the cluster are checked before anything is mirrored and before the
+output directory is made. A column the match reads and a catalogue lacks is an
+error naming the catalogue, the option and the columns it has. The columns of a
+remote catalogue are checked once it is mirrored.
+
 Tuning options: `--task-rows` (target rows per Ray chunk, default 2,000,000),
 `--max-combinations-per-source` (counterpart combinations per source, default 10,000),
 `--chunk-memory-gb` (largest estimated task memory, from the column types, default 8.0),

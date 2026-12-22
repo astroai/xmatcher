@@ -133,6 +133,37 @@ def _ray_union_takes(
     )
 
 
+def _check_ray_inputs(
+    sources: list[CatalogueSource],
+    engine: str,
+    needed: Callable[[CatalogueSource, int], Iterable[str]],
+) -> None:
+    """Check the inputs of a distributed match before any is mirrored.
+
+    ``needed`` gives the columns the engine reads of a catalogue. A remote
+    catalogue's own columns are known once it is mirrored: the planner checks
+    those.
+    """
+    from .ray_union import check_columns  # noqa: PLC0415
+
+    for number, src in enumerate(sources, start=1):
+        if src.is_local and src.path is None:
+            raise InputError(
+                f"engine='{engine}' reads files, and catalogue {number} ('{src.name}') is an "
+                "in-memory table: write it to Parquet and give its path."
+            )
+        ra, dec = src.ra_column, src.dec_column
+        local = src.is_local or (
+            src.access_method == "hats" and not is_remote_hats_uri(src.access_identifier)
+        )
+        if local:
+            ra, dec = _position_columns(src)
+        src = replace(src, ra_column=ra, dec_column=dec)
+        columns = needed(src, number)
+        if local:
+            check_columns(src, number, _source_columns(src), columns)
+
+
 # Keywords N-way association reads besides the per-catalogue ones; values
 # that leave an option at its default are not a request.
 _NWAY_PARAMS = frozenset(
@@ -1160,26 +1191,34 @@ class CrossMatch:
         features = _multi_features(catalogues, params, find="all", join_type="1or2")
         capabilities.require("ray-union", features)
         matcher = features["matcher"]
-        if params.get("target_epoch") is not None:
-            pre_sources = [
-                self.catalogues.resolve_source(cat, _side_overrides(params, i))
-                for i, cat in enumerate(catalogues, start=1)
-            ]
-            has_motion = any(
-                (s.epoch is not None or s.epoch_column is not None)
-                and ((s.pm_ra_column and s.pm_dec_column) or bool(params.get("pm_prior")))
-                for s in pre_sources
-            )
-            if not has_motion:
-                raise CrossMatchError(
-                    "engine='ray-union' motion alignment requires source epoch and "
-                    "proper-motion metadata (or pm_prior with epoch)."
-                )
 
         from . import ray_cluster, ray_union
         from .mirror import ensure_mirrored, locate_mirrored
 
-        # A stopped cluster or a missing token is reported before mirroring.
+        # What is wrong with the inputs or the cluster is reported before
+        # mirroring, and before the output directory is made.
+        sources = [
+            self.catalogues.resolve_source(cat, _side_overrides(params, i))
+            for i, cat in enumerate(catalogues, start=1)
+        ]
+        _validate_coordinate_frames(sources, target_epoch=params.get("target_epoch"))
+        if params.get("target_epoch") is not None and not any(
+            (s.epoch is not None or s.epoch_column is not None)
+            and ((s.pm_ra_column and s.pm_dec_column) or bool(params.get("pm_prior")))
+            for s in sources
+        ):
+            raise CrossMatchError(
+                "engine='ray-union' motion alignment requires source epoch and "
+                "proper-motion metadata (or pm_prior with epoch)."
+            )
+        spec = MatchSpec(
+            matcher=matcher,
+            target_epoch=params.get("target_epoch"),
+            pm_prior=bool(params.get("pm_prior")),
+        )
+        _check_ray_inputs(
+            sources, "ray-union", lambda src, number: ray_union.union_columns(src, number, spec)
+        )
         ray_cluster.check_target("ray-union")
         from .storage import all_cache_roots, assert_headroom, assert_writable, community_roots
 
@@ -1285,27 +1324,8 @@ class CrossMatch:
             attempt += 1
             try:
                 _append_run("attempt_start", attempt=attempt)
-                # Per-catalogue column overrides like MatchRequest.from_params
-                # (``<key>_<n>`` applies to catalogue n); extras beyond catalogue 2
-                # resolve like the sequential path — with no overrides.
-                sources: list[CatalogueSource] = []
-                for i, cat in enumerate(catalogues, start=1):
-                    overrides = _side_overrides(params, i)
-                    sources.append(self.catalogues.resolve_source(cat, overrides))
-                _validate_coordinate_frames(sources, target_epoch=params.get("target_epoch"))
-                if params.get("target_epoch") is not None:
-                    has_motion = any(
-                        (s.epoch is not None or s.epoch_column is not None)
-                        and ((s.pm_ra_column and s.pm_dec_column) or bool(params.get("pm_prior")))
-                        for s in sources
-                    )
-                    if not has_motion:
-                        raise CrossMatchError(
-                            "engine='ray-union' motion alignment requires source epoch and "
-                            "proper-motion metadata (or pm_prior with epoch)."
-                        )
                 if not params.get("no_sync"):
-                    sources = [
+                    trees = [
                         ensure_mirrored(
                             src,
                             cache_root=cache_root,
@@ -1332,6 +1352,7 @@ class CrossMatch:
                     from .mirror import _mirrored_source
                     from .storage import open_storage
 
+                    trees = list(sources)
                     for i, src in enumerate(sources):
                         if src.access_method == "tap" or (
                             src.access_method == "hats"
@@ -1340,10 +1361,10 @@ class CrossMatch:
                             root, rel = locate_mirrored(
                                 src, cache_roots=roots, read_roots=read_roots
                             )
-                            sources[i] = _mirrored_source(src, open_storage(root), rel, root)
-                _append_run("mirror_done", attempt=attempt, sources=[s.name for s in sources])
+                            trees[i] = _mirrored_source(src, open_storage(root), rel, root)
+                _append_run("mirror_done", attempt=attempt, sources=[s.name for s in trees])
                 ray_union.ray_union_match(
-                    sources,
+                    trees,
                     sep_arcsec=float(params.get("radius_arcsec", DEFAULT_RADIUS_ARCSEC)),
                     output_file=engine_output,
                     task_rows=params.get("task_rows"),
@@ -1409,8 +1430,17 @@ class CrossMatch:
         from . import ray_anchor, ray_cluster
         from .mirror import _mirrored_source, ensure_mirrored, locate_mirrored
 
-        # Without Ray the partitions run serially here; with it, a stopped
-        # cluster or a missing token is reported before mirroring.
+        # What is wrong with the inputs or the cluster is reported before
+        # mirroring, and before the output directory is made. Without Ray the
+        # partitions run serially here.
+        sources = [
+            self.catalogues.resolve_source(cat, _side_overrides(params, i))
+            for i, cat in enumerate(catalogues, start=1)
+        ]
+        _validate_coordinate_frames(sources, target_epoch=params.get("target_epoch"))
+        _check_ray_inputs(
+            sources, "ray-anchor", lambda src, _number: ray_anchor.required_columns(src)
+        )
         if importlib.util.find_spec("ray") is not None:
             ray_cluster.check_target("ray-anchor")
         from .storage import all_cache_roots, assert_headroom, assert_writable, community_roots
@@ -1444,11 +1474,6 @@ class CrossMatch:
         def progress(msg: str) -> None:
             if progress_cb:
                 progress_cb(msg)
-
-        sources: list[CatalogueSource] = []
-        for i, cat in enumerate(catalogues, start=1):
-            sources.append(self.catalogues.resolve_source(cat, _side_overrides(params, i)))
-        _validate_coordinate_frames(sources, target_epoch=params.get("target_epoch"))
 
         if not params.get("no_sync"):
             sources = [

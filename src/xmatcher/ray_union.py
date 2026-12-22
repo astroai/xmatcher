@@ -63,9 +63,9 @@ import os
 import shutil
 import tempfile
 import time
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -73,7 +73,7 @@ import numpy as np
 import polars as pl
 
 from . import alignment, matchers, positions, ray_cluster
-from .exceptions import CrossMatchError
+from .exceptions import CrossMatchError, InputError, OptionError
 from .hats_native import _pixel_parquet_files
 from .hats_properties import (
     TREE_METADATA,
@@ -83,6 +83,8 @@ from .hats_properties import (
     write_hats_metadata,
 )
 from .healpix import HEALPIX29, healpix29
+from .matchers import MatchSpec
+from .side_options import SIDE_SOURCE_OPTIONS
 from .sources import CatalogueSource
 from .storage import LocalStorage, Storage, durable_replace, open_storage
 
@@ -161,6 +163,8 @@ class CataloguePlan:
     radial_velocity_column: str | None = None
     frame: str = "icrs"
     epoch_unit: str = "jyear"  # what epoch_column holds (jyear, jd or mjd)
+    #: The plan's ``pm_prior_magnitude_column``, when this catalogue has it.
+    pm_prior_magnitude_column: str | None = None
 
 
 @dataclass
@@ -203,7 +207,6 @@ class UnionPlan:
     max_error: float = 1.0
     target_epoch: float | None = None
     pm_prior: bool = False
-    pm_prior_magnitude_column: str | None = None
     require_motion: bool = False
 
 
@@ -377,6 +380,56 @@ def _catalogue_root(src: CatalogueSource, cache_root: str | None) -> tuple[str, 
         root = _absolute_root(root)
         assert_sync_complete(Path(root))
     return root, ""
+
+
+def check_columns(
+    src: CatalogueSource,
+    number: int,
+    columns: Collection[str],
+    needed: Iterable[str],
+) -> None:
+    """Raise when catalogue ``number`` lacks a ``needed`` column.
+
+    ``columns`` are the ones its data holds.  The message names the options
+    that give the missing ones.
+    """
+    missing = [name for name in dict.fromkeys(needed) if name not in columns]
+    if not missing:
+        return
+    declared = {
+        getattr(src, key): f"{key}_{number}"
+        for key in SIDE_SOURCE_OPTIONS
+        if key.endswith("_column")
+    }
+    options = dict.fromkeys(
+        declared.get(name, f"astrometric_covariance_columns_{number}") for name in missing
+    )
+    shown = ", ".join(list(columns)[:_LISTED_COLUMNS])
+    if len(columns) > _LISTED_COLUMNS:
+        shown += f" and {len(columns) - _LISTED_COLUMNS} more"
+    raise InputError(
+        f"Catalogue {number} ('{src.name}') has no column "
+        f"{', '.join(repr(name) for name in missing)}: set {', '.join(options)} to what the "
+        f"catalogue calls it. Its columns are: {shown}."
+    )
+
+
+#: Column names an error message lists before it counts the rest.
+_LISTED_COLUMNS = 30
+
+
+def union_columns(src: CatalogueSource, number: int, spec: MatchSpec) -> list[str]:
+    """The columns of catalogue ``number`` a union with ``spec`` reads.
+
+    ``skyerr`` and ``skyellipse`` need positional errors of every catalogue.
+    """
+    if spec.matcher in ("skyerr", "skyellipse") and not matchers._has_error_info(src):
+        raise OptionError(
+            f"matcher={spec.matcher!r} needs the positional errors of every catalogue; catalogue "
+            f"{number} ('{src.name}') has none. Set ra_err_column_{number}/dec_err_column_{number} "
+            f"(or default_pos_error_arcsec_{number})."
+        )
+    return list(matchers.match_columns(src, spec, side=min(number, 2) - 1))
 
 
 def _list_partitions(rel: str, storage: Storage) -> list[PartitionPlan]:
@@ -668,6 +721,13 @@ def build_union_plan(
     task_rows = int(task_rows)
     chunk_memory_gb = float(chunk_memory_gb)
 
+    spec = MatchSpec(
+        radius_arcsec=float(sep_arcsec),
+        matcher=matcher,
+        max_error=float(max_error),
+        target_epoch=target_epoch,
+        pm_prior=pm_prior,
+    )
     catalogues: list[CataloguePlan] = []
     used: set[str] = set(_FIXED_COLS)
 
@@ -715,6 +775,13 @@ def build_union_plan(
                 f"({root!r}/{schema_rel!r}); the union plan needs each catalogue's "
                 "column list before it starts. Check the cache copy is readable."
             )
+        # HATS trees name their coordinates (PS1 raMean, ZTF objra).
+        src = replace(
+            src,
+            ra_column=src.ra_column or props.get("hats_col_ra") or "ra",
+            dec_column=src.dec_column or props.get("hats_col_dec") or "dec",
+        )
+        check_columns(src, ci + 1, cols, union_columns(src, ci + 1, spec))
         final_cols: list[str] = []
         for col in cols:
             while col in used:
@@ -738,19 +805,13 @@ def build_union_plan(
             else None
         )
 
-        # HATS trees name their coordinates (PS1 raMean, ZTF objra).
-        ra_orig = src.ra_column or props.get("hats_col_ra") or "ra"
-        dec_orig = src.dec_column or props.get("hats_col_dec") or "dec"
-        ra_final = final_cols[cols.index(ra_orig)] if ra_orig in cols else ra_orig
-        dec_final = final_cols[cols.index(dec_orig)] if dec_orig in cols else dec_orig
-
         catalogues.append(
             CataloguePlan(
                 name=src.name,
                 root=str(storage.root) if isinstance(storage, LocalStorage) else root,
                 rel=rel,
-                ra=ra_final,
-                dec=dec_final,
+                ra=col_map[str(src.ra_column)],
+                dec=col_map[str(src.dec_column)],
                 partitions=parts,
                 cols=cols,
                 final_cols=final_cols,
@@ -769,7 +830,14 @@ def build_union_plan(
                 radial_velocity_column=_map_col(src.radial_velocity_column),
                 frame=src.frame or "icrs",
                 epoch_unit=src.epoch_unit,
+                pm_prior_magnitude_column=col_map.get(pm_prior_magnitude_column or ""),
             )
+        )
+
+    if pm_prior_magnitude_column and not any(c.pm_prior_magnitude_column for c in catalogues):
+        raise InputError(
+            f"pm_prior_magnitude_column '{pm_prior_magnitude_column}' is in none of the "
+            f"catalogues {', '.join(repr(cat.name) for cat in catalogues)}."
         )
 
     if target_epoch is not None:
@@ -787,7 +855,6 @@ def build_union_plan(
             max_error=float(max_error),
             target_epoch=float(target_epoch),
             pm_prior=pm_prior,
-            pm_prior_magnitude_column=pm_prior_magnitude_column,
             require_motion=require_motion,
         )
         items = [
@@ -885,7 +952,6 @@ def build_union_plan(
                     {ci: rows_of(ci, [pi])} | {k: rows_of(k, v) for k, v in higher.items()},
                     out_row_bytes,
                     target_epoch,
-                    pm_prior_magnitude_column,
                 )
                 check_memory(f"Catalogue '{catalogues[ci].name}' partition {part.rel}", memory)
                 rest.append(RestPlan(cat=ci, part_idx=pi, cand_idx=higher, memory_bytes=memory))
@@ -903,7 +969,6 @@ def build_union_plan(
         max_error=float(max_error),
         target_epoch=float(target_epoch) if target_epoch is not None else None,
         pm_prior=bool(pm_prior),
-        pm_prior_magnitude_column=pm_prior_magnitude_column,
         require_motion=require_motion,
     )
 
@@ -993,7 +1058,7 @@ def _align(frame: pl.DataFrame, cat: CataloguePlan, plan: UnionPlan) -> pl.DataF
         target_epoch,
         matcher=plan.matcher,
         pm_prior=plan.pm_prior,
-        magnitude_column=plan.pm_prior_magnitude_column,
+        magnitude_column=cat.pm_prior_magnitude_column,
         require_motion=plan.require_motion,
     )
     frame = alignment.with_moved_position(frame, _plan_source(cat))
@@ -1022,9 +1087,8 @@ def _moves(cat: CataloguePlan, target_epoch: float | None) -> bool:
     )
 
 
-def _alignment_columns(cat: CataloguePlan, magnitude_column: str | None) -> list[str]:
-    """The final columns :func:`_align` and the matchers read for ``cat``
-    (``magnitude_column``: the plan's ``pm_prior_magnitude_column``)."""
+def _alignment_columns(cat: CataloguePlan) -> list[str]:
+    """The final columns :func:`_align` and the matchers read for ``cat``."""
     used = {
         cat.ra,
         cat.dec,
@@ -1036,7 +1100,7 @@ def _alignment_columns(cat: CataloguePlan, magnitude_column: str | None) -> list
         cat.ra_err_column,
         cat.dec_err_column,
         cat.corr_column,
-        magnitude_column,
+        cat.pm_prior_magnitude_column,
         *(cat.astrometric_covariance_columns or {}).values(),
     }
     return [col for col in cat.final_cols if col in used]
@@ -1049,7 +1113,7 @@ def _partition_motion_deg(plan: UnionPlan, ci: int, pi: int) -> float:
     :func:`_align`, exactly as a chunk task will.
     """
     cat = plan.catalogues[ci]
-    frame = _read_cat(cat, [pi], _alignment_columns(cat, plan.pm_prior_magnitude_column))
+    frame = _read_cat(cat, [pi], _alignment_columns(cat))
     if not frame.height:
         return 0.0
     moved = _align(frame, cat, plan)
@@ -1335,7 +1399,6 @@ def _rest_memory_bytes(
     rows: dict[int, int],
     out_row_bytes: int,
     target_epoch: float | None,
-    magnitude_column: str | None,
 ) -> int:
     """Estimated bytes of one rest task's data (the process baseline excluded).
 
@@ -1347,7 +1410,7 @@ def _rest_memory_bytes(
     for k, n in rows.items():
         if k != centre:
             cat = catalogues[k]
-            used = _alignment_columns(cat, magnitude_column)
+            used = _alignment_columns(cat)
             total += n * _pool_row_bytes(cat, target_epoch, used)
     return int(total)
 
@@ -1823,7 +1886,7 @@ def _run_rest(plan: UnionPlan, rest: RestPlan) -> dict[str, Any]:
     for k in partner_globals:
         other = plan.catalogues[k]
         # Only positions (and their errors) of a partner are needed here.
-        used = _alignment_columns(other, plan.pm_prior_magnitude_column)
+        used = _alignment_columns(other)
         pf = _align(_read_cat(other, rest.cand_idx[k], used), other, plan)
         pool_errs.append(_extract_matcher_err(pf, other, plan.matcher))
         pools.append(
