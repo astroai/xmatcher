@@ -1085,6 +1085,8 @@ declared spatial columns. `hats_coordinate_epoch` is their epoch: the target
 epoch, or the catalogues' own when they all share one.
 The output's order-29 index is computed from those routing coordinates. Any
 input index is kept under a catalogue suffix.
+The tree has the tiles of the first catalogue (the first with any rows). Rows
+outside them fill the largest cells that hold at most a million rows each.
 `_src_cats` records the contributing catalogues and `sep_arcsec` the
 separation of the closest counterpart (null in a row of one catalogue).
 

@@ -62,6 +62,7 @@ import os
 import shutil
 import tempfile
 import time
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
@@ -93,6 +94,10 @@ DEFAULT_TASK_ROWS = 2_000_000
 DEFAULT_CHUNK_MEMORY_GB = 8.0
 DEFAULT_MAX_TUPLES = 10_000
 _HUB_BLOCK = 50_000  # centre rows per distance batch
+#: Most rows of an output tile outside the first catalogue's tiles, and the
+#: HEALPix order their rows are counted at (deeper if those tiles are).
+_OUTSIDE_TILE_ROWS = 1_000_000
+_OUTSIDE_COUNT_ORDER = 8
 #: Output rows one centre row is expected to emit, for the output-block
 #: allowance of a task's memory estimate (see :func:`_block_rows`).  A denser
 #: block is split, never refused, so this sizes memory, not correctness.
@@ -1905,40 +1910,55 @@ def _run_rest(plan: UnionPlan, rest: RestPlan) -> dict[str, Any]:
     return {"key": rest.key, "rows": table.height, "stats": stats}
 
 
-def _hub_router(
-    hub_parts: Sequence[PartitionPlan], max_hub_order: int
-) -> Callable[[np.ndarray], tuple[np.ndarray, np.ndarray]]:
-    """Route an order-29 NESTED index to a hub partition or an outside pixel.
+def _tile_router(tiles: Sequence[tuple[int, int]]) -> Callable[[np.ndarray], np.ndarray]:
+    """Map order-29 NESTED indices to positions in ``tiles`` (``(order, pixel)``).
 
-    ``outside pixel`` is the row's pixel at ``max_hub_order`` when no hub
-    partition contains it (``-1`` otherwise); hub index ``-1`` marks rows
-    outside the hub footprint.  The deepest containing partition wins.
-
-    One sorted pixel table per hub order, built once: testing every hub
-    partition against every row cost O(P x N) per chunk file, i.e.
-    O(P x total rows) for the assembly (~10^4 x 10^9 at full-sky scale).
+    The tiles do not overlap; ``-1`` marks an index none of them contains.
+    One sorted pixel table per order is built once, so routing does not test
+    every tile against every row.
     """
     tables = []
-    for order in sorted({p.order for p in hub_parts}, reverse=True):
-        members = [(i, p.pix) for i, p in enumerate(hub_parts) if p.order == order]
-        idx = np.asarray([i for i, _ in members], dtype=np.int64)
-        pix = np.asarray([px for _, px in members], dtype=np.int64)
-        sort = np.argsort(pix, kind="stable")
-        tables.append((2 * (max_hub_order - order), pix[sort], idx[sort]))
+    for order in sorted({order for order, _ in tiles}, reverse=True):
+        members = [(pix, i) for i, (o, pix) in enumerate(tiles) if o == order]
+        pix, idx = np.asarray(sorted(members), dtype=np.int64).T
+        tables.append((2 * (29 - order), pix, idx))
 
-    def route(index: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        if not len(index):
-            return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
-        npix = index >> (2 * (29 - max_hub_order))
-        hub_idx = np.full(len(index), -1, dtype=np.int64)
+    def route(index: np.ndarray) -> np.ndarray:
+        found = np.full(len(index), -1, dtype=np.int64)
         for shift, pix, idx in tables:
-            anc = npix >> shift
-            pos = np.minimum(np.searchsorted(pix, anc), len(pix) - 1)
-            hit = (pix[pos] == anc) & (hub_idx < 0)
-            hub_idx[hit] = idx[pos[hit]]
-        return hub_idx, np.where(hub_idx < 0, npix, -1)
+            cell = index >> shift
+            pos = np.minimum(np.searchsorted(pix, cell), len(pix) - 1)
+            hit = pix[pos] == cell
+            found[hit] = idx[pos[hit]]
+        return found
 
     return route
+
+
+def _outside_tiles(
+    hub: Sequence[tuple[int, int]],
+    order: int,
+    pixels: np.ndarray,
+    counts: np.ndarray,
+) -> list[tuple[int, int]]:
+    """Tiles for the rows outside every ``hub`` tile: ``(order, pixel)`` pairs.
+
+    ``pixels`` are the occupied pixels of ``order`` (at least the deepest hub
+    order) and ``counts`` their rows.  Each tile is the largest cell that
+    overlaps no hub tile and holds at most ``_OUTSIDE_TILE_ROWS``; a pixel of
+    ``order`` is never split.
+    """
+    tiles: list[tuple[int, int]] = []
+    for level in range(order + 1):
+        cells, inverse = np.unique(pixels >> (2 * (order - level)), return_inverse=True)
+        rows = np.bincount(inverse, weights=counts, minlength=len(cells))
+        occupied = [pix >> (2 * (o - level)) for o, pix in hub if o >= level]
+        whole = (rows <= _OUTSIDE_TILE_ROWS) | (level == order)
+        whole &= ~np.isin(cells, np.asarray(occupied, dtype=np.int64))
+        tiles.extend((level, int(cell)) for cell in cells[whole])
+        rest = ~whole[inverse]
+        pixels, counts = pixels[rest], counts[rest]
+    return tiles
 
 
 # --------------------------------------------------------------------------- #
@@ -2122,15 +2142,23 @@ def _atomic_write_text(text: str, dest: Path) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _union_index(frame: pl.DataFrame) -> np.ndarray:
+    """Order-29 NESTED index of each row's ``_union_ra``/``_union_dec``."""
+    return healpix29(
+        frame["_union_ra"].cast(pl.Float64).to_numpy(),
+        frame["_union_dec"].cast(pl.Float64).to_numpy(),
+        label="union output",
+    )
+
+
 def _assemble(plan: UnionPlan) -> dict[str, Any]:
     """Turn the per-chunk parquets into a HATS catalogue at ``plan.out_dir``.
 
-    Two passes with linear I/O: every chunk file is split by output pixel into
-    staged pieces, then each output pixel is written once from its pieces,
-    already cast to the shared partition schema.  Merging piece by piece into
-    the destination re-read and rewrote it for every chunk that touched it
-    (quadratic in the chunks per pixel), and a separate harmonisation pass
-    rewrote most partitions again.
+    The output keeps the tiles of the first catalogue that has any; rows
+    outside them get tiles of their own, sized by row count
+    (:func:`_outside_tiles`), which takes one read of the positions.  Every
+    chunk file is then split by tile into staged pieces, and each tile is
+    written once from its pieces, cast to the shared partition schema.
 
     The chunk parquets are kept: they are the resume points.
     """
@@ -2156,41 +2184,38 @@ def _assemble(plan: UnionPlan) -> dict[str, Any]:
     hub_parts = next(
         (cat.partitions for cat in plan.catalogues if cat.partitions), [PartitionPlan(0, 0, "")]
     )
-    max_hub_order = max(p.order for p in hub_parts)
-    route = _hub_router(hub_parts, max_hub_order)
-    by_sources: dict[str, int] = {}
+    tiles = [(part.order, part.pix) for part in hub_parts]
+    in_hub = _tile_router(tiles)
+    by_sources: Counter[str] = Counter()
+    # Every row is placed by the position it was matched at, not by the tile
+    # its chunk read: moved and secondary-only rows can lie in any cell.
+    count_order = max(_OUTSIDE_COUNT_ORDER, *(order for order, _ in tiles))
+    outside, outside_rows = np.zeros((2, 0), dtype=np.int64)
+    for src in files:
+        placed = pl.read_parquet(src, columns=["_src_cats", "_union_ra", "_union_dec"])
+        for label, count in placed["_src_cats"].value_counts().iter_rows():
+            by_sources[str(label)] += int(count)
+        index = _union_index(placed)
+        pixels, rows = np.unique(
+            index[in_hub(index) < 0] >> (2 * (29 - count_order)), return_counts=True
+        )
+        outside, inverse = np.unique(np.concatenate([outside, pixels]), return_inverse=True)
+        outside_rows = np.bincount(
+            inverse, weights=np.concatenate([outside_rows, rows]), minlength=len(outside)
+        ).astype(np.int64)
+    tiles += _outside_tiles(tiles, count_order, outside, outside_rows)
+    route = _tile_router(tiles)
     for src in files:
         for frame in pl.scan_parquet(src).collect_batches(
             chunk_size=_HUB_BLOCK, engine="streaming"
         ):
-            for label, count in frame["_src_cats"].value_counts().iter_rows():
-                by_sources[str(label)] = by_sources.get(str(label), 0) + int(count)
-            # Every emitted row uses its lowest-indexed member's coordinates.
-            # Route all chunks (including moved sources and secondary-only rows)
-            # through the hub tiling; copying each input's tile creates overlapping
-            # parent/child output pixels and null advertised coordinate columns.
-            spatial_index = healpix29(
-                frame["_union_ra"].cast(pl.Float64).to_numpy(),
-                frame["_union_dec"].cast(pl.Float64).to_numpy(),
-                label="union output",
-            )
-            frame = frame.with_columns(pl.Series(HEALPIX29, spatial_index))
-            hub_idx, outside_pix = route(spatial_index)
-            for key, sub in (
-                frame.with_columns(pl.Series("_hub", hub_idx))
-                .partition_by("_hub", as_dict=True)
-                .items()
-            ):
-                if int(key[0]) >= 0:
-                    part = hub_parts[int(key[0])]
-                    stage(part.order, part.pix, sub.drop("_hub"))
-            for key, sub in (
-                frame.with_columns(pl.Series("_out", outside_pix))
-                .partition_by("_out", as_dict=True)
-                .items()
-            ):
-                if int(key[0]) >= 0:
-                    stage(max_hub_order, int(key[0]), sub.drop("_out"))
+            index = _union_index(frame)
+            tile = route(index)
+            by_tile = np.argsort(tile, kind="stable")
+            frame = frame.with_columns(pl.Series(HEALPIX29, index))[by_tile]
+            found, starts, sizes = np.unique(tile[by_tile], return_index=True, return_counts=True)
+            for i, start, size in zip(found, starts, sizes, strict=True):
+                stage(*tiles[int(i)], frame.slice(int(start), int(size)))
 
     if not pieces:
         # A zero-row catalogue still carries a readable schema and HATS metadata.

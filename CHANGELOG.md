@@ -290,6 +290,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   rows in the wrong HATS partition with a stale `_healpix_29`. `ray-union` has
   the moved position in `_union_ra` and `_union_dec`, and no longer records the
   first catalogue's epoch for catalogues of different epochs.
+- `ray-union` tiles the rows outside the first catalogue's partitions by row
+  count, up to a million rows each. It used the first catalogue's deepest order,
+  so a small deep catalogue matched with a full-sky one wrote almost one file
+  per row.
+- `ray-union` keeps input columns named `_hub` and `_out`.
 
 ### Changed
 

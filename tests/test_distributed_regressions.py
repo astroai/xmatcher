@@ -1,6 +1,7 @@
 """Adversarial checks for distributed matching, independent of a Ray cluster."""
 
 import dataclasses
+import itertools
 from pathlib import Path
 
 import numpy as np
@@ -618,6 +619,71 @@ def test_union_output_has_valid_coordinates_and_disjoint_tiling(tmp_path):
             order,
         )
         assert np.all(actual == pix)
+
+
+def _assembled(sources, out):
+    """The union of ``sources`` run in this process, and its files by tile."""
+    plan = _plan(sources, out)
+    for chunk in plan.chunks:
+        ray_union._run_chunk(plan, chunk)
+    for rest in plan.rest:
+        ray_union._run_rest(plan, rest)
+    ray_union._assemble(plan)
+    return {
+        (order, pix): pl.read_parquet(file)
+        for order, pix, file in hats_native.list_hats_pixels(out)
+    }
+
+
+def test_union_tiles_outside_a_deep_first_catalogue_by_row_count(tmp_path, monkeypatch):
+    """Rows outside a small, deep catalogue 1 fill coarse tiles, not one file
+    per cell of its depth, and split only where they are many."""
+    from xmatcher.healpix import healpix29
+
+    rng = np.random.default_rng(1)
+    deep = pl.DataFrame({"ra": rng.uniform(40, 41, 30), "dec": rng.uniform(5, 6, 30)})
+    sky = pl.DataFrame(
+        {
+            "ra": np.concatenate([rng.uniform(0, 360, 400), rng.uniform(200, 202, 300)]),
+            "dec": np.concatenate(
+                [np.degrees(np.arcsin(rng.uniform(-1, 1, 400))), rng.uniform(-1, 1, 300)]
+            ),
+        }
+    )
+    sources = [
+        _pixeled_catalogue(tmp_path / "deep", "deep", deep, 8),
+        _pixeled_catalogue(tmp_path / "sky", "sky", sky, 1),
+    ]
+    hub = {(o, p) for o, p, _ in hats_native.list_hats_pixels(sources[0].path)}
+
+    for limit in (1_000_000, 100):
+        monkeypatch.setattr(ray_union, "_OUTSIDE_TILE_ROWS", limit)
+        tiles = _assembled(sources, tmp_path / f"out{limit}")
+        assert sum(frame.height for frame in tiles.values()) == 730
+        outside = {tile: frame for tile, frame in tiles.items() if tile not in hub}
+        assert max(frame.height for frame in outside.values()) <= limit
+        assert len(outside) < 60
+        if limit > 700:  # 11 whole base cells, and the cells around the hub
+            assert sum(order == 0 for order, _ in outside) == 11
+        spans = sorted((p << 2 * (29 - o), (p + 1) << 2 * (29 - o)) for o, p in tiles)
+        assert all(end <= start for (_, end), (start, _) in itertools.pairwise(spans))
+        for (order, pix), frame in tiles.items():
+            index = healpix29(frame["_union_ra"].to_numpy(), frame["_union_dec"].to_numpy())
+            assert (index >> 2 * (29 - order) == pix).all()
+            assert frame["_healpix_29"].to_list() == index.tolist()
+
+
+def test_union_keeps_input_columns_of_any_name(tmp_path):
+    frame = pl.DataFrame({"ra": [42.0], "dec": [5.0], "_hub": [7], "_out": ["x"]})
+    far = pl.DataFrame({"ra": [200.0], "dec": [5.0], "_hub": [8], "_out": ["y"]})
+    sources = [
+        _pixeled_catalogue(tmp_path / str(i), str(i), f, 3) for i, f in enumerate([frame, far])
+    ]
+    rows = pl.concat(_assembled(sources, tmp_path / "out").values()).sort("_union_ra")
+    assert rows.select("_hub", "_out", "_hub_2", "_out_2").rows() == [
+        (7, "x", None, None),
+        (None, None, 8, "y"),
+    ]
 
 
 def test_native_hats_empty_result_retains_measurement_schema(tmp_path):
