@@ -768,7 +768,7 @@ def run_match(
     *,
     output_file: str | None,
     progress_cb: Callable[[str], None] | None = None,
-) -> pl.DataFrame | pl.LazyFrame | None:
+) -> pl.DataFrame | None:
     """Run the ``op`` match method of ``cm`` on ``catalogues`` with ``params``."""
     inputs = list(catalogues) if op == "crossmatch" else [list(catalogues)]
     return getattr(cm, op)(*inputs, output_file=output_file, progress_cb=progress_cb, **params)
@@ -819,7 +819,7 @@ def _output_rows(output_file: str) -> int | None:
 
 
 def run_summary(
-    result: pl.DataFrame | pl.LazyFrame | None,
+    result: pl.DataFrame | None,
     args: argparse.Namespace,
     op: str,
     *,

@@ -210,39 +210,22 @@ def test_stilts_sky_match_outer_join_keeps_unmatched_left(pair):
 
 
 def test_stilts_high_level_crossmatch_streams_to_parquet(pair, tmp_path):
-    """``LazyFrame`` inputs → :meth:`CrossMatch.crossmatch(lazy=True)` →
-    ``sink_parquet(engine='streaming')``.
-
-    STILTS materializes the matched table before xmatcher wraps it in a
-    ``LazyFrame``. This checks the returned frame can be streamed to Parquet;
-    it does not assert that matching itself stays out of memory.
-    """
+    """``LazyFrame`` inputs through STILTS, written to Parquet."""
     left, right, _ = pair
     left_lf = left.lazy()
     right_lf = right.lazy()
     cm = CrossMatch()
 
-    result_lf = cm.crossmatch(
+    out_path = tmp_path / "result.parquet"
+    cm.crossmatch(
         left_lf,
         right_lf,
+        output_file=out_path,
         radius_arcsec=_RADIUS_ARCSEC,
         match_method="angular-separation",
         matches="best",
         engine="stilts",
-        lazy=True,
     )
-
-    # Plan generation checks the Polars API, not whether STILTS matching
-    # avoided materializing its result.
-    plan = result_lf.explain(engine="streaming")
-    assert plan.strip()
-
-    # Sink straight to disk using polars' streaming executor explicitly; this
-    # is stricter than xmatcher's own io_utils.write_frame (which lets polars
-    # pick 'auto') so a future default change can't silently regress this test.
-    out_path = tmp_path / "result.parquet"
-    result_lf.sink_parquet(out_path, engine="streaming")
-    assert out_path.exists() and out_path.stat().st_size > 0
 
     result = pl.read_parquet(out_path)
     assert result.height == _INJECT
@@ -443,16 +426,17 @@ def test_stilts_skyerr_separations_match_reference(skyerr_pair):
 
 
 def test_stilts_skyerr_end_to_end_via_crossmatch_streams_to_parquet(skyerr_pair, tmp_path):
-    """LazyFrame inputs → ``CrossMatch.crossmatch(lazy=True, match_method='scaled-positional-errors',
-    max_normalized_offset=3.0)`` → ``sink_parquet(engine='streaming')```."""
+    """``LazyFrame`` inputs with per-row errors through STILTS, written to Parquet."""
     left, right, injected_ids, _, _ = skyerr_pair
     left_lf = left.lazy()
     right_lf = right.lazy()
     cm = CrossMatch()
 
-    result_lf = cm.crossmatch(
+    out_path = tmp_path / "scaled.parquet"
+    cm.crossmatch(
         left_lf,
         right_lf,
+        output_file=out_path,
         match_method="scaled-positional-errors",
         max_normalized_offset=3.0,
         engine="stilts",
@@ -462,12 +446,7 @@ def test_stilts_skyerr_end_to_end_via_crossmatch_streams_to_parquet(skyerr_pair,
         dec_err_column_2="dee",
         pos_err_units_1="arcsec",
         pos_err_units_2="arcsec",
-        lazy=True,
     )
-    assert result_lf.explain(engine="streaming").strip()
-
-    out_path = tmp_path / "skyerr.parquet"
-    result_lf.sink_parquet(out_path, engine="streaming")
 
     result = pl.read_parquet(out_path)
     assert result.height == _INJECT

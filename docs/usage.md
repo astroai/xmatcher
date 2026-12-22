@@ -77,19 +77,9 @@ cm.crossmatch(
     output_file="out.parquet",
 )
 
-# lazy=True returns a LazyFrame over the result for further Polars queries.
-# The match has already run when the call returns.
-lazy_result = cm.crossmatch(
-    "catalog_a.parquet",
-    "catalog_b.csv",
-    lazy=True,
-)
-
-filtered = (
-    lazy_result.filter(pl.col("sep_arcsec") < 0.5)
-    .select(["ra", "dec", "phot_g_mean_mag"])
-    .collect()
-)
+# Without output_file the result is a Polars DataFrame.
+pairs = cm.crossmatch("catalog_a.parquet", "catalog_b.csv")
+close = pairs.filter(pl.col("sep_arcsec") < 0.5).select("ra", "dec", "phot_g_mean_mag")
 ```
 
 Every positional result carries a great-circle `sep_arcsec` column. Columns of
@@ -222,8 +212,8 @@ each row (`epoch_column`) is taken to be at its declared `epoch`, and the
 downloaded rows are checked: rows at other dates are an error, since the
 region may then miss some.
 
-Explicit `ra`, `dec` and `radius_deg` (`--cone-ra-deg`, `--cone-dec-deg`,
-`--cone-radius-deg`) are required when:
+An explicit cone (`cone_ra_deg`, `cone_dec_deg` and `cone_radius_deg`) is
+required when:
 
 - both inputs are remote and the server-side join does not apply (there is no
   local catalogue to derive a region from);
@@ -913,9 +903,9 @@ and so on. Each step joins on catalogue 1's key.
 on, with one `MatchSpec` for every step. The first catalogue's coordinates are
 the positional reference throughout, and colliding column names get `_2`,
 `_3`, … suffixes. With the default inner join, a row survives only if it
-matches in every catalogue. Remote catalogues in positions 3 and later need
-an explicit `ra`, `dec` and `radius_deg`. (`match_method="likelihood-ratio"` with three or more
-catalogues is the N-way association of [§4 F](#f-likelihood-ratio-counterpart-identification-match_methodlikelihood-ratio)
+matches in every catalogue. Remote catalogues are downloaded around the first
+catalogue's sources, or over the cone when one is given.
+(`match_method="likelihood-ratio"` with three or more catalogues is the N-way association of [§4 F](#f-likelihood-ratio-counterpart-identification-match_methodlikelihood-ratio)
 instead.)
 
 ```python
@@ -993,7 +983,7 @@ The spill path supports:
 - inner (`matched`) and full-outer (`all-sources`) joins, and two-catalogue
   `--union` output;
 - local CSV/Parquet inputs and a `.csv`, `.parquet` or `.hats` output file
-  (required; `lazy=True` is rejected). A `.hats` output is the Parquet result
+  (required). A `.hats` output is the Parquet result
   converted by the streaming HATS writer of `xmatcher convert`, with batches
   sized from the budget and at most `hats_split_rows` rows per partition;
   outer-join rows found only in catalogue 2 are placed by its position

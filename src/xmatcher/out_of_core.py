@@ -176,8 +176,6 @@ def match_to_output(
             "A bounded-memory match requires output_file so results can be streamed without "
             "materialising the final table."
         )
-    if req.lazy:
-        raise CrossMatchError("lazy=True is not supported for a bounded-memory output match.")
     out = Path(req.output_file)
     if out.suffix.lower() not in _SUPPORTED_OUTPUT_SUFFIXES:
         raise CrossMatchError(

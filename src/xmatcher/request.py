@@ -215,9 +215,6 @@ class MatchRequest:
     output_file: str | Path | None = None
     """If set, stream results to this file (``.parquet`` / ``.csv`` / ``.fits``)."""
 
-    lazy: bool = False
-    """Return a ``pl.LazyFrame`` instead of collecting eagerly."""
-
     memory_budget_bytes: int | None = None
     """Enable bounded-memory local matching when projected inputs exceed this many bytes."""
 
@@ -290,8 +287,6 @@ class MatchRequest:
         cat1: FrameInput,
         cat2: FrameInput,
         output_file: str | Path | None = None,
-        *,
-        lazy: bool = False,
         **params: Any,
     ) -> MatchRequest:
         """Build a ``MatchRequest`` from keyword arguments.
@@ -299,7 +294,7 @@ class MatchRequest:
         Unknown keywords raise ``TypeError``, as for :meth:`CrossMatch.crossmatch`.
         """
         check_match_params(params, method="MatchRequest.from_params", n_catalogues=2)
-        return cls._from_checked_params(cat1, cat2, output_file, lazy=lazy, **params)
+        return cls._from_checked_params(cat1, cat2, output_file, **params)
 
     @classmethod
     def _from_checked_params(
@@ -307,8 +302,6 @@ class MatchRequest:
         cat1: FrameInput,
         cat2: FrameInput,
         output_file: str | Path | None = None,
-        *,
-        lazy: bool = False,
         **params: Any,
     ) -> MatchRequest:
         """:meth:`from_params` for keywords a multi-catalogue caller already checked."""
@@ -347,7 +340,6 @@ class MatchRequest:
             cat2=cat2,
             spec=spec,
             output_file=output_file,
-            lazy=lazy,
             memory_budget_bytes=params.get("memory_budget_bytes"),
             scratch_dir=params.get("scratch_dir"),
             partition_order=params.get("partition_order", "auto"),

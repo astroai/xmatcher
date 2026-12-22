@@ -63,9 +63,9 @@ CrossMatch(
 and `fof_match` take matching options as `**params`:
 
 - every `MatchSpec` field (`radius_arcsec`, `match_method`, `matches`, ...);
-- the `MatchRequest` options `engine`, `id_join`, `ra`, `dec`, `radius_deg`,
-  `memory_budget_bytes`, `scratch_dir`, `partition_order`, plus `endpoint`,
-  `columns_1`, `columns_2` and `hats_split_rows`;
+- the `MatchRequest` options `engine`, `id_join`, `cone_ra_deg`, `cone_dec_deg`,
+  `cone_radius_deg`, `memory_budget_bytes`, `scratch_dir`, `partition_order`,
+  plus `endpoint`, `columns_1`, `columns_2` and `hats_split_rows`;
 - per-catalogue overrides as `<key>_<n>`, where `<key>` is a column or
   astrometry field of `SideOverrides` and `n` is the 1-based catalogue
   position (`ra_column_1`, `pos_err_units_3`); `n` may not exceed the number
@@ -89,7 +89,7 @@ def crossmatch_request(
     *,
     hats_split_rows: int = 100_000,
     progress_cb: Callable[[str], None] | None = None,
-) -> pl.DataFrame | pl.LazyFrame | None
+) -> pl.DataFrame | None
 ```
 
 - `req`: the request. Field validation happens when `MatchRequest` and
@@ -99,8 +99,8 @@ def crossmatch_request(
   `.hats` tree.
 - `progress_cb`: called with progress messages.
 
-Returns a `pl.DataFrame`, a `pl.LazyFrame` when `req.lazy` is true, or `None`
-when `req.output_file` is set and the result is written there.
+Returns a `pl.DataFrame`, or `None` when `req.output_file` is set and the result
+is written there.
 
 ```python
 from xmatcher import CrossMatch, MatchRequest, MatchSpec
@@ -120,21 +120,20 @@ result = CrossMatch().crossmatch_request(request)
 ```python
 def crossmatch(
     self,
-    catalogue_1_input: FrameInput,
-    catalogue_2_input: FrameInput,
+    catalogue_1: FrameInput,
+    catalogue_2: FrameInput,
     output_file: str | Path | None = None,
     *,
-    lazy: bool = False,
     progress_cb: Callable[[str], None] | None = None,
     **params: Any,
-) -> pl.DataFrame | pl.LazyFrame | None
+) -> pl.DataFrame | None
 ```
 
 `FrameInput` is `str | Path | pl.DataFrame | pl.LazyFrame`. Builds a
 `MatchRequest` from the arguments and runs it. There is no `spec=` parameter;
 pass a `MatchSpec` through `crossmatch_request`.
 
-- `catalogue_1_input`, `catalogue_2_input`: a local file (`.parquet`, `.csv`,
+- `catalogue_1`, `catalogue_2`: a local file (`.parquet`, `.csv`,
   `.tsv`, `.tab`, `.fits`, `.fit`), a local HATS directory, a configured
   catalogue name or alias (`"gaia"`, `"des"`), a remote HATS URI, an explicit
   `vizier:<id>` / `tap:<endpoint>/<table>` / `hats:<url-or-name>` identifier,
@@ -142,7 +141,6 @@ pass a `MatchSpec` through `crossmatch_request`.
 - `output_file`: destination file or tree; the format follows the suffix
   (see `write_frame`). Writing may stream, but the match itself is in memory
   unless the spill path below applies.
-- `lazy`: return an uncollected `pl.LazyFrame`.
 - `**params`: see [Keyword parameters](#keyword-parameters). The main ones:
   - `radius_arcsec` (`float`): search radius in arcseconds.
   - `match_method` (`str`): `"angular-separation"`, `"scaled-positional-errors"`, `"error-ellipse"`, `"likelihood-ratio"`, `"ml"`,
@@ -158,7 +156,7 @@ pass a `MatchSpec` through `crossmatch_request`.
     best-ranked pairs first, each row of either catalogue used at most once)
     or `"mutual"` (only pairs that are the best of both their rows, as STILTS
     `find=best`).
-  - `ra`, `dec`, `radius_deg`: cone for remote downloads.
+  - `cone_ra_deg`, `cone_dec_deg`, `cone_radius_deg`: cone for remote downloads.
 
 When `memory_budget_bytes` is set and both inputs are local CSV/Parquet
 files, a pairwise match whose projected inputs exceed the budget runs on the
@@ -179,10 +177,9 @@ def crossmatch_multi(
     catalogues: list[FrameInput],
     output_file: str | Path | None = None,
     *,
-    lazy: bool = False,
     progress_cb: Callable[[str], None] | None = None,
     **params: Any,
-) -> pl.DataFrame | pl.LazyFrame | None
+) -> pl.DataFrame | None
 ```
 
 Chains pairwise matches: catalogue 1 is matched with catalogue 2, and the
@@ -200,9 +197,9 @@ the call is one $N$-way association instead of a chain; see
 # Three-way inner match: local Parquet, local CSV and remote Gaia in a cone
 result = cm.crossmatch_multi(
     ["my_sources.parquet", "wise_cutout.csv", "gaia_esa"],
-    ra=279.23,
-    dec=38.78,
-    radius_deg=0.01,
+    cone_ra_deg=279.23,
+    cone_dec_deg=38.78,
+    cone_radius_deg=0.01,
     radius_arcsec=1.5,
 )
 ```
@@ -217,19 +214,17 @@ def union_match(
     catalogues: list[FrameInput],
     output_file: str | Path | None = None,
     *,
-    lazy: bool = False,
     progress_cb: Callable[[str], None] | None = None,
     **params: Any,
-) -> pl.DataFrame | pl.LazyFrame | None
+) -> pl.DataFrame | None
 ```
 
-Builds a union catalogue with full outer joins (`keep_rows="all-sources"` or
-`"all"`). Rows found in one catalogue only keep their own coordinates and
+Builds a union catalogue with full outer joins (`keep_rows="all-sources"`). Rows found in one catalogue only keep their own coordinates and
 columns; the other catalogues' columns are null. The `_src_cats` column lists
 the contributing catalogues (`"1+2+3"`).
 
-- With `engine="auto"`, no cone (`ra`, `dec`, `radius_deg`), and every input
-  remote, the call routes to `engine="ray-union"` and writes a full-sky HATS
+- With `engine="auto"`, no cone (`cone_ra_deg`, `cone_dec_deg`,
+  `cone_radius_deg`), and every input remote, the call routes to `engine="ray-union"` and writes a full-sky HATS
   tree. An `output_file` is then required; without one the call raises
   `CrossMatchError`.
 - `engine="ray-union"` supports `angular-separation`, `scaled-positional-errors` and `error-ellipse`, full-outer
@@ -269,7 +264,6 @@ def anchor_match(
     catalogues: list[FrameInput],
     output_file: str | Path | None = None,
     *,
-    lazy: bool = False,
     progress_cb: Callable[[str], None] | None = None,
     **params: Any,
 ) -> None
@@ -280,7 +274,7 @@ counterpart from each survey. Unlike `union_match`, sources found only in a
 survey do not create rows.
 
 - The first catalogue is the anchor; every later catalogue is a survey. An
-  output HATS path is required, and `lazy=True` raises `CrossMatchError`.
+  output HATS path is required.
 - The output keeps the anchor's selected columns (its schema, or its
   `default_columns`) with their catalogue values. With `target_epoch`, sources
   are matched at that epoch and the anchor's position there is added as
@@ -293,8 +287,8 @@ survey do not create rows.
 - Only `match_method="angular-separation"` and `matches="best"` are supported. ID joins, filters,
   probabilistic scores, `prior_columns`, `pm_prior`, regions, extra distance
   columns, `columns_1`/`columns_2`, `memory_budget_bytes` and a `vos:` output
-  raise `CrossMatchError`. The output is always a left join from the anchor;
-  `keep_rows` may be `"matched"` or `"all-sources"`, and other values raise.
+  raise `CrossMatchError`. The output is always a left join from the anchor:
+  `keep_rows` can only be `"all-from-1"`.
 - `pm_warn` flags anchor motion over the anchor-survey epoch baseline.
 - The run is resumable per anchor partition; a changed plan fingerprint
   removes the old dataset instead of mixing plans. See
@@ -478,7 +472,6 @@ archive sessions' pooled connections.
 | `cat1`, `cat2` | `FrameInput` | required | Input catalogues (see `crossmatch`). |
 | `spec` | `MatchSpec` | `MatchSpec()` | Matching criteria. |
 | `output_file` | `str \| Path \| None` | `None` | Write the result here and return `None`. |
-| `lazy` | `bool` | `False` | Return an uncollected `pl.LazyFrame`. |
 | `memory_budget_bytes` | `int \| None` | `None` | Use the spill path for local CSV/Parquet inputs whose projected size exceeds this budget. |
 | `scratch_dir` | `str \| Path \| None` | `None` | Parent directory for spill partitions; a spill there is checkpointed and resumes when the same request is rerun. |
 | `partition_order` | `str \| int` | `"auto"` | Sky-zone order of the spill path. |
@@ -486,7 +479,7 @@ archive sessions' pooled connections.
 | `id_join` | `bool` | `False` | Relational join on ID columns instead of a positional match. |
 | `id_column_1`, `id_column_2` | `str \| None` | `None` | ID columns for `id_join`. |
 | `side1`, `side2` | `SideOverrides` | `SideOverrides()` | Per-side column and astrometry overrides. |
-| `ra`, `dec`, `radius_deg` | `float \| None` | `None` | Cone for remote TAP/CDS downloads; give all three or none. Required when both inputs are remote (except the same-service TAP join used for `angular-separation`, `matches="all"`, `keep_rows="matched"`) and for remote `scaled-positional-errors`, `error-ellipse` or `target_epoch` requests, whose uncertainty or motion halo cannot be inferred. |
+| `cone_ra_deg`, `cone_dec_deg`, `cone_radius_deg` | `float \| None` | `None` | Cone for remote TAP/CDS downloads; give all three or none. Required when both inputs are remote (except the same-service TAP join used for `angular-separation`, `matches="all"`, `keep_rows="matched"`) and for remote `scaled-positional-errors`, `error-ellipse` or `target_epoch` requests, whose uncertainty or motion halo cannot be inferred. |
 | `probabilistic` | `bool` | `False` | Add positional `p_match` scoring. Both catalogues need declared positional errors or an explicit `default_pos_error_arcsec`. Not valid with `id_join`. |
 
 Invalid field values raise `ValueError` at construction.

@@ -388,13 +388,6 @@ def test_crossmatch_returns_eager_dataframe(cm, two_frames):
     assert out.height == 2
 
 
-def test_crossmatch_lazy_opt_in(cm, two_frames):
-    a, b = two_frames
-    out = cm.crossmatch(a, b, radius_arcsec=1.0, lazy=True)
-    assert isinstance(out, pl.LazyFrame)
-    assert out.collect().height == 2
-
-
 def test_crossmatch_writes_output_file(cm, two_frames, tmp_path):
     a, b = two_frames
     out_path = tmp_path / "result.parquet"
@@ -559,14 +552,6 @@ def test_crossmatch_multi_three_way_intersection(cm, three_frames):
     # Each step has its own separation from cat-1, and no internal column shows.
     assert [c for c in out.columns if "sep" in c] == ["sep_arcsec_2", "sep_arcsec_3"]
     assert not [c for c in out.columns if c.startswith("_")]
-
-
-def test_crossmatch_multi_lazy(cm, three_frames):
-    """multi-way with lazy=True returns a LazyFrame."""
-    a, b, c = three_frames
-    out = cm.crossmatch_multi([a, b, c], radius_arcsec=1.0, lazy=True)
-    assert isinstance(out, pl.LazyFrame)
-    assert out.collect().height == 3
 
 
 def test_crossmatch_multi_writes_output(cm, three_frames, tmp_path):
@@ -804,16 +789,6 @@ def test_union_match_output_file(union_frames, tmp_path):
     result = pl.read_parquet(out_path)
     assert "_src_cats" in result.columns
     assert result.height >= 2
-
-
-def test_union_match_lazy(union_frames):
-    """union_match with lazy=True returns a LazyFrame."""
-    a, b, _ = union_frames
-    cm = CrossMatch()
-    out = cm.union_match([a, b], radius_arcsec=1.0, lazy=True)
-    assert isinstance(out, pl.LazyFrame)
-    df = out.collect()
-    assert "_src_cats" in df.columns
 
 
 def test_union_match_all_unmatched_islands():

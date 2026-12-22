@@ -3,7 +3,7 @@
 Resolves inputs into :class:`~xmatcher.sources.CatalogueSource` objects
 (through :class:`~xmatcher.resolver.CatalogueResolver`), selects a strategy
 from the input types, executes it on the appropriate backend, and returns the
-result as a polars frame (eager by default, lazy on request).
+result as a polars frame, or write it to a file.
 
 Top-level operations:
 
@@ -27,7 +27,7 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, overload
 
 import numpy as np
 import polars as pl
@@ -714,16 +714,37 @@ class CrossMatch:
         self.close()
 
     # --------------------------------------------------------------- execution
+    @overload
     def crossmatch(
         self,
-        catalogue_1_input: FrameInput,
-        catalogue_2_input: FrameInput,
+        catalogue_1: FrameInput,
+        catalogue_2: FrameInput,
+        output_file: None = None,
+        *,
+        progress_cb: Callable[[str], None] | None = None,
+        **params: Any,
+    ) -> pl.DataFrame: ...
+
+    @overload
+    def crossmatch(
+        self,
+        catalogue_1: FrameInput,
+        catalogue_2: FrameInput,
+        output_file: str | Path,
+        *,
+        progress_cb: Callable[[str], None] | None = None,
+        **params: Any,
+    ) -> None: ...
+
+    def crossmatch(
+        self,
+        catalogue_1: FrameInput,
+        catalogue_2: FrameInput,
         output_file: str | Path | None = None,
         *,
-        lazy: bool = False,
         progress_cb: Callable[[str], None] | None = None,
-        **params,
-    ) -> pl.DataFrame | pl.LazyFrame | None:
+        **params: Any,
+    ) -> pl.DataFrame | None:
         """Run a two-catalogue crossmatch.
 
         For typed request objects see :meth:`crossmatch_request` with
@@ -739,26 +760,23 @@ class CrossMatch:
             # the distributed N-way join *is* the union engine: two inputs go
             # through the same full-outer-join pipeline as any N
             return self.union_match(
-                [catalogue_1_input, catalogue_2_input],
+                [catalogue_1, catalogue_2],
                 output_file=output_file,
-                lazy=lazy,
                 progress_cb=progress_cb,
                 **params,
             )
         if engine_choice == "ray-anchor":
             self.anchor_match(
-                [catalogue_1_input, catalogue_2_input],
+                [catalogue_1, catalogue_2],
                 output_file=output_file,
-                lazy=lazy,
                 progress_cb=progress_cb,
                 **params,
             )
             return None
         req = MatchRequest._from_checked_params(
-            catalogue_1_input,
-            catalogue_2_input,
+            catalogue_1,
+            catalogue_2,
             output_file=output_file,
-            lazy=lazy,
             **params,
         )
         hats_split_rows = params.pop("hats_split_rows", 100_000)
@@ -766,15 +784,34 @@ class CrossMatch:
             req, hats_split_rows=hats_split_rows, progress_cb=progress_cb
         )
 
+    @overload
+    def crossmatch_multi(
+        self,
+        catalogues: list[FrameInput],
+        output_file: None = None,
+        *,
+        progress_cb: Callable[[str], None] | None = None,
+        **params: Any,
+    ) -> pl.DataFrame: ...
+
+    @overload
+    def crossmatch_multi(
+        self,
+        catalogues: list[FrameInput],
+        output_file: str | Path,
+        *,
+        progress_cb: Callable[[str], None] | None = None,
+        **params: Any,
+    ) -> None: ...
+
     def crossmatch_multi(
         self,
         catalogues: list[FrameInput],
         output_file: str | Path | None = None,
         *,
-        lazy: bool = False,
         progress_cb: Callable[[str], None] | None = None,
         **params: Any,
-    ) -> pl.DataFrame | pl.LazyFrame | None:
+    ) -> pl.DataFrame | None:
         """Run an N-catalogue crossmatch using sequential pairwise matching.
 
         Catalogue 1 and 2 are matched first; the result is then matched against
@@ -791,19 +828,36 @@ class CrossMatch:
         around the first catalogue's sources, or over that region when given.
         """
         check_match_params(params, method="crossmatch_multi", n_catalogues=len(catalogues))
-        return self._multi_match_impl(
-            catalogues, output_file, lazy, progress_cb=progress_cb, **params
-        )
+        return self._multi_match_impl(catalogues, output_file, progress_cb=progress_cb, **params)
+
+    @overload
+    def union_match(
+        self,
+        catalogues: list[FrameInput],
+        output_file: None = None,
+        *,
+        progress_cb: Callable[[str], None] | None = None,
+        **params: Any,
+    ) -> pl.DataFrame: ...
+
+    @overload
+    def union_match(
+        self,
+        catalogues: list[FrameInput],
+        output_file: str | Path,
+        *,
+        progress_cb: Callable[[str], None] | None = None,
+        **params: Any,
+    ) -> None: ...
 
     def union_match(
         self,
         catalogues: list[FrameInput],
         output_file: str | Path | None = None,
         *,
-        lazy: bool = False,
         progress_cb: Callable[[str], None] | None = None,
         **params: Any,
-    ) -> pl.DataFrame | pl.LazyFrame | None:
+    ) -> pl.DataFrame | None:
         """Build a master union catalogue via sequential full outer joins.
 
         Every catalogue's measurements are preserved — unmatched sources from
@@ -828,15 +882,13 @@ class CrossMatch:
             2+ catalogues (paths, names, or in-memory frames).
         output_file : str or Path, optional
             Stream final result to file.
-        lazy : bool
-            Return a ``LazyFrame`` instead of collecting.
         **params
             Same as :meth:`crossmatch` (``radius_arcsec``, ``match_method``,
             ``engine``, ``cone_ra_deg``/``cone_dec_deg``/``cone_radius_deg``, …).
 
         Returns
         -------
-        pl.DataFrame or pl.LazyFrame or None (when output_file is set)
+        pl.DataFrame, or None with ``output_file``
             Master union catalogue with columns from all inputs plus
             ``_src_cats`` and the separations.
 
@@ -902,7 +954,6 @@ class CrossMatch:
         return self._multi_match_impl(
             catalogues,
             output_file,
-            lazy,
             progress_cb=progress_cb,
             union_match=True,
             **union_params,
@@ -913,7 +964,6 @@ class CrossMatch:
         catalogues: list[FrameInput],
         output_file: str | Path | None = None,
         *,
-        lazy: bool = False,
         progress_cb: Callable[[str], None] | None = None,
         **params: Any,
     ) -> None:
@@ -928,16 +978,33 @@ class CrossMatch:
         the output is a HATS directory.  It requires an output path.
         """
         check_match_params(params, method="anchor_match", n_catalogues=len(catalogues))
-        if lazy:
-            raise OptionError("engine='ray-anchor' writes a HATS tree; lazy output is unsupported.")
         self._multi_match_impl(
             catalogues,
             output_file,
-            False,
             progress_cb=progress_cb,
             anchor_match=True,
             **params,
         )
+
+    @overload
+    def fof_match(
+        self,
+        catalogues: list[FrameInput],
+        output_file: None = None,
+        *,
+        progress_cb: Callable[[str], None] | None = None,
+        **params: Any,
+    ) -> pl.DataFrame: ...
+
+    @overload
+    def fof_match(
+        self,
+        catalogues: list[FrameInput],
+        output_file: str | Path,
+        *,
+        progress_cb: Callable[[str], None] | None = None,
+        **params: Any,
+    ) -> None: ...
 
     def fof_match(
         self,
@@ -1021,7 +1088,6 @@ class CrossMatch:
             catalogues[0],
             catalogues[1],
             output_file=None,
-            lazy=True,
             radius_arcsec=radius_arcsec,
             matches="all",  # FoF needs ALL candidates
             **{k: v for k, v in params.items() if k != "matches"},
@@ -1582,13 +1648,12 @@ class CrossMatch:
         self,
         catalogues: list[FrameInput],
         output_file: str | Path | None,
-        lazy: bool,
         *,
         union_match: bool = False,
         anchor_match: bool = False,
         progress_cb: Callable[[str], None] | None = None,
         **params: Any,
-    ) -> pl.DataFrame | pl.LazyFrame | None:
+    ) -> pl.DataFrame | None:
         if len(catalogues) < 2:
             raise CrossMatchError("At least two catalogues are required for crossmatching.")
 
@@ -1633,12 +1698,11 @@ class CrossMatch:
             catalogues[0],
             catalogues[1],
             output_file=None,
-            lazy=True,
             **params,
         )
         if len(catalogues) == 2 and not union_match:
             return self.crossmatch_request(
-                replace(req, output_file=output_file, lazy=lazy),
+                replace(req, output_file=output_file),
                 hats_split_rows=params.get("hats_split_rows", 100_000),
                 progress_cb=progress_cb,
             )
@@ -1654,7 +1718,7 @@ class CrossMatch:
                     [left, right], target_epoch=req.spec.target_epoch, id_join=req.id_join
                 )
                 if left.is_local and right.is_local and spill_required(req, left, right):
-                    spill_req = replace(req, output_file=output_file, lazy=False)
+                    spill_req = replace(req, output_file=output_file)
                     self.last_spill_stats = match_to_output(
                         spill_req,
                         left,
@@ -1687,9 +1751,7 @@ class CrossMatch:
                 progress_cb=progress_cb,
                 params=params,
             )
-            if result is None:
-                return None
-            return result.lazy() if lazy else result
+            return result
 
         if len(catalogues) > 2:
             capabilities.require("sequential", capabilities.spec_features(req.spec))
@@ -1727,7 +1789,7 @@ class CrossMatch:
                 fallback_positions=positions if keep_all else (),
             )
             return None
-        return result.lazy() if lazy else result
+        return result
 
     def _chain(
         self,
@@ -1790,6 +1852,26 @@ class CrossMatch:
         if post_match_filter:
             result = result[filter_pairs(result, post_match_filter)]
         return result, rows.coordinates
+
+    @overload
+    def nway_match(
+        self,
+        catalogues: list[FrameInput],
+        output_file: None = None,
+        *,
+        progress_cb: Callable[[str], None] | None = None,
+        **params: Any,
+    ) -> pl.DataFrame: ...
+
+    @overload
+    def nway_match(
+        self,
+        catalogues: list[FrameInput],
+        output_file: str | Path,
+        *,
+        progress_cb: Callable[[str], None] | None = None,
+        **params: Any,
+    ) -> None: ...
 
     def nway_match(
         self,
@@ -2038,7 +2120,7 @@ class CrossMatch:
         *,
         hats_split_rows: int = 100_000,
         progress_cb: Callable[[str], None] | None = None,
-    ) -> pl.DataFrame | pl.LazyFrame | None:
+    ) -> pl.DataFrame | None:
         """Run a crossmatch from a typed :class:`~xmatcher.request.MatchRequest`.
 
         This is the preferred entry point for new code. It gives mypy and IDEs
@@ -2107,7 +2189,7 @@ class CrossMatch:
                 epoch=None if fallback else src1.epoch,
             )
             return None
-        return result_lf if req.lazy else result_lf.collect()
+        return result_lf.collect()
 
     def match_route(self, req: MatchRequest, src1: CatalogueSource, src2: CatalogueSource) -> str:
         """The path :meth:`crossmatch_request` takes for ``req`` on the resolved sources.

@@ -148,7 +148,6 @@ def _option_error_cases(tmp_path):
             ["a.csv", "b.csv"], post_match_filter="sep_arcsec < 1"
         ),
         "ray-anchor output": lambda: cm.anchor_match(["a.csv", "b.csv"]),
-        "ray-anchor lazy": lambda: cm.anchor_match(["a.csv", "b.csv"], hats, lazy=True),
         "ray-anchor vos output": lambda: cm.anchor_match(["a.csv", "b.csv"], "vos:x/out.hats"),
         "anchor_partitions": lambda: cm.union_match(["a.csv", "b.csv"], anchor_partitions=[1]),
         "ray-union output": lambda: cm.union_match(["a.csv", "b.csv"], engine="ray-union"),
@@ -167,7 +166,6 @@ def _option_error_cases(tmp_path):
         "union keep_rows",
         "nway post_match_filter",
         "ray-anchor output",
-        "ray-anchor lazy",
         "ray-anchor vos output",
         "anchor_partitions",
         "ray-union output",
