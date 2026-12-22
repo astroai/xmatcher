@@ -43,7 +43,7 @@ def _oracle_combinations(
         [index for index, sep in enumerate(pool_seps) if sep <= radius] for pool_seps in separations
     ]
     result = []
-    for combo in itertools.product(*[[-1, *indices] for indices in candidate_ids]):
+    for combo in itertools.product(*[[*indices] or [-1] for indices in candidate_ids]):
         used = [separations[k][index] for k, index in enumerate(combo) if index >= 0]
         if used:
             result.append((min(used), combo))

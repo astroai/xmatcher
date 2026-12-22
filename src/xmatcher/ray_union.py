@@ -3,18 +3,17 @@
 Pipeline for the ``engine=ray-union`` route: every input catalogue is
 mirrored (see :mod:`xmatcher.mirror`) into the xmatcher cache as a local HATS
 catalogue; :func:`build_union_plan` builds a serialisable :class:`UnionPlan`;
-Ray worker tasks then produce one row per match set
+Ray worker tasks then produce the rows of ``union_match(..., find="all")``:
 
-    centre row + (neighbour row | null) per catalogue after the centre
+    centre row + its mate in every later catalogue (null where it has none)
 
-matching the sequential-union oracle: for a row set ``S`` the oracle's
-positions come from the *lowest-indexed* catalogue in ``S`` (catalogue 1
-when present, else the smallest member), so we enumerate star-shaped
-combinations around every possible centre catalogue: subsets containing
-catalogue 1 radiate from the hub row; subsets without it radiate from the
-smallest member.  Each output row carries ``sep_arcsec`` = separation of the
-closest used edge and a ``_src_cats`` membership string (``"1+2+3"``, or
-``"k"`` for singles).  Catalogue 1 columns are unsuffixed; catalogue *k*
+A row set's position is the one of its *lowest-indexed* member, the centre:
+the row of catalogue 1 when it has one, else of the first catalogue that sees
+the source.  A source found in several catalogues is one row; it is several,
+one per combination of mates, only when a catalogue offers it several.  Each
+output row carries ``sep_arcsec`` = separation of the closest mate (null
+without one) and a ``_src_cats`` membership string (``"1+2+3"``, or ``"k"``
+for an unmatched row).  Catalogue 1 columns are unsuffixed; catalogue *k*
 columns colliding with an earlier catalogue's names carry ``_k`` (mirroring
 the matcher's right-side rename convention).
 
@@ -1445,27 +1444,27 @@ def _block_combos(
     require_source_coverage: bool = False,
     searches: Sequence[positions._SkySearch | None] | None = None,
 ) -> tuple[dict[int, np.ndarray], np.ndarray, list[str], np.ndarray]:
-    """Enumerate star-shaped row sets for one block of centre rows.
+    """Enumerate the row sets of one block of centre rows.
 
     ``pools[k]`` holds (ra, dec) of candidate rows of catalogue ``k``.
     Returns (cat_sel, sep_arcsec, srcs, centre_ids):
       * cat_sel[k] — per-output-row id in pool k (-1 = absent);
-      * sep_arcsec — min separation over used edges (NaN = centre only);
+      * sep_arcsec — separation of the closest mate (NaN = no mate);
       * srcs[i] — membership string like ``"1+3"``;
       * centre_ids — per-output-row centre row id (from ``centre_row``).
 
-    A row set's positions come from the lowest-indexed catalogue in the set.
+    A row set takes one mate in every catalogue that has any: the sets of a
+    centre row are the product of its mates, never a subset of another set.
+    Its position comes from the lowest-indexed catalogue in the set.
     A centre row with a mate that *leads* in a lower catalogue
     (``pool_leads[k]``, see :func:`_lower_position_rows`; ``None`` = every
     row leads) is emitted by that lower centre's chunk and skipped here.
     Mates in lower catalogues that are already folded into a lower row never
-    join this row's sets, and the centre-only single is dropped for every
-    row that has a higher-indexed mate — the sequential-union oracle never
-    keeps a singleton for a matched row.  ``drop_singles`` (rest partitions) drops all
-    centre-only combos: the rest task emits those rows instead.
+    join this row's sets.  ``drop_singles`` (rest partitions) drops the rows
+    without a mate: the rest task emits those instead.
 
     ``max_block_rows`` bounds the rows this block may emit (each row emits
-    at most ``min(product, max_tuples)`` sets).  :class:`BlockOverflow` is
+    at most ``min(product, max_tuples)`` sets, the closest first).  :class:`BlockOverflow` is
     raised *before* the combinations are materialised, so the caller can
     split the block instead of exhausting the worker's memory.
 
@@ -1531,16 +1530,10 @@ def _block_combos(
         for k in lower:
             nbrs[k] = (np.array([], dtype=np.int64), np.array([], dtype=float))
 
-        # ---- combos: (candidate | null) per partner --------------------------
-        lists: list[np.ndarray] = []
-        for k in range(n_partner):
-            idx_k = nbrs[k][0]
-            lists.append(
-                np.concatenate([np.array([-1], dtype=np.int64), idx_k])
-                if idx_k.size
-                else np.array([-1], dtype=np.int64)
-            )
-        total = math.prod(len(each) for each in lists)
+        # ---- combos: one mate per partner that has any (-1 = none) ----------
+        if drop_singles and not any(idx_k.size for idx_k, _ in nbrs):
+            continue  # the rest task emits this row
+        total = math.prod(max(1, idx_k.size) for idx_k, _ in nbrs)
         # Each row emits at most max_tuples sets (the cap is a best-first
         # traversal below), so this is an upper bound on what the block will
         # hold in memory before it is assembled and written.
@@ -1553,40 +1546,29 @@ def _block_combos(
 
         def sep_of(
             combo: tuple[int, ...], nbrs: list[tuple[np.ndarray, np.ndarray]] = nbrs
-        ) -> float | None:
-            vals = []
-            for k in range(n_partner):
-                if combo[k] >= 0:
-                    pos = int(np.searchsorted(nbrs[k][0], combo[k]))
-                    vals.append(float(nbrs[k][1][pos]))
-            return min(vals) if vals else None  # None = centre-only row
+        ) -> float:
+            seps = [
+                float(seps_k[np.searchsorted(idx_k, mate)])
+                for mate, (idx_k, seps_k) in zip(combo, nbrs, strict=True)
+                if mate >= 0
+            ]
+            return min(seps, default=float("nan"))
 
-        always: list[tuple[int, ...]] = []
+        ordered: list[tuple[int, ...]]
         if total <= max_tuples:
-            for combo in itertools.product(*[each.tolist() for each in lists]):
-                if all(c < 0 for c in combo):
-                    if drop_singles:
-                        continue  # the rest task owns this partition's singles
-                    if any(nbrs[k][0].size for k in range(n_partner)):
-                        continue  # row has a mate: the oracle keeps no singleton
-                    always.append(combo)  # unmatched centre-only rows survive
-                    continue
-                sep = sep_of(combo)
-                if sep is None:
-                    continue
-                always.append(combo)
-            ordered: list[tuple[int, ...]] = always
+            ordered = list(itertools.product(*[idx_k.tolist() or [-1] for idx_k, _ in nbrs]))
         else:
-            # The score is the smallest used edge. Sorted axes (null last,
-            # with score infinity) make it monotone on the product grid.
-            # Best-first traversal returns the exact cap without sampling or
-            # materialising the complete product; at most O(cap * N) states.
+            # The score is the closest mate's separation. Sorted axes (score
+            # infinity where a catalogue has no mate) make it monotone on the
+            # product grid. Best-first traversal returns the exact cap without
+            # sampling or materialising the complete product; at most
+            # O(cap * N) states.
             sorted_lists = []
             sorted_seps = []
             for idx_k, seps_k in nbrs:
                 perm = np.lexsort((idx_k, seps_k))
-                sorted_lists.append(np.concatenate([idx_k[perm], [-1]]))
-                sorted_seps.append(np.concatenate([seps_k[perm], [np.inf]]))
+                sorted_lists.append(idx_k[perm] if idx_k.size else np.array([-1]))
+                sorted_seps.append(seps_k[perm] if idx_k.size else np.array([np.inf]))
 
             def state(pos, sorted_lists=sorted_lists, sorted_seps=sorted_seps):
                 combo = tuple(int(sorted_lists[k][p]) for k, p in enumerate(pos))
@@ -1598,9 +1580,8 @@ def _block_combos(
             visited = {origin}
             ordered = []
             while frontier and len(ordered) < max_tuples:
-                score, combo, pos = heapq.heappop(frontier)
-                if np.isfinite(score):
-                    ordered.append(combo)
+                _, combo, pos = heapq.heappop(frontier)
+                ordered.append(combo)
                 for k in range(n_partner):
                     if pos[k] + 1 >= len(sorted_lists[k]):
                         continue
@@ -1623,13 +1604,11 @@ def _block_combos(
             centre_out.append(int(centre_row[bi]))
             for k in range(n_partner):
                 cat_sel[k].append(int(combo[k]))
-            sep = sep_of(combo)
             labels = [centre_label] + [
                 int(cat_labels[k]) for k in range(n_partner) if combo[k] >= 0
             ]
-            joined = "+".join(map(str, labels))
-            src_out.append(joined)
-            sep_out.append(sep if sep is not None else float("nan"))
+            src_out.append("+".join(map(str, labels)))
+            sep_out.append(sep_of(combo))
 
     ksorted = sorted(cat_sel)
     return (
@@ -1677,7 +1656,7 @@ def _assemble_block(
             if frame is None or frame.height == 0:
                 frame = _null_cat_frame(plan.catalogues[k], m)
             tables.append(_gather_rows(frame, idx))
-    tables.append(pl.Series("sep_arcsec", seps, dtype=pl.Float64).to_frame())
+    tables.append(pl.Series("sep_arcsec", seps, dtype=pl.Float64).fill_nan(None).to_frame())
     tables.append(pl.Series("_src_cats", srcs, dtype=pl.String).to_frame())
     return (
         tables[0]
@@ -2560,7 +2539,7 @@ def _run_union(
         # must not discard finished chunks.
         "sep_arcsec": sep_arcsec,
         "max_tuples": max_tuples,
-        "plan_version": 7,
+        "plan_version": 8,
         "require_motion": require_motion,
         "inputs": [
             {

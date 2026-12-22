@@ -84,6 +84,18 @@ def test_union_cap_uses_actual_separations_with_sparse_pool_ids():
     np.testing.assert_allclose(np.sort(seps), [1.0, 2.0], atol=1e-7)
 
 
+def test_union_rows_are_never_part_of_another_row():
+    """A catalogue is null only when it has no mate."""
+    near = (np.array([1.0, 2.0]) / 3600, np.zeros(2))
+    nothing = (np.array([1.0]), np.zeros(1))
+    for cap in (10, 2):
+        sels, seps, srcs, _ = _combos([near, nothing, near], max_tuples=cap)
+        rows = list(zip(*(sels[k].tolist() for k in range(3)), strict=True))
+        assert rows == [(0, -1, 0), (0, -1, 1), (1, -1, 0), (1, -1, 1)][:cap]
+        assert set(srcs) == {"1+2+4"}
+        np.testing.assert_allclose(seps, [1.0, 1.0, 1.0, 2.0][:cap], atol=1e-7)
+
+
 def test_union_cap_is_exact_against_complete_product():
     pools = [
         (np.array([3.0, 1.0, 2.0]) / 3600, np.zeros(3)),
@@ -1460,3 +1472,53 @@ def test_union_magnitude_prior_reads_a_renamed_column(tmp_path):
     )
     assert bright == pytest.approx(10.0 * faint, rel=0.01)
     assert "g_2" in ray_union._alignment_columns(plan.catalogues[1])
+
+
+@pytest.mark.parametrize("count", [2, 3, 4, 5])
+def test_union_has_the_rows_of_the_in_memory_union(tmp_path, count):
+    """One source in N surveys is one row, as ``union_match`` returns it, and a
+    crowded place gives one row per combination of its mates."""
+    from collections import Counter
+
+    from xmatcher import CrossMatch
+
+    rng = np.random.default_rng(count)
+    isolated = 12
+    base_ra = np.r_[rng.uniform(0, 360, isolated - 1), 359.99995, np.full(4, 80.0)]
+    base_dec = np.r_[rng.uniform(-80, 80, isolated - 1), -30.0, np.full(4, 89.999)]
+    frames = []
+    for k in range(count):
+        kept = np.flatnonzero(rng.random(base_ra.size) < 0.8)
+        # An isolated source's detections all lie within the radius of each other.
+        offset = rng.uniform(-1, 1, (2, kept.size)) / 3600.0
+        offset *= np.where(kept < isolated, 0.6, 2.0)
+        dec = base_dec[kept] + offset[1]
+        ra = (base_ra[kept] + offset[0] / np.cos(np.radians(dec))) % 360.0
+        frames.append(pl.DataFrame({"id": [f"{k}-{i}" for i in kept], "ra": ra, "dec": dec}))
+    sources = [
+        _pixeled_catalogue(tmp_path / f"c{k}", f"c{k}", frame, (0, 5, 2, 7, 3)[k])
+        for k, frame in enumerate(frames)
+    ]
+    plan = _plan(sources, tmp_path / "out", sep_arcsec=2.0)
+    for chunk in plan.chunks:
+        ray_union._run_chunk(plan, chunk)
+    for rest in plan.rest:
+        ray_union._run_rest(plan, rest)
+    ray_union._assemble(plan)
+    distributed = pl.concat(
+        pl.read_parquet(path) for _, _, path in hats_native.list_hats_pixels(tmp_path / "out")
+    )
+    in_memory = CrossMatch().union_match(frames, radius_arcsec=2.0, find="all")
+
+    ids = ["id", *(f"id_{k}" for k in range(2, count + 1))]
+    separations = [c for c in in_memory.columns if c.startswith("sep_arcsec")]
+    columns = ["_src_cats", *ids, pl.col("sep_arcsec").round(6)]
+    expected = in_memory.with_columns(pl.min_horizontal(separations).alias("sep_arcsec"))
+    assert Counter(distributed.select(columns).rows()) == Counter(expected.select(columns).rows())
+    # Every isolated source has one row.
+    alone = distributed.with_columns(
+        pl.coalesce(ids).str.split("-").list.last().cast(pl.Int64).alias("source")
+    ).filter(pl.col("source") < isolated)
+    assert alone["source"].is_unique().all()
+    crowded = distributed.height - alone.height
+    assert crowded > 0

@@ -342,7 +342,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `cKDTree`, run one per worker process (`max_calls=1`), and record wall
   time, peak memory and pool sizes under `task_stats` in `resume.state`; the
   run's summary (rows by `_src_cats`, matched rows, ambiguous centre rows) is
-  under `qa`. Its resume plan version is 7, so older union runs restart.
+  under `qa`. Older union runs restart instead of resuming.
+- **Breaking:** `ray-union` writes one row per source and combination of its
+  counterparts, the rows of `union_match(..., find="all")`. It also wrote
+  every partial combination: a source seen once in each of 6 surveys took 31
+  rows (`1+2`, `1+3`, `1+2+3`, …), now 1. `sep_arcsec` is null, not NaN, in a
+  row of one catalogue.
 - `ray-union` and `ray-anchor` planning reads Parquet footers concurrently and
   computes cell geometry once per order.
 - Union, anchor and HATS-native Ray tasks limit PyTorch to one thread, and

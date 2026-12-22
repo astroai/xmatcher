@@ -40,7 +40,8 @@ def _oracle_union(frames: list[pl.DataFrame], sep: float) -> Counter:
 
     A row leads a row set unless it matches a leading row of a lower
     catalogue (then it is folded into that set at the lower row's position).
-    A leading row stars over every higher-catalogue row within ``sep``.
+    A leading row takes a mate in every higher catalogue that has one within
+    ``sep``, in every combination.
     """
     rows = [f.to_dicts() for f in frames]
     leads: list[list[bool]] = []
@@ -61,16 +62,13 @@ def _oracle_union(frames: list[pl.DataFrame], sep: float) -> Counter:
             if not leads[k][i]:
                 continue
             axes: list[list[str | None]] = [
-                [None] + [o["id"] for o in rows[j] if _sep_arcsec(row, o) <= sep]
+                [o["id"] for o in rows[j] if _sep_arcsec(row, o) <= sep] or [None]
                 for j in range(k + 1, len(rows))
             ]
             combos: list[tuple[str | None, ...]] = [()]
             for axis in axes:
                 combos = [c + (v,) for c in combos for v in axis]
-            mated = any(len(axis) > 1 for axis in axes)
             for combo in combos:
-                if mated and all(v is None for v in combo):
-                    continue
                 labels = [str(k + 1)] + [
                     str(k + 2 + j) for j, v in enumerate(combo) if v is not None
                 ]

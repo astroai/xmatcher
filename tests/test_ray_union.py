@@ -66,13 +66,13 @@ def _sep_arcsec(r1, r2) -> float:
 def _oracle_union3(
     a: pl.DataFrame, b: pl.DataFrame, c: pl.DataFrame, sep_arcsec: float
 ) -> list[tuple[str, tuple[str, ...], float]]:
-    """Sequential 3-way full-outer union: row sets radiate from the
-    lowest-indexed catalogue present.
+    """Sequential 3-way full-outer union: a row set sits at its member of the
+    lowest-indexed catalogue.
 
-    * A rows star outward: every combination of their B/C matches within
-      ``sep_arcsec`` (B-C pairs need not match each other: the set's edges
-      are the hub edges, ``sep`` = min over *used* edges).
-    * B rows that have NO A match star their own sets (``2`` / ``2+3``) —
+    * An A row takes a mate within ``sep_arcsec`` in both B and C where they
+      have one, in every combination (B-C pairs need not match each other;
+      ``sep`` is the closest mate's).
+    * B rows that have NO A match lead their own sets (``2`` / ``2+3``) —
       a B row with an A match is folded into A's sets and never appears
       again, exactly the engine's chunk-ownership rule.
     * C rows with no match among the A rows or the *unfolded* B rows are
@@ -97,10 +97,10 @@ def _oracle_union3(
         cm = mates(ar, c_rows, sep_arcsec)
         if not bm and not cm:
             results.append(("1", (ar["id"],), nan))
-        for bo, bs in bm:
-            results.append(("1+2", (ar["id"], bo["id"]), bs))
-        for co, cs in cm:
-            results.append(("1+3", (ar["id"], co["id"]), cs))
+        if not cm:
+            results += [("1+2", (ar["id"], bo["id"]), bs) for bo, bs in bm]
+        if not bm:
+            results += [("1+3", (ar["id"], co["id"]), cs) for co, cs in cm]
         for bo, bs in bm:
             for co, cs in cm:
                 results.append(("1+2+3", (ar["id"], bo["id"], co["id"]), min(bs, cs)))
@@ -124,10 +124,17 @@ def _oracle_union3(
     return sorted(results)
 
 
+def _row_sep(row: dict[str, Any]) -> float:
+    """A row's separation; an unmatched row has none (null)."""
+    sep = row["sep_arcsec"]
+    assert (sep is None) == ("+" not in row["_src_cats"])
+    return math.nan if sep is None else float(sep)
+
+
 def _ray_rows3(df: pl.DataFrame) -> list[tuple[str, tuple[str, ...], float]]:
     def canonical(row) -> tuple[str, tuple[str, ...], float]:
         ids = tuple(v for v in (row.get("id"), row.get("id_2"), row.get("id_3")) if v is not None)
-        return (row["_src_cats"], ids, float(row["sep_arcsec"]))
+        return (row["_src_cats"], ids, _row_sep(row))
 
     return sorted(canonical(r) for r in df.to_dicts())
 
@@ -397,7 +404,7 @@ def test_ray_union_matches_brute_force_oracle(tmp_path: Path) -> None:
 
     def canonical(row) -> tuple[str, tuple[str, ...], float]:
         ids = tuple(v for v in (row.get("id"), row.get("id_2")) if v is not None)
-        return (row["_src_cats"], ids, float(row["sep_arcsec"]))
+        return (row["_src_cats"], ids, _row_sep(row))
 
     ray_rows = sorted(canonical(r) for r in df.to_dicts())
     assert len(ray_rows) == len(oracle)
@@ -574,7 +581,7 @@ def test_rest_partition_rows_emitted_once(tmp_path: Path) -> None:
 
     def canonical(row) -> tuple[str, tuple[str, ...], float]:
         ids = tuple(v for v in (row.get("id"), row.get("id_2")) if v is not None)
-        return (row["_src_cats"], ids, float(row["sep_arcsec"]))
+        return (row["_src_cats"], ids, _row_sep(row))
 
     ray_rows = sorted(canonical(r) for r in df.to_dicts())
     assert len(ray_rows) == len(oracle), (len(ray_rows), len(oracle))
@@ -642,7 +649,7 @@ def test_block_combos_gates_rows_with_lower_indexed_mate() -> None:
 
 def test_max_tuples_cap_full_product_under_cap_and_sep_cut() -> None:
     """max_tuples truncation: (1) products below the cap must emit EVERY
-    combo (regression: a per-partner pow-root cap dropped 28 of 51 valid
+    combo (a per-partner pow-root cap dropped valid
     combos at max_tuples=10_000); (2) above the cap, the cut is by
     separation, not pool index."""
     n = 40
@@ -651,7 +658,7 @@ def test_max_tuples_cap_full_product_under_cap_and_sep_cut() -> None:
     radius = 5.0
     centre = (np.zeros(1), np.zeros(1))
 
-    # product = 41 <= cap: every combo, in pool-index order, no singles
+    # product = 40 <= cap: every combo, in pool-index order, no singles
     cat_sel, seps, srcs, _ = ray_union._block_combos(
         centre[0],
         centre[1],
@@ -666,7 +673,7 @@ def test_max_tuples_cap_full_product_under_cap_and_sep_cut() -> None:
     assert all(s == "1+2" for s in srcs)
     assert np.allclose(seps, np.sort(seps))  # index order == sep order here
 
-    # product = 41 > cap 10: exactly the ten CLOSEST combos survive
+    # product = 40 > cap 10: exactly the ten CLOSEST combos survive
     cat_sel, seps, srcs, _ = ray_union._block_combos(
         centre[0],
         centre[1],
@@ -1012,7 +1019,7 @@ def test_union_ring_input_converted(tmp_path: Path) -> None:
 
     def canonical(row) -> tuple[str, tuple[str, ...], float]:
         ids = tuple(v for v in (row.get("id"), row.get("id_2")) if v is not None)
-        return (row["_src_cats"], ids, float(row["sep_arcsec"]))
+        return (row["_src_cats"], ids, _row_sep(row))
 
     ray_rows = sorted(canonical(r) for r in df.to_dicts())
     assert len(ray_rows) == len(oracle)
@@ -1321,7 +1328,7 @@ def test_resume_rejects_missing_or_corrupt_fingerprint(tmp_path):
 # output-size guard: a dense field must fail with advice, not OOM the worker
 # --------------------------------------------------------------------------- #
 def test_block_combos_stops_before_a_dense_expansion(monkeypatch) -> None:
-    """Two pools of 40 coincident rows expand to 40 * 41 * 41 = 67k row sets.
+    """Two pools of 40 coincident rows expand to 40 * 40 * 40 = 64k row sets.
 
     The budget is checked per row before any combination is materialised.
     """

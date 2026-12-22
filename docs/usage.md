@@ -1084,13 +1084,18 @@ additional to input columns and are the output tree's declared spatial columns.
 The output's order-29 index is computed from those routing coordinates. Any
 input index is kept under a catalogue suffix.
 `_src_cats` records the contributing catalogues and `sep_arcsec` the
-separation of the closest edge used.
+separation of the closest counterpart (null in a row of one catalogue).
 
-Ray union enumerates combinations of eligible counterparts, including partial
-combinations. A native detection may appear in several rows. Use `--matches all`
-or leave match selection unset. If the combination cap would remove every
-occurrence of an eligible detection from a centre's rows, the run fails and
-reports the cap and affected catalogue.
+The rows are those of an in-memory `union_match(..., find="all")`. A source is
+one row, at its position in the first catalogue that holds it, with its
+counterpart in each later catalogue; a catalogue's columns are null only when
+it has no counterpart there. Where a catalogue has several sources within the
+radius, the source has one row for each of them (for each combination, with
+several such catalogues). The in-memory union keeps the best counterpart by
+default (`find="best"`), which `ray-union` does not offer: leave match
+selection unset or use `--matches all`. If `--max-combinations-per-source`
+would leave an eligible detection out of every row, the run fails and reports
+the cap and the catalogue.
 
 ```bash
 xmatcher sync gaia allwise twomass
@@ -1117,7 +1122,8 @@ and `--no-sync` (require existing mirrors instead of syncing). Each task
 reserves its estimate plus a 2 GiB worker baseline as Ray `memory`; a run
 whose largest reservation no worker can hold stops before any task starts.
 `resume.state` records per-task wall time and peak memory (`task_stats`) and a
-final summary (`qa`: rows by `_src_cats`, matched rows, ambiguous centre rows).
+final summary (`qa`: rows by `_src_cats`, matched rows, and how many sources
+have several rows, `ambiguous_centre_rows`).
 
 Resume state records the matching options and input partitions. A rerun with
 the same fingerprint reuses completed chunks, including empty ones. Use a
