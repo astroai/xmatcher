@@ -58,9 +58,15 @@ from .csv_input import CSV_SEPARATORS
 from .exceptions import InputError, OptionError
 from .hats_properties import declared_epoch, hats_properties, partition_rel, write_hats_metadata
 from .healpix import HEALPIX29, healpix29
-from .io_utils import FITS_SUFFIXES
+from .io_utils import FITS_SUFFIXES, file_suffix
 
 logger = logging.getLogger(__name__)
+#: Files of HATS trees and Parquet datasets besides the Parquet ones.
+_TREE_FILES = {
+    *("hats.properties", "properties", "collection.properties", "partition_info.csv"),
+    *("_metadata", "_common_metadata", "_SUCCESS", "point_map.fits", "skymap.fits"),
+    *("sync.json", "project.state", "resume.state", "run.jsonl", ".DS_Store"),
+}
 _RA_NAMES = ("ra", "RA", "ra_deg", "RAJ2000", "RA_ICRS", "raMean", "ALPHA_J2000", "ra_pm")
 _DEC_NAMES = (
     "dec",
@@ -93,19 +99,27 @@ def detect_format(path: str | Path, *, output: bool = False) -> str:
     """``"fits"``, ``"parquet"``, ``"hats"`` or ``"csv"`` for a path.
 
     Outputs are named by suffix (``.hats`` for a HATS tree). Inputs may also
-    be directories: a HATS tree (with ``properties``) or a Parquet dataset.
+    be gzip-compressed FITS or CSV files, or directories: a HATS tree (with
+    ``properties``) or a Parquet dataset.
     """
     p = Path(path)
-    name = p.name.lower()
-    if name.endswith(".fits.gz") or p.suffix.lower() in FITS_SUFFIXES:
+    if output and p.suffix.lower() == ".gz":
+        raise InputError(f"'{path}': outputs are not compressed; drop the .gz suffix.")
+    suffix = file_suffix(p)
+    if suffix in FITS_SUFFIXES:
         return "fits"
-    if p.suffix.lower() == ".parquet":
+    if suffix == ".parquet":
         return "parquet"
-    if p.suffix.lower() in CSV_SEPARATORS:
+    if suffix in CSV_SEPARATORS:
         return "csv"
-    if p.suffix.lower() == ".hats":
+    if suffix == ".hats":
         return "hats"
-    if not output and p.is_dir():
+    if output:
+        raise InputError(
+            f"Cannot tell the format of the output '{path}': end its name in .parquet, .csv, "
+            ".tsv, .fits or .hats."
+        )
+    if p.is_dir():
         from .io_utils import is_hats_dir
 
         if is_hats_dir(p):
@@ -229,6 +243,62 @@ def _conform(batch: pa.RecordBatch, schema: pa.Schema) -> pa.RecordBatch:
     return pa.RecordBatch.from_arrays(arrays, schema=schema)
 
 
+def _as_text(t: pa.DataType) -> bool:
+    """True for the types FITS and CSV outputs hold as strings."""
+    return (
+        pa.types.is_dictionary(t)
+        or pa.types.is_null(t)
+        or pa.types.is_date(t)
+        or pa.types.is_time(t)
+        or pa.types.is_timestamp(t)
+    )
+
+
+def _text(col: pa.Array) -> pa.Array:
+    """A date, time or categorical column as strings (ISO 8601, times in UTC)."""
+    if pa.types.is_timestamp(col.type):
+        col = pc.strftime(col.cast(pa.timestamp(col.type.unit)), format="%Y-%m-%dT%H:%M:%S")
+    return col.cast(pa.string())
+
+
+def _with_text(source: _Source) -> _Source:
+    """``source`` with its dates, times and categoricals as strings."""
+    names = {f.name for f in source.schema if _as_text(f.type)}
+    if not names:
+        return source
+
+    def batches(subset: Sequence[str] | None = None) -> Iterator[pa.RecordBatch]:
+        for batch in source.batches(subset):
+            yield pa.RecordBatch.from_arrays(
+                [
+                    _text(col) if name in names else col
+                    for name, col in zip(batch.schema.names, batch.columns, strict=True)
+                ],
+                schema=pa.schema([_text_field(f) if f.name in names else f for f in batch.schema]),
+            )
+
+    fields = [_text_field(f) if f.name in names else f for f in source.schema]
+    return _Source(source.fmt, pa.schema(fields), batches, source.props)
+
+
+def _text_field(field: pa.Field) -> pa.Field:
+    return pa.field(field.name, pa.string(), metadata=field.metadata)
+
+
+def format_problem(fmt: str, schema: pa.Schema) -> str | None:
+    """Why a file of format ``fmt`` cannot hold ``schema``, if it cannot."""
+    if fmt == "fits":
+        return _fits_problem(schema)
+    for field in schema if fmt == "csv" else ():
+        t = field.type
+        if pa.types.is_nested(t) or pa.types.is_binary(t) or pa.types.is_large_binary(t):
+            return (
+                f"CSV cannot hold column {field.name!r} of type {field.type}; drop the column "
+                "or write Parquet."
+            )
+    return None
+
+
 # ------------------------------------------------------------ FITS writer
 
 _FITS_BLOCK = 2880
@@ -326,7 +396,7 @@ def _fits_problem(schema: pa.Schema) -> str | None:
                 "printable ASCII characters); rename the column or write Parquet."
             )
         element, _ = _element_type(field.type)
-        if not _is_string(element) and element not in _FITS_TYPES:
+        if not (_is_string(element) or element in _FITS_TYPES or _as_text(field.type)):
             return (
                 f"FITS cannot hold column {field.name!r} of type {field.type}; drop the column "
                 "or write Parquet."
@@ -726,6 +796,16 @@ def _fits_column(
     )
 
 
+def _other_file(path: Path) -> Path | None:
+    """A file under the directory ``path`` that no HATS tree or Parquet dataset has."""
+    if not path.is_dir() or path.is_symlink():
+        return None
+    for file in path.rglob("*"):
+        if not (file.is_dir() or file.suffix in (".parquet", ".crc") or file.name in _TREE_FILES):
+            return file.relative_to(path)
+    return None
+
+
 def _publish(tmp: Path, dst: Path) -> None:
     """Move a finished output into place, replacing ``dst`` only now.
 
@@ -784,7 +864,8 @@ def convert(
     down to ``hats_max_order``. ``batch_rows`` bounds the rows in memory per
     batch; ``spill_rows`` bounds the rows buffered before a HATS spill.
     ``overwrite`` replaces an existing output, once the new one is complete:
-    a failed conversion leaves the old output in place.
+    a failed conversion leaves the old output in place. A directory that holds
+    files other than a catalogue's is never replaced.
     """
     for name, value, low in (
         ("hats_max_rows", hats_max_rows, 1),
@@ -806,7 +887,7 @@ def convert(
             raise OptionError(
                 f"epoch must be a Julian year in {first:g}-{last:g}, such as 2016.0; got {epoch!r}."
             )
-    src_p, dst_p = Path(src), Path(dst)
+    src_p, dst_p = Path(src).expanduser(), Path(dst).expanduser()
     if not src_p.exists():
         raise InputError(f"Input '{src}' does not exist.")
     src_fmt = detect_format(src_p)
@@ -823,6 +904,11 @@ def convert(
             )
         if dst_p.resolve() == src_p.resolve():
             raise InputError("Input and output are the same path.")
+        if other := _other_file(dst_p):
+            raise InputError(
+                f"Output directory '{dst}' also holds '{other}', which is not part of a "
+                "catalogue; move it, or choose another output."
+            )
     # The old output stays until the new one is complete (_publish).
     source = _open_source(
         src_p,
@@ -833,6 +919,10 @@ def convert(
         keep_healpix29=keep_healpix29,
     )
     names = list(source.schema.names)
+    if problem := format_problem(dst_fmt, source.schema):
+        raise InputError(problem)
+    if dst_fmt in ("fits", "csv"):
+        source = _with_text(source)
     if epoch is not None:
         declared, foreign = declared_epoch(source.props)
         if foreign or (declared is not None and declared != float(epoch)):
@@ -881,8 +971,6 @@ def convert(
                     w.write_batch(_conform(batch, source.schema))
                     rows += batch.num_rows
         elif dst_fmt == "fits":
-            if problem := _fits_problem(source.schema):
-                raise InputError(problem)
             writer = _FitsTableWriter(tmp, _fits_columns(source), "CATALOG")
             try:
                 for batch in source.batches():

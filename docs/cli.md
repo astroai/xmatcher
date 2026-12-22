@@ -98,7 +98,8 @@ xmatcher match CATALOGUE1 CATALOGUE2 [CATALOGUE ...] [options]
 ### Positional arguments
 
 - `catalogues`: two or more catalogue specifications:
-  - Local files: `.parquet`, `.csv`, `.tsv`, `.tab`, `.fits`, `.fit`.
+  - Local files: `.parquet`, `.csv`, `.tsv`, `.tab`, `.fits`, `.fit`, `.fts`;
+    CSV and FITS files may be gzip-compressed (`.csv.gz`, `.fits.gz`).
   - HATS directories: path to a local HATS tree or collection.
   - Configured catalogue names or aliases, matched case-insensitively:
     `gaia`, `allwise`, `twomass`, `des_dr2`, `ps1`, etc. (`xmatcher list --aliases`).
@@ -730,6 +731,8 @@ xmatcher convert survey.hats survey.fits --overwrite
     values above 9223372036854775807 is refused.
   - Fixed-size arrays become repeat counts, with `TDIM` when the source FITS
     gives one. A null array is written as an array of nulls.
+  - Dates, times and categoricals are written as strings (ISO 8601, times with
+    a zone in UTC), in CSV output too.
   - More than 999 columns, a column name that is not 1 to 68 ASCII characters,
     and types FITS lacks (lists of varying length, structs) are refused.
   - Integer nulls use `TNULL`, written only for a column that holds nulls.

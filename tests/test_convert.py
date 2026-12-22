@@ -60,8 +60,12 @@ def test_detect_format(tmp_path: Path) -> None:
     assert detect_format("out.hats", output=True) == "hats"
     pq.write_table(_catalogue(10), tmp_path / "part.parquet")
     assert detect_format(tmp_path) == "parquet"
-    with pytest.raises(InputError):
+    assert detect_format("a.csv.gz") == "csv"
+    with pytest.raises(InputError, match=r"end its name in \.parquet"):
         detect_format("a.txt", output=True)
+    for name in ("a.fits.gz", "a.csv.gz", "a.parquet.gz"):
+        with pytest.raises(InputError, match="outputs are not compressed"):
+            detect_format(name, output=True)
 
 
 def test_parquet_fits_round_trip_keeps_types_and_nulls(tmp_path: Path) -> None:
@@ -480,3 +484,71 @@ def test_convert_rejects_invalid_numeric_options_before_reading(tmp_path, option
 
     with pytest.raises(OptionError, match=next(iter(option))):
         convert(tmp_path / "missing.parquet", tmp_path / "out.hats", **option)
+
+
+@pytest.mark.parametrize("suffix", [".fits", ".csv"])
+def test_dates_and_categories_are_written_as_strings(tmp_path: Path, suffix: str) -> None:
+    import datetime as dt
+
+    import polars as pl
+
+    from xmatcher.io_utils import scan_frame, write_frame
+
+    when = dt.datetime(2024, 5, 6, 7, 8, 9, 250000)
+    frame = pl.DataFrame(
+        {
+            "id": [1, 2],
+            "day": [dt.date(2024, 5, 6), None],
+            "when": [when, None],
+            "band": pl.Series(["g", None], dtype=pl.Categorical),
+            "none": [None, None],
+        }
+    )
+    write_frame(frame, tmp_path / f"match{suffix}")
+    frame.write_parquet(tmp_path / "a.parquet")
+    convert(tmp_path / "a.parquet", tmp_path / f"converted{suffix}")
+    for name in ("match", "converted"):
+        back = scan_frame(tmp_path / f"{name}{suffix}").collect()
+        assert back["day"].to_list() == ["2024-05-06", None]
+        assert back["when"].to_list() == ["2024-05-06T07:08:09.250000", None]
+        assert back["band"].to_list() == ["g", None]
+        assert back["none"].to_list() == [None, None]
+
+
+def test_convert_never_replaces_a_directory_with_other_files(tmp_path: Path) -> None:
+    pq.write_table(_catalogue(10), tmp_path / "a.parquet")
+    out = tmp_path / "out.hats"
+    out.mkdir()
+    (out / "notes.txt").write_text("keep me")
+    with pytest.raises(InputError, match=r"also holds 'notes\.txt'"):
+        convert(tmp_path / "a.parquet", out, overwrite=True)
+    assert (out / "notes.txt").read_text() == "keep me"
+
+
+def test_convert_expands_the_home_directory(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    pq.write_table(_catalogue(10), tmp_path / "a.parquet")
+    convert("~/a.parquet", "~/b.csv", columns=["id", "ra"])
+    assert (tmp_path / "b.csv").is_file()
+
+
+@pytest.mark.parametrize("name", ["a.fits", "a.csv"])
+def test_compressed_inputs_are_read(tmp_path: Path, name: str) -> None:
+    import gzip
+
+    from xmatcher import CrossMatch
+    from xmatcher.io_utils import scan_frame
+
+    pq.write_table(_catalogue(20).select(["id", "ra", "dec"]), tmp_path / "a.parquet")
+    convert(tmp_path / "a.parquet", tmp_path / name)
+    (tmp_path / f"{name}.gz").write_bytes(gzip.compress((tmp_path / name).read_bytes()))
+    convert(tmp_path / f"{name}.gz", tmp_path / "b.parquet")
+    assert pq.read_table(tmp_path / "b.parquet")["id"].to_pylist() == list(range(20))
+    assert scan_frame(tmp_path / f"{name}.gz").collect().height == 20
+    matched = CrossMatch().crossmatch(
+        str(tmp_path / f"{name}.gz"), str(tmp_path / "a.parquet"), radius_arcsec=0.1
+    )
+    assert matched.height >= 20
+    (tmp_path / f"cut.{name}.gz").write_bytes((tmp_path / f"{name}.gz").read_bytes()[:60])
+    with pytest.raises(InputError, match="Could not read"):
+        scan_frame(tmp_path / f"cut.{name}.gz").collect()

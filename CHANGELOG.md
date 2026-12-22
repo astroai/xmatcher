@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `.fits.gz` and `.csv.gz` (`.tsv.gz`) files are read by every command. A `.gz`
+  output is refused; it was written uncompressed under that name.
+- `xmatcher.io_utils.check_output(path, schema=None)`: whether a result can be
+  written to a path, before the work starts.
 - `xmatcher sync --max-rows N` (`sync_catalogue(max_rows=)`): the largest TAP
   table to mirror, 1,000,000 rows by default. The table is counted first and
   refused with its size before any row is downloaded.
@@ -114,6 +118,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Dates, times and categoricals are written to FITS and CSV as strings, and a
+  column the output format cannot hold is refused by name.
+- `convert --overwrite` no longer deletes a directory that holds files other
+  than a catalogue's; `convert` expands `~`; a `.hats` output is not refused
+  because the macOS Finder left a `.DS_Store` in it.
 - FITS output opens in Astropy with its nulls when an unsigned or `int8` column
   holds nulls: such a column is stored in a wider signed type. Integer arrays
   with a null element no longer lose digits above 2**53, null arrays and

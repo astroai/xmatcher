@@ -45,6 +45,49 @@ _HATS_MARKERS = ("properties", "hats.properties")
 FrameLike = pl.DataFrame | pl.LazyFrame
 
 
+def file_suffix(path: str | Path) -> str:
+    """The lower-case suffix that names a file's format.
+
+    ``.fits`` for ``cat.fits.gz`` and ``.csv`` for ``cat.csv.gz``: the readers
+    of those formats decompress.
+    """
+    name = Path(path).name.lower()
+    suffix = Path(name.removesuffix(".gz")).suffix
+    return suffix if suffix in (*CSV_SEPARATORS, *FITS_SUFFIXES) else Path(name).suffix
+
+
+def check_output(path: str | Path, schema: pl.Schema | None = None) -> None:
+    """Raise :class:`InputError` when a result cannot be written to ``path``.
+
+    Checks the format the suffix names and the destination: its directory can
+    be created or written, and what stands at ``path`` can be replaced.  With
+    ``schema``, also checks that the format holds its column names and types.
+    Nothing is written.
+    """
+    from .convert import detect_format, format_problem
+    from .storage import assert_writable
+
+    fmt = detect_format(path, output=True)
+    for name, dtype in (schema or {}).items():
+        if dtype in (pl.Object, pl.Int128, pl.UInt128):
+            raise InputError(f"Column {name!r} has type {dtype}, which no output format holds.")
+    if schema is not None:
+        problem = format_problem(fmt, pl.DataFrame(schema=schema).to_arrow().schema)
+        if problem is not None:
+            raise InputError(problem)
+    if str(path).startswith("vos:"):
+        return
+    out = Path(path).expanduser()
+    assert_writable(out, "output")
+    if fmt == "hats":
+        _replaceable_hats(out)
+    elif out.is_dir():
+        raise InputError(f"Output '{path}' is a directory; name a file.")
+    parent = next(p for p in out.absolute().parents if p.exists())
+    if not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
+        raise InputError(f"Output '{path}' cannot be written: '{parent}' is not writable.")
+
+
 def is_hats_dir(path: str | Path) -> bool:
     """Return True if *path* is a directory holding a HATS ``properties`` file.
 
@@ -327,10 +370,11 @@ def scan_frame(path: str | Path) -> pl.LazyFrame:
     Parquet and CSV are scanned lazily (projection/predicate push-down; CSV
     types and nulls follow :mod:`xmatcher.csv_input`). FITS
     reads are eager and then exposed as a lazy frame (:func:`read_fits_batches`,
-    with NaN floats and empty strings read as nulls).
+    with NaN floats and empty strings read as nulls). CSV and FITS files may
+    be gzip-compressed (``.csv.gz``, ``.fits.gz``).
     """
-    p = Path(path)
-    suffix = p.suffix.lower()
+    p = Path(path).expanduser()
+    suffix = file_suffix(p)
     if suffix == ".parquet":
         return pl.scan_parquet(p, glob=False)
     if suffix in CSV_SEPARATORS:
@@ -409,13 +453,14 @@ def write_hats(
     )
 
 
-def _replace_hats_output(staged: Path, out: Path) -> None:
+def _replaceable_hats(out: Path) -> bool:
+    """Whether a HATS tree stands at ``out``; anything else there is an error."""
     if out.is_symlink() or (out.exists() and not out.is_dir()):
         raise InputError(f"HATS output must be a directory: '{out}'")
     existing = {path.name for path in out.iterdir()} if out.exists() else set()
+    existing.discard(".DS_Store")  # left by the macOS Finder
     if not existing:
-        os.replace(staged, out)
-        return
+        return False
     if existing not in (
         {"dataset", "properties", "partition_info.csv"},
         {"dataset", "hats.properties", "partition_info.csv"},
@@ -423,6 +468,14 @@ def _replace_hats_output(staged: Path, out: Path) -> None:
         raise InputError(
             f"HATS output '{out}' contains other files. Choose a fresh output directory."
         )
+    return True
+
+
+def _replace_hats_output(staged: Path, out: Path) -> None:
+    if not _replaceable_hats(out):
+        (out / ".DS_Store").unlink(missing_ok=True)
+        os.replace(staged, out)
+        return
 
     # Promote a fresh tree so the old tiling cannot leak into the new result.
     backup = Path(tempfile.mkdtemp(prefix=f".{out.name}.previous-", dir=out.parent))
@@ -555,8 +608,6 @@ def _write_file(lf: pl.LazyFrame, out: Path) -> None:
             convert(staged, written)
             durable_replace(written, out)
         return
-    if suffix not in (".parquet", ".csv", ".tsv", ".tab"):
-        raise InputError(f"Unsupported output format '{suffix}'.")
     tmp = _tmp_path(out)
     try:
         if suffix == ".parquet":
@@ -589,6 +640,8 @@ def write_frame(
     :func:`xmatcher.convert.convert` (``TNULL`` integer nulls, NaN float nulls;
     a null string is written blank). A single-file output replaces an existing
     file atomically: an interrupted write leaves the previous file in place.
+    Dates, times and categoricals are written to FITS and CSV as strings. An
+    output that cannot be written is refused first (:func:`check_output`).
 
     When the suffix is ``.hats`` the result is written as a HATS catalogue
     directory.  ``ra_column`` and ``dec_column`` identify
@@ -604,6 +657,7 @@ def write_frame(
     A ``vos:`` output (e.g. ``vos:hats/xmatcher/full.hats``) is staged locally
     and uploaded through the storage layer.
     """
+    check_output(output_file, to_lazy(frame).collect_schema())
     if fallback_positions and Path(str(output_file).rstrip("/")).suffix.lower() == ".hats":
         frame, ra_column, dec_column = _with_union_position(
             frame, ra_column, dec_column, fallback_positions
@@ -618,7 +672,7 @@ def write_frame(
             epoch=epoch,
         )
         return
-    out = Path(output_file)
+    out = Path(output_file).expanduser()
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
         if out.suffix.lower() == ".hats":

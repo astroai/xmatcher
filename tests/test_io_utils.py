@@ -391,3 +391,54 @@ def test_write_hats_collects_lazy_frame(tmp_path):
     io_utils.write_hats(lf, hats_dir)
 
     assert scan_hats(hats_dir).collect().sort("ra").equals(lf.collect())
+
+
+@pytest.mark.parametrize(
+    ("name", "schema", "message"),
+    [
+        ("out.txt", None, "Cannot tell the format of the output"),
+        ("out.csv.gz", None, "outputs are not compressed"),
+        ("folder.csv", None, "is a directory; name a file"),
+        ("busy.hats", None, "contains other files"),
+        ("file.csv/out.csv", None, "is not writable"),
+        ("out.csv", {"shape": pl.List(pl.Float64)}, "CSV cannot hold column 'shape'"),
+        ("out.fits", {"shape": pl.List(pl.Float64)}, "FITS cannot hold column 'shape'"),
+        ("out.fits", {"α": pl.Float64}, "FITS cannot hold the column name 'α'"),
+        ("out.parquet", {"id": pl.Int128}, "Column 'id' has type Int128"),
+        ("vos:cat/out.xyz", None, "Cannot tell the format of the output"),
+    ],
+)
+def test_check_output_refuses(tmp_path, name, schema, message):
+    (tmp_path / "folder.csv").mkdir()
+    (tmp_path / "file.csv").write_text("a\n1\n")
+    (tmp_path / "busy.hats").mkdir()
+    (tmp_path / "busy.hats" / "notes.txt").write_text("")
+    path = name if name.startswith("vos:") else tmp_path / name
+    with pytest.raises(InputError, match=message):
+        io_utils.check_output(path, None if schema is None else pl.Schema(schema))
+
+
+def test_check_output_accepts_and_writes_nothing(tmp_path):
+    schema = pl.Schema(
+        {
+            "id": pl.Int64,
+            "day": pl.Date,
+            "band": pl.Categorical(),
+            "vector": pl.Array(pl.Float32, 3),
+        }
+    )
+    (tmp_path / "finder.hats").mkdir()
+    (tmp_path / "finder.hats" / ".DS_Store").write_text("")
+    for name in ("new/deep/out.fits", "out.parquet", "out.hats", "finder.hats"):
+        io_utils.check_output(tmp_path / name, schema)
+    io_utils.check_output("vos:cat/out.csv", pl.Schema({"id": pl.Int64}))
+    assert [p.name for p in tmp_path.iterdir()] == ["finder.hats"]
+
+
+def test_hats_output_replaces_a_directory_the_finder_visited(tmp_path):
+    frame = pl.DataFrame({"id": [1], "ra": [10.0], "dec": [1.0]})
+    for _ in range(2):
+        io_utils.write_frame(frame, tmp_path / "out.hats")
+        (tmp_path / "out.hats" / ".DS_Store").write_text("")
+    io_utils.write_frame(frame, tmp_path / "out.hats")
+    assert not (tmp_path / "out.hats" / ".DS_Store").exists()

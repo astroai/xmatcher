@@ -47,11 +47,10 @@ def _rows(src: CatalogueSource) -> int | None:
     """The input's row count, from metadata where the format has it."""
     import polars as pl  # noqa: PLC0415
 
-    from ..io_utils import FITS_SUFFIXES  # noqa: PLC0415
+    from ..io_utils import FITS_SUFFIXES, file_suffix  # noqa: PLC0415
 
     if src.is_local and src.path is not None:
-        suffix = src.path.suffix.lower()
-        if suffix in FITS_SUFFIXES:
+        if file_suffix(src.path) in FITS_SUFFIXES:
             from astropy.io import fits  # noqa: PLC0415
 
             return int(fits.getheader(src.path, 1).get("NAXIS2", 0))
@@ -77,10 +76,10 @@ def _empty_frame(src: CatalogueSource) -> pl.DataFrame:
     """A zero-row frame with the columns and types the match reads from ``src``."""
     import polars as pl  # noqa: PLC0415
 
-    from ..io_utils import FITS_SUFFIXES, read_fits_batches  # noqa: PLC0415
+    from ..io_utils import FITS_SUFFIXES, file_suffix, read_fits_batches  # noqa: PLC0415
 
     assert src.path is not None
-    if src.path.suffix.lower() in FITS_SUFFIXES:
+    if file_suffix(src.path) in FITS_SUFFIXES:
         schema, _ = read_fits_batches(src.path, mask_invalid=True)
         return pl.DataFrame(schema.empty_table())
     return src.lazy().head(0).collect()

@@ -428,7 +428,7 @@ class CatalogueResolver:
             return self._local_source(path.stem, path=path, overrides=overrides)
 
         if text.startswith(("/", "./", "../", "~")) or (
-            path.suffix.lower() in io_utils.SUPPORTED_SUFFIXES
+            io_utils.file_suffix(path) in io_utils.SUPPORTED_SUFFIXES
         ):
             # Clearly a path: catalogue-name suggestions would only mislead.
             raise InputError(f"No such file or directory: '{text}'")

@@ -49,7 +49,7 @@ flowchart LR
 | **Parquet** | `.parquet` | `pl.scan_parquet` | Polars streaming sink | Scan and output can stream; matching materializes coordinates and pairs |
 | **CSV** | `.csv` | `pl.scan_csv` | Polars streaming sink | As Parquet |
 | **TSV / Tab** | `.tsv`, `.tab` | `pl.scan_csv(separator="\t")` | Polars sink | As Parquet |
-| **FITS** | `.fits`, `.fit`, `.fts` | torchfits, with an Astropy fallback for Astropy-serialized masks or unsupported tables; NaN floats and blank strings read as nulls | Streaming binary table (the `convert` writer) | Read eager; write staged through Parquet, bounded |
+| **FITS** | `.fits`, `.fit`, `.fts` (input also `.fits.gz`) | torchfits, with an Astropy fallback for Astropy-serialized masks or unsupported tables; NaN floats and blank strings read as nulls | Streaming binary table (the `convert` writer) | Read eager; write staged through Parquet, bounded |
 | **HATS** | directory | Native HATS pixel reader | `write_hats()` / `ray_union` | Partitioned input; matching memory depends on engine and path |
 | **VOSpace** | `vos:*` | Staged locally through the python `vos` client (`storage.py`); schemas and row counts read only the Parquet footer (HTTP range requests); a missing node reads as absent, while a denied or failed request is an error | Written locally, uploaded to a temporary node and renamed over the target | As the local format |
 | **S3 (HATS)** | `s3://bucket/prefix` | Anonymous HTTPS listing/GET (`s3.py`) into the local mirror | Not a write target | Streamed transfer |
@@ -97,7 +97,9 @@ the second catalogue that collide with the first take a `_2` suffix.
 
 A single-file output (`.parquet`, `.csv`, `.tsv`, FITS) is written to a
 temporary file beside it and renamed into place, so an interrupted write
-leaves the previous file, never a truncated one. FITS output is a standard
+leaves the previous file, never a truncated one. An output whose format cannot
+hold the result (a list column in CSV or FITS, more than 999 FITS columns) is
+refused by name. Compressed inputs are read; outputs are not compressed. FITS output is a standard
 binary table: integer nulls use `TNULL`, float nulls NaN, and a null string
 is written blank, so it reads back as null like an empty string. A `.hats`
 output of a match at `target_epoch` records that epoch as
