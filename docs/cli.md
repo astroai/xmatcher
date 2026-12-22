@@ -717,14 +717,21 @@ xmatcher convert survey.hats survey.fits --overwrite
   `_healpix_29` column is dropped unless `--keep-healpix29` is given.
 - **Reading FITS.** Torchfits streams the table; `TNULL` integers become
   nulls. A table Astropy wrote with serialized masks (`<name>.mask` columns),
-  or one Torchfits cannot read, is read by Astropy instead, whole, with a
-  warning. NaN floats and blank strings are kept as they are stored.
+  one with arrays of strings, or one Torchfits cannot read, is read by Astropy
+  instead, whole, with a warning. Complex columns are left out with a warning.
+  NaN floats and blank strings are kept as they are stored.
 - **Reading CSV.** The columns come from the header, so a header-only file
   converts to an empty table with its columns.
 - **FITS output.** The output is a standard binary table, written in one
   streaming pass:
-  - Unsigned and `int8` integers use `TZERO`.
-  - Fixed-size vectors become repeat counts.
+  - Unsigned and `int8` integers use `TZERO`. With nulls they are stored in
+    the next wider signed type (`uint64` in `int64`), because readers do not
+    combine `TNULL` with `TZERO`; a `uint64` column that holds nulls and
+    values above 9223372036854775807 is refused.
+  - Fixed-size arrays become repeat counts, with `TDIM` when the source FITS
+    gives one. A null array is written as an array of nulls.
+  - More than 999 columns, a column name that is not 1 to 68 ASCII characters,
+    and types FITS lacks (lists of varying length, structs) are refused.
   - Integer nulls use `TNULL`, written only for a column that holds nulls.
     Its value is the type's minimum, or its maximum when the minimum is a
     real value, so no value reads back as null. A column with nulls that

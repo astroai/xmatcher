@@ -277,7 +277,9 @@ def test_overwrite_replaces_trees_and_directories(tmp_path: Path) -> None:
         (pa.uint16(), [0, None, 65534]),
         (pa.uint8(), [0, None, 254]),
         (pa.int8(), [-128, None, 3]),
-        (pa.uint64(), [0, None, 2**63]),
+        (pa.uint16(), [0, None, 65535]),
+        (pa.uint32(), [0, None, 2**32 - 1]),
+        (pa.uint64(), [0, None, 2**63 - 1]),
     ],
 )
 def test_fits_integer_nulls_never_mask_real_values(
@@ -291,10 +293,78 @@ def test_fits_integer_nulls_never_mask_real_values(
 
     header = fits.getheader(tmp_path / "a.fits", 1)
     assert "TNULL1" in header and "TNULL2" not in header  # only the column with nulls
+    from astropy.table import Table
+
+    column = Table.read(tmp_path / "a.fits")["x"]
+    assert [None if m else int(v) for v, m in zip(column.data, column.mask, strict=True)] == values
     convert(tmp_path / "a.fits", tmp_path / "b.parquet")
     back = pq.read_table(tmp_path / "b.parquet")
     assert back.column("x").to_pylist() == values
     assert back.column("full").to_pylist() == [1, 2, 3]
+
+
+def test_fits_refuses_nulls_beside_the_largest_unsigned_values(tmp_path: Path) -> None:
+    pq.write_table(pa.table({"x": pa.array([None, 2**63], pa.uint64())}), tmp_path / "a.parquet")
+    with pytest.raises(InputError, match="holds nulls and values above"):
+        convert(tmp_path / "a.parquet", tmp_path / "a.fits")
+
+
+def test_fits_arrays_keep_their_nulls_and_values(tmp_path: Path) -> None:
+    """Null elements and null arrays, integers above 2**53, strings and one-element arrays."""
+    big = 2**53 + 1
+    columns = {
+        "ints": pa.array([[big, None], None, [3, 4]], pa.list_(pa.int64(), 2)),
+        "u16": pa.array([[65535, 0], [None, 1], [2, 3]], pa.list_(pa.uint16(), 2)),
+        "text": pa.array([["ab", "c"], ["def", ""], ["g", "h"]], pa.list_(pa.string(), 2)),
+        "one": pa.array([[big], [2], None], pa.list_(pa.int64(), 1)),
+        "flags": pa.array([[True, False], [False, True], [True, True]], pa.list_(pa.bool_(), 2)),
+    }
+    pq.write_table(pa.table(columns), tmp_path / "a.parquet")
+    convert(tmp_path / "a.parquet", tmp_path / "a.fits")
+    from astropy.table import Table
+
+    at = Table.read(tmp_path / "a.fits")
+    assert at["ints"].tolist() == [[big, None], [None, None], [3, 4]]
+    assert at["u16"].tolist() == [[65535, 0], [None, 1], [2, 3]]
+    assert at["one"].tolist() == [big, 2, None]
+    assert at["flags"].tolist() == columns["flags"].to_pylist()
+    convert(tmp_path / "a.fits", tmp_path / "b.parquet")
+    back = pq.read_table(tmp_path / "b.parquet")
+    assert back["text"].to_pylist() == columns["text"].to_pylist()
+    assert back["ints"].to_pylist() == [[big, None], [None, None], [3, 4]]
+
+
+def test_fits_array_shape_is_kept(tmp_path: Path) -> None:
+    from astropy.io import fits
+
+    image = np.arange(12, dtype=">i4").reshape(2, 2, 3)
+    column = fits.Column("m", "6J", dim="(3,2)", array=image)
+    fits.BinTableHDU.from_columns([column]).writeto(tmp_path / "a.fits")
+    convert(tmp_path / "a.fits", tmp_path / "b.fits")
+    assert np.array_equal(fits.getdata(tmp_path / "b.fits")["m"], image)
+
+
+@pytest.mark.parametrize(
+    ("table", "message"),
+    [
+        ({f"c{i}": [1] for i in range(1000)}, "at most 999 columns and this one has 1000"),
+        ({"δ": [1]}, "cannot hold the column name 'δ'"),
+        ({"": [1]}, "cannot hold the column name ''"),
+        ({"parts": [[1, 2], [3]]}, "cannot hold column 'parts' of type list"),
+    ],
+)
+def test_fits_refuses_what_it_cannot_hold(tmp_path: Path, table: dict, message: str) -> None:
+    pq.write_table(pa.table(table), tmp_path / "a.parquet")
+    with pytest.raises(InputError, match=message):
+        convert(tmp_path / "a.parquet", tmp_path / "a.fits")
+    assert [p.name for p in tmp_path.iterdir()] == ["a.parquet"]
+
+
+def test_fits_leaves_out_a_unit_it_cannot_hold(tmp_path: Path, caplog) -> None:
+    schema = pa.schema([pa.field("x", pa.int64(), metadata={"unit": "µJy"})])
+    pq.write_table(pa.table({"x": [1]}, schema=schema), tmp_path / "a.parquet")
+    convert(tmp_path / "a.parquet", tmp_path / "a.fits")
+    assert "'µJy' of column 'x'" in caplog.text
 
 
 def test_fits_integer_without_nulls_round_trips_the_minimum(tmp_path: Path) -> None:

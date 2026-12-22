@@ -289,14 +289,35 @@ def test_polars_to_astropy_nullable_columns():
     assert back["flag"].to_list() == [True, None]
 
 
-def test_multi_d_columns_are_dropped():
-    """Multi-dimensional columns are skipped entirely."""
+def test_array_columns_become_fixed_size_arrays_and_complex_ones_are_named(caplog):
     import numpy as np
-    from astropy.table import Table
+    from astropy.table import MaskedColumn, Table
 
-    t = Table({"vec": [np.array([[1.0, 2.0]]), np.array([[3.0, 4.0]])]})
+    t = Table(
+        {
+            "vec": np.array([[1.0, 2.0], [3.0, 4.0]]),
+            "image": np.arange(8).reshape(2, 2, 2),
+            "ids": MaskedColumn([[1, 2], [3, 4]], mask=[[False, True], [False, False]]),
+            "vis": np.array([1 + 2j, 3j]),
+        }
+    )
     df = io_utils.astropy_table_to_polars(t)
-    assert df.width == 0
+    assert df["vec"].to_list() == [[1.0, 2.0], [3.0, 4.0]]
+    assert df["image"].to_list() == [[0, 1, 2, 3], [4, 5, 6, 7]]
+    assert df["ids"].to_list() == [[1, None], [3, 4]]
+    assert df.columns == ["vec", "image", "ids"]
+    assert "['vis']" in caplog.text
+
+
+def test_fits_string_arrays_are_read_element_by_element(tmp_path):
+    import numpy as np
+    from astropy.io import fits
+
+    names = np.array([["abc", "de"], ["x", "yz"]])
+    column = fits.Column("names", "6A", dim="(3,2)", array=names)
+    fits.BinTableHDU.from_columns([column]).writeto(tmp_path / "a.fits")
+    frame = io_utils.scan_frame(tmp_path / "a.fits").collect()
+    assert frame["names"].to_list() == names.tolist()
 
 
 def test_polars_to_astropy_accepts_lazyframe():

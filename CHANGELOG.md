@@ -114,6 +114,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- FITS output opens in Astropy with its nulls when an unsigned or `int8` column
+  holds nulls: such a column is stored in a wider signed type. Integer arrays
+  with a null element no longer lose digits above 2**53, null arrays and
+  one-element arrays are written, and `TDIM` shapes are kept.
+- FITS output with more than 999 columns, or a column name FITS cannot hold, is
+  refused; the file was unreadable, or the error a traceback.
+- Array columns of TAP results and of FITS tables read by Astropy are kept as
+  fixed-size arrays, and FITS string arrays are read element by element: they
+  were dropped, or joined into one string. Complex columns are named in a
+  warning.
 - A failed TAP job reports the service's own message, not only `ERROR`.
 - `xmatcher sync` of a TAP table works on services that accept only ADQL 2.0,
   such as the ESA Gaia archive: pages use `TOP` and continue after the last key

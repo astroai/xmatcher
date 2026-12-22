@@ -13,7 +13,7 @@ that fast path. Conversions involving astropy ``Table`` go directly through
 
 Bytes-string columns from VOTable responses (e.g. raw ``bytes`` for ``char``
 TVP fields) are decoded to UTF-8 so polars sees ``pl.String`` instead of
-``pl.Binary``. Multi-D table columns (no polars equivalent) are dropped.
+``pl.Binary``. Array columns become fixed-size arrays.
 Masked values become nulls automatically.
 """
 
@@ -83,8 +83,9 @@ def resolve_local_hats_root(path: str | Path) -> Path:
 def astropy_table_to_polars(table) -> pl.DataFrame:
     """Convert an astropy ``Table`` to a polars ``DataFrame`` via Arrow/NumPy.
 
-    Multi-D columns are dropped (no polars equivalent) and ``bytes`` string
-    columns are decoded to UTF-8. Masked values become nulls.
+    Array columns become fixed-size arrays (flattened from two dimensions per
+    row up) and ``bytes`` string columns are decoded to UTF-8. Masked values
+    become nulls. Complex columns are dropped with a warning.
     """
     arrow = _astropy_table_to_arrow(table)
     if arrow.num_columns == 0:
@@ -99,15 +100,11 @@ def astropy_table_to_polars(table) -> pl.DataFrame:
 
 
 def _astropy_table_to_arrow(table) -> pa.Table:
-    """Arrow table of an astropy ``Table``'s one-dimensional columns (see above)."""
-    keep = [name for name in table.colnames if getattr(table[name], "ndim", 1) == 1]
-    dropped = set(table.colnames) - set(keep)
+    """Arrow table of an astropy ``Table`` (see :func:`astropy_table_to_polars`)."""
+    dropped = [name for name in table.colnames if table[name].dtype.kind == "c"]
     if dropped:
-        logger.debug(
-            "astropy_table_to_polars: dropping %d multi-dimensional column(s): %s",
-            len(dropped),
-            sorted(dropped),
-        )
+        logger.warning("Complex columns %s have no Arrow type and are dropped.", dropped)
+    keep = [name for name in table.colnames if name not in dropped]
     if not keep:
         return pa.table({})
 
@@ -121,6 +118,11 @@ def _astropy_table_to_arrow(table) -> pa.Table:
             else None
         )
         arr = np.asarray(col)
+        size = None
+        if arr.ndim > 1:
+            size = int(np.prod(arr.shape[1:]))
+            arr = arr.reshape(-1)
+            mask = mask if mask is None else mask.reshape(-1)
         if arr.dtype.byteorder not in ("=", "|"):
             arr = arr.astype(arr.dtype.newbyteorder("="))
         if arr.dtype.kind == "S":
@@ -137,7 +139,8 @@ def _astropy_table_to_arrow(table) -> pa.Table:
                     ],
                     dtype=object,
                 )
-        pa_cols[name] = pa.array(arr, mask=mask)
+        values = pa.array(arr, mask=mask)
+        pa_cols[name] = values if size is None else pa.FixedSizeListArray.from_arrays(values, size)
     return pa.table(pa_cols)
 
 
@@ -238,7 +241,8 @@ def read_fits_batches(
     call, reading only ``names`` when given. Torchfits streams the table
     (``TNULL`` integers become nulls). Astropy reads it instead, whole, when
     Astropy serialized its columns (``<name>.mask`` mask columns, which only
-    Astropy turns back into nulls) or when Torchfits rejects the file.
+    Astropy turns back into nulls), when it has arrays of strings (which
+    Torchfits joins) or when Torchfits rejects the file.
     ``mask_invalid`` also turns NaN floats and empty strings into nulls, as
     Astropy's reader does by default; otherwise they are returned as stored.
     """
@@ -255,7 +259,11 @@ def read_fits_batches(
             ).schema
         except Exception as exc:  # noqa: BLE001 - Torchfits rejects the file or HDU
             reason = f"Torchfits cannot read it: {exc}"
-        else:
+            full = None
+        arrays = [field.name for field in full or () if _is_string_array(field)]
+        if arrays:
+            reason = f"its columns {arrays} hold arrays of strings"
+        elif full is not None:
             schema = _select_fields(full, cols, path)
 
             def scan(names: Sequence[str] | None = None) -> Iterator[pa.RecordBatch]:
@@ -278,12 +286,8 @@ def read_fits_batches(
         raise InputError(
             f"Could not read a table from FITS file {path} (HDU {hdu}): {exc}"
         ) from exc
-    dropped = [name for name in loaded.colnames if getattr(loaded[name], "ndim", 1) > 1]
     logger.warning(
-        "Reading %s with Astropy because %s; the table is loaded into memory%s.",
-        path,
-        reason,
-        f" and its multi-dimensional columns {dropped} are dropped" if dropped else "",
+        "Reading %s with Astropy because %s; the table is loaded into memory.", path, reason
     )
     table = _astropy_table_to_arrow(loaded)
     table = table.select(_select_fields(table.schema, cols, path).names)
@@ -292,6 +296,13 @@ def read_fits_batches(
         yield from (table.select(list(names)) if names else table).to_batches(batch_rows)
 
     return table.schema, from_memory
+
+
+def _is_string_array(field: pa.Field) -> bool:
+    """True for a FITS string column whose cells are arrays (``TDIM`` of two axes or more)."""
+    metadata = field.metadata or {}
+    form, dim = metadata.get(b"fits_tform", b""), metadata.get(b"fits_tdim", b"")
+    return form.endswith(b"A") and b"," in dim
 
 
 def _select_fields(schema: pa.Schema, columns: list[str] | None, path: Path) -> pa.Schema:

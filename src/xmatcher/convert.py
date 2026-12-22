@@ -247,7 +247,7 @@ def _card(key: str, value: Any = None, comment: str = "") -> bytes:
         else:
             s = str(value).replace("'", "''")
             v = f"'{s.ljust(8)}'".ljust(20)
-        text = f"{key[:8].ljust(8)}= {v}" + (f" / {comment}" if comment else "")
+        text = f"{key.ljust(8)}= {v}" + (f" / {comment}" if comment else "")
     if len(text) > 80:
         raise InputError(f"FITS card too long for {key}: {text!r}")
     return text.ljust(80).encode("ascii")
@@ -273,80 +273,149 @@ _FITS_TYPES: dict[pa.DataType, tuple[str, str, int | None]] = {
 }
 
 
-def _string_width(field: pa.Field) -> int | None:
-    meta = field.metadata or {}
-    tform = meta.get(b"fits_tform", b"").decode()
-    if tform.endswith("A"):
-        return int(tform[:-1] or 1)
+#: The type an integer column with nulls is stored in: FITS readers do not
+#: combine a null value (TNULL) with the offset (TZERO) of these types.
+_FITS_NULLABLE: dict[pa.DataType, pa.DataType] = {
+    pa.int8(): pa.int16(),
+    pa.uint16(): pa.int32(),
+    pa.uint32(): pa.int64(),
+    pa.uint64(): pa.int64(),
+}
+#: Most columns of a FITS table (TFIELDS), and characters of a header string.
+_FITS_MAX_COLUMNS = 999
+_FITS_MAX_TEXT = 68
+
+
+def _is_string(t: pa.DataType) -> bool:
+    return pa.types.is_string(t) or pa.types.is_large_string(t)
+
+
+def _element_type(t: pa.DataType) -> tuple[pa.DataType, int]:
+    """The element type and count of a column type (a scalar is one element)."""
+    return (t.value_type, t.list_size) if pa.types.is_fixed_size_list(t) else (t, 1)
+
+
+def _elements(col: pa.Array) -> pa.Array:
+    """A column's elements in row order; a null array is an array of nulls."""
+    if not pa.types.is_fixed_size_list(col.type):
+        return col
+    size = col.type.list_size
+    flat = col.values.slice(col.offset * size, len(col) * size)
+    if col.null_count:
+        present = np.repeat(col.is_valid().to_numpy(zero_copy_only=False), size)
+        flat = pc.if_else(pa.array(present), flat, pa.scalar(None, flat.type))
+    return flat
+
+
+def _header_text(text: str) -> bool:
+    """True when a FITS header string can hold ``text``."""
+    return len(text.replace("'", "''")) <= _FITS_MAX_TEXT and text.isascii() and text.isprintable()
+
+
+def _fits_problem(schema: pa.Schema) -> str | None:
+    """Why a FITS table cannot hold ``schema``, if it cannot."""
+    if len(schema) > _FITS_MAX_COLUMNS:
+        return (
+            f"A FITS table holds at most {_FITS_MAX_COLUMNS} columns and this one has "
+            f"{len(schema)}; select fewer columns or write Parquet."
+        )
+    for field in schema:
+        if not field.name.strip() or not _header_text(field.name):
+            return (
+                f"FITS cannot hold the column name {field.name!r} (1 to {_FITS_MAX_TEXT} "
+                "printable ASCII characters); rename the column or write Parquet."
+            )
+        element, _ = _element_type(field.type)
+        if not _is_string(element) and element not in _FITS_TYPES:
+            return (
+                f"FITS cannot hold column {field.name!r} of type {field.type}; drop the column "
+                "or write Parquet."
+            )
     return None
 
 
+@dataclass(frozen=True)
+class _FitsColumn:
+    """One column of a FITS binary table, as :class:`_FitsTableWriter` stores it."""
+
+    name: str
+    #: Arrow type of the elements, after widening (:data:`_FITS_NULLABLE`).
+    element: pa.DataType
+    repeat: int
+    code: str
+    #: Big-endian NumPy type of one stored element.
+    dtype: str
+    #: TZERO, and TNULL in physical units (``None`` without).
+    zero: int | None = None
+    null: int | None = None
+    unit: str | None = None
+    #: TDIM: the shape of a multi-dimensional array.
+    dim: str | None = None
+
+    @property
+    def width(self) -> int:
+        return np.dtype(self.dtype).itemsize
+
+    @property
+    def form(self) -> str:
+        return f"{self.repeat * (self.width if self.code == 'A' else 1)}{self.code}"
+
+    def stored(self, col: pa.Array) -> np.ndarray:
+        """The elements of ``col`` in their stored type."""
+        col = _elements(col)
+        if self.code == "A":
+            enc = [x.encode("utf-8") for x in col.fill_null("").to_pylist()]
+            if any(len(e) > self.width for e in enc):
+                raise InputError(
+                    f"Column {self.name!r} has strings longer than its FITS width {self.width}."
+                )
+            return np.array(enc, dtype=self.dtype)
+        if self.code == "L":
+            flags = [b"\0" if x is None else (b"T" if x else b"F") for x in col.to_pylist()]
+            return np.array(flags, dtype=self.dtype)
+        if self.code in "ED":
+            return col.fill_null(math.nan).to_numpy(zero_copy_only=False)
+        if col.null_count:
+            col = col.cast(self.element).fill_null(pa.scalar(self.null, self.element))
+        values = col.to_numpy(zero_copy_only=False)
+        # Stored = physical - TZERO, in the signed (or unsigned byte) storage type.
+        if self.zero == 2**63:
+            return (values.astype(np.uint64) ^ np.uint64(1 << 63)).view(np.int64)
+        if self.zero is not None:
+            return values.astype(np.int64) - self.zero
+        return values
+
+
 class _FitsTableWriter:
-    """Streaming FITS binary-table writer (primary HDU + one BINTABLE).
+    """Streaming FITS binary-table writer (primary HDU + one BINTABLE)."""
 
-    ``widths`` gives each string column's width and ``nulls`` the null value
-    of each integer column that holds nulls (see :func:`_fits_layout`); it is
-    written as ``TNULL`` in the column's stored form (after ``TZERO``).
-    """
-
-    def __init__(
-        self,
-        path: Path,
-        schema: pa.Schema,
-        widths: dict[str, int],
-        nulls: dict[str, int],
-        extname: str,
-    ):
+    def __init__(self, path: Path, columns: Sequence[_FitsColumn], extname: str):
         self.path = path
-        self.schema = schema
+        self.columns = list(columns)
         self.rows = 0
-        self.cols: list[tuple[str, str, str, int, int | None, int | None]] = []
         cards = [
             _card("XTENSION", "BINTABLE", "binary table extension"),
             _card("BITPIX", 8),
             _card("NAXIS", 2),
         ]
-        row_bytes = 0
         body: list[bytes] = []
-        for i, field in enumerate(schema, start=1):
-            t = field.type
-            repeat = 1
-            if pa.types.is_fixed_size_list(t):
-                repeat, t = t.list_size, t.value_type
-            if pa.types.is_string(t) or pa.types.is_large_string(t):
-                if repeat != 1:
-                    raise InputError(
-                        f"Column {field.name!r}: string arrays cannot be written to FITS."
-                    )
-                w = max(1, widths.get(field.name, 1))
-                code, dtype, zero, null = "A", f"S{w}", None, None
-                tform, nbytes = f"{w}A", w
-            elif t in _FITS_TYPES:
-                code, dtype, zero = _FITS_TYPES[t]
-                null = nulls.get(field.name) if repeat == 1 else None
-                tform = f"{repeat}{code}"
-                nbytes = repeat * np.dtype(dtype).itemsize
-            else:
-                raise InputError(
-                    f"Column {field.name!r} has type {field.type}, which has no FITS binary-table "
-                    "form here; drop it with columns=."
-                )
-            self.cols.append((field.name, code, dtype, repeat, zero, null))
-            row_bytes += nbytes
-            body.append(_card(f"TTYPE{i}", field.name))
-            body.append(_card(f"TFORM{i}", tform))
-            if zero is not None:
+        for i, column in enumerate(self.columns, start=1):
+            body.append(_card(f"TTYPE{i}", column.name))
+            body.append(_card(f"TFORM{i}", column.form))
+            if column.zero is not None:
                 body.append(_card(f"TSCAL{i}", 1))
-                body.append(_card(f"TZERO{i}", zero))
-            if null is not None:
-                body.append(_card(f"TNULL{i}", null - (zero or 0)))
-            unit = (field.metadata or {}).get(b"unit") or (field.metadata or {}).get(b"fits_tunit")
-            if unit:
-                body.append(_card(f"TUNIT{i}", unit.decode()))
-        cards.append(_card("NAXIS1", row_bytes, "bytes per row"))
+                body.append(_card(f"TZERO{i}", column.zero))
+            if column.null is not None:
+                body.append(_card(f"TNULL{i}", column.null))
+            if column.unit is not None:
+                body.append(_card(f"TUNIT{i}", column.unit))
+            if column.dim is not None:
+                body.append(_card(f"TDIM{i}", column.dim))
+        self.row_bytes = sum(column.repeat * column.width for column in self.columns)
+        cards.append(_card("NAXIS1", self.row_bytes, "bytes per row"))
         self._naxis2_card = len(cards)
         cards.append(_card("NAXIS2", 0, "rows"))
-        cards += [_card("PCOUNT", 0), _card("GCOUNT", 1), _card("TFIELDS", len(schema))]
+        cards += [_card("PCOUNT", 0), _card("GCOUNT", 1), _card("TFIELDS", len(self.columns))]
         cards += body
         cards += [_card("EXTNAME", extname), _card("END")]
         primary = _pad(
@@ -361,60 +430,24 @@ class _FitsTableWriter:
             ),
             b" ",
         )
-        self._header = b"".join(cards)
-        self.row_bytes = row_bytes
         # Held open across write() calls; close() patches NAXIS2 and closes it.
         self.fh = open(path, "wb")  # noqa: SIM115
         self.fh.write(primary)
         self._header_at = self.fh.tell()
-        self.fh.write(_pad(self._header, b" "))
+        self.fh.write(_pad(b"".join(cards), b" "))
 
     def write(self, batch: pa.RecordBatch) -> None:
         n = batch.num_rows
         if n == 0:
             return
         layout = [
-            (f"f{i}", (d, r) if r > 1 and c != "A" else d)
-            for i, (_, c, d, r, _, _) in enumerate(self.cols)
+            (f"f{i}", c.dtype if c.repeat == 1 else (c.dtype, (c.repeat,)))
+            for i, c in enumerate(self.columns)
         ]
         rec = np.zeros(n, dtype=layout)
-        for i, (name, code, dtype, repeat, zero, null) in enumerate(self.cols):
-            col = batch.column(name)
-            key = f"f{i}"
-            if repeat > 1:
-                if col.null_count:
-                    raise InputError(f"Column {name!r} has null arrays; FITS has no null for them.")
-                v = pc.list_flatten(col).to_numpy(zero_copy_only=False).reshape(n, repeat)
-            elif code == "A":
-                enc = [x.encode("utf-8") for x in col.fill_null("").to_pylist()]
-                w = np.dtype(dtype).itemsize
-                if any(len(e) > w for e in enc):
-                    raise InputError(f"Column {name!r} has strings longer than its FITS width {w}.")
-                rec[key] = np.array(enc, dtype=dtype)
-                continue
-            elif code == "L":
-                rec[key] = np.array(
-                    [b"\0" if x is None else (b"T" if x else b"F") for x in col.to_pylist()],
-                    dtype="S1",
-                )
-                continue
-            elif code in "ED":
-                v = col.fill_null(math.nan).to_numpy(zero_copy_only=False)
-            else:
-                if col.null_count and null is None:
-                    raise InputError(f"Column {name!r} has nulls but no FITS null value.")
-                v = col.fill_null(pa.scalar(0 if null is None else null, col.type)).to_numpy(
-                    zero_copy_only=False
-                )
-            if code == "L":  # bool arrays
-                v = np.where(v, b"T", b"F")
-            elif zero is not None:
-                # Stored = physical - TZERO, in the signed (or unsigned byte) storage type.
-                if zero == 2**63:
-                    v = (v.astype(np.uint64) ^ np.uint64(1 << 63)).view(np.int64)
-                else:
-                    v = (v.astype(np.int64) - zero).astype(np.dtype(dtype).newbyteorder("="))
-            rec[key] = v
+        for i, column in enumerate(self.columns):
+            values = column.stored(batch.column(column.name))
+            rec[f"f{i}"] = values if column.repeat == 1 else values.reshape(n, column.repeat)
         self.fh.write(rec.tobytes())
         self.rows += n
 
@@ -600,61 +633,97 @@ def _pick(
     )
 
 
-def _fits_layout(source: _Source) -> tuple[dict[str, int], dict[str, int]]:
-    """String widths and integer null values of a FITS output, in one pass.
+def _fits_columns(source: _Source) -> list[_FitsColumn]:
+    """The stored form of every column of a FITS output, in one pass over the source.
 
     A string column takes its width from the source FITS ``TFORM`` or from its
-    longest value. An integer column gets a null value only when it holds
-    nulls: the type's minimum, or its maximum, whichever no value uses, so a
-    real value is never read back as null. One pass over the string and
-    integer columns finds both, when any are needed.
+    longest value.  An integer column gets a null value (``TNULL``) only when
+    it holds nulls: its type's minimum, or its maximum, whichever no value
+    uses, so a real value is never read back as null; the types stored with an
+    offset are widened first (:data:`_FITS_NULLABLE`).
     """
     widths: dict[str, int] = {}
+    ranges: dict[str, tuple[bool, int | None, int | None]] = {}  # has nulls, min, max
     pending: list[str] = []
-    ints: dict[str, list[Any]] = {}  # name -> [has nulls, min, max]
-    for f in source.schema:
-        if pa.types.is_string(f.type) or pa.types.is_large_string(f.type):
-            w = _string_width(f)
-            if w is None:
-                pending.append(f.name)
+    for field in source.schema:
+        element, _ = _element_type(field.type)
+        form = (field.metadata or {}).get(b"fits_tform", b"").decode()
+        if _is_string(element):
+            if element == field.type and form.endswith("A"):
+                widths[field.name] = int(form[:-1] or 1)
             else:
-                widths[f.name] = w
-        elif pa.types.is_integer(f.type) and f.nullable:
-            ints[f.name] = [False, None, None]
-    if pending or ints:
-        for batch in source.batches([*pending, *ints]):
-            for name in pending:
-                lens = pc.binary_length(batch.column(name).cast(pa.binary()))
-                m = pc.max(lens).as_py()
-                if m is not None:
-                    widths[name] = max(widths.get(name, 1), int(m))
-            for name, stats in ints.items():
-                col = batch.column(name)
-                stats[0] = stats[0] or col.null_count > 0
-                if pa.types.is_null(col.type):
-                    continue
-                extremes = pc.min_max(col)
-                lo, hi = extremes["min"], extremes["max"]
-                if lo.is_valid:
-                    stats[1] = lo.as_py() if stats[1] is None else min(stats[1], lo.as_py())
-                    stats[2] = hi.as_py() if stats[2] is None else max(stats[2], hi.as_py())
-    nulls: dict[str, int] = {}
-    for name, (has_nulls, lo, hi) in ints.items():
-        if not has_nulls:
-            continue
-        info = np.iinfo(source.schema.field(name).type.to_pandas_dtype())
-        if lo is None or lo > info.min:
-            nulls[name] = int(info.min)
-        elif hi < info.max:
-            nulls[name] = int(info.max)
+                pending.append(field.name)
+        elif pa.types.is_integer(element):
+            pending.append(field.name)
+    for batch in source.batches(pending) if pending else ():
+        for name in pending:
+            col = _elements(batch.column(name))
+            if _is_string(col.type):
+                longest = pc.max(pc.binary_length(col)).as_py()
+                widths[name] = max(widths.get(name, 1), longest or 1)
+            elif pa.types.is_integer(col.type):
+                nulls, low, high = ranges.get(name, (False, None, None))
+                found = [v for v in pc.min_max(col).as_py().values() if v is not None]
+                ranges[name] = (
+                    nulls or col.null_count > 0,
+                    min([*found, *([] if low is None else [low])], default=None),
+                    max([*found, *([] if high is None else [high])], default=None),
+                )
+            else:  # a batch without a value has no type of its own
+                ranges[name] = (True, *ranges.get(name, (True, None, None))[1:])
+    return [
+        _fits_column(field, widths.get(field.name, 1), *ranges.get(field.name, (False, None, None)))
+        for field in source.schema
+    ]
+
+
+def _fits_column(
+    field: pa.Field, width: int, nulls: bool, low: int | None, high: int | None
+) -> _FitsColumn:
+    """The stored form of one column, given its string width or integer values."""
+    element, repeat = _element_type(field.type)
+    metadata = field.metadata or {}
+    unit = (metadata.get(b"unit") or metadata.get(b"fits_tunit") or b"").decode() or None
+    if unit is not None and not _header_text(unit):
+        logger.warning("The unit %r of column %r cannot be written to FITS.", unit, field.name)
+        unit = None
+    if _is_string(element):
+        dim = f"({width},{repeat})" if repeat != 1 else None
+        return _FitsColumn(field.name, element, repeat, "A", f"S{width}", unit=unit, dim=dim)
+    dim = metadata.get(b"fits_tdim", b"").decode()
+    shape = [int(n) for n in dim.strip("()").split(",") if n.strip().isdigit()]
+    null = None
+    if nulls:
+        element = _FITS_NULLABLE.get(element, element)
+        info = np.iinfo(element.to_pandas_dtype())
+        if high is not None and high > info.max:
+            raise InputError(
+                f"Column {field.name!r} holds nulls and values above {info.max}, for which FITS "
+                "has no integer type. Fill its nulls, cast it to a float or a string, or write "
+                "Parquet instead."
+            )
+        if low is None or low > info.min:
+            null = int(info.min)
+        elif high is not None and high < info.max:
+            null = int(info.max)
         else:
             raise InputError(
-                f"Column {name!r} holds nulls and uses both the smallest and the largest "
-                f"{source.schema.field(name).type} value, so FITS has no free null value "
-                "(TNULL) for it. Fill its nulls, cast it to a wider integer or a float, or "
-                "write Parquet instead."
+                f"Column {field.name!r} holds nulls and uses both the smallest and the largest "
+                f"{element} value, so FITS has no free null value (TNULL) for it. Fill its "
+                "nulls, cast it to a wider integer or a float, or write Parquet instead."
             )
-    return widths, nulls
+    code, dtype, zero = _FITS_TYPES[element]
+    return _FitsColumn(
+        field.name,
+        element,
+        repeat,
+        code,
+        dtype,
+        zero,
+        null,
+        unit,
+        dim if len(shape) > 1 and math.prod(shape) == repeat else None,
+    )
 
 
 def _publish(tmp: Path, dst: Path) -> None:
@@ -812,7 +881,9 @@ def convert(
                     w.write_batch(_conform(batch, source.schema))
                     rows += batch.num_rows
         elif dst_fmt == "fits":
-            writer = _FitsTableWriter(tmp, source.schema, *_fits_layout(source), "CATALOG")
+            if problem := _fits_problem(source.schema):
+                raise InputError(problem)
+            writer = _FitsTableWriter(tmp, _fits_columns(source), "CATALOG")
             try:
                 for batch in source.batches():
                     writer.write(_conform(batch, source.schema))
