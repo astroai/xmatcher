@@ -1,5 +1,7 @@
 """Release-audit regressions for the collaborator-facing CLI and engine wrappers."""
 
+import re
+import shlex
 from pathlib import Path
 
 import polars as pl
@@ -71,26 +73,24 @@ def test_cli_rejects_invalid_numeric_flags_without_traceback(pair, capsys, flags
 
 def test_match_request_rejects_partial_region():
     with pytest.raises(ValueError, match="together"):
-        MatchRequest.from_params("a.csv", "b.csv", ra=10.0, dec=5.0)
+        MatchRequest.from_params("a.csv", "b.csv", cone_ra_deg=10.0, cone_dec_deg=5.0)
 
 
-def test_readme_quickstart_runs_on_local_files(tmp_path, monkeypatch):
-    """The README CLI and Python quickstarts run as written on two local files."""
+def test_readme_quickstart_runs_as_written(tmp_path, monkeypatch, capsys):
+    """The README's local commands and Python blocks run, in order, on its own data."""
+    readme = Path(__file__).resolve().parents[1] / "README.md"
+    local = readme.read_text().split("## Quickstart", 1)[1].split("### Against Gaia", 1)[0]
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
-    pl.DataFrame({"ra": [10.0, 20.0], "dec": [5.0, 6.0], "g": [18.0, 19.0]}).write_parquet(
-        "optical.parquet"
-    )
-    pl.DataFrame({"ra": [10.0001, 20.0001], "dec": [5.0, 6.0], "w1": [15.0, 16.0]}).write_csv(
-        "infrared.csv"
-    )
-    assert (
-        main(["match", "optical.parquet", "infrared.csv", "-r", "1.5", "-o", "matched.parquet"])
-        == 0
-    )
-    assert pl.read_parquet(Path("matched.parquet")).height == 2
-
-    from xmatcher import CrossMatch
-
-    df = CrossMatch().crossmatch("optical.parquet", "infrared.csv", radius_arcsec=1.5)
-    assert len(df) == 2
+    blocks = re.findall(r"```(python|bash)\n(.*?)```", local, re.S)
+    assert [language for language, _ in blocks] == ["python", "bash", "bash", "python"]
+    for language, code in blocks:
+        if language == "python":
+            exec(compile(code, "README.md", "exec"), {})
+            continue
+        for command in code.replace("\\\n", " ").splitlines():
+            program, *arguments = shlex.split(command)
+            assert program == "xmatcher"
+            assert main(arguments) == 0, capsys.readouterr().err
+    assert pl.read_parquet("matched.parquet").height == 100
+    assert Path("matched.fits").stat().st_size > 0

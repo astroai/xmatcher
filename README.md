@@ -14,10 +14,9 @@ tables are Polars and Arrow throughout.
 - **Inputs.** Parquet, CSV/TSV, FITS and HATS trees on disk; named catalogues
   served by TAP and VizieR (`gaia`, `ps1`, `allwise`, ...); HATS trees over
   HTTPS, S3 and Hugging Face, mirrored into a local cache.
-- **Matchers.** Fixed radius (`angular-separation`), per-source errors (`scaled-positional-errors`), error
-  ellipses (`error-ellipse`), Sutherland & Saunders likelihood ratios with
-  magnitude or colour terms (`likelihood-ratio`), N-way Bayesian association, machine-learned
-  scores (`ml`, `xgb`), and Friends-of-Friends grouping.
+- **Match methods.** A fixed radius, per-source errors, error ellipses,
+  Sutherland & Saunders likelihood ratios with magnitude or colour terms, N-way
+  Bayesian association, machine-learned scores, and Friends-of-Friends groups.
 - **Selection.** The best counterpart of each source, every counterpart, a
   one-to-one assignment (`unique`), or only mutual best pairs (`mutual`, as
   STILTS `find=best`).
@@ -48,33 +47,34 @@ extras, the Pixi developer environment and platform notes.
 
 ## Quickstart
 
+Two small catalogues to try it on:
+
+```python
+import polars as pl
+
+ra = [150.0 + 0.01 * i for i in range(200)]
+pl.DataFrame({"id": range(200), "ra": ra, "dec": [2.0] * 200}).write_parquet("optical.parquet")
+# Every second source again, 0.36 arcsec to the north.
+pl.DataFrame({"wid": range(100), "ra": ra[::2], "dec": [2.0001] * 100}).write_csv("infrared.csv")
+```
+
 ### Command line
 
-Match two local catalogues within 1.5″, keeping the best counterpart:
+Match them within 1.5″, keeping the best counterpart of each optical source,
+then check the result:
 
 ```bash
 xmatcher match optical.parquet infrared.csv --radius-arcsec 1.5 -o matched.parquet
+xmatcher qa-match matched.parquet --radius-arcsec 1.5
 ```
 
-Each output row holds both sources' columns (clashing names from the second
-catalogue get a `_2` suffix) and their separation in `sep_arcsec`.
-
-Match a target list against Gaia DR3 and keep every target. xmatcher fetches
-the Gaia rows around your targets over TAP, in a few cones when the targets
-are spread over the sky.
-
-```bash
-xmatcher match targets.csv gaia --radius-arcsec 1.0 \
-  --keep-rows all-from-1 -o targets_gaia.parquet
-```
-
-Add `--plan` to see what the match would read and write (the resolved
-sources, the route, the columns and the output schema) without running it.
-
-List the named catalogues, and convert a result to FITS:
+Each output row holds the columns of both sources (a name both catalogues use
+gets a `_2` suffix for the second) and their separation in `sep_arcsec`. The
+coordinate columns are found by their usual names; `--ra-column-1 RAJ2000`
+names one yourself. Add `--plan` to see what a match would read and write
+without running it, and convert a result with:
 
 ```bash
-xmatcher list
 xmatcher convert matched.parquet matched.fits
 ```
 
@@ -88,9 +88,36 @@ matches = cm.crossmatch("optical.parquet", "infrared.csv", radius_arcsec=1.5)
 print(matches.select("id", "wid", "sep_arcsec"))
 ```
 
-`crossmatch` returns a Polars DataFrame. The same call takes `match_method=`,
-`engine=`, `keep_rows=`, `target_epoch=` and the other options of the command
-line; see the [API reference](https://github.com/astroai/xmatcher/blob/main/docs/api.md).
+A catalogue can also be a Polars, pandas or Astropy table. The options have the
+names of the command line's, with underscores: `--keep-rows all-from-1` is
+`keep_rows="all-from-1"`. `help(CrossMatch.crossmatch)` lists them.
+
+### Against Gaia and other surveys
+
+A remote catalogue goes by its name (`xmatcher list` shows them all). xmatcher
+downloads the rows around your sources, and nothing else:
+
+```bash
+xmatcher match targets.csv gaia --radius-arcsec 1 --keep-rows all-from-1 -o targets_gaia.parquet
+```
+
+## What do you want to do?
+
+| Task | Options |
+|---|---|
+| Keep every source of my list, matched or not | `--keep-rows all-from-1` |
+| Find the sources with no counterpart | `--keep-rows unmatched-1` |
+| See every candidate, not only the best | `--matches all` |
+| Use each counterpart at most once | `--matches unique` |
+| Match old positions with Gaia, proper motions included | `--target-epoch 2000.0 --epoch-1 2000.0` |
+| Use each source's positional errors | `--match-method scaled-positional-errors --ra-err-column-1 e_ra --dec-err-column-1 e_dec ...` |
+| Tell crowded candidates apart by magnitude | `--match-method likelihood-ratio --lr-magnitude-column mag` |
+| Know how likely each match is a chance one | `--diagnostics` |
+| Match by identifier | `--id-join --id-column-1 source_id --id-column-2 source_id` |
+| Merge surveys and keep every source | `xmatcher match a b c --union` |
+| Join full-sky catalogues on a cluster | `--engine ray-union`, `--engine ray-anchor` |
+
+The [user guide](https://github.com/astroai/xmatcher/blob/main/docs/usage.md) has a worked example of each.
 
 ## Engines
 
