@@ -27,7 +27,6 @@ import builtins
 import io
 import os
 import secrets
-import shutil
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -37,7 +36,7 @@ from typing import Any
 
 import polars as pl
 
-from .http_retry import DEFAULT_DELAY_S, backoff_sleep, retry_after_seconds
+from .http_retry import DEFAULT_DELAY_S, backoff_sleep, download, retry_after_seconds
 
 #: Environment variable selecting an S3-compatible endpoint (path-style URLs).
 ENDPOINT_ENV = "XMATCHER_S3_ENDPOINT"
@@ -97,7 +96,9 @@ def _parse_page(body: bytes) -> tuple[ET.Element, str | None]:
         )
     token = _child_text(root, "NextContinuationToken")
     truncated = _child_text(root, "IsTruncated").lower() == "true"
-    return root, (token or None) if truncated else None
+    if truncated and not token:
+        raise OSError("the S3 listing is truncated but names no next page; it cannot be completed")
+    return root, token if truncated else None
 
 
 def parse_s3_listing(body: bytes, prefix: str = "") -> tuple[list[str], str | None]:
@@ -262,8 +263,9 @@ class S3Remote:
         raise OSError(f"S3 request failed for {self.display(url)}: {last}") from last
 
     def _read_url(self, url: str) -> bytes:
-        with self._open(url) as resp:
-            return resp.read()
+        body = io.BytesIO()
+        download(lambda: self._open(url), body, self.display(url))
+        return body.getvalue()
 
     # -- Storage read surface --------------------------------------------- #
     def exists(self, rel: str = "") -> bool:
@@ -328,7 +330,8 @@ class S3Remote:
     def stage_in(self, rel: str, dest: Path) -> None:
         """Download the object at ``rel`` to ``dest`` (streamed, atomic rename).
 
-        The body is checked against its ``Content-Length``. A response without
+        The body is checked against its ``Content-Length`` and requested again
+        when it is short (:func:`xmatcher.http_retry.download`). A response without
         one cannot be checked here; the mirror compares such a download with
         the object's :meth:`index` size. The partial file has a unique name,
         so concurrent downloads of one target do not share it.
@@ -338,17 +341,8 @@ class S3Remote:
         dest.parent.mkdir(parents=True, exist_ok=True)
         partial = dest.with_name(f".{dest.name}.{secrets.token_hex(8)}.s3part")
         try:
-            with self._open(url) as resp, partial.open("wb") as out:
-                expected = resp.headers.get("Content-Length")
-                # http.client returns b"" instead of raising when a sized body
-                # ends early, so a dropped connection looks like a short file.
-                shutil.copyfileobj(resp, out, length=1 << 20)
-                received = out.tell()
-            if expected and str(expected).isdigit() and received != int(expected):
-                raise OSError(
-                    f"truncated S3 download of {self.display(url)}: "
-                    f"received {received} of {expected} bytes"
-                )
+            with partial.open("wb") as out:
+                download(lambda: self._open(url), out, self.display(url))
             os.replace(partial, dest)
         finally:
             partial.unlink(missing_ok=True)

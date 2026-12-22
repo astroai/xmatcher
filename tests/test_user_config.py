@@ -27,7 +27,7 @@ def test_box_cone_predicate_for_noirlab():
     from xmatcher.remote_tap import _cone_predicate, _uses_box_cone
 
     assert _uses_box_cone("https://datalab.noirlab.edu/tap")
-    assert not _uses_box_cone("http://tapvizier.u-strasbg.fr/TAPVizieR/tap")
+    assert not _uses_box_cone("https://tapvizier.cds.unistra.fr/TAPVizieR/tap")
     pred = _cone_predicate('"ra"', '"dec"', 150.1, 2.18, 0.05, box=True)
     assert "BETWEEN" in pred
     assert "CONTAINS" not in pred
@@ -101,28 +101,18 @@ def test_detect_radec_columns_handles_empty_tap_schema():
     assert detect_radec_columns(pl.DataFrame()) == (None, None)
 
 
-def test_auth_sessions_accept_actual_archive_names_and_legacy_env_names(monkeypatch):
-    from xmatcher.auth import AuthConfig
+def test_auth_sessions_come_from_the_documented_variables(monkeypatch):
+    from xmatcher.auth import ARCHIVES, AuthConfig
 
-    monkeypatch.setenv("XMATCHER_VIZIER_USER", "legacy-cds")
-    monkeypatch.setenv("XMATCHER_VIZIER_PASSWORD", "legacy-secret")
-    monkeypatch.setenv("XMATCHER_GAIA_ARCHIVE_USER", "legacy-gaia")
-    monkeypatch.setenv("XMATCHER_GAIA_ARCHIVE_PASSWORD", "legacy-secret")
-    monkeypatch.setenv("XMATCHER_CDS_USER", "canonical-cds")
-    monkeypatch.setenv("XMATCHER_CDS_PASSWORD", "canonical-secret")
-    sessions = {}
-
-    def make_session(username, password):
-        session = object()
-        sessions[username] = session
-        return session
-
-    monkeypatch.setattr("xmatcher.auth._make_basic_auth_session", make_session)
+    documented = (Path(__file__).parents[1] / "docs" / "usage.md").read_text()
+    for archive in ARCHIVES:
+        monkeypatch.setenv(f"XMATCHER_{archive.upper()}_USER", archive)
+        monkeypatch.setenv(f"XMATCHER_{archive.upper()}_PASSWORD", "secret")
+        assert f"`XMATCHER_{archive.upper()}_USER`" in documented
     auth = AuthConfig()
-
-    assert auth.get_auth_session("cds") is sessions["canonical-cds"]
-    assert auth.get_auth_session("esa_gaia") is sessions["legacy-gaia"]
-    assert auth.get_auth_session("vizier") is sessions["legacy-cds"]
+    for archive in ARCHIVES:
+        assert auth.get_auth_session(archive).auth.username == archive
+    assert auth.get_auth_session("elsewhere") is None
 
 
 def test_auth_sessions_time_out_and_close(monkeypatch):
@@ -213,7 +203,7 @@ def test_append_catalogue_merges_archives_on_second_adopt(tmp_path):
     cds = {
         "cds": {
             "tap_service": {
-                "access_url": "http://tapvizier.u-strasbg.fr/TAPVizieR/tap",
+                "access_url": "https://tapvizier.cds.unistra.fr/TAPVizieR/tap",
                 "access_method": "tap",
             }
         }
@@ -257,7 +247,7 @@ def test_append_catalogue_to_user_config(tmp_path):
         "cds": {
             "description": "CDS",
             "tap_service": {
-                "access_url": "http://tapvizier.u-strasbg.fr/TAPVizieR/tap",
+                "access_url": "https://tapvizier.cds.unistra.fr/TAPVizieR/tap",
                 "access_method": "tap",
             },
         }

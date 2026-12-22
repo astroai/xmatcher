@@ -21,8 +21,6 @@ from ..exceptions import OptionError, UnknownOptionError
 from .common import Console
 
 if TYPE_CHECKING:
-    import polars as pl
-
     from ..crossmatch import CrossMatch
     from ..sources import CatalogueSource
 
@@ -60,19 +58,6 @@ def _file_bytes(src: CatalogueSource) -> int | None:
     return None
 
 
-def _empty_frame(src: CatalogueSource) -> pl.DataFrame:
-    """A zero-row frame with the columns and types the match reads from ``src``."""
-    import polars as pl  # noqa: PLC0415
-
-    from ..io_utils import FITS_SUFFIXES, read_fits_batches  # noqa: PLC0415
-
-    assert src.path is not None
-    if src.path.suffix.lower() in FITS_SUFFIXES:
-        schema, _ = read_fits_batches(src.path, mask_invalid=True)
-        return pl.DataFrame(schema.empty_table())
-    return src.lazy().head(0).collect()
-
-
 def _output_schema(
     cm: CrossMatch,
     sources: Sequence[CatalogueSource],
@@ -81,6 +66,8 @@ def _output_schema(
     route: str,
 ) -> tuple[list[dict[str, str]] | None, str | None]:
     """``(columns, None)``, or ``(None, why the columns are not known yet)``."""
+    import polars as pl  # noqa: PLC0415
+
     from .match import run_match  # noqa: PLC0415
 
     if route in ("ray-union", "ray-anchor"):
@@ -98,7 +85,7 @@ def _output_schema(
             assert src.path is not None
             target = Path(tmp) / str(i) / f"{src.path.stem}.parquet"
             target.parent.mkdir()
-            _empty_frame(src).write_parquet(target)
+            pl.DataFrame(schema=src.schema()).write_parquet(target)
             empties.append(str(target))
         # The empty run's warnings (nothing to train on, no pairs) are not the run's.
         package_logger.setLevel(logging.ERROR)

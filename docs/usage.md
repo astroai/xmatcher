@@ -49,7 +49,7 @@ flowchart LR
 | **Parquet** | `.parquet` | `pl.scan_parquet` | Polars streaming sink | Scan and output can stream; matching materializes coordinates and pairs |
 | **CSV** | `.csv` | `pl.scan_csv` | Polars streaming sink | As Parquet |
 | **TSV / Tab** | `.tsv`, `.tab` | `pl.scan_csv(separator="\t")` | Polars sink | As Parquet |
-| **FITS** | `.fits`, `.fit`, `.fts` | torchfits, with an Astropy fallback for Astropy-serialized masks or unsupported tables; NaN floats and blank strings read as nulls | Streaming binary table (the `convert` writer) | Read eager; write staged through Parquet, bounded |
+| **FITS** | `.fits`, `.fit`, `.fts` (input also `.fits.gz`) | torchfits, with an Astropy fallback for Astropy-serialized masks or unsupported tables; NaN floats and blank strings read as nulls | Streaming binary table (the `convert` writer) | Read eager; write staged through Parquet, bounded |
 | **HATS** | directory | Native HATS pixel reader | `write_hats()` / `ray_union` | Partitioned input; matching memory depends on engine and path |
 | **VOSpace** | `vos:*` | Staged locally through the python `vos` client (`storage.py`); schemas and row counts read only the Parquet footer (HTTP range requests); a missing node reads as absent, while a denied or failed request is an error | Written locally, uploaded to a temporary node and renamed over the target | As the local format |
 | **S3 (HATS)** | `s3://bucket/prefix` | Anonymous HTTPS listing/GET (`s3.py`) into the local mirror | Not a write target | Streamed transfer |
@@ -97,7 +97,9 @@ the second catalogue that collide with the first take a `_2` suffix.
 
 A single-file output (`.parquet`, `.csv`, `.tsv`, FITS) is written to a
 temporary file beside it and renamed into place, so an interrupted write
-leaves the previous file, never a truncated one. FITS output is a standard
+leaves the previous file, never a truncated one. An output whose format cannot
+hold the result (a list column in CSV or FITS, more than 999 FITS columns) is
+refused by name. Compressed inputs are read; outputs are not compressed. FITS output is a standard
 binary table: integer nulls use `TNULL`, float nulls NaN, and a null string
 is written blank, so it reads back as null like an empty string. A `.hats`
 output of a match at `target_epoch` records that epoch as
@@ -181,6 +183,20 @@ there. Both apply only to `matcher="sky"`, `find="all"`, inner joins
 post-filter, N-D feature, column projection, target epoch or
 probabilistic/photometric scoring. Other requests download a region and match
 locally.
+
+#### Archive credentials
+
+Public tables need no account. For the tables of an account, set the archive's
+user name and password in the environment; `match`, `sync`, `discover`,
+`search` and `adopt` then send them (HTTP basic authentication) to that
+archive's own TAP host and nowhere else:
+
+| Archive | Variables |
+|---|---|
+| NOIRLab Astro Data Lab | `XMATCHER_NOAO_DATALAB_USER`, `XMATCHER_NOAO_DATALAB_PASSWORD` |
+| CDS VizieR | `XMATCHER_CDS_USER`, `XMATCHER_CDS_PASSWORD` |
+| ESA Gaia | `XMATCHER_ESA_GAIA_USER`, `XMATCHER_ESA_GAIA_PASSWORD` |
+| CADC | `XMATCHER_CADC_USER`, `XMATCHER_CADC_PASSWORD` |
 
 The same-endpoint join returns each table's `default_columns`, or every column
 its `TAP_SCHEMA` lists when it has none, like a local match. Every TAP and
@@ -308,14 +324,17 @@ entries for community trees with no other alias (`sdss_dr16_photoprimary`,
 tree from its properties and schema.
 
 ```bash
-# Mirror three configured catalogues
-xmatcher sync gaia allwise twomass
+# Mirror three surveys from their HATS copies
+xmatcher sync gaia_hats allwise_hats twomass_hats
 
-# Re-sync: checks TAP page windows or advertised remote HATS partition sizes
-xmatcher sync gaia
+# Mirror a TAP table (here from VizieR), up to --max-rows rows
+xmatcher sync vizier:VII/118/ngc2000
+
+# Re-sync: compares row counts (TAP) or advertised partition sizes (HATS)
+xmatcher sync gaia_hats
 
 # Refetch everything, ignoring the incremental manifest
-xmatcher sync gaia --force
+xmatcher sync gaia_hats --force
 
 # Mirror a catalogue the registry publishes only on S3 (anonymous read)
 xmatcher sync hats:euclid_q1_ipac
@@ -340,10 +359,16 @@ What a mirror provides:
 3. **Distributed matching.** Mirrored HATS trees feed `engine="ray-union"` and
    `engine="ray-anchor"`; the cache path must be visible to the Ray workers.
 
-TAP resume requires a stable, unique, non-null key. The page-window row-count
-check does not detect edits that preserve a page's row count; use `--force`
-after such changes or when expanding the page window. Append-only growth is
-checked with a maximum-key probe. Remote HATS synchronization compares
+A TAP table is counted before anything is downloaded, and refused above
+`--max-rows` (default 1,000,000; a raised limit is remembered for that table).
+`gaia`, `allwise`, `twomass` and most configured surveys name TAP tables of
+hundreds of millions of rows: sync their HATS copies instead
+(`xmatcher list --hats`). The table is read in pages ordered by its id column
+(RA when it has none), which must be unique and non-null, and the mirror is
+published only when it holds every counted row. An interrupted first sync
+continues from the pages it stored. A re-sync counts the rows in each stored
+page's key range and fetches the ranges whose count changed, so it misses edits
+that keep the count: use `--force` after those. Remote HATS synchronization compares
 advertised partition sizes with the mirror manifest; use `--force` to pick up
 upstream edits that keep the same size.
 
@@ -906,8 +931,9 @@ test fields correctly, including every star faster than 100 mas/yr.
 `union_match` (CLI `--union`) runs the same chain with full outer joins at
 every step, so every source of every catalogue appears in the output. A
 `_src_cats` column records which catalogues contributed to each row
-(`"1+2"`, `"1+2+3"`, `"3"`). `sep_arcsec` is the separation of catalogue 2,
-`sep_arcsec_3` that of catalogue 3, and so on. This runs in memory; for full-sky unions use
+(`"1+2"`, `"1+2+3"`, `"3"`). `sep_arcsec_2`, `sep_arcsec_3`, … hold the
+separation of each catalogue's member (a union of two has one, `sep_arcsec`).
+This runs in memory; for full-sky unions use
 [`ray-union`](#distributed-full-sky-union-ray-union). For three or more
 inputs, sequential epoch alignment supports plain sky matching with measured
 motion. Use Ray union for uncertainty-aware matching at a common epoch.
@@ -1081,8 +1107,8 @@ occurrence of an eligible detection from a centre's rows, the run fails and
 reports the cap and affected catalogue.
 
 ```bash
-xmatcher sync gaia allwise twomass
-xmatcher match gaia allwise twomass \
+xmatcher sync gaia_hats allwise_hats twomass_hats
+xmatcher match gaia_hats allwise_hats twomass_hats \
   --union --engine ray-union \
   -o ./master_union.hats
 ```

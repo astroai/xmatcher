@@ -98,7 +98,8 @@ xmatcher match CATALOGUE1 CATALOGUE2 [CATALOGUE ...] [options]
 ### Positional arguments
 
 - `catalogues`: two or more catalogue specifications:
-  - Local files: `.parquet`, `.csv`, `.tsv`, `.tab`, `.fits`, `.fit`.
+  - Local files: `.parquet`, `.csv`, `.tsv`, `.tab`, `.fits`, `.fit`, `.fts`;
+    CSV and FITS files may be gzip-compressed (`.csv.gz`, `.fits.gz`).
   - HATS directories: path to a local HATS tree or collection.
   - Configured catalogue names or aliases, matched case-insensitively:
     `gaia`, `allwise`, `twomass`, `des_dr2`, `ps1`, etc. (`xmatcher list --aliases`).
@@ -460,6 +461,7 @@ replica root inside a read-only root is refused.
 | `-o DIR`, `--output-dir DIR` | none | Mirror one remote HATS catalogue straight into `DIR` as a flat HATS tree, downloading to `.part` files and resuming cleanly. The cache, replica and community roots are not used, and the free-space check applies to `DIR`. `DIR` may not hold another catalogue's or release's mirror unless `--force` is given, and readers refuse it until a sync has finished (`sync.json` records `fetched_at`). |
 | `--workers INT` | `8` | Parallel download workers. |
 | `--hats-split-rows INT` | `100000` | Subdivide a HEALPix cell above this row count when a TAP table is converted to HATS. |
+| `--max-rows N` | `1000000` | Refuse a TAP table with more rows than this, before downloading any. A larger limit is remembered for later syncs of the same table. |
 | `--fresh-after DAYS` | always probe | Skip the change-probe for copies fully synced within this many days. |
 | `--min-free-gib FLOAT` | `10.0` | Fail fast when the cache root (or `--output-dir`) has less free space than this many GiB. `XMATCHER_MIN_FREE_GB` overrides the default. |
 
@@ -705,7 +707,7 @@ xmatcher convert survey.hats survey.fits --overwrite
 | Option | Default | Description |
 |---|---|---|
 | `--columns COLS` | all | Comma-separated columns to keep, in this order. |
-| `--hdu HDU` | `1` | FITS table HDU (number or EXTNAME). |
+| `--hdu HDU` | the only table | FITS table HDU (number or EXTNAME), needed when the file holds several tables. |
 | `--ra-col COL`, `--dec-col COL` | auto | Position columns of a HATS output. Defaults to the source's HATS position columns, else the single matching common name (`ra`, `RA_ICRS`, ...); an ambiguous or missing match is an error. |
 | `--hats-split-rows INT` | `1000000` | Subdivide a HEALPix cell above this row count, up to `--hats-max-order`. |
 | `--hats-max-order INT` | `10` | Deepest HEALPix order of a HATS output (0 to 29). |
@@ -728,16 +730,31 @@ xmatcher convert survey.hats survey.fits --overwrite
 - **Reading a HATS tree.** Partitions are read in (order, pixel) order, from
   `Npix=N.parquet` files or `Npix=N/` directories of Parquet files. The
   `_healpix_29` column is dropped unless `--keep-healpix29` is given.
-- **Reading FITS.** Torchfits streams the table; `TNULL` integers become
+- **Reading a Parquet directory.** The columns are those of every file: a
+  column a file lacks is null for its rows, a column stored in different
+  numeric types takes the wider, and the keys of a hive layout
+  (`survey=ps1/part0.parquet`) are columns too.
+- **Reading FITS.** The file's only table is read, whatever HDU it is in; a
+  file with several tables needs `--hdu` (`match` refuses it and lists them).
+  Torchfits streams the table; `TNULL` integers become
   nulls. A table Astropy wrote with serialized masks (`<name>.mask` columns),
-  or one Torchfits cannot read, is read by Astropy instead, whole, with a
-  warning. NaN floats and blank strings are kept as they are stored.
+  one with arrays of strings, or one Torchfits cannot read, is read by Astropy
+  instead, whole, with a warning. Complex columns are left out with a warning.
+  NaN floats and blank strings are kept as they are stored.
 - **Reading CSV.** The columns come from the header, so a header-only file
   converts to an empty table with its columns.
 - **FITS output.** The output is a standard binary table, written in one
   streaming pass:
-  - Unsigned and `int8` integers use `TZERO`.
-  - Fixed-size vectors become repeat counts.
+  - Unsigned and `int8` integers use `TZERO`. With nulls they are stored in
+    the next wider signed type (`uint64` in `int64`), because readers do not
+    combine `TNULL` with `TZERO`; a `uint64` column that holds nulls and
+    values above 9223372036854775807 is refused.
+  - Fixed-size arrays become repeat counts, with `TDIM` when the source FITS
+    gives one. A null array is written as an array of nulls.
+  - Dates, times and categoricals are written as strings (ISO 8601, times with
+    a zone in UTC), in CSV output too.
+  - More than 999 columns, a column name that is not 1 to 68 ASCII characters,
+    and types FITS lacks (lists of varying length, structs) are refused.
   - Integer nulls use `TNULL`, written only for a column that holds nulls.
     Its value is the type's minimum, or its maximum when the minimum is a
     real value, so no value reads back as null. A column with nulls that

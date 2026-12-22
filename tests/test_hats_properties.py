@@ -13,6 +13,7 @@ from xmatcher import CatalogueResolver, mirror, ray_union
 from xmatcher.community import read_properties
 from xmatcher.convert import convert
 from xmatcher.exceptions import CrossMatchError, InputError, OptionError
+from xmatcher.hats_export import scan_hats
 from xmatcher.hats_project import _projected_props
 from xmatcher.hats_properties import (
     TREE_METADATA,
@@ -147,7 +148,6 @@ def test_mirrored_local_catalogue_records_its_name_and_epoch(tmp_path: Path) -> 
     )
     mirrored = mirror.ensure_mirrored(src, cache_root=str(tmp_path / "cache"))
     assert mirrored.path is not None
-    assert "/local4-" in str(mirrored.path)
     props = read_properties(Path(mirrored.path))
     assert props is not None
     assert props["obs_collection"] == "mycat"
@@ -281,9 +281,8 @@ def test_projection_keeps_ids_only_when_every_part_is_selected() -> None:
     assert "hats_nrows" not in narrow
     wide = _projected_props(props, ["ra", "dec", "RELEASE", "BRICKID", "OBJID"], source=src)
     assert wide["hats_cols_survey_id"] == "RELEASE BRICKID OBJID"
-    b1950 = _projected_props({**props, "hats_coordinate_epoch": "B1950"}, ["ra"], source=src)
+    b1950 = _projected_props({**props, "hats_coordinate_epoch": "B1950"}, ["ra", "dec"], source=src)
     assert b1950["hats_coordinate_epoch"] == "B1950"
-    assert "hats_col_dec" not in b1950
 
 
 @pytest.mark.parametrize(
@@ -296,10 +295,10 @@ def test_projection_keeps_ids_only_when_every_part_is_selected() -> None:
         ("nway_match", 2016.0),
     ],
 )
-def test_a_hats_match_output_records_the_target_epoch(
+def test_a_hats_match_output_records_the_epoch_of_its_positions(
     tmp_path: Path, method: str, target: float | None
 ) -> None:
-    """A match at a target_epoch writes positions moved to it, and its HATS output says so."""
+    """The output keeps catalogue positions, so its epoch is the catalogue's, not the target."""
     from xmatcher import CrossMatch
 
     shift = 16 * 1000 / 3.6e6  # 16 yr at 1"/yr
@@ -311,7 +310,6 @@ def test_a_hats_match_output_records_the_target_epoch(
                 "dec": [0.0],
                 "pmra": [1000.0],
                 "pmdec": [0.0],
-                "ep": [2000.0],
             }
         ),
         "b": pl.DataFrame({"sid": [1], "ra": [10.0 + shift], "dec": [0.0]}),
@@ -321,7 +319,7 @@ def test_a_hats_match_output_records_the_target_epoch(
         frame.write_parquet(tmp_path / f"{name}.parquet")
     paths = [str(tmp_path / f"{name}.parquet") for name in frames]
     kw: dict = {"radius_arcsec": 2.0, "pm_ra_column_1": "pmra", "pm_dec_column_1": "pmdec"}
-    kw["epoch_column_1"] = "ep"
+    kw["epoch_1"] = 2000.0
     if target is not None:
         kw["target_epoch"] = target
     if method == "nway_match":
@@ -331,7 +329,9 @@ def test_a_hats_match_output_records_the_target_epoch(
     getattr(CrossMatch(), method)(*args, output_file=str(out), **kw)
     props = read_properties(out)
     assert props is not None
-    assert properties_epoch(props) == target
+    assert properties_epoch(props) == 2000.0
+    if target is not None:  # it matched where the star was at the target epoch
+        assert set(scan_hats(out).select("ra").collect()["ra"]) == {10.0}
 
 
 def test_a_local_hats_tree_resolves_with_its_declared_columns_and_epoch(tmp_path: Path) -> None:

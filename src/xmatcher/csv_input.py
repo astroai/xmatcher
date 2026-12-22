@@ -4,7 +4,7 @@ A column's type is the narrowest that holds every value in the file: integer,
 float, boolean, else string.  Types are inferred from the first
 :data:`SAMPLE_ROWS` rows and checked against the whole file, which is read
 again to infer them when a later value does not fit or a column is blank
-throughout the sample.  :data:`NULL_VALUES` and empty fields are null in every
+throughout the sample.  Gzip-compressed files (``.csv.gz``) are read too.  :data:`NULL_VALUES` and empty fields are null in every
 column, and blank lines are skipped.  Dates stay strings.
 """
 
@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import csv
 import functools
+import gzip
+import zlib
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -37,7 +39,7 @@ def scan_csv(path: str | Path) -> pl.LazyFrame:
         if any(name != name.strip() for name in names):
             return _padded(path)
         schema, blank = _schema(str(path), status.st_size, status.st_mtime_ns)
-    except pl.exceptions.PolarsError as exc:
+    except (pl.exceptions.PolarsError, OSError) as exc:
         raise InputError(f"Could not read {path}: {str(exc).strip().splitlines()[0]}") from exc
     frame = pl.scan_csv(path, schema=schema, **_options(path))
     return frame.filter(~pl.all_horizontal(pl.all().is_null())) if blank else frame
@@ -53,10 +55,14 @@ def csv_batches(
     yield from frame.collect_batches(chunk_size=batch_rows, maintain_order=True)
 
 
+def _separator(path: Path) -> str:
+    return CSV_SEPARATORS[Path(path.name.lower().removesuffix(".gz")).suffix]
+
+
 def _options(path: Path) -> dict[str, Any]:
     # ``glob=False``: brackets in a file name are part of the name.
     return {
-        "separator": CSV_SEPARATORS[path.suffix.lower()],
+        "separator": _separator(path),
         "null_values": NULL_VALUES,
         "glob": False,
     }
@@ -64,8 +70,12 @@ def _options(path: Path) -> dict[str, Any]:
 
 def _header(path: Path) -> list[str]:
     """The column names; a header that leaves them ambiguous is refused."""
-    with path.open(newline="", encoding="utf-8-sig", errors="replace") as handle:
-        names = next(csv.reader(handle, delimiter=CSV_SEPARATORS[path.suffix.lower()]), [])
+    opener = gzip.open if path.name.lower().endswith(".gz") else open
+    try:
+        with opener(path, "rt", newline="", encoding="utf-8-sig", errors="replace") as handle:
+            names = next(csv.reader(handle, delimiter=_separator(path)), [])
+    except (EOFError, zlib.error, gzip.BadGzipFile) as exc:
+        raise InputError(f"Could not read {path}: {exc}") from exc
     if names and names[0].lstrip().startswith("#"):
         raise InputError(
             f"{path} starts with a '#' line: remove the comment lines above the header, and "

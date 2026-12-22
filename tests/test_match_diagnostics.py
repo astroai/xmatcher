@@ -57,15 +57,22 @@ def test_diagnostics_describe_every_admitted_candidate():
     assert out["shared_right_count"].to_list() == [2, 2, 2, 2, 1]
     assert out["second_sep_arcsec"][:4].to_list() == pytest.approx([0.9, 0.3, 0.3, 0.9])
     assert out["second_sep_arcsec"][4] is None
-    # Each density counts one source more, at the mean of the three annuli:
-    # an empty annulus (primaries 0 and 1) leaves a small chance.
+    # Each density counts one source more, at the mean of the three annuli
+    # (itself one source up): an empty annulus (primaries 0 and 1) leaves a small chance.
     area = math.pi * (11.0**2 - 1.0**2)
-    prior = area * 3 / ring
+    prior = area * 3 / (ring + 1)
     for row, sep, count in [(0, 0.3, 0), (1, 0.9, 0), (4, 0.5, ring)]:
         density = (count + 1) / (area + prior)
         assert out["chance_match_prob"][row] == pytest.approx(
             1 - math.exp(-math.pi * sep**2 * density)
         )
+
+
+def test_an_empty_neighbourhood_leaves_a_chance_of_coincidence():
+    left = pl.DataFrame({"lid": [0], "ra": [10.0], "dec": [0.0]})
+    right = pl.DataFrame({"rid": [0], "ra": [10.0], "dec": [0.5 / 3600]})
+    chance = _match(left, right)["chance_match_prob"].item()
+    assert chance == pytest.approx(0.5**2 / (11.0**2 - 1.0**2) / 2, rel=0.01)
 
 
 def test_diagnostics_with_find_best_count_the_dropped_candidates():

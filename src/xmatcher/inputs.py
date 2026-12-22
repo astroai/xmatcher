@@ -30,7 +30,8 @@ logger = logging.getLogger(__name__)
 #: What a match takes as a catalogue, for error messages.
 ACCEPTED = (
     "a catalogue name, a file or HATS path, or a table: a polars or pandas DataFrame, an "
-    "astropy Table or SkyCoord, a PyArrow table, a NumPy structured array, or a dict of columns"
+    "astropy Table or SkyCoord, a PyArrow table, a NumPy structured array, a dict of columns, "
+    "or a CatalogueSource"
 )
 
 

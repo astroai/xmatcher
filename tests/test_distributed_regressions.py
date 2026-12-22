@@ -918,7 +918,7 @@ def test_tap_same_service_best_uses_canonical_matcher(monkeypatch):
         "a", "b", engine="fast", find="best", ra=42.0, dec=5.0, radius_deg=0.01
     )
     monkeypatch.setattr(
-        cm.catalogues, "resolve_source", lambda value, _: {"a": left, "b": right}[value]
+        cm.catalogues, "resolve_source", lambda value, *_, **__: {"a": left, "b": right}[value]
     )
     result = cm.crossmatch_request(req)
     assert result.height == 1
@@ -947,7 +947,7 @@ def test_cds_uncertainty_request_uses_canonical_matcher(monkeypatch):
     )
     req = MatchRequest.from_params("a", "b", engine="fast", matcher="skyerr")
     monkeypatch.setattr(
-        cm.catalogues, "resolve_source", lambda value, _: {"a": left, "b": right}[value]
+        cm.catalogues, "resolve_source", lambda value, *_, **__: {"a": left, "b": right}[value]
     )
     assert cm.crossmatch_request(req).is_empty()
 

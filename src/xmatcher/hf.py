@@ -30,7 +30,6 @@ import io
 import json
 import os
 import secrets
-import shutil
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -39,7 +38,7 @@ from typing import Any
 
 import polars as pl
 
-from .http_retry import DEFAULT_DELAY_S, backoff_sleep, retry_after_seconds
+from .http_retry import DEFAULT_DELAY_S, backoff_sleep, download, retry_after_seconds
 
 #: Environment variable selecting a Hub-compatible endpoint.
 ENDPOINT_ENV = "XMATCHER_HF_ENDPOINT"
@@ -287,6 +286,12 @@ class HFRemote:
                 backoff_sleep(delay, attempt)
         raise OSError(f"Hugging Face request failed for {self.display(url)}: {last}") from last
 
+    def _read_url(self, url: str) -> tuple[bytes, Any]:
+        """The body and headers of ``url``."""
+        body = io.BytesIO()
+        headers = download(lambda: self._open(url), body, self.display(url))
+        return body.getvalue(), headers
+
     def _pages(self, url: str) -> list[dict[str, Any]]:
         """Every entry reachable from ``url``, following ``Link`` pagination.
 
@@ -300,9 +305,8 @@ class HFRemote:
             if url in seen:
                 raise OSError(f"Hugging Face pagination repeated {self.display(url)}")
             seen.add(url)
-            with self._open(url) as resp:
-                body = resp.read()
-                link = resp.headers.get("Link") if resp.headers else None
+            body, headers = self._read_url(url)
+            link = headers.get("Link") if headers else None
             entries.extend(parse_hf_tree(body))
             following = next_page_url(link)
             if not following:
@@ -390,25 +394,15 @@ class HFRemote:
         partial = dest.with_name(f".{dest.name}.{secrets.token_hex(8)}.hfpart")
         url = self.resolve_url(rel)
         try:
-            with self._open(url) as resp, partial.open("wb") as out:
-                expected = resp.headers.get("Content-Length") if resp.headers else None
-                # http.client returns b"" instead of raising when a sized body
-                # ends early, so a dropped connection looks like a short file.
-                shutil.copyfileobj(resp, out, length=1 << 20)
-                received = out.tell()
-            if expected and str(expected).isdigit() and received != int(expected):
-                raise OSError(
-                    f"truncated Hugging Face download of {self.display(url)}: "
-                    f"received {received} of {expected} bytes"
-                )
+            with partial.open("wb") as out:
+                download(lambda: self._open(url), out, self.display(url))
             os.replace(partial, dest)
         finally:
             partial.unlink(missing_ok=True)
 
     def read_bytes(self, rel: str = "") -> bytes:
         """Whole file as bytes."""
-        with self._open(self.resolve_url(rel)) as resp:
-            return resp.read()
+        return self._read_url(self.resolve_url(rel))[0]
 
     def read_parquet(self, rel: str, columns: builtins.list[str] | None = None) -> pl.DataFrame:
         """Read a Parquet file without staging it to disk."""

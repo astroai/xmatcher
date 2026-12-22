@@ -365,8 +365,9 @@ def _merge_cones(
         keep = _in_cone(part, src, region, _CONE_PAD_DEG)
         for earlier in regions[:k]:
             keep &= ~_in_cone(part, src, earlier, _CONE_PAD_DEG)
-        kept.append(part.filter(pl.Series(keep)))
-    return pl.concat(kept, how="vertical_relaxed")
+        kept.append(part.filter(pl.Series(keep, dtype=pl.Boolean)))
+    # A cone without rows may not know the columns (VizieR sends no table).
+    return pl.concat([part for part in kept if part.height] or kept[:1], how="vertical_relaxed")
 
 
 # Joins that keep rows without a catalogue-1 match, whose catalogue-1
@@ -534,10 +535,11 @@ def _try_mirrored_cone(
         return None
     try:
         from .mirror import locate_mirrored
+        from .storage import all_cache_roots
 
         # A vos: replica would be probed over the network for each cone.
-        local = [root for root in src.cache_roots if not root.startswith("vos:")]
-        root, rel = locate_mirrored(src, cache_roots=local or None)
+        local = [r for r in all_cache_roots(src.cache_config) if not r.startswith("vos:")]
+        root, rel = locate_mirrored(src, cache_roots=local)
     except CrossMatchError:
         return None  # not mirrored: download
     if str(root).startswith("vos:") or not Path(root).is_dir():
@@ -651,6 +653,10 @@ class CrossMatch:
         self.last_ray_anchor_plan: Any = None
         logger.info("CrossMatch initialised from %s", self.catalogues.config_file)
 
+    def _auth_session(self, src: CatalogueSource) -> Any | None:
+        """The credentials of the archive that serves ``src``, if any are set."""
+        return self.catalogues.auth_config.get_auth_session(src.archive) if src.archive else None
+
     def close(self) -> None:
         """Close the archive sessions' pooled connections."""
         self.catalogues.close()
@@ -729,7 +735,8 @@ class CrossMatch:
 
         The first catalogue's RA/Dec columns are used as the spatial reference
         throughout the chain.  Column-name collisions on each successive right
-        side are disambiguated with ``_2``, ``_3``, … suffixes.
+        side are disambiguated with ``_2``, ``_3``, … suffixes, and
+        ``sep_arcsec_<k>`` is the separation of catalogue ``k``'s member.
 
         A remote first catalogue is downloaded over ``ra``, ``dec`` and
         ``radius_deg`` from ``params``; later remote catalogues are downloaded
@@ -763,8 +770,9 @@ class CrossMatch:
 
         A ``_src_cats`` column is added identifying which catalogue(s)
         contributed to each row (a bitmask string like ``"1+2"``, ``"1+2+3"``,
-        ``"3"`` for unmatched).  A ``sep_arcsec`` column holds the latest
-        pairwise separation (or null for unmatched rows).
+        ``"3"`` for unmatched).  ``sep_arcsec_<k>`` is the separation of
+        catalogue ``k``'s member from the row's position (``sep_arcsec`` in a
+        union of two), null where there is no match.
 
         Parameters
         ----------
@@ -782,7 +790,7 @@ class CrossMatch:
         -------
         pl.DataFrame or pl.LazyFrame or None (when output_file is set)
             Master union catalogue with columns from all inputs plus
-            ``_src_cats`` and ``sep_arcsec``.
+            ``_src_cats`` and the separations.
 
         Examples
         --------
@@ -792,7 +800,7 @@ class CrossMatch:
         ...     ra=180, dec=-30, radius_deg=0.01, radius_arcsec=1.5,
         ... )
         >>> # Every row has: cat-1 cols (Gaia), cat-2 cols (_2 suffix),
-        >>> # cat-3 cols (_3 suffix), _src_cats, sep_arcsec
+        >>> # cat-3 cols (_3 suffix), _src_cats, sep_arcsec_2, sep_arcsec_3
         >>> print(master["_src_cats"].value_counts())
 
         Notes
@@ -804,6 +812,8 @@ class CrossMatch:
         ``engine`` keeps the sequential in-process path.
         """
         check_match_params(params, method="union_match", n_catalogues=len(catalogues))
+        if output_file is not None:
+            io_utils.check_output(output_file)
         union_params = dict(params)
         join_type = params.get("join_type")
         if join_type is not None and join_type not in capabilities.FULL_OUTER_JOINS:
@@ -950,6 +960,8 @@ class CrossMatch:
             raise CrossMatchError(
                 "fof_match requires at least 2 catalogues, got %d" % len(catalogues),
             )
+        if output_file:
+            io_utils.check_output(output_file)
 
         # Resolve all sources (reuse shared multi-match plumbing).
         req = MatchRequest._from_checked_params(
@@ -1326,6 +1338,7 @@ class CrossMatch:
                             fresh_after=fresh_after,
                             min_free_gb=min_free,
                             read_roots=read_roots,
+                            auth_session=self._auth_session(src),
                         )
                         for src in sources
                     ]
@@ -1478,6 +1491,7 @@ class CrossMatch:
                     ),
                     min_free_gb=min_free,
                     read_roots=read_roots,
+                    auth_session=self._auth_session(src),
                 )
                 for src in sources
             ]
@@ -1561,6 +1575,8 @@ class CrossMatch:
             return None
 
         capabilities.require_read(engine_choice, params)
+        if output_file:
+            io_utils.check_output(output_file)
         req = MatchRequest._from_checked_params(
             catalogues[0],
             catalogues[1],
@@ -1866,6 +1882,8 @@ class CrossMatch:
         color_column = params.get("lr_color_column")
         if color_column and not any(magnitude_columns):
             raise CrossMatchError("lr_color_column needs lr_magnitude_column")
+        if output_file:
+            io_utils.check_output(output_file)
         engine_choice = (params.get("engine") or "auto").lower()
         if engine_choice not in ("auto", "fast"):
             raise OptionError(
@@ -1977,6 +1995,8 @@ class CrossMatch:
             from .out_of_core import preflight_request
 
             preflight_request(req)
+        if req.output_file:
+            io_utils.check_output(req.output_file)
         self.last_spill_stats = None
         src1 = self.catalogues.resolve_source(req.cat1, req.side1.as_dict(), side=1)
         src2 = self.catalogues.resolve_source(req.cat2, req.side2.as_dict(), side=2)
@@ -2152,7 +2172,7 @@ class CrossMatch:
         elif _tap_self_join(src1, src2, req, report=True):
             from .remote_tap import tap_self_join
 
-            auth_session = self.catalogues.auth_config.get_auth_session(src1.archive)
+            auth_session = self._auth_session(src1)
             return tap_self_join(src1, src2, req.spec, auth_session=auth_session).lazy()
         return None
 
@@ -2259,7 +2279,7 @@ class CrossMatch:
             logger.info(
                 "Downloading '%s' in %d cones around the local sources.", src.name, len(regions)
             )
-        auth_session = self.catalogues.auth_config.get_auth_session(src.archive)
+        auth_session = self._auth_session(src)
         parts = []
         for ra, dec, radius_deg in regions:
             part = _try_mirrored_cone(src, columns, ra, dec, radius_deg)

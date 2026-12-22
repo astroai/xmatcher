@@ -395,6 +395,7 @@ def test_required_observation_columns_include_evidence_and_astrometric_fields():
         dec_column="dec",
         epoch_column="epoch",
         pm_ra_column="pmra",
+        pm_dec_column="pmdec",
         photometry=[
             {
                 "passband": "g",
@@ -421,6 +422,7 @@ def test_required_observation_columns_include_evidence_and_astrometric_fields():
         "dec",
         "epoch",
         "pmra",
+        "pmdec",
         "flux",
         "error",
         "state",

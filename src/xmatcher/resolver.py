@@ -14,6 +14,7 @@ import difflib
 import logging
 import os
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -145,13 +146,6 @@ class CatalogueResolver:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
-
-    def _roots(self) -> dict[str, list[str]]:
-        """Where a remote source's mirrored and community copies are."""
-        from .storage import all_cache_roots, community_roots  # noqa: PLC0415
-
-        cache = self.cache_config()
-        return {"cache_roots": all_cache_roots(cache), "read_roots": community_roots(cache)}
 
     def cache_config(self) -> dict[str, Any]:
         """The configuration's ``cache:`` block (empty when it has none)."""
@@ -376,6 +370,7 @@ class CatalogueResolver:
     ) -> CatalogueSource:
         """Build a CatalogueSource from a path/name/table plus per-side overrides.
 
+        A ``CatalogueSource`` is taken as it is, with the overrides applied to a copy.
         ``side``, the catalogue's number in a match, names a table in messages.
 
         Unknown strings that look like TAP/VizieR table ids (e.g. ``II/349/ps1``
@@ -383,6 +378,10 @@ class CatalogueResolver:
         endpoint can be guessed or is passed as ``overrides['endpoint']`` /
         ``CatalogueResolver(endpoint=…)``.
         """
+        if isinstance(value, CatalogueSource):
+            source = replace(value, **_source_metadata(overrides))
+            use_units(source, _source_metadata(overrides))
+            return source
         table = read_table(value)
         if table is not None:
             frame, units = table
@@ -462,7 +461,7 @@ class CatalogueResolver:
             return self._local_source(path.stem, path=path, overrides=overrides)
 
         if text.startswith(("/", "./", "../", "~")) or (
-            path.suffix.lower() in io_utils.SUPPORTED_SUFFIXES
+            io_utils.file_suffix(path) in io_utils.SUPPORTED_SUFFIXES
         ):
             # Clearly a path: catalogue-name suggestions would only mislead.
             raise InputError(f"No such file or directory: '{text}'")
@@ -525,7 +524,7 @@ class CatalogueResolver:
             is_local=False,
             access_method="hats",
             access_identifier=url,
-            **self._roots(),
+            cache_config=self.cache_config(),
             **_source_metadata(overrides),
         )
 
@@ -607,13 +606,15 @@ class CatalogueResolver:
             column_units=units or {},
             **_source_metadata(overrides),
         )
+        if path is not None and io_utils.is_fits(path):
+            src.column_units = io_utils.fits_units(path)
         use_units(src, _source_metadata(overrides))
         # Apply explicit overrides first; fall back to auto-detection. Note that
         # we no longer raise on missing RA/Dec here so ``id_join`` flows can
         # operate on tables without spatial columns; the hard error is now
         # emitted from :func:`xmatcher.matchers.sky_match`.
         if src.ra_column is None or src.dec_column is None:
-            schema = src.lazy().collect_schema()
+            schema = src.schema()
             # VizieR tables may hold sexagesimal text (RAJ2000) beside degrees (_RAJ2000).
             numeric = [name for name, dtype in schema.items() if dtype.is_numeric()]
             detected_ra, detected_dec = find_coord_columns(numeric)
@@ -695,7 +696,7 @@ class CatalogueResolver:
             access_identifier=access_identifier,
             tap_url=cfg.get("access_url") or cfg.get("tap_url"),
             default_columns=cfg.get("default_columns"),
-            **self._roots(),
+            cache_config=self.cache_config(),
             **metadata,
         )
         raw_local = cfg.get("local_paths")

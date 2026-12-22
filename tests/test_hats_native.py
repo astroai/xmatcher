@@ -769,7 +769,7 @@ def test_target_epoch_pixel_tasks_report_rows_without_motion_once(tmp_path, capl
 @pytest.mark.parametrize(
     ("options", "reason"),
     [
-        ({"matcher": "lr", "lr_magnitude_column": "rid"}, "matcher='lr'"),
+        ({"matcher": "lr", "lr_magnitude_column": "err"}, "matcher='lr'"),
         ({"prior_columns": ["err"]}, "prior_columns"),
         ({"probabilistic": True}, "probabilistic scoring"),
         ({"diagnostics": True}, "diagnostics"),

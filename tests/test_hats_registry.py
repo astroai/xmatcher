@@ -264,3 +264,21 @@ def test_an_invalid_snapshot_is_discarded(monkeypatch, fetched_at, records):
     monkeypatch.setattr(hats_registry, "_registry_records", lambda: RECORDS)
     assert hats_registry.resolve_hats_short_name("two_mass").endswith("two_mass/")
     assert isinstance(json.loads(path.read_text())["fetched_at"], float)  # rewritten
+
+
+def test_a_short_name_shared_by_two_catalogues_is_refused(monkeypatch):
+    def record(title: str, url: str) -> dict[str, str]:
+        return {"short_name": "some_long_survey", "title": title, "url": url}
+
+    records = [
+        record("Survey DR1", "https://a.example/dr1"),
+        record("Survey DR2", "https://a.example/dr2"),
+        record("Survey DR2", "https://b.example/dr2"),
+    ]
+    monkeypatch.setattr(hats_registry, "hats_catalogues", lambda **_: _by_name(records))
+    with pytest.raises(
+        InputError, match="3 HATS registrations .*Survey DR1: https://a.example/dr1"
+    ):
+        hats_registry.resolve_hats_short_name("some_long_survey")
+    # A title picks one, and its first copy.
+    assert hats_registry.resolve_hats_short_name("survey dr2") == "https://a.example/dr2"

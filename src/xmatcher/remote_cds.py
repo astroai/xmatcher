@@ -33,7 +33,9 @@ def download_from_cds(
     """Download a VizieR catalogue (cone-limited if a region is given).
 
     Requests time out after :data:`xmatcher.tap.READ_TIMEOUT_S` and are
-    retried under the :mod:`xmatcher.http_retry` policy.
+    retried under the :mod:`xmatcher.http_retry` policy.  VizieR answers a
+    region without rows with no table at all: the result then has no rows, and
+    the positions and the requested columns.
 
     ``progress_cb`` (when supplied) is invoked with short status strings
     before (``"querying VizieR"``) and after (``"received N tables"`` /
@@ -73,8 +75,9 @@ def download_from_cds(
             "Install it with `pip install 'xmatcher[cds]'` or `pip install astroquery`."
         ) from exc
 
+    names = list(columns or src.default_columns or [])
     vizier = Vizier(
-        columns=list(columns or src.default_columns or ["*"]),
+        columns=names or ["*"],
         row_limit=-1,
         timeout=READ_TIMEOUT_S,
     )
@@ -88,9 +91,16 @@ def download_from_cds(
             )
         )
     if not tables:
-        if progress_cb is not None:
-            progress_cb("no tables returned")
-        return pl.DataFrame()
+        logger.warning(
+            "VizieR has no rows of '%s' within %.4g arcsec of %.6f %+.6f (or no such table).",
+            src.access_identifier,
+            radius_arcsec,
+            ra % 360.0,
+            dec,
+        )
+        schema: dict[str, pl.DataType] = dict.fromkeys(names, pl.Null())
+        schema |= {name: pl.Float64() for name in (src.ra_column, src.dec_column) if name}
+        return pl.DataFrame(schema=schema)
     if progress_cb is not None:
         progress_cb(f"received {len(tables)} table(s); converting to polars")
     return astropy_table_to_polars(tables[0])

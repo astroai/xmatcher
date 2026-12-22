@@ -17,6 +17,7 @@ import functools
 import logging
 import threading
 import time
+import urllib.parse
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
@@ -188,6 +189,40 @@ def retrying_session(session: Any | None = None) -> Any:
     return session
 
 
+class _HostAuth:
+    """A session's credentials, sent only to the services it was opened for.
+
+    A TAP service names its job and result URLs itself, and they may point to
+    another host.  Credentials for an ``https`` service never go over ``http``.
+    """
+
+    def __init__(self, auth: Any) -> None:
+        self.auth = auth
+        self.origins: set[tuple[str, str | None]] = set()
+
+    def allow(self, url: str) -> None:
+        parts = urllib.parse.urlsplit(url)
+        self.origins |= {(parts.scheme, parts.hostname), ("https", parts.hostname)}
+
+    def __call__(self, request: Any) -> Any:
+        parts = urllib.parse.urlsplit(request.url)
+        return self.auth(request) if (parts.scheme, parts.hostname) in self.origins else request
+
+
+def _bind_credentials(session: Any, tap_url: str) -> None:
+    """Restrict the credentials of ``session`` to the hosts of its services."""
+    import requests
+
+    auth = session.auth
+    if auth is None:
+        return
+    if not isinstance(auth, _HostAuth):
+        session.auth = auth = _HostAuth(
+            requests.auth.HTTPBasicAuth(*auth) if isinstance(auth, tuple) else auth
+        )
+    auth.allow(tap_url)
+
+
 _default_session: Any = None
 _service_cache: OrderedDict[tuple[str, Any], Any] = OrderedDict()
 _cache_lock = threading.Lock()
@@ -198,7 +233,8 @@ def get_tap_service(tap_url: str, auth_session: Any | None = None):
 
     The cache holds :data:`SERVICE_CACHE_SIZE` services, least recently used
     first out, keyed by URL and the session object itself (so a collected
-    session can never be confused with a new one).
+    session can never be confused with a new one).  The credentials of
+    ``auth_session`` are sent only to the hosts of the services opened with it.
     """
     import pyvo
 
@@ -215,6 +251,7 @@ def get_tap_service(tap_url: str, auth_session: Any | None = None):
             session = _default_session
         else:
             session = retrying_session(auth_session)
+            _bind_credentials(session, tap_url)
         try:
             service = pyvo.dal.TAPService(tap_url, session=session)
         except Exception as exc:
@@ -248,6 +285,19 @@ def _poll_job(job: Any, progress_cb: Callable[[str], None] | None, *, end: float
         interval = min(interval * 1.5, _POLL_INTERVAL_MAX_S)
 
 
+def _job_failure(job: Any) -> str:
+    """The phase a failed job ended in, and the reason the service gives for it."""
+    import pyvo
+
+    phase = job.phase
+    try:
+        job.raise_if_error()
+    except pyvo.dal.DALQueryError as exc:
+        reason = str(exc).removeprefix("Query Error: ").strip()
+        return f"{phase}: {reason}" if reason else phase
+    return phase
+
+
 def _check_overflow(result: Any, maxrec: int | None) -> None:
     """Raise when the service truncated the result at its own row limit.
 
@@ -272,6 +322,7 @@ def execute_tap_query(
     *,
     progress_cb: Callable[[str], None] | None = None,
     timeout_s: float = DEFAULT_QUERY_TIMEOUT_S,
+    allow_truncated: bool = False,
 ):
     """Execute an ADQL query (async) and return the result as an astropy Table.
 
@@ -280,7 +331,8 @@ def execute_tap_query(
     the query itself (submission, polling and result download); every HTTP
     request inside it carries a timeout and is retried under the
     :mod:`xmatcher.http_retry` policy.  A result the service truncated at its
-    row limit raises :class:`TapError`.
+    row limit raises :class:`TapError`, unless ``allow_truncated`` (for a
+    caller that asks for the rest).
 
     ``progress_cb`` is invoked with short status strings at three points:
     on submission ("submitting TAP job"), every poll iteration
@@ -300,11 +352,15 @@ def execute_tap_query(
             job.run()
             _poll_job(job, progress_cb, end=end)
             if job.phase != "COMPLETED":
-                message = getattr(job, "message", None) or job.phase
-                raise TapError(f"TAP job did not complete: {message}")
+                raise TapError(f"TAP job did not complete: {_job_failure(job)}")
             result = job.fetch_result()
-            _check_overflow(result, maxrec)
+            if not allow_truncated:
+                _check_overflow(result, maxrec)
             table = result.to_table()
+            for column in table.colnames:
+                # CADC names a column as the query wrote it, quotes included.
+                if len(column) > 2 and column[0] == column[-1] == '"':
+                    table.rename_column(column, column[1:-1])
             if progress_cb is not None:
                 progress_cb(f"fetching {len(table)} rows")
             return table

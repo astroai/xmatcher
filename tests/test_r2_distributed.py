@@ -6,6 +6,7 @@ import polars as pl
 import pytest
 
 from xmatcher import matchers, ray_anchor
+from xmatcher.exceptions import CrossMatchError
 from xmatcher.ray_union import CataloguePlan
 
 
@@ -150,8 +151,8 @@ def test_hats_native_ray_stops_only_the_cluster_it_started(
                 dec_column="dec",
             )
         )
-    out = hats_native.hats_native_crossmatch(
-        sources[0], sources[1], MatchSpec(radius_arcsec=1.0, join_type="1and2"), engine="ray"
-    )
-    assert out.height == 1
+    with pytest.raises(CrossMatchError, match="Ray execution failed: no workers in this test"):
+        hats_native.hats_native_crossmatch(
+            sources[0], sources[1], MatchSpec(radius_arcsec=1.0, join_type="1and2"), engine="ray"
+        )
     assert calls == ([] if initialized else ["init", "shutdown"])

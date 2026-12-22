@@ -413,7 +413,10 @@ def build_convert_parser():
     parser.add_argument("source", help="Input FITS / Parquet / HATS / CSV path.")
     parser.add_argument("output", help="Output path; its suffix names the format.")
     parser.add_argument("--columns", help="Comma-separated columns to keep (in this order).")
-    parser.add_argument("--hdu", help="FITS table HDU (number or EXTNAME; default 1).")
+    parser.add_argument(
+        "--hdu",
+        help="FITS table to read (HDU number or EXTNAME); needed when a file holds several.",
+    )
     parser.add_argument("--ra-col", dest="ra_col", help="RA column for a HATS output.")
     parser.add_argument("--dec-col", dest="dec_col", help="Dec column for a HATS output.")
     parser.add_argument(

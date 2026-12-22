@@ -354,7 +354,7 @@ def test_pairwise_epochs_validation():
             spec,
             engine="fast",
         ).collect()
-    with pytest.raises(CrossMatchError, match="twomass': jdate"):
+    with pytest.raises(CrossMatchError, match="'twomass' has no column 'jdate'"):
         _match(gaia, twomass.drop("jdate"), spec)
     with pytest.raises(CrossMatchError, match="declare epoch or epoch_column"):
         _match(gaia, twomass, spec, epoch=None, epoch_column=None)

@@ -168,3 +168,53 @@ def test_a_radius_with_a_unit_is_converted(cm):
 def test_a_radius_that_is_no_angle_is_refused(cm, radius):
     with pytest.raises(OptionError, match="radius_arcsec must be"):
         cm.crossmatch(RIGHT, RIGHT, radius_arcsec=radius)
+
+
+# ---------------------------------------------------------------- files
+def test_the_units_of_a_fits_table_are_read(cm, tmp_path):
+    near = RIGHT.with_columns(pl.col("dec") + 0.7 / 3600)
+    table = Table({"ra": RA * u.deg, "dec": DEC * u.deg, "e": [100.0, 200.0, 300.0] * u.mas})
+    table.write(tmp_path / "errors.fits")
+    options = {
+        "matcher": "skyerr",
+        "ra_err_column_1": "e",
+        "dec_err_column_1": "e",
+        "default_pos_error_arcsec_2": 0.05,
+    }
+    out = cm.crossmatch(tmp_path / "errors.fits", near, **options)
+    assert out["rid"].to_list() == [2, 3]
+    table["ra"] = (RA * u.deg).to(u.rad)
+    table.write(tmp_path / "radians.fits")
+    with pytest.raises(InputError, match="Column 'ra' of 'radians' is in rad"):
+        cm.crossmatch(tmp_path / "radians.fits", near)
+
+
+def test_a_fits_file_is_read_once(cm, tmp_path, monkeypatch):
+    from xmatcher import io_utils
+
+    Table({"ra": RA, "dec": DEC, "id": IDS}).write(tmp_path / "cat.fits")
+    reads = []
+    real = io_utils._read_fits
+    monkeypatch.setattr(io_utils, "_read_fits", lambda path: reads.append(path) or real(path))
+    assert cm.crossmatch(tmp_path / "cat.fits", RIGHT).height == 3
+    assert len(reads) == 1
+
+
+def test_an_output_that_cannot_be_written_is_refused_before_the_match(cm, tmp_path, monkeypatch):
+    def never(*args, **kwargs):
+        raise AssertionError("matched before the output was checked")
+
+    monkeypatch.setattr(cm.catalogues, "resolve_source", never)
+    tables = [RIGHT, RIGHT, RIGHT]
+    for method in (cm.crossmatch_multi, cm.union_match, cm.fof_match, cm.nway_match):
+        with pytest.raises(InputError, match="Cannot tell the format of the output"):
+            method(tables, output_file=tmp_path / "out.txt")
+    with pytest.raises(InputError, match="Cannot tell the format of the output"):
+        cm.crossmatch(RIGHT, RIGHT, output_file=tmp_path / "out.txt")
+
+
+def test_a_resolved_catalogue_is_a_catalogue(cm):
+    source = cm.catalogues.resolve_source(RIGHT, {"ra_column": "ra", "dec_column": "dec"})
+    given = cm.crossmatch(source, RIGHT, epoch_1=2016.0)
+    assert given.equals(cm.crossmatch(RIGHT, RIGHT))
+    assert source.epoch is None  # the options of a match stay in that match

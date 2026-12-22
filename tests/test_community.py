@@ -564,3 +564,21 @@ def test_draft_hats_entry_refuses_an_unfinished_sync(tmp_path: Path) -> None:
     _sync_record(tree, fetched_at=None)
     with pytest.raises(ValueError, match="no fetched_at"):
         draft_hats_entry(str(tree))
+
+
+def test_a_match_reads_the_mirror_under_the_configured_cache_root(tmp_path, monkeypatch):
+    """``cache.root`` of xmatcher.yaml is where matches look, as ``xmatcher sync`` does."""
+    from xmatcher import CrossMatch
+
+    monkeypatch.delenv("XMATCHER_CACHE_ROOT", raising=False)
+    config = tmp_path / "xmatcher.yaml"
+    config.write_text(f"cache:\n  root: {tmp_path / 'store'}\narchives: {{}}\ncatalogues: {{}}\n")
+    cm = CrossMatch(config_file=config)
+    src = cm.catalogues.resolve_source(URL, {})
+    tree = _fake_tree(
+        tmp_path / "store" / mirror._safe_name(src.name) / _version_dir(src), real=True
+    )
+    _sync_record(tree)
+    targets = pl.DataFrame({"id": [1, 2], "ra": [10.0, 50.0], "dec": [0.0, 0.0]})
+    out = cm.crossmatch(targets, URL, radius_arcsec=0.5)
+    assert out.select("id", "designation").rows() == [(1, "a")]

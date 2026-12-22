@@ -167,10 +167,14 @@ def hats_properties(
         out["hats_col_healpix_order"] = str(healpix_order)
     if epoch is not None:
         out["hats_coordinate_epoch"] = format_epoch(epoch)
-    if survey_id:
-        out["hats_cols_survey_id"] = " ".join(survey_id)
-    if default_columns:
-        out["hats_cols_default"] = " ".join(default_columns)
+    # Column lists are separated by spaces, so one naming "e_B-V 2" cannot be
+    # written; without ``hats_cols_default`` readers load every column.
+    for key, columns in (
+        ("hats_cols_survey_id", survey_id),
+        ("hats_cols_default", default_columns),
+    ):
+        if columns and not any(re.search(r"\s", column) for column in columns):
+            out[key] = " ".join(columns)
     return out
 
 

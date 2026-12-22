@@ -139,10 +139,8 @@ class CatalogueSource:
     # The units an in-memory table declares for its columns.
     column_units: dict[str, str] = field(default_factory=dict, repr=False)
 
-    # Where the configuration keeps mirrored copies (primary first) and
-    # read-only community trees; empty: the default cache root.
-    cache_roots: list[str] = field(default_factory=list, repr=False)
-    read_roots: list[str] = field(default_factory=list, repr=False)
+    # The configuration's ``cache:`` block: where mirrored copies are.
+    cache_config: dict[str, Any] = field(default_factory=dict, repr=False)
 
     # What ``epoch_column`` holds: "jyear" (Julian years), "jd" (Julian Dates)
     # or "mjd" (Modified Julian Dates).  ``epoch`` is always a Julian year.
@@ -174,8 +172,18 @@ class CatalogueSource:
         if self._frame is not None:
             return self._frame
         if self.path is not None:
-            return io_utils.scan_frame(self.path)
+            frame = io_utils.scan_frame(self.path)
+            if io_utils.is_fits(self.path):
+                self._frame = frame  # a FITS table is read whole: once is enough
+            return frame
         raise ValueError(f"Source '{self.name}' is not local; cannot produce a frame directly.")
+
+    def schema(self) -> pl.Schema:
+        """The columns and types of a local table; of a FITS file, from its header."""
+        if self._frame is None and self.path is not None and io_utils.is_fits(self.path):
+            arrow, _ = io_utils.read_fits_batches(self.path, mask_invalid=True)
+            return pl.DataFrame(arrow.empty_table()).schema
+        return self.lazy().collect_schema()
 
     def with_frame(self, frame: pl.LazyFrame) -> CatalogueSource:
         """Return a copy of this source backed by an in-memory frame (post-download)."""
@@ -189,5 +197,5 @@ class CatalogueSource:
 
     def columns(self) -> list[str]:
         if self.is_local:
-            return io_utils.frame_columns(self.lazy())
+            return self.schema().names()
         return list(self.default_columns or [])

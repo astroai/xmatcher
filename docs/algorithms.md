@@ -266,7 +266,7 @@ Every path moves positions with one function, `xmatcher.alignment.align_to_epoch
 
 Faint stars often lack measured proper motions. With `pm_prior=True` and a `target_epoch`, catalogues that declare an epoch but no proper-motion columns, and the rows of a catalogue with proper-motion columns whose motion is missing, receive an assumed drift uncertainty, following the approach of Wilson (2023). Rows with a measured motion get none. The coefficients below are `xmatcher`'s own assumed model; they have not been checked against that paper.
 
-The assumed 1-D proper-motion dispersion at Galactic latitude $b$ (computed from the J2000 Galactic pole) is
+The assumed proper-motion dispersion at Galactic latitude $b$ (computed from the J2000 Galactic pole), as the RMS of the total motion (both axes together, so $\sigma_\mu/\sqrt{2}$ per axis), is
 
 $$
 \sigma_\mu(b) = 3 + 7\exp\left(-\frac{|b|}{20^\circ}\right) \quad [\text{mas/yr}]
@@ -379,7 +379,7 @@ $$
 
 where $\sigma_1, \sigma_2$ are the radial errors of [section 4B](#b-sigma-adaptive-matching-matcherskyerr) (both catalogues need errors or `default_pos_error_arcsec`), so $\sigma^2$ is the combined per-axis variance. $f$ peaks at zero offset. The Rayleigh density $2\pi\Delta f(\Delta)$ is the density of the offset length, not a surface density, and would make $LR$ vanish for a coincident counterpart.
 
-**Background $n(m)$**: the secondary catalogue's surface density $\nu$ over its footprint (a HEALPix order-10 coverage map built from its positions) times the magnitude distribution of all its sources, $n(m) = \nu\,b(m)$.
+**Background $n(m)$**: the surface density $\nu$ of the secondary sources that are nobody's counterpart, times the magnitude distribution of all the secondary's sources, $n(m) = \nu\,b(m)$. $\nu$ is one number for the catalogue, fitted with the match by maximum likelihood, over a footprint built from the secondary's positions (a HEALPix order-10 coverage map). A catalogue cut out around the primaries therefore looks denser than the sky is: give `lr` the whole field.
 
 **Counterpart distribution $q(m)$**: learnt by EM from the match posteriors. $b$ and $q$ are histograms of the secondary's `lr_magnitude_column` with $\min(50, \lfloor\sqrt{n}\rfloor)$ bins spanning its finite values. With fewer than 10 finite magnitudes the LR is positional only (a warning is logged). With `lr_color_column`, the feature is the colour $m_2 - m_1$ (secondary magnitude minus that primary column), and both distributions are learnt from the candidate pairs.
 
@@ -601,7 +601,7 @@ keeps the best or one-to-one pairs:
 | `n_within` | $\ge 1$ | Admitted candidates of the pair's primary. |
 | `second_sep_arcsec` | $[0, R]$ or null | Separation of the primary's nearest *other* candidate; null when it has none. |
 | `shared_right_count` | $\ge 1$ | Primaries that admit the pair's secondary. |
-| `chance_match_prob` | $[0, 1]$ | $1 - e^{-\pi s^2 n_{\text{bg}}}$: the probability that an unrelated secondary lies within the pair's separation $s$, with $n_{\text{bg}}$ the secondary density in the annulus $[R, \max(5R, R + 10'')]$ around the primary. |
+| `chance_match_prob` | $[0, 1]$ | $1 - e^{-\pi s^2 n_{\text{bg}}}$: the probability that an unrelated secondary lies within the pair's separation $s$, with $n_{\text{bg}}$ the secondary density in the annulus $[R, \max(5R, R + 10'')]$ around the primary, plus one source at the mean density of all the primaries' annuli: never 0, however sparse the field. |
 
 A pair with `n_within = 1`, `shared_right_count = 1` and a small
 `chance_match_prob` is unambiguous. Two-catalogue in-memory matches only:

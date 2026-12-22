@@ -7,12 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Breaking
+
+- The credentials variables `XMATCHER_VIZIER_*` and `XMATCHER_GAIA_ARCHIVE_*`
+  are gone: use `XMATCHER_CDS_*` and `XMATCHER_ESA_GAIA_*`.
+- `sync_catalogue` and `ensure_mirrored` take `max_rows` instead of
+  `estimated_size`; the hidden limit of 750,000 rows, met only after
+  downloading that many, is gone. TAP mirrors made before 0.8 are fetched again
+  on their next sync.
+
 ### Added
 
 - `xmatcher qa-hats TREE` prints each layer's verdict and every finding, or
   the whole report with `--json`; `--output-dir` (`qa_hats(output_dir=)`) is
   optional. It checks a collection's primary catalogue, `dataset/_metadata`
   and `_common_metadata`, and names the missing partitions.
+- `.fits.gz` and `.csv.gz` (`.tsv.gz`) files are read by every command. A `.gz`
+  output is refused; it was written uncompressed under that name.
+- `xmatcher.io_utils.check_output(path, schema=None)`: whether a result can be
+  written to a path, before the work starts.
+- `xmatcher sync --max-rows N` (`sync_catalogue(max_rows=)`): the largest TAP
+  table to mirror, 1,000,000 rows by default. The table is counted first and
+  refused with its size before any row is downloaded.
 - `epoch_candidates`: every reference source of a HATS catalogue with proper
   motions that comes within the radius of each measurement during its own
   epoch, or during the window it was taken in when the epoch is only bounded.
@@ -144,6 +160,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - The surgical HATS repair checks every schema, index and backup before its
   first write, finishes an interrupted run's metadata on the next run, and no
   longer takes a file's schema from an old backup, which could drop columns.
+- An unreadable Parquet file, a missing input of `scan_frame` and a FITS table
+  with two columns of one name raise `InputError` instead of a library error.
+- `hats:<name>` refuses a registry short name that several catalogues share,
+  listing them, instead of taking the first.
+- `project-hats` of an HTTP tree works without `dataset/_common_metadata`, joins
+  the files of an `Npix=N/` directory (each replaced the one before), and
+  refuses a tree whose partitions hold other than its declared rows. Column
+  names with spaces no longer fail it after every partition was written.
+- `convert` of a directory of Parquet files keeps the columns that only some
+  files have and the keys of a hive layout (`survey=ps1/`); they were dropped
+  without a word. Files whose column types cannot be combined are an error.
+- A FITS table is read from whichever HDU holds it. A file with several tables
+  is refused with their list, instead of reading the first: name one with
+  `convert --hdu`.
+- `xmatcher sync` uses the archive's credentials, as the other commands do, and
+  credentials are sent only to the host of the service they belong to: a TAP
+  service could direct them to another host, or to plain `http`. VizieR's TAP
+  service is reached over `https`. The credentials variables are documented.
+- `xmatcher sync` over HTTP fetches the files of `Npix=N/` directory partitions
+  (`hats_npix_suffix=/`); it stored the server's HTML index of the directory
+  as the partition. A remote tree whose partitions hold fewer rows than its
+  `hats_nrows` is refused with the number missing, and the previous copy kept.
+- S3 and Hugging Face downloads cut off part-way are requested again, and a
+  truncated S3 listing without a next page is an error.
+- Dates, times and categoricals are written to FITS and CSV as strings, and a
+  column the output format cannot hold is refused by name.
+- `convert --overwrite` no longer deletes a directory that holds files other
+  than a catalogue's; `convert` expands `~`; a `.hats` output is not refused
+  because the macOS Finder left a `.DS_Store` in it.
+- FITS output opens in Astropy with its nulls when an unsigned or `int8` column
+  holds nulls: such a column is stored in a wider signed type. Integer arrays
+  with a null element no longer lose digits above 2**53, null arrays and
+  one-element arrays are written, and `TDIM` shapes are kept.
+- FITS output with more than 999 columns, or a column name FITS cannot hold, is
+  refused; the file was unreadable, or the error a traceback.
+- Array columns of TAP results and of FITS tables read by Astropy are kept as
+  fixed-size arrays, and FITS string arrays are read element by element: they
+  were dropped, or joined into one string. Complex columns are named in a
+  warning.
+- A failed TAP job reports the service's own message, not only `ERROR`.
+- `xmatcher sync` of a TAP table works on services that accept only ADQL 2.0,
+  such as the ESA Gaia archive: pages use `TOP` and continue after the last key
+  instead of `LIMIT`/`OFFSET`. CADC tables are found, and the `cadc` endpoint
+  is the archive's current one.
+- A TAP mirror is published only when it holds as many rows as the table: a
+  service that returns short pages, a damaged stored page, rows inserted
+  between stored pages and an emptied table left a short or stale mirror marked
+  complete. A damaged page is fetched again, and an interrupted first sync
+  continues where it stopped.
+- A TAP mirror follows changes of the entry's `default_columns`, `id_column`,
+  coordinate columns and epoch.
+- A local file matched through `ray-union` or `ray-anchor` is converted again
+  when its content, coordinate columns, epoch or id column change, and files
+  of the same name in different directories no longer share one cached copy:
+  the old rows were matched silently.
 - `qa-hats` no longer takes columns whose names start with a band letter
   and `m` for magnitudes: VizieR's element reference columns (`r_Mg1`,
   `r_Mn1`, `r_Mo1` in Gaia-ESO) failed layer 5 as text magnitudes. A band
@@ -286,9 +357,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   bounded-memory match unannounced: candidates beyond the free disk are an
   error, and beyond the budget a warning (an error under
   `fallback_policy="error"`).
-- A `.hats` match output at a `target_epoch` records it as
-  `hats_coordinate_epoch`: its positions were moved there. Only the
-  bounded-memory path recorded it before.
+- A `.hats` match output records the first catalogue's epoch as
+  `hats_coordinate_epoch`, also at a `target_epoch`: it keeps the catalogue
+  positions.
 - `match --nway` fits each catalogue's completeness by EM, as `nway_match`
   does, unless `--lr-counterpart-fraction` is given. The option defaulted to
   0.8, so the CLI always fixed it. A pairwise likelihood-ratio match still

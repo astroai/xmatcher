@@ -2009,8 +2009,8 @@ def _match_diagnostics(
       an unrelated secondary at least this close. ``n_bg`` is the
       secondary's density in the annulus ``[R, max(5R, R + 10")]`` around the
       primary (as for ``matcher="auf"``), with one extra source at the mean
-      density of all the primaries' annuli: an empty annulus does not make a
-      chance match impossible.
+      density of all the primaries' annuli.  That mean counts one source more
+      than they hold: empty annuli do not make a chance match impossible.
     """
     n = left_idx.size
     n_within = np.bincount(left_idx, minlength=left.height)[left_idx]
@@ -2044,9 +2044,9 @@ def _match_diagnostics(
     )
     annulus = search.count(l_ra, l_dec, outer) - search.count(l_ra, l_dec, radius)
     area = math.pi * (outer**2 - radius**2)
-    mean = float(annulus.mean()) / area if primaries.size else 0.0
     density = np.zeros(left.height)
-    if mean > 0:
+    if primaries.size:
+        mean = (float(annulus.sum()) + 1.0) / (primaries.size * area)
         density[primaries] = (annulus + 1.0) / (area + 1.0 / mean)
     chance = -np.expm1(-math.pi * seps**2 * density[left_idx])
     return {
