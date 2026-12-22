@@ -253,6 +253,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A bounded-memory match with a `.hats` output deleted the files of an
   existing directory of that name. Like the in-memory writer, it now refuses a
   directory that holds anything but a HATS tree, before matching starts.
+- `polars>=1.41.1` is required: every match failed with the 1.40 that
+  `xmatcher` allowed. CI now installs the wheel with its oldest allowed and its
+  newest dependencies and runs the README quickstart
+  (`scripts/quickstart.sh`).
 - `write_candidate_release` defaults to a 1 GiB `memory_budget_bytes` (it was
   64 MiB), and a failed release no longer promises a resume from work it
   deleted.

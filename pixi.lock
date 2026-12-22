@@ -15518,7 +15518,7 @@ packages:
   name: xmatcher
   requires_dist:
   - numpy>=2.4
-  - polars>=1.40
+  - polars>=1.41.1
   - pyarrow>=25.0
   - astropy>=7.2
   - scipy>=1.18
