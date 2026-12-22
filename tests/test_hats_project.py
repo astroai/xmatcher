@@ -10,7 +10,7 @@ import polars as pl
 import pytest
 from polars.testing import assert_frame_equal
 
-from xmatcher.exceptions import CrossMatchError
+from xmatcher.exceptions import CrossMatchError, InputError
 from xmatcher.hats_project import project_hats
 from xmatcher.mirror import _write_hats_native
 from xmatcher.sources import CatalogueSource
@@ -98,23 +98,18 @@ def _properties(out: Path) -> dict[str, str]:
     )
 
 
-def test_project_hats_drops_coordinate_properties_it_no_longer_carries(
-    wide_hats: Path, tmp_path: Path
-) -> None:
+def test_project_hats_keeps_the_positions(wide_hats: Path, tmp_path: Path) -> None:
     out = tmp_path / "narrow"
-    project_hats(_source(wide_hats), out, ["id", "mag"], sync=False)
-    props = _properties(out)
-    assert "hats_col_ra" not in props
-    assert "hats_col_dec" not in props
-    assert props["hats_cols_default"] == "id mag"
-    assert props["hats_nrows"] == "3"
+    with pytest.raises(InputError, match=r"columns must include the positions \(ra, dec\)"):
+        project_hats(_source(wide_hats), out, ["id", "ra", "mag"], sync=False)
+    assert not out.exists() or not any(out.iterdir())
 
 
 def test_project_hats_refuses_a_non_empty_output(wide_hats: Path, tmp_path: Path) -> None:
     out = tmp_path / "narrow"
     project_hats(_source(wide_hats), out, ["id", "ra", "dec"], sync=False)
     with pytest.raises(CrossMatchError, match="already exists and is not empty"):
-        project_hats(_source(wide_hats), out, ["id"], sync=False)
+        project_hats(_source(wide_hats), out, ["id", "ra", "dec"], sync=False)
 
 
 def _multi_partition_tree(path: Path) -> Path:
@@ -158,7 +153,7 @@ def test_project_hats_resume_requires_the_same_projection(wide_hats: Path, tmp_p
     out = tmp_path / "narrow"
     project_hats(_source(wide_hats), out, ["id", "ra", "dec"], sync=False)
     with pytest.raises(CrossMatchError, match="does not match"):
-        project_hats(_source(wide_hats), out, ["id"], sync=False, resume=True)
+        project_hats(_source(wide_hats), out, ["id", "ra", "dec", "mag"], sync=False, resume=True)
 
 
 def test_project_hats_resume_rejects_changed_input_partition(
@@ -180,7 +175,7 @@ def test_project_hats_resume_without_state_is_an_error(tmp_path: Path) -> None:
     (out / "stray.txt").write_text("not a projection")
     tree = _multi_partition_tree(tmp_path / "wide")
     with pytest.raises(CrossMatchError, match="no resume state"):
-        project_hats(_source(tree), out, ["id"], sync=False, resume=True)
+        project_hats(_source(tree), out, ["id", "ra", "dec"], sync=False, resume=True)
 
 
 def test_project_hats_resume_skips_completed_partitions(wide_hats: Path, tmp_path: Path) -> None:
@@ -193,7 +188,7 @@ def test_project_hats_resume_skips_completed_partitions(wide_hats: Path, tmp_pat
     assert resumed["rows"] == first["rows"]
     assert (out / "project.state").is_file()
     with pytest.raises(CrossMatchError, match="resume state"):
-        project_hats(_source(wide_hats), out, ["id", "mag"], sync=False, resume=True)
+        project_hats(_source(wide_hats), out, ["id", "ra", "dec", "mag"], sync=False, resume=True)
 
 
 def test_project_hats_no_sync_names_the_missing_mirror(tmp_path: Path) -> None:
@@ -381,10 +376,10 @@ def test_https_projection_writes_no_state_for_a_missing_column(
 def test_https_resume_state_names_the_validated_columns(wide_hats: Path, tmp_path: Path) -> None:
     out = tmp_path / "remote_narrow"
     with _Served(wide_hats) as remote:
-        project_hats(remote, out, ["id", "ra", "id"], rate_limit_rps=0.0)
+        project_hats(remote, out, ["id", "ra", "dec", "id"], rate_limit_rps=0.0)
         # The same projection asked without the repeated column resumes.
-        stats = project_hats(remote, out, ["id", "ra"], rate_limit_rps=0.0, resume=True)
-    assert stats["columns"] == ["id", "ra"]
+        stats = project_hats(remote, out, ["id", "ra", "dec"], rate_limit_rps=0.0, resume=True)
+    assert stats["columns"] == ["id", "ra", "dec"]
     state = json.loads((out / "project.state").read_text())
     assert state["input_files"] and all(rel.endswith(".parquet") for rel, _ in state["input_files"])
 
@@ -461,3 +456,36 @@ def test_resume_refuses_a_partition_with_another_schema(
         pl.read_parquet(part).with_columns(pl.col("ra").cast(pl.Float32)).write_parquet(part)
         with pytest.raises(CrossMatchError, match="project-hats resume"):
             run(src, resume=True)
+
+
+def test_column_names_with_spaces_are_projected(tmp_path: Path) -> None:
+    frame = pl.DataFrame({"ra": [10.0], "dec": [0.0], "e_B V": [0.1], "x": [1]})
+    _write_hats_native(frame, tmp_path / "wide", ra_column="ra", dec_column="dec")
+    out = tmp_path / "narrow"
+    project_hats(_source(tmp_path / "wide"), out, ["ra", "dec", "e_B V"], sync=False)
+    assert pl.read_parquet(next(out.rglob("Npix=*.parquet"))).columns == ["ra", "dec", "e_B V"]
+    # The list is separated by spaces; without it readers load every column.
+    assert "hats_cols_default" not in _properties(out)
+
+
+def test_https_projection_joins_directory_partitions(wide_hats: Path, tmp_path: Path) -> None:
+    """Without the optional ``_common_metadata``, and with two files per pixel."""
+    (wide_hats / "dataset" / "_common_metadata").unlink(missing_ok=True)
+    files = sorted(wide_hats.rglob("Npix=*.parquet"))
+    ids = pl.concat([pl.read_parquet(file) for file in files])["id"].sort()
+    for file in files:
+        rows = pl.read_parquet(file)
+        file.unlink()
+        file.with_suffix("").mkdir()
+        rows.head(1).write_parquet(file.with_suffix("") / "part0.parquet")
+        rows.tail(-1).write_parquet(file.with_suffix("") / "part1.parquet")
+    with (wide_hats / "hats.properties").open("a") as handle:
+        handle.write("hats_npix_suffix=/\n")
+    with _Served(wide_hats) as remote:
+        out = tmp_path / "narrow"
+        project_hats(remote, out, ["id", "ra", "dec"], rate_limit_rps=0.0)
+        written = pl.concat([pl.read_parquet(f) for f in out.rglob("Npix=*.parquet")])
+        assert written["id"].sort().equals(ids)
+        next(iter(sorted(wide_hats.rglob("part0.parquet")))).unlink()
+        with pytest.raises(InputError, match="declares 3 rows but its partitions hold 2"):
+            project_hats(remote, tmp_path / "short", ["id", "ra", "dec"], rate_limit_rps=0.0)

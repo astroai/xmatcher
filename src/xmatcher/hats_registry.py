@@ -183,12 +183,22 @@ def hats_catalogues(
 
 
 def _preferred(records: list[dict[str, str]]) -> tuple[str, str] | None:
-    """Pick the entry a mirror can actually read; ``None`` when none is."""
-    for record in records:
-        url = record["url"]
-        if url.startswith(_READABLE_SCHEMES):
-            return record.get("short_name", ""), url
-    return None
+    """Pick the entry a mirror can actually read; ``None`` when none is.
+
+    Entries of one title are copies of one catalogue.  Registry short names
+    hold 16 characters, so catalogues of different titles can share one.
+    """
+    readable = {r["url"]: r for r in records if r["url"].startswith(_READABLE_SCHEMES)}
+    if not readable:
+        return None
+    if len({str(r.get("title", "")).strip().casefold() for r in readable.values()}) > 1:
+        choices = "; ".join(f"{r.get('title') or 'untitled'}: {url}" for url, r in readable.items())
+        raise InputError(
+            f"'{records[0].get('short_name', '')}' is the short name of {len(readable)} HATS "
+            f"registrations of different catalogues; pass the title or `hats:<url>` of one ({choices})."
+        )
+    url, record = next(iter(readable.items()))
+    return record.get("short_name", ""), url
 
 
 def resolve_hats_short_name(
@@ -208,9 +218,9 @@ def resolve_hats_short_name(
 
     if not matches:
         by_title = [
-            records
+            titled
             for records in catalogues.values()
-            if any(str(record.get("title", "")).strip().casefold() == query for record in records)
+            if (titled := [r for r in records if r.get("title", "").strip().casefold() == query])
         ]
         if len(by_title) == 1:
             matches = by_title[0]

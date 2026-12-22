@@ -6,6 +6,7 @@ import difflib
 import json
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..discovery import (
@@ -185,15 +186,16 @@ def build_describe_parser():
     parser = new_parser(
         "xmatcher describe",
         description=(
-            "Print full metadata (columns, access info, defaults) for a configured catalogue\n"
-            "or an explicit identifier (resolved exactly as `xmatcher match` resolves it)."
+            "Print what `xmatcher match` knows about a catalogue: the metadata of a configured\n"
+            "name or explicit identifier, or the rows, columns and detected coordinates of a\n"
+            "local file or HATS directory."
         ),
         epilog=_DESCRIBE_EXAMPLES,
     )
     parser.add_argument(
         "name",
-        help="Catalogue name or alias (e.g. gaia, nsc_noao), or an explicit "
-        "vizier:<id>, tap:<endpoint>/<table> or hats:<url-or-name> identifier.",
+        help="Catalogue name or alias (e.g. gaia, nsc_noao), a local file or HATS directory, "
+        "or a vizier:<id>, tap:<endpoint>/<table> or hats:<url-or-name> identifier.",
     )
     add_global_options(parser)
     return parser
@@ -305,6 +307,8 @@ def build_adopt_parser():
 
 def build_sync_parser():
     """Standalone parser for the ``sync`` subcommand."""
+    from ..mirror import DEFAULT_MAX_ROWS
+
     parser = new_parser(
         "xmatcher sync",
         description=(
@@ -313,9 +317,10 @@ def build_sync_parser():
         ),
         epilog=(
             "Examples:\n"
-            "  xmatcher sync gaia allwise twomass\n"
+            "  xmatcher sync gaia_hats allwise_hats twomass_hats\n"
             "  xmatcher sync my_tap_table --rate-limit 2 --workers 4 --cache-root /data/xmatcher-cache\n"
-            "  xmatcher sync --force allwise        # refetch everything\n"
+            "  xmatcher sync vizier:VII/118/ngc2000 # a TAP table, up to --max-rows rows\n"
+            "  xmatcher sync --force allwise_hats   # refetch everything\n"
         ),
     )
     parser.add_argument(
@@ -366,6 +371,16 @@ def build_sync_parser():
         type=positive_int,
         default=100_000,
         help="Subdivide a HEALPix cell above this row count when converting to HATS.",
+    )
+    parser.add_argument(
+        "--max-rows",
+        dest="max_rows",
+        metavar="N",
+        type=positive_int,
+        default=DEFAULT_MAX_ROWS,
+        help="Refuse a TAP table with more rows than this before downloading any "
+        f"(default {DEFAULT_MAX_ROWS:,}). Survey-size tables are better synced from their "
+        "HATS copy (xmatcher list --hats).",
     )
     parser.add_argument(
         "--fresh-after",
@@ -483,10 +498,11 @@ _EXPLICIT_PREFIXES = frozenset({"vizier", "tap", "hats"})
 
 
 def describe(resolver: CatalogueResolver, name: str, console: Console) -> bool:
-    """Describe a configured catalogue, or an explicit ``vizier:``/``tap:``/``hats:`` id.
+    """Describe a configured catalogue, a local file or tree, or an explicit identifier.
 
-    Explicit identifiers resolve exactly as ``xmatcher match`` resolves them
-    (a curated entry for the same table is described as that entry).
+    Everything resolves exactly as ``xmatcher match`` resolves it (a curated
+    entry for the table of a ``vizier:`` or ``tap:`` identifier is described as
+    that entry).
     """
     prefix, sep, _ = name.partition(":")
     if sep and prefix.casefold() in _EXPLICIT_PREFIXES:
@@ -497,6 +513,9 @@ def describe(resolver: CatalogueResolver, name: str, console: Console) -> bool:
             _describe_source(source, name, console)
         return True
     resolved = resolver.resolve_name(name)
+    if resolved not in resolver.catalogues_config and Path(name).expanduser().exists():
+        _describe_local(resolver.resolve_source(name, {}), name, console)
+        return True
     if resolved not in resolver.catalogues_config:
         console.error(f"  Catalogue '{name}' not found.")
         suggestion = suggest(resolver, name)
@@ -552,6 +571,34 @@ def _describe_entry(
         kv("Parallax column", cat["parallax_column"])
     if cat.get("radial_velocity_column"):
         kv("Radial velocity", cat["radial_velocity_column"])
+
+
+def _describe_local(source: CatalogueSource, name: str, console: Console) -> None:
+    """Describe a local table or HATS tree: its rows, coordinates and columns."""
+    from ..io_utils import count_rows  # noqa: PLC0415 - keeps --help light
+
+    assert source.path is not None
+    if source.is_local:
+        schema = source.schema()
+        ra, dec = source.ra_column, source.dec_column
+    else:
+        from ..crossmatch import _position_columns  # noqa: PLC0415
+        from ..hats_export import scan_hats  # noqa: PLC0415
+
+        schema = scan_hats(source.path).collect_schema()
+        ra, dec = _position_columns(source)
+    console.header(f"Catalogue: {name}")
+    _kv(console, "Format", "HATS" if not source.is_local else source.path.suffix[1:].upper())
+    _kv(console, "Rows", f"{count_rows(source.path):,}")
+    _kv(console, "RA column", ra or "not found: name it with --ra-column-N")
+    _kv(console, "Dec column", dec or "not found: name it with --dec-column-N")
+    sys.stdout.write(f"\n  Columns ({len(schema)}):\n")
+    width = max((len(column) for column in schema), default=0)
+    for column, dtype in schema.items():
+        unit = source.column_units.get(column)
+        sys.stdout.write(
+            f"    {pad(console.cyan(column), width)}  {dtype}{f' [{unit}]' if unit else ''}\n"
+        )
 
 
 def _describe_source(source: CatalogueSource, identifier: str, console: Console) -> None:
@@ -1061,7 +1108,9 @@ def run_sync(argv: Sequence[str]) -> int:
                     workers=int(args.workers),
                     force=bool(args.force_sync),
                     progress_cb=progress.update,
+                    auth_session=resolver.auth_config.get_auth_session(src.archive or ""),
                     hats_threshold=int(args.hats_threshold),
+                    max_rows=int(args.max_rows),
                     fresh_after=args.fresh_after,
                     min_free_gb=args.min_free_gb,
                     read_roots=[],  # checked above

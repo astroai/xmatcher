@@ -74,7 +74,7 @@ def test_table_schema_lookups_are_cached(monkeypatch):
 
 
 _ARCHIVES = {
-    "cds": {"tap_service": {"access_url": "http://tapvizier.u-strasbg.fr/TAPVizieR/tap"}},
+    "cds": {"tap_service": {"access_url": "https://tapvizier.cds.unistra.fr/TAPVizieR/tap"}},
     "my_tap": {
         "description": "Private TAP",
         "tap_service": {"access_url": "https://tap.example.org/tap", "access_method": "tap"},
@@ -85,7 +85,7 @@ _ARCHIVES = {
 
 def test_resolve_tap_endpoint_accepts_names_archives_and_urls():
     vizier = discovery.resolve_tap_endpoint("VizieR", _ARCHIVES)
-    assert (vizier.archive, vizier.url) == ("cds", "http://tapvizier.u-strasbg.fr/TAPVizieR/tap")
+    assert (vizier.archive, vizier.url) == ("cds", "https://tapvizier.cds.unistra.fr/TAPVizieR/tap")
     configured = discovery.resolve_tap_endpoint("my_tap", _ARCHIVES)
     assert (configured.archive, configured.url) == ("my_tap", "https://tap.example.org/tap")
     assert discovery.resolve_tap_endpoint("my_tap/tap_service", _ARCHIVES) == configured

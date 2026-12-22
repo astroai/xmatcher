@@ -31,17 +31,6 @@ _EXPORTS = {
     "SideOverrides": "request",
     "fill_missing_motion": "motion",
     "epoch_candidates": "epoch_window",
-    "source_inventory": "observations",
-    "namespaced_source_id": "observations",
-    "normalize_photometry": "observations",
-    "normalize_property_evidence": "observations",
-    "required_observation_columns": "observations",
-    "validate_source_inventory": "observations",
-    "write_observation_release": "observations",
-    "verify_observation_release": "observations",
-    "write_candidate_release": "candidates",
-    "verify_candidate_release": "candidates",
-    "normalize_candidate_hypotheses": "candidates",
     "CrossMatchError": "exceptions",
     "ConfigError": "exceptions",
     "ReadOnlyRootError": "exceptions",
@@ -56,13 +45,7 @@ _EXPORTS = {
     "export_hats": "hats_export",
     "scan_hats": "hats_export",
     "qa_hats": "hats_qa",
-    "QAConfig": "hats_qa",
-    "repair_string_photometry_tree": "repair_hats",
-    "deduplicate_hats_tree": "repair_hats",
-    "fix_acl_public": "repair_hats",
-    "upgrade_hats_metadata_additive": "repair_hats",
-    "repair_partitions_surgical": "repair_hats",
-    "verify_and_swap_staged_tree": "repair_hats",
+    "GaiaChecks": "hats_qa",
     "scan_frame": "io_utils",
     "write_frame": "io_utils",
     "astropy_table_to_polars": "io_utils",
@@ -78,17 +61,6 @@ __all__ = [
     "SideOverrides",
     "fill_missing_motion",
     "epoch_candidates",
-    "source_inventory",
-    "namespaced_source_id",
-    "normalize_photometry",
-    "normalize_property_evidence",
-    "required_observation_columns",
-    "validate_source_inventory",
-    "write_observation_release",
-    "verify_observation_release",
-    "write_candidate_release",
-    "verify_candidate_release",
-    "normalize_candidate_hypotheses",
     "CrossMatchError",
     "ConfigError",
     "ReadOnlyRootError",
@@ -103,13 +75,7 @@ __all__ = [
     "project_hats",
     "scan_hats",
     "qa_hats",
-    "QAConfig",
-    "repair_string_photometry_tree",
-    "deduplicate_hats_tree",
-    "fix_acl_public",
-    "upgrade_hats_metadata_additive",
-    "repair_partitions_surgical",
-    "verify_and_swap_staged_tree",
+    "GaiaChecks",
     "scan_frame",
     "write_frame",
     "astropy_table_to_polars",
@@ -132,11 +98,6 @@ def __dir__() -> list[str]:
 
 
 if TYPE_CHECKING:
-    from .candidates import (
-        normalize_candidate_hypotheses,
-        verify_candidate_release,
-        write_candidate_release,
-    )
     from .crossmatch import CrossMatch
     from .epoch_window import epoch_candidates
     from .exceptions import (
@@ -151,7 +112,7 @@ if TYPE_CHECKING:
     )
     from .hats_export import export_hats, scan_hats
     from .hats_project import project_hats
-    from .hats_qa import QAConfig, qa_hats
+    from .hats_qa import GaiaChecks, qa_hats
     from .io_utils import (
         FrameLike,
         astropy_table_to_polars,
@@ -162,24 +123,6 @@ if TYPE_CHECKING:
     )
     from .matchers import MatchSpec
     from .motion import fill_missing_motion
-    from .observations import (
-        namespaced_source_id,
-        normalize_photometry,
-        normalize_property_evidence,
-        required_observation_columns,
-        source_inventory,
-        validate_source_inventory,
-        verify_observation_release,
-        write_observation_release,
-    )
-    from .repair_hats import (
-        deduplicate_hats_tree,
-        fix_acl_public,
-        repair_partitions_surgical,
-        repair_string_photometry_tree,
-        upgrade_hats_metadata_additive,
-        verify_and_swap_staged_tree,
-    )
     from .request import MatchRequest, SideOverrides
     from .resolver import CatalogueResolver
     from .sources import CatalogueSource

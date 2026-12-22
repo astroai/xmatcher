@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import logging
 import math
+import re
+from collections import Counter
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -33,12 +35,14 @@ from typing import Any
 import numpy as np
 import polars as pl
 
-from . import _torchsky, capabilities
+from . import _torchsky, alignment, capabilities
 from .alignment import align_to_epoch, drop_epoch_columns, epoch_source
-from .exceptions import CrossMatchError
+from .exceptions import CrossMatchError, InputError
+from .hats_properties import _pixel_parquet_files
 from .matchers import (
     _ONE_TO_ONE_FIND_MODES,
     MatchSpec,
+    _positioned,
     _require_declared_columns,
     match_columns,
     require_error_columns,
@@ -68,6 +72,8 @@ _TASK_JOIN = {"1and2": "1and2", "all2": "1and2", "2not1": "1and2", "1not2": "1no
 # row keeps its original row number here, so a task restores the original
 # row order (and with it every tie-break) of the shards it reads.
 _RORDER = "__xm_right_order"
+# The shard of a local right catalogue's rows without a position.
+_NO_POSITION = -1
 
 
 def _hats_root(src: CatalogueSource, *, task: str = "match") -> Path:
@@ -84,10 +90,9 @@ def _hats_root(src: CatalogueSource, *, task: str = "match") -> Path:
     if is_remote_hats_uri(path):
         # A completed `xmatcher sync` mirror stands in for the remote tree.
         from .mirror import locate_mirrored  # noqa: PLC0415 - mirror imports this module
-        from .storage import default_cache_root  # noqa: PLC0415
 
         try:
-            cache_root, rel = locate_mirrored(src, cache_root=default_cache_root())
+            cache_root, rel = locate_mirrored(src)
         except CrossMatchError as exc:
             alternative = (
                 ", or use engine='ray-union', which mirrors on demand" if on_demand else ""
@@ -148,27 +153,152 @@ def _ra_dec_columns(src: CatalogueSource, root: Path) -> tuple[str, str]:
     return ra, dec
 
 
-def list_hats_pixels(root: Path) -> list[tuple[int, int, Path]]:
-    """Return ``(order, pixel, path)`` for each Npix partition under root."""
+#: Partition indexes of a HATS tree, in the order readers prefer them.
+PARTITION_INDEXES = (
+    "dataset/partition_info.parquet",
+    "partition_info.parquet",
+    "dataset/partition_info.csv",
+    "partition_info.csv",
+)
+_INDEX_COLUMNS = ("Norder", "Npix", "Dir", "Nfiles", "count", "file_size", "file_loc")
+_PIXEL_IN_PATH = re.compile(r".*Norder=(\d+).*?Npix=(\d+)")
+_LISTED = 5
+
+
+def read_partition_index(path: Path) -> pl.DataFrame:
+    """The rows of one partition index: its known columns (any case) under their HATS names."""
+    try:
+        raw = pl.read_parquet(path) if path.suffix == ".parquet" else pl.read_csv(path)
+    except Exception as exc:
+        raise InputError(f"Unreadable partition index {path}: {exc}") from exc
+    names = {column.lower(): column for column in raw.columns}
+    if "norder" not in names or "npix" not in names:
+        raise InputError(f"The partition index {path} has no Norder/Npix columns.")
+    try:
+        return raw.select(
+            pl.col(names[column.lower()])
+            .cast(pl.String if column == "file_loc" else pl.Int64, strict=True)
+            .alias(column)
+            for column in _INDEX_COLUMNS
+            if column.lower() in names
+        )
+    except Exception as exc:
+        raise InputError(
+            f"The partition index {path} holds non-integer partition fields: {exc}"
+        ) from exc
+
+
+def _listed_partitions(root: Path) -> tuple[str, dict[tuple[int, int], int | None]] | None:
+    """The partitions a tree says it has, with their file counts where it gives them.
+
+    From its preferred partition index, else the file paths in
+    ``dataset/_metadata``, as HATS readers do; ``None`` without either.
+    A partition listed with ``count`` 0 needs no file and is left out.
+    """
+    for rel in PARTITION_INDEXES:
+        if (root / rel).is_file():
+            index = read_partition_index(root / rel)
+            if "count" in index.columns:
+                index = index.filter(pl.col("count").is_null() | (pl.col("count") > 0))
+            files = index["Nfiles"] if "Nfiles" in index.columns else [None] * index.height
+            rows = zip(index["Norder"], index["Npix"], files, strict=True)
+            return rel, {(order, pix): n for order, pix, n in rows}
+    metadata = root / "dataset" / "_metadata"
+    if not metadata.is_file():
+        return None
+    import pyarrow.parquet as pq  # noqa: PLC0415
+
+    try:
+        footer = pq.read_metadata(metadata)
+    except Exception as exc:
+        raise InputError(f"Unreadable {metadata}: {exc}") from exc
+    paths = {
+        footer.row_group(i).column(0).file_path
+        for i in range(footer.num_row_groups if footer.num_columns else 0)
+    }
+    cells = Counter(
+        (int(found[1]), int(found[2])) for path in paths if (found := _PIXEL_IN_PATH.match(path))
+    )
+    return ("dataset/_metadata", dict(cells)) if cells else None
+
+
+def scan_hats_pixels(root: Path) -> tuple[list[tuple[int, int, Path]], list[Path]]:
+    """The ``(order, pixel, path)`` partitions on disk, and the ``Npix=`` entries that are none.
+
+    A partition is ``Npix=N`` followed by the tree's ``hats_npix_suffix``, a
+    ``Npix=N.parquet`` file or a ``Npix=N/`` directory.
+    """
+    suffix = _read_properties(root).get("hats_npix_suffix", "").strip().strip("/\\")
+    suffixes = {".parquet", suffix} - {""}
     dataset = root / "dataset"
     base = dataset if dataset.exists() else root
     found: list[tuple[int, int, Path]] = []
-    for npix_dir in sorted(base.glob("Norder=*/Dir=*/Npix=*")):
-        if npix_dir.is_dir():
-            try:
-                order = int(npix_dir.parent.parent.name.split("=")[1])
-                pix = int(npix_dir.name.split("=")[1])
-            except Exception:
-                continue
-            found.append((order, pix, npix_dir))
-            continue
-        if npix_dir.suffix == ".parquet":
-            try:
-                order = int(npix_dir.parent.parent.name.split("=")[1])
-                pix = int(npix_dir.stem.split("=")[1])
-            except Exception:
-                continue
-            found.append((order, pix, npix_dir))
+    strays: list[Path] = []
+    for path in sorted(base.glob("Norder=*/Dir=*/Npix=*")):
+        order = path.parent.parent.name.removeprefix("Norder=")
+        name = path.name.removeprefix("Npix=")
+        pix = re.match(r"\d*", name)[0]
+        rest = name[len(pix) :]
+        named = rest in suffixes or (rest == "" and path.is_dir())
+        if order.isdecimal() and pix and named:
+            found.append((int(order), int(pix), path))
+        else:
+            strays.append(path)
+    return found, strays
+
+
+def list_hats_pixels(root: Path) -> list[tuple[int, int, Path]]:
+    """Return ``(order, pixel, path)`` for each Npix partition under root.
+
+    Raises :class:`InputError` for an incomplete tree: one without all the
+    partitions (or files of a partition) that its index lists, or, with no
+    index to tell, one holding an empty partition or ``Npix=`` entries that
+    are not partitions.
+    """
+    found, strays = scan_hats_pixels(root)
+    files = {
+        (order, pix): 1 if path.is_file() else len(_pixel_parquet_files(path))
+        for order, pix, path in found
+    }
+    listed = _listed_partitions(root)
+    source = "its directory"
+    wanted: dict[tuple[int, int], int | None] = dict.fromkeys(files, 1)
+    if listed is not None:
+        source, wanted = listed
+    elif strays:
+        raise InputError(
+            f"HATS catalogue '{root}' has {len(strays)} Npix= entries that are not "
+            f"partitions named Npix=N.parquet or Npix=N/ (first: {strays[0].name}); rename "
+            "them, or set hats_npix_suffix in its properties.",
+            source=str(root),
+        )
+    missing = [cell for cell, n in wanted.items() if files.get(cell, 0) < (1 if n is None else n)]
+    if missing:
+        names = ", ".join(f"Norder={order}/Npix={pix}" for order, pix in sorted(missing)[:_LISTED])
+        more = ", ..." if len(missing) > _LISTED else ""
+        unread = (
+            f"; {len(strays)} entries such as {strays[0].name} are not read as partitions "
+            "(hats_npix_suffix in its properties names their suffix)"
+            if strays
+            else ""
+        )
+        raise InputError(
+            f"HATS catalogue '{root}' is incomplete: it is missing files of {len(missing)} of "
+            f"the {len(wanted)} partitions listed in {source} ({names}{more}){unread}. "
+            "Finish copying it, or copy it again.",
+            source=str(root),
+        )
+    if unlisted := sorted(set(files) - set(wanted)):
+        order, pix = unlisted[0]
+        logger.warning(
+            "%s holds %d partition(s) that %s does not list (first: Norder=%d/Npix=%d); "
+            "xmatcher reads them, other HATS readers do not",
+            root,
+            len(unlisted),
+            source,
+            order,
+            pix,
+        )
     return found
 
 
@@ -177,10 +307,6 @@ def _load_pixel_path(path: Path) -> pl.DataFrame:
     if not files:
         return pl.DataFrame()
     return pl.read_parquet(files)
-
-
-def _pixel_parquet_files(path: Path) -> list[Path]:
-    return [path] if path.is_file() else sorted(path.glob("*.parquet"))
 
 
 def _empty_hats_metadata(root: Path) -> Path:
@@ -384,38 +510,28 @@ def _alignment_reported() -> Iterator[None]:
     (:func:`_pixel_halos`, or the alignment of a local right catalogue) has
     already reported them, or raised.
     """
-    matchers_logger = logging.getLogger("xmatcher.matchers")
-    level = matchers_logger.level
-    matchers_logger.setLevel(logging.ERROR)
+    level = alignment.logger.level
+    alignment.logger.setLevel(logging.ERROR)
     try:
         yield
     finally:
-        matchers_logger.setLevel(level)
+        alignment.logger.setLevel(level)
 
 
-def _aligned(
-    frame: pl.DataFrame, src: CatalogueSource, spec: MatchSpec, *, quiet: bool = True
-) -> pl.DataFrame:
+def _aligned(frame: pl.DataFrame, src: CatalogueSource, spec: MatchSpec) -> pl.DataFrame:
     """``frame`` moved to ``spec.target_epoch`` (unchanged without one)."""
     if spec.target_epoch is None:
         return frame
-    target = float(spec.target_epoch)
-
-    def align() -> pl.DataFrame:
+    with _alignment_reported():
         return align_to_epoch(
             frame,
             src,
-            target,
+            float(spec.target_epoch),
             matcher=spec.matcher,
             pm_prior=spec.pm_prior,
             magnitude_column=spec.pm_prior_magnitude_column,
             require_motion=spec.require_motion,
         )
-
-    if not quiet:
-        return align()
-    with _alignment_reported():
-        return align()
 
 
 def _moved_source(src: CatalogueSource, spec: MatchSpec) -> CatalogueSource:
@@ -561,22 +677,10 @@ class _Cells:
         return self._under[key]
 
 
-def _shard_right(
-    right_all: pl.DataFrame, src: CatalogueSource, order: int
-) -> dict[int, pl.DataFrame]:
-    """A local right catalogue split by its rows' NESTED pixel at ``order``.
-
-    Each row keeps its original row number in ``_RORDER``.  Non-finite
-    coordinates raise here, as a pixel task would.
-    """
-    from .healpix import healpix  # noqa: PLC0415
-
-    ra = right_all[src.ra_column or "ra"].cast(pl.Float64).to_numpy()
-    dec = right_all[src.dec_column or "dec"].cast(pl.Float64).to_numpy()
-    pix = healpix(ra, dec, order, label=f"catalogue '{src.name}' (right side)")
-    tagged = right_all.with_columns(
-        pl.int_range(pl.len(), dtype=pl.Int64).alias(_RORDER), pl.Series("__xm_shard", pix)
-    )
+def _shard_right(right: pl.DataFrame, src: CatalogueSource, order: int) -> dict[int, pl.DataFrame]:
+    """The placed rows of a local right catalogue, by their NESTED pixel at ``order``."""
+    pix = _row_pixels(right, src, order)
+    tagged = right.with_columns(pl.Series("__xm_shard", pix))
     return {
         int(key[0]): shard.drop("__xm_shard")
         for key, shard in tagged.partition_by("__xm_shard", as_dict=True).items()
@@ -587,7 +691,8 @@ def _merge_shards(shards: Sequence[pl.DataFrame], schema: pl.Schema | None) -> p
     """Rows of ``shards`` in their original order, without ``_RORDER``."""
     if not shards:
         return pl.DataFrame(schema=schema)
-    return pl.concat(shards, how="vertical").sort(_RORDER).drop(_RORDER)
+    # Rows without a position (_NO_POSITION) have no epoch columns.
+    return pl.concat(shards, how="diagonal").sort(_RORDER).drop(_RORDER)
 
 
 # --------------------------------------------------------------------------- #
@@ -809,11 +914,54 @@ def _global_reason(spec: MatchSpec, left_root: Path | None, right_root: Path | N
     if left_root is None:
         return "the left catalogue is not a HATS tree (pixel tasks partition the left side)"
     for root in (left_root, right_root):
-        if root is not None and _read_properties(root).get("hats_ordering", "NESTED").upper() == (
-            "RING"
-        ):
+        if root is not None and _is_ring(root):
             return f"'{root}' is RING-ordered; pixel tasks need NESTED pixels"
     return None
+
+
+def _is_ring(root: Path) -> bool:
+    return _read_properties(root).get("hats_ordering", "NESTED").upper() == "RING"
+
+
+def _reads_near_only(spec: MatchSpec, right_root: Path | None) -> bool:
+    """Whether the match needs only the right rows in reach of a left row.
+
+    False when the join keeps unmatched right rows, or when the matcher
+    measures the background over the whole right catalogue.
+    """
+    return (
+        spec.join_type not in _RIGHT_ROW_JOINS
+        and capabilities.first_gap("hats-native", capabilities.spec_features(spec)) is None
+        and right_root is not None
+        and not _is_ring(right_root)
+    )
+
+
+def _pixels_near(
+    left: pl.DataFrame,
+    src1: CatalogueSource,
+    right_root: Path,
+    right_pixels: list[tuple[int, int, Path]],
+    src2: CatalogueSource,
+    spec: MatchSpec,
+) -> list[tuple[int, int, Path]]:
+    """The right pixels that can hold a counterpart of a row of ``left``."""
+    ra, dec = src1.ra_column or "ra", src1.dec_column or "dec"
+    try:
+        placed = left.filter(pl.all_horizontal(pl.col(ra, dec).cast(pl.Float64).is_finite()))
+    except pl.exceptions.PolarsError:
+        return right_pixels  # the match names the coordinates it cannot read
+    placed = _aligned(placed, src1, spec)
+    cells = _occupied_pixels(
+        placed, _moved_source(src1, spec), {order for order, _, _ in right_pixels}
+    )
+    with _alignment_reported():
+        halos = _pixel_halos(right_root, right_pixels, src2, spec, side=1)
+    return [
+        (order, pix, path)
+        for (order, pix, path), halo in zip(right_pixels, halos, strict=True)
+        if _in_reach(cells[order], order, pix, spec.radius_arcsec + halo)
+    ]
 
 
 def hats_native_crossmatch(
@@ -845,6 +993,23 @@ def hats_native_crossmatch(
         src2 = replace(src2, ra_column=ra, dec_column=dec)
 
     reason = _global_reason(spec, left_root, right_root)
+    if left_root is None and _reads_near_only(spec, right_root):
+        assert right_root is not None
+        left = (local_lf1 if local_lf1 is not None else src1.lazy()).collect()
+        near = _pixels_near(left, src1, right_root, right_pixels, src2, spec)
+        logger.info(
+            "HATS native match: reading the %d of %d pixels of '%s' in reach of '%s'",
+            len(near),
+            len(right_pixels),
+            src2.name,
+            src1.name,
+        )
+        right = (
+            _load_hats_pixels(right_root, near)
+            if near
+            else pl.DataFrame(schema=_pixel_schema(right_root, right_pixels))
+        )
+        return _match_frames(src1, src2, left, right, spec, eng, right_suffix)
     if reason is not None:
         logger.info(
             "HATS native global match (join=%s, matcher=%s, engine=%s): %s; "
@@ -872,7 +1037,6 @@ def hats_native_crossmatch(
             spec,
             eng,
             right_suffix,
-            worker_task=False,
         )
 
     assert left_root is not None
@@ -947,15 +1111,17 @@ def _partitioned(
         right_all = (right_lf if left_pixels or right_rows else right_lf.limit(0)).collect()
         if pair_ids:
             right_all = _with_row_ids(right_all, -1, _RPIX, _RROW)
-        right_all = _aligned(right_all, src2, spec, quiet=False)
-        src2_moved = _moved_source(src2, spec)
-        right_schema = right_all.schema
+        right_all = right_all.with_columns(pl.int_range(pl.len(), dtype=pl.Int64).alias(_RORDER))
+        placed, rows, src2_moved = _positioned(right_all, src2, spec)
+        right_schema = placed.drop(_RORDER).schema
         right_halo = 0.0
         shard_order = min(order for order, _, _ in left_pixels) if left_pixels else 0
-        shards = _shard_right(right_all, src2_moved, shard_order)
+        shards = _shard_right(placed, src2_moved, shard_order)
         cells = _Cells([(shard_order, pix, pix) for pix in shards])
-        base = _right_cells(right_all, src2_moved, {order for order, _, _ in left_pixels})
-        del right_all  # the shards hold the rows now
+        base = _occupied_pixels(placed, src2_moved, {order for order, _, _ in left_pixels})
+        if right_rows and len(rows) < right_all.height:
+            shards[_NO_POSITION] = right_all.filter(~pl.col(_RORDER).is_in(rows))
+        del right_all, placed  # the shards hold the rows now
 
     plan = _PixelPlan(
         src1,
@@ -1029,21 +1195,25 @@ def _partitioned(
     return frame.drop([c for c in _UNIQUE_COLUMNS if c in frame.columns])
 
 
-def _right_cells(
-    right: pl.DataFrame, src: CatalogueSource, orders: set[int]
-) -> dict[int, set[int]]:
-    """The pixels holding a right row, at each order of the left pixels."""
+def _row_pixels(frame: pl.DataFrame, src: CatalogueSource, order: int) -> np.ndarray:
+    """The NESTED pixel at ``order`` of every row of ``frame``."""
     from .healpix import healpix  # noqa: PLC0415
 
-    ra2, dec2 = src.ra_column or "ra", src.dec_column or "dec"
-    if not right.height or ra2 not in right.columns or dec2 not in right.columns:
+    assert src.ra_column and src.dec_column
+    ra, dec = (frame[c].cast(pl.Float64).to_numpy() for c in (src.ra_column, src.dec_column))
+    return healpix(ra, dec, order, label=f"catalogue '{src.name}'")
+
+
+def _occupied_pixels(
+    frame: pl.DataFrame, src: CatalogueSource, orders: set[int]
+) -> dict[int, set[int]]:
+    """The NESTED pixels holding a row of ``frame``, at each of ``orders``."""
+    if not frame.height:
         return {order: set() for order in orders}
-    ra = right[ra2].cast(pl.Float64).to_numpy()
-    dec = right[dec2].cast(pl.Float64).to_numpy()
-    cells29 = healpix(ra, dec, 29, label=f"catalogue '{src.name}' (right side)")
+    cells29 = np.unique(_row_pixels(frame, src, 29))
     return {order: set(np.unique(cells29 >> (2 * (29 - order))).tolist()) for order in orders}
 
 
 def _in_reach(cells: set[int], order: int, pix: int, radius_arcsec: float) -> bool:
-    """Whether a pixel holding a right row lies within ``radius_arcsec`` of ``pix``."""
+    """Whether one of ``cells`` lies within ``radius_arcsec`` of pixel ``pix``."""
     return any(p in cells for p in _healpix_neighbors(order, pix, radius_arcsec=radius_arcsec))

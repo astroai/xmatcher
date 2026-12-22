@@ -49,7 +49,7 @@ flowchart LR
 | **Parquet** | `.parquet` | `pl.scan_parquet` | Polars streaming sink | Scan and output can stream; matching materializes coordinates and pairs |
 | **CSV** | `.csv` | `pl.scan_csv` | Polars streaming sink | As Parquet |
 | **TSV / Tab** | `.tsv`, `.tab` | `pl.scan_csv(separator="\t")` | Polars sink | As Parquet |
-| **FITS** | `.fits`, `.fit`, `.fts` | torchfits, with an Astropy fallback for Astropy-serialized masks or unsupported tables; NaN floats and blank strings read as nulls | Streaming binary table (the `convert` writer) | Read eager; write staged through Parquet, bounded |
+| **FITS** | `.fits`, `.fit`, `.fts` (input also `.fits.gz`) | torchfits, with an Astropy fallback for Astropy-serialized masks or unsupported tables; NaN floats and blank strings read as nulls | Streaming binary table (the `convert` writer) | Read eager; write staged through Parquet, bounded |
 | **HATS** | directory | Native HATS pixel reader | `write_hats()` / `ray_union` | Partitioned input; matching memory depends on engine and path |
 | **VOSpace** | `vos:*` | Staged locally through the python `vos` client (`storage.py`); schemas and row counts read only the Parquet footer (HTTP range requests); a missing node reads as absent, while a denied or failed request is an error | Written locally, uploaded to a temporary node and renamed over the target | As the local format |
 | **S3 (HATS)** | `s3://bucket/prefix` | Anonymous HTTPS listing/GET (`s3.py`) into the local mirror | Not a write target | Streamed transfer |
@@ -97,7 +97,9 @@ the second catalogue that collide with the first take a `_2` suffix.
 
 A single-file output (`.parquet`, `.csv`, `.tsv`, FITS) is written to a
 temporary file beside it and renamed into place, so an interrupted write
-leaves the previous file, never a truncated one. FITS output is a standard
+leaves the previous file, never a truncated one. An output whose format cannot
+hold the result (a list column in CSV or FITS, more than 999 FITS columns) is
+refused by name. Compressed inputs are read; outputs are not compressed. FITS output is a standard
 binary table: integer nulls use `TNULL`, float nulls NaN, and a null string
 is written blank, so it reads back as null like an empty string. A `.hats`
 output of a match at `target_epoch` records that epoch as
@@ -181,6 +183,20 @@ there. Both apply only to `matcher="sky"`, `find="all"`, inner joins
 post-filter, N-D feature, column projection, target epoch or
 probabilistic/photometric scoring. Other requests download a region and match
 locally.
+
+#### Archive credentials
+
+Public tables need no account. For the tables of an account, set the archive's
+user name and password in the environment; `match`, `sync`, `discover`,
+`search` and `adopt` then send them (HTTP basic authentication) to that
+archive's own TAP host and nowhere else:
+
+| Archive | Variables |
+|---|---|
+| NOIRLab Astro Data Lab | `XMATCHER_NOAO_DATALAB_USER`, `XMATCHER_NOAO_DATALAB_PASSWORD` |
+| CDS VizieR | `XMATCHER_CDS_USER`, `XMATCHER_CDS_PASSWORD` |
+| ESA Gaia | `XMATCHER_ESA_GAIA_USER`, `XMATCHER_ESA_GAIA_PASSWORD` |
+| CADC | `XMATCHER_CADC_USER`, `XMATCHER_CADC_PASSWORD` |
 
 The same-endpoint join returns each table's `default_columns`, or every column
 its `TAP_SCHEMA` lists when it has none, like a local match. Every TAP and
@@ -308,14 +324,17 @@ entries for community trees with no other alias (`sdss_dr16_photoprimary`,
 tree from its properties and schema.
 
 ```bash
-# Mirror three configured catalogues
-xmatcher sync gaia allwise twomass
+# Mirror three surveys from their HATS copies
+xmatcher sync gaia_hats allwise_hats twomass_hats
 
-# Re-sync: checks TAP page windows or advertised remote HATS partition sizes
-xmatcher sync gaia
+# Mirror a TAP table (here from VizieR), up to --max-rows rows
+xmatcher sync vizier:VII/118/ngc2000
+
+# Re-sync: compares row counts (TAP) or advertised partition sizes (HATS)
+xmatcher sync gaia_hats
 
 # Refetch everything, ignoring the incremental manifest
-xmatcher sync gaia --force
+xmatcher sync gaia_hats --force
 
 # Mirror a catalogue the registry publishes only on S3 (anonymous read)
 xmatcher sync hats:euclid_q1_ipac
@@ -340,10 +359,16 @@ What a mirror provides:
 3. **Distributed matching.** Mirrored HATS trees feed `engine="ray-union"` and
    `engine="ray-anchor"`; the cache path must be visible to the Ray workers.
 
-TAP resume requires a stable, unique, non-null key. The page-window row-count
-check does not detect edits that preserve a page's row count; use `--force`
-after such changes or when expanding the page window. Append-only growth is
-checked with a maximum-key probe. Remote HATS synchronization compares
+A TAP table is counted before anything is downloaded, and refused above
+`--max-rows` (default 1,000,000; a raised limit is remembered for that table).
+`gaia`, `allwise`, `twomass` and most configured surveys name TAP tables of
+hundreds of millions of rows: sync their HATS copies instead
+(`xmatcher list --hats`). The table is read in pages ordered by its id column
+(RA when it has none), which must be unique and non-null, and the mirror is
+published only when it holds every counted row. An interrupted first sync
+continues from the pages it stored. A re-sync counts the rows in each stored
+page's key range and fetches the ranges whose count changed, so it misses edits
+that keep the count: use `--force` after those. Remote HATS synchronization compares
 advertised partition sizes with the mirror manifest; use `--force` to pick up
 upstream edits that keep the same size.
 
@@ -391,27 +416,20 @@ catalogue only. In the Python multi-catalogue methods (`crossmatch_multi`,
 `union_match`, `fof_match`) the same keys are keyword arguments with a
 catalogue suffix, e.g. `ra_err_column_3="e_ra"`.
 
-### Fallback policy
+### A match does what was asked, or fails
 
-If a requested matcher or engine cannot honour the request, the default
-`--fallback-policy warn` (`MatchSpec(fallback_policy="warn")`) logs a warning
-and substitutes a supported path. This can change the selection criterion:
-for example, `skyerr` without positional errors on both sides falls back to a
-fixed-radius `sky` match. Use `--fallback-policy error` for reproducible
-science runs that must fail instead. Target-epoch `skyerr` without positional
-errors is an error under either policy.
+`xmatcher` never replaces the matcher or engine you asked for, and never
+ignores an option: `skyerr` without positional errors, `engine="ray"` without
+Ray, `lr_magnitude_column` with `matcher="sky"` and `threads` without a Ray
+engine are all errors that say what is missing.
 
 What each execution path honours is one table, `xmatcher.capabilities.PATHS`,
-read by every engine gate. A gap does one of three things:
+read by every engine gate. A gap does one of two things:
 
-- **an error** when no other path can stand in: an option combination that
-  the chosen path does not run (`engine="ray-union"` with `find="best"`, a
-  bounded-memory match with `filter_expr`, `columns_1` on a HATS input) is an
-  `OptionError`, a usage error (CLI exit status 2), whatever the policy;
-- **a fallback** when another engine honours the request but is not the one
-  asked for (`engine="stilts"` with `skyellipse` runs `fast`;
-  `matcher="lr"` on `engine="astropy"`/`"ray"` runs torchsky's association):
-  a warning under `"warn"`, an `OptionError` under `"error"`;
+- **an error** when the request asked for that path: an option combination it
+  does not run (`engine="ray-union"` with `find="best"`, a bounded-memory
+  match with `filter_expr`, `columns_1` on a HATS input) is an `OptionError`,
+  a usage error (CLI exit status 2);
 - **a reroute** when an internal optimisation gives way to a general path
   that honours the request in full (a CDS XMatch or TAP self-join to a
   download, HATS-native pixel tasks to one global match): logged at
@@ -537,7 +555,7 @@ Gaia DR3 two-parameter sources, or, in Gaia DR4, every source with an
 acceleration solution (`nss_acceleration_astro`) and some with a two-body
 orbit. Such a row cannot be moved, so it is matched at its catalogue position;
 `xmatcher` logs how many rows of each catalogue this affects, or refuses the
-match under `fallback_policy="error"`. The same holds for a dated catalogue
+match with `require_motion=True` (CLI `--require-motion`). The same holds for a dated catalogue
 without motion columns away from the target epoch, and for rows with no epoch
 at all; a row without its own epoch takes the catalogue `epoch`, and a
 catalogue declaring neither an epoch nor motion is taken to be at the target
@@ -610,8 +628,7 @@ logged; without a catalogue `epoch` they are an error. `observer="earth"`
 matters only here: a match at one `target_epoch` applies no parallax. The output keeps catalogue positions, and `sep_arcsec` is the
 separation at each pair's date. Pairwise epochs work with `matcher="sky"`,
 every `find` mode and join type, and every in-memory engine (`fast`,
-`astropy`, `torchsky`, `ray`; `engine="stilts"` falls back to `fast`, or raises
-under `fallback_policy="error"`).
+`astropy`, `torchsky`, `ray`).
 They exclude `target_epoch` and `pm_prior`, and are two-catalogue only: the
 bounded-memory path, `crossmatch_multi`, `union_match` and the Ray multi-catalogue
 engines reject them.
@@ -667,8 +684,8 @@ The Sutherland & Saunders (1992) method, for cross-identification between
 surveys of different resolution (e.g. radio to optical), computed by torchsky
 (`catalogs.associate`). The ratio combines a Gaussian offset density with the
 second catalogue's magnitude distribution of counterparts against background,
-learnt by EM; `lr_q` (default 0.8) is the prior probability that a source in
-the first catalogue has a counterpart. `lr_magnitude_column` (a column of the
+learnt by EM. So is the fraction of the first catalogue's sources that have a
+counterpart, unless `lr_q` (CLI `--lr-counterpart-fraction`) gives it. `lr_magnitude_column` (a column of the
 second catalogue) is required, and both catalogues need positional errors or
 `default_pos_error_arcsec`. Formulas, gate and defaults:
 [algorithms §6A](algorithms.md#a-sutherland--saunders-1992-likelihood-ratio-matcherlr).
@@ -678,7 +695,6 @@ spec = MatchSpec(
     radius_arcsec=2.5,
     matcher="lr",
     lr_magnitude_column="r_mag",
-    lr_q=0.8,
 )
 result = cm.crossmatch_request(
     MatchRequest(
@@ -713,7 +729,6 @@ result = cm.crossmatch_multi(
     lr_magnitude_column_2="W1mag",
     lr_magnitude_column_3="Jmag",
     lr_color_column="phot_g_mean_mag",  # W1 - G and J - G
-    lr_q=0.8,
     # every catalogue needs positional errors
     ra_err_column_1="ra_error",
     dec_err_column_1="dec_error",
@@ -750,8 +765,7 @@ on the fly with nearest-neighbour pseudo-labels and every pair is scored
 out-of-fold, by a model that did not see its label. The score is the
 nearest-neighbour choice corrected by the `ml_color_columns` photometry; it
 ranks candidates and is not a calibrated match probability. With fewer than
-10 primaries with candidates the score is null (or the match fails under
-`fallback_policy="error"`). Features and training:
+10 primaries with candidates there is nothing to train on, which is an error. Features and training:
 [algorithms §7](algorithms.md#7-machine-learning-matchers-matcherml-matcherxgb).
 
 ```python
@@ -779,7 +793,7 @@ Model files are pickles, so load only files you trust.
 counterparts: the observed candidate count minus the background expected from
 the secondary's density around the primaries, fitted non-increasing with
 separation. `macauff` adds a magnitude-difference log likelihood ratio per
-`macauff_flux_columns` column. They are inspired by, not reproductions of,
+`macauff_magnitude_columns` column. They are inspired by, not reproductions of,
 Wilson & Naylor's AUF and macauff. Details:
 [algorithms §11](algorithms.md#11-empirical-separation-model-matcherauf-matchermacauff).
 
@@ -787,7 +801,7 @@ Wilson & Naylor's AUF and macauff. Details:
 spec = MatchSpec(
     radius_arcsec=2.0,
     matcher="macauff",
-    macauff_flux_columns=["g_mag", "r_mag"],
+    macauff_magnitude_columns=["g_mag", "r_mag"],
 )
 result = cm.crossmatch_request(
     MatchRequest(cat1="ground_based.parquet", cat2="space_telescope.parquet", spec=spec)
@@ -917,8 +931,9 @@ test fields correctly, including every star faster than 100 mas/yr.
 `union_match` (CLI `--union`) runs the same chain with full outer joins at
 every step, so every source of every catalogue appears in the output. A
 `_src_cats` column records which catalogues contributed to each row
-(`"1+2"`, `"1+2+3"`, `"3"`), and `sep_arcsec` holds the latest pairwise
-separation. This runs in memory; for full-sky unions use
+(`"1+2"`, `"1+2+3"`, `"3"`). `sep_arcsec_2`, `sep_arcsec_3`, … hold the
+separation of each catalogue's member (a union of two has one, `sep_arcsec`).
+This runs in memory; for full-sky unions use
 [`ray-union`](#distributed-full-sky-union-ray-union). For three or more
 inputs, sequential epoch alignment supports plain sky matching with measured
 motion. Use Ray union for uncertainty-aware matching at a common epoch.
@@ -979,11 +994,12 @@ It rejects ID joins, `skyellipse` and the scoring matchers, `find="unique"`
 and `"mutual"`, N-way matching, post-filters, Bayesian priors and
 probabilistic scoring, extra-distance columns, per-pair epochs and
 diagnostics (an `OptionError`). Convert FITS inputs to Parquet first
-(`xmatcher convert`). The budget bounds an internal batch-memory proxy, not all
+(`xmatcher convert`). Up to a quarter of the budget holds the rows of each
+catalogue in memory at once, and the rest their pairs, counted before they are
+built, so batches shrink in crowded fields only. The budget does not cover all
 Python, Polars or OS memory, and scratch disk space is required. A budget
-given with HATS or remote inputs is dropped with a warning (an `OptionError`
-under `fallback_policy="error"`), and `crossmatch_multi` with three or more
-catalogues rejects it.
+with HATS or remote inputs, or with three or more catalogues, is an
+`OptionError`.
 `--partition-order` (`auto`, or 0–12) sets the sky-zone partitioning. The
 progress line names the zone being matched (`zone 12/40`).
 
@@ -992,8 +1008,8 @@ zone's rows are counted on a grid twice the search radius on a side (coarser
 only where the counts would not fit the budget), so a dense field shows as
 many pairs. Candidates that would not fit the free disk of the scratch or
 output directory are an error. Candidates beyond the budget, which ordering
-them into the output may hold in memory, are a warning, or an error under
-`--fallback-policy error`: narrow the radius or match with `find="best"`. The
+them into the output may hold in memory, are a warning: narrow the radius or
+match with `find="best"`. The
 estimate is in `CrossMatch.last_spill_stats` (`estimated_candidate_rows`,
 `estimated_candidate_bytes`).
 
@@ -1070,8 +1086,8 @@ moving partition's propagation columns (as Ray tasks) to bound its largest
 move, which widens only that partition's reach. Rows that
 cannot move follow the alignment rules of
 [algorithms §5A](algorithms.md#a-epoch-propagation-target_epoch): they keep
-their position with a warning (an error under `fallback_policy="error"`, and
-for `skyerr` unless `pm_prior` is set). A row left non-finite by propagation
+their position with a warning (an error with `require_motion`, and for
+`skyerr` unless `pm_prior` is set). A row left non-finite by propagation
 stops the run.
 Valid zero-row HATS inputs retain their advertised schema. The first nonempty
 input supplies output tiling without changing catalogue order or column suffixes;
@@ -1105,8 +1121,8 @@ would leave an eligible detection out of every row, the run fails and reports
 the cap and the catalogue.
 
 ```bash
-xmatcher sync gaia allwise twomass
-xmatcher match gaia allwise twomass \
+xmatcher sync gaia_hats allwise_hats twomass_hats
+xmatcher match gaia_hats allwise_hats twomass_hats \
   --union --engine ray-union \
   -o ./master_union.hats
 ```

@@ -17,7 +17,7 @@ from typing import Any
 import polars as pl
 
 from . import io_utils
-from .exceptions import CrossMatchError
+from .exceptions import CrossMatchError, OptionError
 
 #: URL schemes naming a remote HATS tree the mirror can read.
 REMOTE_HATS_SCHEMES = ("http://", "https://", "vos:", "s3://", "hf://")
@@ -136,6 +136,12 @@ class CatalogueSource:
     # ("community" or "local_paths"); such a tree is never written.
     read_only_origin: str | None = None
 
+    # The units an in-memory table declares for its columns.
+    column_units: dict[str, str] = field(default_factory=dict, repr=False)
+
+    # The configuration's ``cache:`` block: where mirrored copies are.
+    cache_config: dict[str, Any] = field(default_factory=dict, repr=False)
+
     # What ``epoch_column`` holds: "jyear" (Julian years), "jd" (Julian Dates)
     # or "mjd" (Modified Julian Dates).  ``epoch`` is always a Julian year.
     epoch_unit: str = "jyear"
@@ -144,13 +150,40 @@ class CatalogueSource:
     # nearby star carries its annual parallax; e.g. 2MASS).
     observer: str = "barycentric"
 
+    def __post_init__(self) -> None:
+        for what, one, two, advice in (
+            (
+                "Positional errors",
+                "ra_err_column",
+                "dec_err_column",
+                "; when one column holds the error of either axis, name it for both",
+            ),
+            ("Proper motions", "pm_ra_column", "pm_dec_column", ""),
+        ):
+            given, other = (one, two) if getattr(self, one) else (two, one)
+            if getattr(self, given) and not getattr(self, other):
+                raise OptionError(
+                    f"'{self.name}' has {given}='{getattr(self, given)}' but no {other}. "
+                    f"{what} need both{advice}."
+                )
+
     def lazy(self) -> pl.LazyFrame:
         """Return the catalogue as a LazyFrame (local sources only)."""
         if self._frame is not None:
             return self._frame
         if self.path is not None:
-            return io_utils.scan_frame(self.path)
+            frame = io_utils.scan_frame(self.path)
+            if io_utils.is_fits(self.path):
+                self._frame = frame  # a FITS table is read whole: once is enough
+            return frame
         raise ValueError(f"Source '{self.name}' is not local; cannot produce a frame directly.")
+
+    def schema(self) -> pl.Schema:
+        """The columns and types of a local table; of a FITS file, from its header."""
+        if self._frame is None and self.path is not None and io_utils.is_fits(self.path):
+            arrow, _ = io_utils.read_fits_batches(self.path, mask_invalid=True)
+            return pl.DataFrame(arrow.empty_table()).schema
+        return self.lazy().collect_schema()
 
     def with_frame(self, frame: pl.LazyFrame) -> CatalogueSource:
         """Return a copy of this source backed by an in-memory frame (post-download)."""
@@ -164,5 +197,5 @@ class CatalogueSource:
 
     def columns(self) -> list[str]:
         if self.is_local:
-            return io_utils.frame_columns(self.lazy())
+            return self.schema().names()
         return list(self.default_columns or [])

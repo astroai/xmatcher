@@ -6,7 +6,9 @@ import polars as pl
 import pytest
 
 from xmatcher import CatalogueSource, CrossMatch, MatchSpec, hats_native, mirror
-from xmatcher.exceptions import CrossMatchError
+from xmatcher.convert import convert
+from xmatcher.exceptions import CrossMatchError, InputError
+from xmatcher.hats_export import scan_hats
 
 
 def _write_hats(root: Path, rows: list[dict], order: int = 0, pix: int = 0) -> Path:
@@ -31,6 +33,86 @@ def test_native_hats_rejects_missing_advertised_data(tmp_path: Path) -> None:
     source = CatalogueSource(name="broken", is_local=True, path=root)
     with pytest.raises(CrossMatchError, match="missing.*partition"):
         hats_native.load_hats_all(source)
+
+
+def _split_tree(root: Path, index: str) -> Path:
+    """One row in each order-0 pixel, with the partition list ``index`` holds."""
+    mirror._write_hats_native(
+        pl.DataFrame({"id": range(4), "ra": [45.0, 135.0, 225.0, 315.0], "dec": [40.0] * 4}),
+        root,
+        ra_column="ra",
+        dec_column="dec",
+        threshold=1,
+    )
+    assert len(hats_native.list_hats_pixels(root)) == 4
+    if index != "partition_info.csv":
+        info = root / "partition_info.csv"
+        if index.endswith(".parquet"):
+            pl.read_csv(info).write_parquet(root / index)
+        info.unlink()
+    return root
+
+
+@pytest.mark.parametrize(
+    "index", ["partition_info.csv", "dataset/partition_info.parquet", "dataset/_metadata"]
+)
+def test_an_incomplete_tree_is_an_error_naming_what_is_missing(tmp_path: Path, index: str) -> None:
+    root = _split_tree(tmp_path / "cat", index)
+    order, pix, path = hats_native.list_hats_pixels(root)[2]
+    path.unlink()
+    targets = pl.DataFrame({"ra": [45.0], "dec": [40.0]})
+    message = f"missing files of 1 of the 4 partitions listed in {index} .Norder={order}/Npix={pix}"
+    for read in (
+        lambda: CrossMatch().crossmatch(root, targets, radius_arcsec=1.0),
+        lambda: CrossMatch().crossmatch(targets, root, radius_arcsec=1.0),
+        lambda: scan_hats(root),
+        lambda: convert(root, tmp_path / "out.parquet"),
+    ):
+        with pytest.raises(InputError, match=message):
+            read()
+
+
+def test_a_partition_directory_without_one_of_its_files_is_incomplete(tmp_path: Path) -> None:
+    root = _write_hats(tmp_path / "cat", [{"ra": 10.0, "dec": 5.0}])
+    folder = root / "dataset" / "Norder=0" / "Dir=0" / "Npix=0"
+    index = root / "partition_info.csv"
+    index.write_text("Norder,Dir,Npix,Nfiles,count\n0,0,0,2,2\n0,0,7,0,0\n")
+    with pytest.raises(InputError, match="missing files of 1 of the 1 partitions"):
+        hats_native.list_hats_pixels(root)
+    pl.DataFrame([{"ra": 11.0, "dec": 5.0}]).write_parquet(folder / "part1.parquet")
+    assert [cell[:2] for cell in hats_native.list_hats_pixels(root)] == [(0, 0)]
+    index.unlink()
+    for file in folder.iterdir():
+        file.unlink()
+    with pytest.raises(InputError, match="incomplete.*Norder=0/Npix=0"):
+        hats_native.list_hats_pixels(root)
+
+
+def test_partitions_are_found_by_the_suffix_the_tree_declares(tmp_path: Path) -> None:
+    root = _split_tree(tmp_path / "cat", "dataset/partition_info.parquet")
+    for _, _, path in hats_native.list_hats_pixels(root):
+        path.rename(path.with_suffix(".snappy.parquet"))
+    with pytest.raises(InputError, match=r"incomplete.*such as Npix=\d+.snappy.parquet .*suffix"):
+        hats_native.list_hats_pixels(root)
+    (root / "dataset" / "partition_info.parquet").unlink()
+    (root / "dataset" / "_metadata").unlink()
+    with pytest.raises(InputError, match="4 Npix= entries that are not partitions"):
+        hats_native.list_hats_pixels(root)
+    props = root / "hats.properties"
+    text = props.read_text()
+    assert "hats_npix_suffix=.parquet" in text
+    props.write_text(text.replace("suffix=.parquet", "suffix=.snappy.parquet"))
+    assert len(hats_native.list_hats_pixels(root)) == 4
+    assert scan_hats(root).collect().height == 4
+
+
+def test_hidden_files_beside_the_data_are_not_read(tmp_path: Path) -> None:
+    root = _write_hats(tmp_path / "cat", [{"ra": 10.0, "dec": 5.0}])
+    folder = root / "dataset" / "Norder=0" / "Dir=0" / "Npix=0"
+    (folder / "._catalog.parquet").write_bytes(b"\x00\x05\x16\x07 AppleDouble")
+    (folder.parent / "._Npix=0").write_bytes(b"\x00\x05\x16\x07 AppleDouble")
+    out = CrossMatch().crossmatch(root, pl.DataFrame({"ra": [10.0], "dec": [5.0]}), radius_arcsec=1)
+    assert out.height == 1
 
 
 def test_list_and_load_hats_pixels(tmp_path: Path):
@@ -409,7 +491,7 @@ def test_hats_native_ray_engine_matchers(tmp_path: Path, matcher: str):
         max_error=3.0,
         lr_magnitude_column="mag" if matcher == "lr" else None,
         ml_color_columns=["mag", "color"] if matcher == "ml" else None,
-        macauff_flux_columns=["mag"] if matcher == "macauff" else None,
+        macauff_magnitude_columns=["mag"] if matcher == "macauff" else None,
     )
     if not ray.is_initialized():
         ray.init(ignore_reinit_error=True, logging_level=40)
@@ -687,7 +769,7 @@ def test_target_epoch_pixel_tasks_report_rows_without_motion_once(tmp_path, capl
 @pytest.mark.parametrize(
     ("options", "reason"),
     [
-        ({"matcher": "lr", "lr_magnitude_column": "rid"}, "matcher='lr'"),
+        ({"matcher": "lr", "lr_magnitude_column": "err"}, "matcher='lr'"),
         ({"prior_columns": ["err"]}, "prior_columns"),
         ({"probabilistic": True}, "probabilistic scoring"),
         ({"diagnostics": True}, "diagnostics"),
@@ -709,3 +791,74 @@ def test_whole_catalogue_requests_run_one_global_match(
     assert any(
         "global match" in r.getMessage() and reason in r.getMessage() for r in caplog.records
     )
+
+
+def _read_pixels(monkeypatch) -> list[int]:
+    """Record how many pixels each whole-tree load reads."""
+    seen: list[int] = []
+    real = hats_native._load_hats_pixels
+
+    def recorded(root, pixels):
+        seen.append(len(pixels))
+        return real(root, pixels)
+
+    monkeypatch.setattr(hats_native, "_load_hats_pixels", recorded)
+    return seen
+
+
+@pytest.mark.parametrize("fixture", ["clustered", "clustered_moving"])
+@pytest.mark.parametrize("find", ["best", "all", "unique", "mutual"])
+@pytest.mark.parametrize("join_type", ["1and2", "all1", "1not2"])
+def test_local_targets_read_only_the_right_pixels_in_reach(
+    request, monkeypatch, fixture, find, join_type
+):
+    src1, src2, _ = request.getfixturevalue(fixture)
+    epoch = 2000.0 if fixture == "clustered_moving" else None
+    spec = MatchSpec(radius_arcsec=2.0, find=find, join_type=join_type, target_epoch=epoch)
+    targets = hats_native.load_hats_all(src1).filter(pl.col("ra") > 151.2)
+    expected = hats_native._match_frames(
+        _local(src1), src2, targets, hats_native.load_hats_all(src2), spec, "fast", "_2"
+    )
+    read = _read_pixels(monkeypatch)
+    got = hats_native.hats_native_crossmatch(
+        _local(src1), src2, spec, local_lf1=targets.lazy(), engine="fast"
+    )
+    _assert_same_rows(got, expected)
+    assert got.height
+    assert 0 < sum(read) < len(hats_native.list_hats_pixels(src2.path)) / 2
+
+
+def test_a_join_keeping_right_rows_reads_the_whole_right_tree(clustered, monkeypatch):
+    src1, src2, right = clustered
+    targets = hats_native.load_hats_all(src1).head(3)
+    read = _read_pixels(monkeypatch)
+    got = hats_native.hats_native_crossmatch(
+        _local(src1),
+        src2,
+        MatchSpec(radius_arcsec=2.0, join_type="all2"),
+        local_lf1=targets.lazy(),
+    )
+    assert got["rid"].n_unique() == right.height
+    assert read == [len(hats_native.list_hats_pixels(src2.path))]
+
+
+def test_targets_away_from_the_tree_match_nothing(clustered):
+    src1, src2, _ = clustered
+    targets = pl.DataFrame({"id": [1], "ra": [10.0], "dec": [-60.0]})
+    got = hats_native.hats_native_crossmatch(
+        _local(src1), src2, MatchSpec(join_type="all1"), local_lf1=targets.lazy()
+    )
+    assert got["id"].to_list() == [1]
+    assert got["rid"].to_list() == [None]
+
+
+@pytest.mark.parametrize("join_type", ["1and2", "all1", "1or2", "2not1"])
+def test_local_right_rows_without_a_position_are_unmatched(clustered, join_type, caplog):
+    src1, src2, right = clustered
+    blank = right.with_columns(
+        pl.when(pl.col("rid") % 7 == 0).then(None).otherwise(pl.col("ra")).alias("ra")
+    )
+    spec = MatchSpec(radius_arcsec=2.0, join_type=join_type)
+    got = hats_native.hats_native_crossmatch(src1, _local(src2), spec, local_lf2=blank.lazy())
+    _assert_same_rows(got, _global(src1, src2, spec, blank))
+    assert "rows have no position" in caplog.text

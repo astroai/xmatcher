@@ -37,7 +37,9 @@ def _positions(rows: pl.DataFrame, src: CatalogueSource, spec: MatchSpec) -> pl.
     """
     moved, index, moved_src = _positioned(rows, src, spec)
     errors: tuple[np.ndarray | None, ...] = (None, None, None)
-    if spec.matcher == "skyellipse":
+    if not spec.uses_errors:
+        pass
+    elif spec.matcher == "skyellipse":
         covariance = _pos_covariance(moved, moved_src)
         if covariance is not None:
             errors = (np.sqrt(covariance[0]), np.sqrt(covariance[1]), covariance[2])

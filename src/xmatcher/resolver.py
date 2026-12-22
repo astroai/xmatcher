@@ -13,6 +13,8 @@ resolves its inputs through one, as ``CrossMatch.catalogues``.
 import difflib
 import logging
 import os
+from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +32,7 @@ from .discovery import (
 )
 from .exceptions import ConfigError, CrossMatchError, InputError
 from .hats_registry import resolve_hats_short_name
+from .inputs import ACCEPTED, read_table, use_units
 from .side_options import SIDE_SOURCE_OPTIONS
 from .sources import ASTROMETRIC_COVARIANCE_KEYS, CatalogueSource, is_remote_hats_uri
 from .user_config import bundled_config_path, load_merged_config
@@ -37,8 +40,9 @@ from .user_config import bundled_config_path, load_merged_config
 logger = logging.getLogger(__name__)
 
 #: What :meth:`CatalogueResolver.resolve_source` accepts: a path, a name or
-#: identifier, or a frame.
-FrameInput = str | Path | pl.DataFrame | pl.LazyFrame
+#: identifier, or a table (:func:`~xmatcher.inputs.read_table`; the types
+#: beyond polars come from packages that need not be installed).
+FrameInput = str | Path | pl.DataFrame | pl.LazyFrame | Mapping[str, Any] | Any
 
 
 def _find_default_config_path() -> Path | None:
@@ -82,6 +86,12 @@ _SOURCE_METADATA_KEYS = frozenset(SIDE_SOURCE_OPTIONS) | {
     "photometry",
     "property_evidence",
 }
+
+
+# The settings of the configuration's ``cache:`` block.
+_CACHE_KEYS = frozenset(
+    {"root", "replica_roots", "community_roots", "rate_limit_rps", "min_free_gb"}
+)
 
 
 def _source_metadata(overrides: dict[str, Any]) -> dict[str, Any]:
@@ -139,8 +149,7 @@ class CatalogueResolver:
 
     def cache_config(self) -> dict[str, Any]:
         """The configuration's ``cache:`` block (empty when it has none)."""
-        cfg = self.config.get("cache", {})
-        return cfg if isinstance(cfg, dict) else {}
+        return self.config.get("cache") or {}
 
     # ------------------------------------------------------------------ config
     def _validate_config(self) -> None:
@@ -151,6 +160,15 @@ class CatalogueResolver:
                 raise ConfigError(f"Missing required top-level key: '{key}'")
             if not isinstance(self.config[key], dict):
                 raise ConfigError(f"Top-level key '{key}' must be a mapping.")
+
+        cache = self.config.get("cache") or {}
+        if not isinstance(cache, dict):
+            raise ConfigError("Top-level key 'cache' must be a mapping.")
+        if unknown := sorted(set(cache) - _CACHE_KEYS):
+            raise ConfigError(
+                f"Unknown 'cache' setting(s) {', '.join(map(str, unknown))}; "
+                f"known: {', '.join(sorted(_CACHE_KEYS))}."
+            )
 
         canonical_names: dict[str, str] = {}
         for name in self.catalogues_config:
@@ -347,17 +365,32 @@ class CatalogueResolver:
         return [lower_to_orig[m] for m in matches]
 
     # ----------------------------------------------------------------- sources
-    def resolve_source(self, value: FrameInput, overrides: dict[str, Any]) -> CatalogueSource:
-        """Build a CatalogueSource from a path/name/frame plus per-side overrides.
+    def resolve_source(
+        self, value: FrameInput, overrides: dict[str, Any], *, side: int | None = None
+    ) -> CatalogueSource:
+        """Build a CatalogueSource from a path/name/table plus per-side overrides.
+
+        A ``CatalogueSource`` is taken as it is, with the overrides applied to a copy.
+        ``side``, the catalogue's number in a match, names a table in messages.
 
         Unknown strings that look like TAP/VizieR table ids (e.g. ``II/349/ps1``
         or ``ls_dr10.tractor``) are resolved on the fly via TAP_SCHEMA when an
         endpoint can be guessed or is passed as ``overrides['endpoint']`` /
         ``CatalogueResolver(endpoint=…)``.
         """
-        if isinstance(value, (pl.DataFrame, pl.LazyFrame)):
-            lf = value.lazy() if isinstance(value, pl.DataFrame) else value
-            return self._local_source("frame", lf=lf, overrides=overrides)
+        if isinstance(value, CatalogueSource):
+            source = replace(value, **_source_metadata(overrides))
+            use_units(source, _source_metadata(overrides))
+            return source
+        table = read_table(value)
+        if table is not None:
+            frame, units = table
+            name = "table" if side is None else f"catalogue {side}"
+            return self._local_source(name, lf=frame, units=units, overrides=overrides)
+        if not isinstance(value, (str, os.PathLike)):
+            raise InputError(
+                f"Cannot read a {type(value).__name__} as a catalogue; pass {ACCEPTED}."
+            )
 
         text = str(value)
         prefix, sep, rest = text.partition(":")
@@ -428,7 +461,7 @@ class CatalogueResolver:
             return self._local_source(path.stem, path=path, overrides=overrides)
 
         if text.startswith(("/", "./", "../", "~")) or (
-            path.suffix.lower() in io_utils.SUPPORTED_SUFFIXES
+            io_utils.file_suffix(path) in io_utils.SUPPORTED_SUFFIXES
         ):
             # Clearly a path: catalogue-name suggestions would only mislead.
             raise InputError(f"No such file or directory: '{text}'")
@@ -491,6 +524,7 @@ class CatalogueResolver:
             is_local=False,
             access_method="hats",
             access_identifier=url,
+            cache_config=self.cache_config(),
             **_source_metadata(overrides),
         )
 
@@ -555,19 +589,37 @@ class CatalogueResolver:
         cfg["_archive_name"] = archive_name
         return self._remote_source(cfg, overrides)
 
-    def _local_source(self, name, *, path=None, lf=None, overrides) -> CatalogueSource:
+    def _local_source(
+        self,
+        name: str,
+        *,
+        path: Path | None = None,
+        lf: pl.LazyFrame | None = None,
+        units: dict[str, str] | None = None,
+        overrides: dict[str, Any],
+    ) -> CatalogueSource:
         src = CatalogueSource(
-            name=name, is_local=True, path=path, _frame=lf, **_source_metadata(overrides)
+            name=name,
+            is_local=True,
+            path=path,
+            _frame=lf,
+            column_units=units or {},
+            **_source_metadata(overrides),
         )
+        if path is not None and io_utils.is_fits(path):
+            src.column_units = io_utils.fits_units(path)
+        use_units(src, _source_metadata(overrides))
         # Apply explicit overrides first; fall back to auto-detection. Note that
         # we no longer raise on missing RA/Dec here so ``id_join`` flows can
         # operate on tables without spatial columns; the hard error is now
         # emitted from :func:`xmatcher.matchers.sky_match`.
         if src.ra_column is None or src.dec_column is None:
-            try:
-                detected_ra, detected_dec = find_coord_columns(src.columns())
-            except Exception:
-                detected_ra, detected_dec = None, None
+            schema = src.schema()
+            # VizieR tables may hold sexagesimal text (RAJ2000) beside degrees (_RAJ2000).
+            numeric = [name for name, dtype in schema.items() if dtype.is_numeric()]
+            detected_ra, detected_dec = find_coord_columns(numeric)
+            if detected_ra is None:
+                detected_ra, detected_dec = find_coord_columns(schema.names())
             if src.ra_column is None:
                 src.ra_column = detected_ra
             if src.dec_column is None:
@@ -644,6 +696,7 @@ class CatalogueResolver:
             access_identifier=access_identifier,
             tap_url=cfg.get("access_url") or cfg.get("tap_url"),
             default_columns=cfg.get("default_columns"),
+            cache_config=self.cache_config(),
             **metadata,
         )
         raw_local = cfg.get("local_paths")

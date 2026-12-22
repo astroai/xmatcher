@@ -13,7 +13,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from xmatcher.association import (
+from xmatcher.releases.association import (
     ASSOCIATION_RELEASE_SCHEMA_VERSION,
     AssociationComponent,
     AssociationComponentMember,
@@ -131,7 +131,9 @@ def test_edge_shards_reject_float_ids_and_spell_int64_exactly(tmp_path) -> None:
 
 def _fixture_records() -> list[AssociationRecord]:
     payload = json.loads(
-        files("xmatcher").joinpath("fixtures/association_v1.json").read_text(encoding="utf-8")
+        files("xmatcher.releases")
+        .joinpath("fixtures/association_v1.json")
+        .read_text(encoding="utf-8")
     )
     return sorted(
         (AssociationRecord.from_mapping(item) for item in payload["records"]),

@@ -284,7 +284,9 @@ def _parquet_files(local: Path) -> builtins.list[Path]:
     """The Parquet file at ``local``, or the files of a staged partition directory."""
     if not local.is_dir():
         return [local]
-    files = sorted(local.glob("*.parquet"))
+    from .hats_properties import _pixel_parquet_files  # noqa: PLC0415
+
+    files = _pixel_parquet_files(local)
     if not files:
         raise FileNotFoundError(f"no Parquet files in the staged partition {local}")
     return files
@@ -724,20 +726,13 @@ def default_output_root() -> str | None:
 
 
 def replica_roots(cache_cfg: dict | None = None) -> list[str]:
-    """Writable replica roots: ``cache_cfg["replica_roots"]`` then the legacy
-    ``cache_cfg["roots"]`` (same meaning, kept for backward compatibility).
+    """Writable replica roots, ``cache_cfg["replica_roots"]``.
 
     Replicas receive best-effort copies of each completed sync and are probed
     after the primary by the ``--no-sync`` readers.  They are never read-only:
     a replica inside a community root is a configuration error.
     """
-    cache_cfg = cache_cfg or {}
-    out: list[str] = []
-    for key in ("replica_roots", "roots"):
-        for text in _split_roots(cache_cfg.get(key) or []):
-            if text not in out:
-                out.append(text)
-    return out
+    return list(dict.fromkeys(_split_roots((cache_cfg or {}).get("replica_roots") or [])))
 
 
 def all_cache_roots(cache_cfg: dict | None = None) -> list[str]:

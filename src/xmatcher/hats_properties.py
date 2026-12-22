@@ -167,10 +167,14 @@ def hats_properties(
         out["hats_col_healpix_order"] = str(healpix_order)
     if epoch is not None:
         out["hats_coordinate_epoch"] = format_epoch(epoch)
-    if survey_id:
-        out["hats_cols_survey_id"] = " ".join(survey_id)
-    if default_columns:
-        out["hats_cols_default"] = " ".join(default_columns)
+    # Column lists are separated by spaces, so one naming "e_B-V 2" cannot be
+    # written; without ``hats_cols_default`` readers load every column.
+    for key, columns in (
+        ("hats_cols_survey_id", survey_id),
+        ("hats_cols_default", default_columns),
+    ):
+        if columns and not any(re.search(r"\s", column) for column in columns):
+            out[key] = " ".join(columns)
     return out
 
 
@@ -250,6 +254,17 @@ def properties_text(props: Mapping[str, str]) -> str:
     return "".join(f"{k}={props[k]}\n" for k in sorted(props))
 
 
+def _pixel_parquet_files(path: Path) -> list[Path]:
+    """The Parquet files of a partition: ``path`` itself, or those in its directory.
+
+    Hidden files (macOS writes a ``._name`` beside each file it copies to a
+    foreign disk) are not data.
+    """
+    if path.is_file():
+        return [path]
+    return sorted(f for f in path.glob("*.parquet") if not f.name.startswith("."))
+
+
 @dataclass(frozen=True)
 class _Partition:
     """One partition (a file or an ``Npix=N/`` directory): its files, their footers and schemas."""
@@ -272,7 +287,7 @@ def _read_partitions(pixels: Sequence[tuple[int, int, Path]]) -> list[_Partition
 
     out = []
     for order, pix, path in pixels:
-        files = (path,) if path.is_file() else tuple(sorted(path.glob("*.parquet")))
+        files = tuple(_pixel_parquet_files(path))
         footers, schemas = [], []
         for f in files:
             with pq.ParquetFile(f) as pf:

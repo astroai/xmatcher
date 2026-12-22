@@ -30,7 +30,8 @@ from typing import Any
 
 from . import capabilities
 from .exceptions import OptionError, UnknownOptionError
-from .matchers import MatchSpec
+from .inputs import number
+from .matchers import MatchSpec, require_used_options
 from .resolver import FrameInput
 from .side_options import SIDE_SOURCE_OPTIONS
 
@@ -266,6 +267,10 @@ class MatchRequest:
         region = (self.ra, self.dec, self.radius_deg)
         if any(value is not None for value in region) and None in region:
             raise OptionError("ra, dec and radius_deg must be given together")
+        if self.ra is not None:
+            self.ra = number(self.ra, "ra", "deg")
+            self.dec = number(self.dec, "dec", "deg")
+            self.radius_deg = number(self.radius_deg, "radius_deg", "deg")
         if not isinstance(self.probabilistic, bool):
             raise OptionError("probabilistic must be a boolean")
         if self.probabilistic or self.spec.probabilistic:
@@ -274,8 +279,7 @@ class MatchRequest:
             self.probabilistic = True
             if not self.spec.probabilistic:
                 self.spec = replace(self.spec, probabilistic=True)
-        elif self.id_join and self.spec.prior_columns:
-            raise OptionError("prior_columns require positional matching, not id_join")
+        require_used_options(self.spec, id_join=self.id_join)
 
     # ----------------------------------------------------------------- factory
     @classmethod
@@ -312,9 +316,9 @@ class MatchRequest:
         if extra_distance:
             extra_distance = {str(k): float(v) for k, v in extra_distance.items()}
         spec = MatchSpec(
-            radius_arcsec=float(params.get("radius_arcsec", 1.0)),
+            radius_arcsec=params.get("radius_arcsec", 1.0),
             matcher=params.get("matcher") or "sky",
-            max_error=float(params.get("max_error", 3.0)),
+            max_error=params.get("max_error", 3.0),
             join_type=params.get("join_type", "1and2"),
             find=params.get("find", "best"),
             prior_columns=prior,
@@ -327,11 +331,11 @@ class MatchRequest:
             lr_magnitude_column=params.get("lr_magnitude_column_2")
             or params.get("lr_magnitude_column"),
             lr_color_column=params.get("lr_color_column"),
-            lr_q=float(params.get("lr_q", 0.8)),
+            lr_q=params.get("lr_q"),
             ml_color_columns=list(params.get("ml_color_columns") or []),
             ml_model_path=params.get("ml_model_path"),
             xgb_model_path=params.get("xgb_model_path"),
-            macauff_flux_columns=list(params.get("macauff_flux_columns") or []),
+            macauff_magnitude_columns=list(params.get("macauff_magnitude_columns") or []),
             pm_prior=bool(params.get("pm_prior")),
             pm_prior_magnitude_column=params.get("pm_prior_magnitude_column"),
             require_motion=params.get("require_motion", False),

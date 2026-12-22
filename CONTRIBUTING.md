@@ -75,17 +75,19 @@ The offline `ci-local` gate does not establish that optional integrations, remot
 
 ## Releases
 
-Release notes go in `docs/archive/release-X.Y.Z.md`, and the `CHANGELOG.md`
-section gets its date in the release pull request. Before tagging, build the
-wheel and source archive and verify them:
+The release pull request sets the version in `pyproject.toml` and
+`src/xmatcher/__init__.py`, moves the `[Unreleased]` changes of `CHANGELOG.md`
+to a dated `## [X.Y.Z] — YYYY-MM-DD` section, and adds
+`docs/archive/release-X.Y.Z.md`. Before tagging, build the wheel and source
+archive and verify them:
 
 ```bash
 uv build --out-dir dist
 pixi run python scripts/check_release.py --dist dist --tag vX.Y.Z
 ```
 
-This checks the source bytes, package data, metadata, and the fixtures and
-helpers the shipped tests need. Pushing a `vX.Y.Z` tag on `main` runs the same
+This checks those four, the source bytes, package data, metadata, and the
+fixtures and helpers the shipped tests need. Pushing a `vX.Y.Z` tag on `main` runs the same
 gate in CI, publishes the GitHub release with those notes, and uploads the
 tested archives to PyPI.
 

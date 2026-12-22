@@ -1,5 +1,7 @@
 # Source-preserving catalogue and latent-model pipeline
 
+Part of [Publishing releases](releases.md).
+
 The catalogue foundation publishes measurements and sparse candidate pairs.
 Source association, scientific acceptance, and property-label selection remain
 explicit. An outer union preserves observations; it does not prove their identity.
@@ -14,7 +16,9 @@ flux, uncertainties, limit conventions, times, methods, and raw property evidenc
 products; matching defaults are not a complete observation selection.
 
 ```python
-from xmatcher import CatalogueResolver, write_observation_release, write_candidate_release
+from xmatcher import CatalogueResolver
+from xmatcher.releases.candidates import write_candidate_release
+from xmatcher.releases.observations import write_observation_release
 
 resolver = CatalogueResolver()
 sources = [
@@ -55,7 +59,6 @@ candidates = write_candidate_release(
     "releases/candidates-1",
     sources,
     radius_arcsec=3.0,
-    memory_budget_bytes=64 * 1024 * 1024,
     provenance={"observation_release_id": observations["release_id"]},
 )
 ```
@@ -74,38 +77,42 @@ release directory holds:
   `sep_arcsec` and `evaluation_epoch_jyear`, sorted by (`source_id`,
   `candidate_id`); within each survey pair the source side is the
   lexicographically smaller namespace;
-- `manifest.json`: schema `xmatch.candidates.release.v2`, counts, file
-  checksums (`sha256:<hex>`), the sorted `input_release_ids`, the search
+- `manifest.json`: schema `xmatch.candidates.release.v2`, counts, each file's
+  content digest and byte checksum (`sha256:<hex>`), the sorted `input_release_ids`, the search
   parameters (`radius_arcsec`, `target_epoch`, sorted `survey_pairs`),
   `association_state: "unevaluated_candidates"`, the supplied provenance,
-  execution statistics, and a `release_id` (the schema name plus the SHA-256 of
-  the manifest without its execution statistics). Pairs carry no score, so the
-  manifest declares no score semantics.
+  execution statistics, and a `release_id` derived from the content (see
+  [Release identity](releases.md#release-identity)). Pairs carry no score, so
+  the manifest declares no score semantics.
 
 Namespaced source IDs distinguish identical native IDs in different releases.
 `candidate_count` is graph degree, not confidence or the number of physical objects.
-`verify_candidate_release` rechecks checksums, counts, endpoint references and
-the release ID, and the documented invariants: `input_release_ids` are sorted
-and unique, every source belongs to one of them, `survey_pairs` are sorted,
+`verify_candidate_release` rechecks checksums, content digests, exact columns,
+counts, endpoint references and the release ID, and the documented invariants:
+both tables are sorted as above without a null or repeated ID, every source has
+valid coordinates, `input_release_ids` are sorted and unique, every source belongs to one of them, `survey_pairs` are sorted,
 unique (smaller, larger) pairs of them, the radius is finite and in
 (0, 648000] arcsec, each pair's source side has the smaller namespace and
 belongs to a declared survey pair, every separation is finite and within the
 radius, `target_epoch` is null or a finite positive Julian year, and every
-row's `evaluation_epoch_jyear` is that target epoch.
+row's `evaluation_epoch_jyear` is that target epoch. Without a target epoch it
+recomputes every separation. Every failure is a `ReleaseError`.
 
 ## Candidate scope and association alternatives
 
 Candidate generation runs `matcher="sky"`, `find="all"` and
-`fallback_policy="error"` on the local partitioned spill engine. The matching
-budget controls its batch memory proxy; it does not guarantee resident memory
-for Polars scans, sorting, or graph inference. Pair outputs avoid the N-survey
+`require_motion=True` on the local partitioned spill engine.
+`memory_budget_bytes` (1 GiB by default) bounds the rows and pairs of each
+batch; it does not guarantee resident memory for Polars scans, sorting, or
+graph inference. More estimated pairs than the budget holds are a warning, and
+more than the free disk holds an error. Pair outputs avoid the N-survey
 Cartesian product. `survey_pairs` can explicitly restrict the searched release
 pairs; omitted pairs are outside the release's candidate scope.
 
 `target_epoch` aligns coordinates before repartitioning. A source that declares
 neither an epoch nor proper motions is taken to be at the target epoch. Rows
 at another epoch without finite motion, and rows of a moving source without
-any epoch, fail (candidate generation runs with `fallback_policy="error"`). The search radius
+any epoch, fail (candidate generation runs with `require_motion=True`). The search radius
 still needs to cover the caller's declared astrometric/physical uncertainty.
 Raw astrometry remains in the inventory; pair records carry the evaluation epoch.
 
@@ -119,7 +126,7 @@ validates declared frames instead of comparing incompatible coordinates.
 
 ```python
 import polars as pl
-from xmatcher import normalize_candidate_hypotheses
+from xmatcher.releases.candidates import normalize_candidate_hypotheses
 
 sources = pl.scan_parquet("releases/candidates-1/sources.parquet")
 pairs = pl.scan_parquet("releases/candidates-1/candidates.parquet")

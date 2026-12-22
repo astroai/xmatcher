@@ -25,11 +25,9 @@ The driver joins the first of these that is set:
 4. With none of them, a private cluster on this machine.
 
 A cluster the driver cannot join (unreachable, another Ray or Python, a
-refused token) is an error for every Ray engine, whatever `--fallback-policy`
-says. An address given as `host:port` must accept a connection within 10 s.
-A distributed run never becomes a local one without you asking for it.
-`--fallback-policy warn` only lets `engine="ray"` run on one machine when a
-private local cluster cannot start.
+refused token) is an error for every Ray engine: a distributed run never
+becomes a local one without you asking for it. An address given as `host:port`
+must accept a connection within 10 s.
 
 If the calling program already ran `ray.init`, xmatcher uses that session as
 it is and skips the checks below.

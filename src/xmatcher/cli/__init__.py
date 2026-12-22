@@ -5,8 +5,8 @@ help and the shell completion scripts are generated from it.  ``xmatcher
 CAT1 CAT2 ...`` without a command keyword runs ``match``.
 
 Exit statuses: 0 success; 1 the operation failed; 2 usage error (invalid
-option, option combination or configuration); 130 interrupted.  The check
-commands (``qa-hats``, ``qa-match``, ``doctor``) exit 1 when the check fails.
+option, option combination or configuration); 130 interrupted; 141 the reader
+of standard output went away.  The check commands (``qa-hats``, ``qa-match``, ``doctor``) exit 1 when the check fails.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ import sys
 from collections.abc import Sequence
 
 from . import catalogues, completion, doctor, hats, match
-from .common import EXIT_OK, Command, add_global_options, new_parser
+from .common import EXIT_OK, Command, add_global_options, new_parser, pipe_closed
 
 TAGLINE = (
     "Cross-match two or more astronomical catalogues: local files, HATS\n"
@@ -203,11 +203,23 @@ def split_subcommand(argv: Sequence[str]) -> tuple[str | None, list[str]]:
 def main(argv: list[str] | None = None) -> int:
     """Entry point for the ``xmatcher`` console script and ``python -m xmatcher``.
 
-    ``xmatcher --help`` prints the commands; ``xmatcher --help-all`` every
-    command's full help; ``xmatcher COMMAND ...`` runs the :data:`COMMANDS`
-    entry; anything else runs ``match`` (``xmatcher CAT1 CAT2``).
+    ``xmatcher`` and ``xmatcher --help`` print the commands; ``xmatcher
+    --help-all`` every command's full help; ``xmatcher COMMAND ...`` runs the
+    :data:`COMMANDS` entry; anything else runs ``match`` (``xmatcher CAT1
+    CAT2``).
     """
-    argv_list = list(argv) if argv is not None else sys.argv[1:]
+    try:
+        status = _run(list(argv) if argv is not None else sys.argv[1:])
+        sys.stdout.flush()
+    except BrokenPipeError:
+        return pipe_closed()
+    return status
+
+
+def _run(argv_list: list[str]) -> int:
+    if not argv_list:
+        build_top_parser().print_help()
+        return EXIT_OK
     cmd, remaining = split_subcommand(argv_list)
     if cmd is None:
         positional = any(not tok.startswith("-") for tok in argv_list)

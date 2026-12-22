@@ -20,6 +20,29 @@ def check_tag(tag: str, version: str) -> None:
     _require(tag == expected, f"release tag {tag!r} does not match project version {expected!r}")
 
 
+def check_release_text(root: Path, version: str) -> None:
+    """Require the package version, a dated changelog section and the release notes."""
+    source = (root / "src/xmatcher/__init__.py").read_text()
+    found = re.search(r'^__version__ = "(.*)"$', source, re.MULTILINE)
+    _require(
+        found is not None and found[1] == version,
+        f"xmatcher.__version__ is {found[1] if found else 'missing'}, not {version}",
+    )
+    changelog = (root / "CHANGELOG.md").read_text()
+    heading = rf"^## \[{re.escape(version)}\] — \d{{4}}-\d{{2}}-\d{{2}}$"
+    _require(
+        re.search(heading, changelog, re.MULTILINE) is not None,
+        f"CHANGELOG.md has no section '## [{version}] — YYYY-MM-DD'",
+    )
+    pending = re.search(r"^## \[Unreleased\]\n(.*?)(?=^## )", changelog, re.MULTILINE | re.DOTALL)
+    _require(
+        pending is None or not pending[1].strip(),
+        f"CHANGELOG.md still lists changes under [Unreleased]; move them to [{version}]",
+    )
+    notes = release_notes_path(root, version)
+    _require(notes.is_file(), f"release notes are missing: {notes.relative_to(root)}")
+
+
 def release_notes_path(root: Path, version: str) -> Path:
     """GitHub release notes that the CI release job attaches for *version*."""
     return root / "docs" / "archive" / f"release-{version}.md"
@@ -28,7 +51,7 @@ def release_notes_path(root: Path, version: str) -> Path:
 def package_files(root: Path) -> list[Path]:
     return sorted(
         path
-        for pattern in ("**/*.py", "*.yaml", "fixtures/*.json")
+        for pattern in ("**/*.py", "*.yaml", "py.typed", "releases/fixtures/*.json")
         for path in (root / "src/xmatcher").glob(pattern)
     )
 
@@ -59,9 +82,6 @@ def required_sdist_files(
         ("docs", "*.md"),
         ("docs", "*.csv"),
         ("docs", "*.png"),
-        ("docs/archive", "*.md"),
-        ("docs/archive", "*.csv"),
-        ("docs/archive", "*.png"),
         ("scripts", "*.py"),
         ("scripts", "*.sh"),
         ("scripts/canfar", "*.py"),
@@ -242,8 +262,7 @@ def main() -> None:
         project = tomllib.load(stream)["project"]
     if args.tag is not None:
         check_tag(args.tag, project["version"])
-        notes = release_notes_path(root, project["version"])
-        _require(notes.is_file(), f"release notes are missing: {notes.relative_to(root)}")
+        check_release_text(root, project["version"])
     artifacts = list(args.dist.glob("*.whl"))
     _require(len(artifacts) == 1, f"expected one wheel in {args.dist}, found {artifacts}")
     wheel_path = artifacts[0]

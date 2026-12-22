@@ -26,7 +26,7 @@ import numpy as np
 import polars as pl
 
 from . import _torchsky
-from .exceptions import CrossMatchError
+from .exceptions import CrossMatchError, InputError
 from .positions import (
     _MAX_RADIUS_ARCSEC,
     _chord_to_arcsec,
@@ -67,7 +67,8 @@ def _likelihood_ratio_scoring(
     ``Q = lr_q`` as the prior completeness. Candidates pass a chi-square gate
     (p = 1e-4) and the ``radius_arcsec`` ceiling. A right row is the
     counterpart of at most one left row (exclusive posteriors), which matters
-    in crowded fields only. With ``lr_color_column`` the photometric feature
+    in crowded fields only. Without ``lr_q``, ``Q`` is fitted by maximum
+    marginal likelihood. With ``lr_color_column`` the photometric feature
     is the colour ``right magnitude - left[lr_color_column]``
     (:func:`_lr_photometric_term`). torchsky searches with each pair's own
     gate, so no engine search precedes it. Both catalogues need positional
@@ -90,6 +91,7 @@ def _likelihood_ratio_scoring(
         left=left,
         color_column=spec.lr_color_column,
         label=right_src.name,
+        left_label=left_src.name,
     )
     terms: tuple = () if term is None else (term,)
 
@@ -109,7 +111,14 @@ def _likelihood_ratio_scoring(
             astrometry=catalogs.Astrometry.from_errors(axis, axis),
         )
 
-    q = min(max(float(spec.lr_q), 1e-9), 1.0 - 1e-9)
+    q = "em" if spec.lr_q is None else min(max(spec.lr_q, 1e-9), 1.0 - 1e-9)
+    if spec.lr_q is None and left.height < _FEW_SOURCES:
+        logger.warning(
+            "'%s' has only %d sources to fit the counterpart fraction from; set lr_q when it "
+            "is known.",
+            left_src.name,
+            left.height,
+        )
     res = catalogs.associate(
         catalogue(left, left_src),
         catalogue(right, right_src),
@@ -128,9 +137,11 @@ def _likelihood_ratio_scoring(
     if li.size == 0:
         return empty
     logger.info(
-        "LR match: %d candidates for %d primary sources, median reliability=%.3f.",
+        "LR match: %d candidates for %d primary sources, counterpart fraction %.3f, "
+        "median reliability %.3f.",
         li.size,
         np.unique(li).size,
+        float(res.completeness),
         float(np.median(reliability)),
     )
     if spec.find == "best":
@@ -144,9 +155,49 @@ def _likelihood_ratio_scoring(
     return li[order], rj[order], sep[order], log_lr[order], reliability[order]
 
 
+# Below this many sources (or candidate pairs), a fraction fitted to them is
+# poorly constrained: a warning.
+_FEW_SOURCES = 50
+
 # Fewest finite values a photometric term is learnt from; below it the
 # likelihood ratio stays positional (logged), as torchsky's EM needs a population.
 _LR_MIN_VALUES = 10
+
+
+# The range of any real magnitude; values beyond it are missing-value codes.
+_MAGNITUDE_RANGE = (-30.0, 50.0)
+
+
+def _magnitudes(frame: pl.DataFrame, column: str, name: str) -> np.ndarray:
+    """``column`` as magnitudes, NaN where missing.
+
+    Values outside :data:`_MAGNITUDE_RANGE` are codes for a missing
+    measurement (99, -999): they count as missing (a warning). A column with
+    mostly such values does not hold magnitudes, which is an error.
+    """
+    values = frame[column].cast(pl.Float64).to_numpy(writable=True)
+    finite = np.isfinite(values)
+    low, high = _MAGNITUDE_RANGE
+    odd = finite & ((values < low) | (values > high))
+    n_odd, n_finite = int(odd.sum()), int(finite.sum())
+    if 2 * n_odd > n_finite:
+        raise InputError(
+            f"'{column}' of '{name}' does not hold magnitudes: {n_odd} of its {n_finite} values "
+            f"are outside {low:g} to {high:g}. Convert fluxes to magnitudes first.",
+            source=name,
+        )
+    if n_odd:
+        logger.warning(
+            "'%s': %d of %d values of '%s' are outside %g to %g and count as missing.",
+            name,
+            n_odd,
+            n_finite,
+            column,
+            low,
+            high,
+        )
+        values[odd] = np.nan
+    return values
 
 
 def _lr_histogram_edges(lo: float, hi: float, n_values: int):
@@ -166,6 +217,7 @@ def _lr_photometric_term(
     left: pl.DataFrame | None = None,
     color_column: str | None = None,
     label: str = "secondary",
+    left_label: str = "primary",
 ):
     """The :class:`torchsky.catalogs.HistogramRatio` term of one secondary catalogue.
 
@@ -175,22 +227,17 @@ def _lr_photometric_term(
     left[color_column]`` (for example W1 - G), whose counterpart and
     background distributions are both learnt from the candidate pairs.
 
-    Returns ``None`` (and logs) when the magnitude column is missing or has
-    fewer than :data:`_LR_MIN_VALUES` finite values: the likelihood ratio is
-    then positional. A ``color_column`` absent from the primary is an error.
+    Returns ``None`` (and logs) when a column has fewer than
+    :data:`_LR_MIN_VALUES` finite values: the likelihood ratio is then
+    positional.
     """
     if magnitude_column is None:
         return None
-    right_values = (
-        right[magnitude_column].cast(pl.Float64).to_numpy()
-        if magnitude_column in right.columns
-        else None
-    )
-    finite_right = right_values[np.isfinite(right_values)] if right_values is not None else None
-    if finite_right is None or finite_right.size < _LR_MIN_VALUES:
+    right_values = _magnitudes(right, magnitude_column, label)
+    finite_right = right_values[np.isfinite(right_values)]
+    if finite_right.size < _LR_MIN_VALUES:
         logger.warning(
-            "Photometric column '%s' is missing from '%s' or has fewer than %d finite "
-            "values; its likelihood ratio uses positions only.",
+            "'%s' of '%s' has fewer than %d values; its likelihood ratio uses positions only.",
             magnitude_column,
             label,
             _LR_MIN_VALUES,
@@ -201,11 +248,8 @@ def _lr_photometric_term(
             float(finite_right.min()), float(finite_right.max()), finite_right.size
         )
         return catalogs.HistogramRatio(_ts_tensor(right_values), [edges])
-    if left is None or color_column not in left.columns:
-        raise CrossMatchError(
-            f"lr_color_column='{color_column}' is not a column of the primary catalogue"
-        )
-    left_values = left[color_column].cast(pl.Float64).to_numpy()
+    assert left is not None
+    left_values = _magnitudes(left, color_column, left_label)
     finite_left = left_values[np.isfinite(left_values)]
     if finite_left.size < _LR_MIN_VALUES:
         logger.warning(
@@ -499,21 +543,29 @@ _PHOT_BACKGROUND_PAIRS = 20_000
 _PHOT_BACKGROUND_BIN = 0.1
 
 
-def _isotonic_decreasing(values: np.ndarray, weights: np.ndarray) -> np.ndarray:
-    """Weighted least-squares non-increasing fit (pool adjacent violators)."""
-    means: list[float] = []
-    sums: list[float] = []
-    sizes: list[int] = []
-    for value, weight in zip(values.tolist(), weights.tolist(), strict=True):
-        means.append(value)
-        sums.append(weight)
-        sizes.append(1)
-        while len(means) > 1 and means[-2] < means[-1]:
-            w = sums[-2] + sums[-1]
-            m = (means[-2] * sums[-2] + means[-1] * sums[-1]) / w if w > 0 else means[-1]
-            n = sizes[-2] + sizes[-1]
-            means[-2:], sums[-2:], sizes[-2:] = [m], [w], [n]
-    return np.repeat(np.asarray(means, dtype=float), sizes)
+def _true_fraction(observed: np.ndarray, background: np.ndarray) -> np.ndarray:
+    """``(observed - background) / observed`` per bin, fitted non-increasing, in [0, 1].
+
+    Adjacent bins that would increase are pooled (their counts are summed),
+    before anything is clipped, so a fluctuation in one bin is balanced by
+    its neighbours. An empty bin has no pairs to score but its expected
+    background counts in the pool.
+    """
+    pools: list[tuple[float, float, int]] = []
+
+    def fraction(pool: tuple[float, float, int]) -> float:
+        n_obs, n_bg, _ = pool
+        if n_obs > 0:
+            return (n_obs - n_bg) / n_obs
+        return -math.inf if n_bg > 0 else 0.0
+
+    for n_obs, n_bg in zip(observed.tolist(), background.tolist(), strict=True):
+        pools.append((n_obs, n_bg, 1))
+        while len(pools) > 1 and fraction(pools[-2]) < fraction(pools[-1]):
+            (o1, b1, k1), (o2, b2, k2) = pools[-2:]
+            pools[-2:] = [(o1 + o2, b1 + b2, k1 + k2)]
+    fitted = np.array([fraction(pool) for pool in pools])
+    return np.clip(np.repeat(fitted, [size for *_, size in pools]), 0.0, 1.0)
 
 
 def _compute_auf_probabilities(
@@ -531,8 +583,8 @@ def _compute_auf_probabilities(
     surface density ``n_bg`` around every primary: ``B(r) = N_1 n_bg
     pi (r_hi^2 - r_lo^2)`` per bin.  The fraction of true pairs in a bin is
     ``(H - B) / H``, fitted non-increasing in ``r`` (the counterpart surface
-    density falls with separation for any unimodal positional error), and
-    each pair gets its bin's value.  ``n_bg`` is counted in the annulus
+    density falls with separation for any unimodal positional error;
+    :func:`_true_fraction`), and each pair gets its bin's value.  ``n_bg`` is counted in the annulus
     ``[R, max(5 R, R + 10")]`` around every primary, so it follows the
     secondary's density inside the primary's footprint.
 
@@ -558,9 +610,14 @@ def _compute_auf_probabilities(
     edges = np.linspace(0.0, radius, n_bins + 1)
     observed, _ = np.histogram(np.minimum(seps, radius), bins=edges)
     background = left.height * n_bg * math.pi * (edges[1:] ** 2 - edges[:-1] ** 2)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        excess = np.where(observed > 0, (observed - background) / observed, 0.0)
-    fitted = np.clip(_isotonic_decreasing(np.clip(excess, 0.0, 1.0), observed.astype(float)), 0, 1)
+    if seps.size < _FEW_SOURCES:
+        logger.warning(
+            "matcher=%r measures the counterparts' separations from the data, and %d candidate "
+            "pairs are too few for reliable probabilities.",
+            spec.matcher,
+            seps.size,
+        )
+    fitted = _true_fraction(observed, background)
     bin_of = np.clip(np.searchsorted(edges, seps, side="right") - 1, 0, n_bins - 1)
     return fitted[bin_of], n_bg
 
@@ -628,6 +685,7 @@ def _phot_log_ratio(
     column: str,
     left_idx: np.ndarray,
     right_idx: np.ndarray,
+    names: tuple[str, str],
 ) -> tuple[np.ndarray, int]:
     """``log P(dm | same) - log P(dm | random)`` of ``column`` for each pair.
 
@@ -641,8 +699,8 @@ def _phot_log_ratio(
 
     Returns ``(log_ratio, n_missing)``.
     """
-    all_left = left[column].cast(pl.Float64).to_numpy()
-    all_right = right[column].cast(pl.Float64).to_numpy()
+    all_left = _magnitudes(left, column, names[0])
+    all_right = _magnitudes(right, column, names[1])
     dm = all_left[left_idx] - all_right[right_idx]
     present = np.isfinite(dm)
     out = np.zeros(dm.size, dtype=float)
@@ -685,10 +743,10 @@ def _macauff_score(
 
     ``logit(macauff_prob) = logit(auf_prob) + sum_i log LR_i``, where
     ``auf_prob`` is :func:`_compute_auf_probabilities` and ``LR_i`` the
-    magnitude-difference likelihood ratio of each ``macauff_flux_columns``
+    magnitude-difference likelihood ratio of each ``macauff_magnitude_columns``
     column (:func:`_phot_log_ratio`), computed in log space so a large
-    magnitude mismatch is never neutralised by underflow.  Without flux
-    columns it is ``auf_prob``.  A pair missing a magnitude has no evidence
+    magnitude mismatch is never neutralised by underflow.  Without
+    magnitude columns it is ``auf_prob``.  A pair missing a magnitude has no evidence
     from that column.  Inspired by macauff (Wilson & Naylor 2018), with the
     empirical radial model of ``matcher="auf"``.
     """
@@ -698,8 +756,10 @@ def _macauff_score(
     with np.errstate(divide="ignore"):
         log_odds = np.log(auf_prob) - np.log1p(-auf_prob)
     medians = []
-    for column in spec.macauff_flux_columns:
-        log_lr, missing = _phot_log_ratio(left, right, column, left_idx, right_idx)
+    for column in spec.macauff_magnitude_columns:
+        log_lr, missing = _phot_log_ratio(
+            left, right, column, left_idx, right_idx, (left_src.name, right_src.name)
+        )
         if missing:
             logger.info(
                 "macauff: %d of %d candidate pairs lack '%s' on a side; no evidence from it.",
@@ -797,7 +857,9 @@ def _bayesian_qualify(
 
     log_lr = None
     for column in spec.prior_columns:
-        term, missing_pairs = _phot_log_ratio(left, right, column, left_idx, right_idx)
+        term, missing_pairs = _phot_log_ratio(
+            left, right, column, left_idx, right_idx, (left_src.name, right_src.name)
+        )
         if missing_pairs:
             logger.info(
                 "p_match: %d of %d pairs lack '%s' on a side; no evidence from it.",

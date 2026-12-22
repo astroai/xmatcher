@@ -505,7 +505,10 @@ def test_cds_xmatch_rejects_unsupported_semantics_before_importing_optional_clie
 
 
 def test_tap_without_projection_selects_all_columns():
-    from xmatcher.remote_tap import _select_columns
+    from xmatcher.remote_tap import _select_columns, _table_ref
+
+    assert _table_ref("gaiadr3.gaia_source") == "gaiadr3.gaia_source"
+    assert _table_ref("II/349/ps1") == '"II/349/ps1"'
 
     src = CatalogueSource(
         name="tap",
@@ -658,6 +661,51 @@ def test_cds_download_retries_transient_http_errors(monkeypatch):
     assert out["source_id"].to_list() == [1]
     assert len(calls) == 2
     assert created["timeout"] == tap.READ_TIMEOUT_S
+
+
+def _vizier(monkeypatch, answer):
+    """A VizieR whose ``query_region`` answers ``answer(center)``, a list of tables."""
+
+    class FakeVizier:
+        def __init__(self, **kwargs):
+            pass
+
+        def query_region(self, center, *, radius, catalog):
+            return answer(center)
+
+    fake_module = types.ModuleType("astroquery.vizier")
+    fake_module.Vizier = FakeVizier
+    monkeypatch.setitem(sys.modules, "astroquery.vizier", fake_module)
+    return CatalogueSource(
+        name="viz",
+        is_local=False,
+        access_identifier="I/355/gaiadr3",
+        access_method="cds_xmatch",
+        ra_column="RA_ICRS",
+        dec_column="DE_ICRS",
+    )
+
+
+@pytest.mark.parametrize("columns", [None, ["Source"]])
+@pytest.mark.parametrize("join_type, rows", [("1and2", 0), ("all1", 2)])
+def test_a_vizier_region_without_rows_is_an_empty_catalogue(
+    cm, monkeypatch, columns, join_type, rows
+):
+    src = _vizier(monkeypatch, lambda center: [])
+    local = pl.DataFrame({"id": [1, 2], "ra": [10.0, 200.0], "dec": [5.0, 5.0]})
+    out = cm.crossmatch(local, src, join_type=join_type, engine="fast", columns_2=columns)
+    assert out.height == rows
+    assert {"RA_ICRS", "DE_ICRS", "sep_arcsec", *(columns or [])} <= set(out.columns)
+
+
+def test_vizier_cones_without_rows_do_not_hide_the_others(cm, monkeypatch):
+    from astropy.table import Table
+
+    star = Table({"RA_ICRS": [200.0], "DE_ICRS": [5.0], "Gmag": [12.5]})
+    src = _vizier(monkeypatch, lambda center: [star] if center.ra.deg > 100 else [])
+    local = pl.DataFrame({"id": [1, 2], "ra": [10.0, 200.0], "dec": [5.0, 5.0]})
+    out = cm.crossmatch(local, src, engine="fast")
+    assert out.select("id", "Gmag").rows() == [(2, 12.5)]
 
 
 # ------------------------------------------------------- sharded remote cones
@@ -865,7 +913,7 @@ def test_match_route_names_the_path_the_match_takes(cm, monkeypatch, tmp_path):
     )
     resolve = cm.catalogues.resolve_source
 
-    def resolve_xmatch(value, overrides):
+    def resolve_xmatch(value, overrides, **_):
         return xmatch if isinstance(value, str) and value == "xmatch" else resolve(value, overrides)
 
     monkeypatch.setattr(cm.catalogues, "resolve_source", resolve_xmatch)

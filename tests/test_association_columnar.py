@@ -13,8 +13,8 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from xmatcher import release_io
-from xmatcher.association import (
+from xmatcher.releases import release_io
+from xmatcher.releases.association import (
     ASSOCIATION_COMPONENT_DELTA_SCHEMA_VERSION,
     AssociationComponent,
     AssociationComponentDeltaKind,
@@ -196,7 +196,7 @@ def test_deltas_equal_the_reference_rules_on_random_releases(tmp_path) -> None:
     parent_dir = _release(tmp_path, "parent", parent_edges)
     parent = construct_association_components(parent_dir, included_decisions=selected, **endpoints)
     write_association_component_release(parent, parent_dir, tmp_path / "parent-components")
-    from xmatcher.association import load_association_release_manifest
+    from xmatcher.releases.association import load_association_release_manifest
 
     current_dir = _release(
         tmp_path,
@@ -243,7 +243,7 @@ def test_member_in_two_components_is_refused_past_the_memory_bucket(
     tmp_path, small_buckets
 ) -> None:
     release_dir = _release(tmp_path, "release", [("s1", "c1")])
-    from xmatcher.association import load_association_release_manifest
+    from xmatcher.releases.association import load_association_release_manifest
 
     release_id = load_association_release_manifest(release_dir).release_id
     members = [AssociationComponentMember("cat:a", f"m{index}") for index in range(40)]

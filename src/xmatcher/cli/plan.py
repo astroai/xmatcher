@@ -21,8 +21,6 @@ from ..exceptions import OptionError, UnknownOptionError
 from .common import Console
 
 if TYPE_CHECKING:
-    import polars as pl
-
     from ..crossmatch import CrossMatch
     from ..sources import CatalogueSource
 
@@ -45,22 +43,9 @@ def _hats_properties(src: CatalogueSource) -> dict[str, str]:
 
 def _rows(src: CatalogueSource) -> int | None:
     """The input's row count, from metadata where the format has it."""
-    import polars as pl  # noqa: PLC0415
+    from ..io_utils import count_rows  # noqa: PLC0415
 
-    from ..io_utils import FITS_SUFFIXES  # noqa: PLC0415
-
-    if src.is_local and src.path is not None:
-        suffix = src.path.suffix.lower()
-        if suffix in FITS_SUFFIXES:
-            from astropy.io import fits  # noqa: PLC0415
-
-            return int(fits.getheader(src.path, 1).get("NAXIS2", 0))
-        return int(src.lazy().select(pl.len()).collect().item())
-    if src.access_method == "hats":
-        nrows = _hats_properties(src).get("hats_nrows")
-        if nrows is not None:
-            return int(nrows)
-    return src.expected_hats_nrows
+    return count_rows(src.path) if src.path is not None else src.expected_hats_nrows
 
 
 def _file_bytes(src: CatalogueSource) -> int | None:
@@ -73,19 +58,6 @@ def _file_bytes(src: CatalogueSource) -> int | None:
     return None
 
 
-def _empty_frame(src: CatalogueSource) -> pl.DataFrame:
-    """A zero-row frame with the columns and types the match reads from ``src``."""
-    import polars as pl  # noqa: PLC0415
-
-    from ..io_utils import FITS_SUFFIXES, read_fits_batches  # noqa: PLC0415
-
-    assert src.path is not None
-    if src.path.suffix.lower() in FITS_SUFFIXES:
-        schema, _ = read_fits_batches(src.path, mask_invalid=True)
-        return pl.DataFrame(schema.empty_table())
-    return src.lazy().head(0).collect()
-
-
 def _output_schema(
     cm: CrossMatch,
     sources: Sequence[CatalogueSource],
@@ -94,6 +66,8 @@ def _output_schema(
     route: str,
 ) -> tuple[list[dict[str, str]] | None, str | None]:
     """``(columns, None)``, or ``(None, why the columns are not known yet)``."""
+    import polars as pl  # noqa: PLC0415
+
     from .match import run_match  # noqa: PLC0415
 
     if route in ("ray-union", "ray-anchor"):
@@ -111,7 +85,7 @@ def _output_schema(
             assert src.path is not None
             target = Path(tmp) / str(i) / f"{src.path.stem}.parquet"
             target.parent.mkdir()
-            _empty_frame(src).write_parquet(target)
+            pl.DataFrame(schema=src.schema()).write_parquet(target)
             empties.append(str(target))
         # The empty run's warnings (nothing to train on, no pairs) are not the run's.
         package_logger.setLevel(logging.ERROR)

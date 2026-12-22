@@ -8,6 +8,7 @@ command needs them.
 from __future__ import annotations
 
 import argparse
+import difflib
 import logging
 import math
 import os
@@ -18,7 +19,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from .. import __version__
 from ..exceptions import ConfigError, CrossMatchError, OptionError, UnknownOptionError
@@ -35,6 +36,9 @@ EXIT_OK = 0
 EXIT_FAILURE = 1
 EXIT_USAGE = 2
 EXIT_INTERRUPTED = 130
+#: The reader of standard output went away (``xmatcher ... | head``), as a
+#: shell reports a program that SIGPIPE ended.
+EXIT_PIPE_CLOSED = 141
 
 # Match ANSI CSI sequences (colour, bold, dim, reset, …).  Used by the
 # ``pad`` / ``visible_len`` helpers so column widths in coloured tables
@@ -61,6 +65,31 @@ class HelpFormatter(argparse.RawDescriptionHelpFormatter, argparse.ArgumentDefau
         return help_text
 
 
+class Parser(argparse.ArgumentParser):
+    """Reports a usage error in one line, naming the option that was probably meant."""
+
+    def parse_args(self, args=None, namespace=None) -> Any:  # type: ignore[override]
+        parsed, extra = self.parse_known_args(args, namespace)
+        if extra:
+            self.error(self._unknown(extra))
+        return parsed
+
+    def _unknown(self, extra: Sequence[str]) -> str:
+        option = next((item.partition("=")[0] for item in extra if item.startswith("-")), None)
+        if option is None:
+            return f"unexpected argument {extra[0]!r}"
+        known = [name for name in self._option_string_actions if name.startswith("--")]
+        close = difflib.get_close_matches(option, known, n=2, cutoff=0.75)
+        word = option.lstrip("-")
+        if len(word) > 2:
+            close += [name for name in known if word in name and name not in close]
+        hint = f"; did you mean {' or '.join(close[:3])}?" if close else ""
+        return f"unknown option {option}{hint}"
+
+    def error(self, message: str) -> NoReturn:
+        self.exit(EXIT_USAGE, f"{self.prog}: error: {message}\nSee `{self.prog} --help`.\n")
+
+
 def new_parser(prog: str, **kwargs) -> argparse.ArgumentParser:
     """An ``ArgumentParser`` for one subcommand.
 
@@ -68,7 +97,7 @@ def new_parser(prog: str, **kwargs) -> argparse.ArgumentParser:
     would otherwise be a hidden second spelling of ``--match-radius-arcsec``.
     """
     kwargs.setdefault("formatter_class", argparse.RawDescriptionHelpFormatter)
-    return argparse.ArgumentParser(prog=prog, allow_abbrev=False, **kwargs)
+    return Parser(prog=prog, allow_abbrev=False, **kwargs)
 
 
 def visible_len(s: str) -> int:
@@ -444,6 +473,13 @@ def load_crossmatch(config_file: str | Path | None, console: Console) -> CrossMa
         return None
 
 
+def pipe_closed() -> int:
+    """End quietly once the reader of standard output is gone; the exit status."""
+    # What is still buffered has nowhere to go: the interpreter flushes it on exit.
+    os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    return EXIT_PIPE_CLOSED
+
+
 def guarded(resolver: CatalogueResolver | None, console: Console, body: Callable[[], int]) -> int:
     """Run ``body()`` with the CLI's standard exception handlers and exit statuses.
 
@@ -451,8 +487,8 @@ def guarded(resolver: CatalogueResolver | None, console: Console, body: Callable
     (:class:`~xmatcher.OptionError`, :class:`~xmatcher.UnknownOptionError`)
     is a usage error (2); any other :class:`~xmatcher.CrossMatchError`, an
     I/O error or an unexpected exception is a failure (1); an interrupt is
-    130.  argparse's ``SystemExit`` (``-h``, ``--version``, usage errors)
-    passes through. An error naming an unknown source gets a "did you
+    130.  argparse's ``SystemExit`` (``-h``, ``--version``, usage errors) and a
+    closed output pipe pass through. An error naming an unknown source gets a "did you
     mean" hint from ``resolver``'s catalogue names.
     """
     try:
@@ -470,7 +506,7 @@ def guarded(resolver: CatalogueResolver | None, console: Console, body: Callable
     except KeyboardInterrupt:
         console.error("Interrupted.")
         return EXIT_INTERRUPTED
-    except SystemExit:
+    except (SystemExit, BrokenPipeError):
         raise
     except OSError as exc:
         # Missing inputs, permission problems and unreadable files are

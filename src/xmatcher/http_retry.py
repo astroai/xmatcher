@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import email.utils
+import http.client
 import random
+import shutil
 import time
+from collections.abc import Callable
 from datetime import UTC
+from typing import Any, BinaryIO
 
 #: Delay used when a throttling answer carries no usable ``Retry-After``.
 DEFAULT_DELAY_S = 1.0
@@ -15,6 +19,8 @@ BACKOFF_CAP_S = 60.0
 #: Largest fraction of a backoff wait added at random, so parallel workers
 #: throttled together do not all retry at the same instant.
 JITTER_FRACTION = 0.1
+#: Times a response body is requested before a dropped connection is an error.
+BODY_ATTEMPTS = 3
 
 
 def retry_after_seconds(value: str | None, *, now: float | None = None) -> float:
@@ -57,3 +63,31 @@ def backoff_sleep(delay: float, attempt: int) -> None:
     """
     wait = min(delay * (2**attempt), BACKOFF_CAP_S) + 0.1
     time.sleep(wait * (1.0 + random.uniform(0.0, JITTER_FRACTION)))
+
+
+def download(open_url: Callable[[], Any], out: BinaryIO, name: str) -> Any:
+    """Copy the body of ``open_url()`` to ``out``; returns the response headers.
+
+    The body is requested again, up to :data:`BODY_ATTEMPTS` times, when the
+    connection drops part-way.  ``http.client`` ends such a body like a
+    complete one, so its length is checked against ``Content-Length``.
+    Errors of ``open_url`` itself are not retried here.
+    """
+    problem = ""
+    for attempt in range(BODY_ATTEMPTS):
+        if attempt:
+            backoff_sleep(DEFAULT_DELAY_S, attempt - 1)
+        out.seek(0)
+        out.truncate()
+        with open_url() as response:
+            headers = response.headers
+            try:
+                shutil.copyfileobj(response, out, length=1 << 20)
+            except (http.client.HTTPException, OSError) as exc:
+                problem = str(exc) or type(exc).__name__
+                continue
+        expected = headers.get("Content-Length") if headers else None
+        if not expected or not str(expected).isdigit() or out.tell() == int(expected):
+            return headers
+        problem = f"received {out.tell()} of {expected} bytes"
+    raise OSError(f"truncated download of {name}: {problem}")

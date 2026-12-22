@@ -354,7 +354,7 @@ def test_pairwise_epochs_validation():
             spec,
             engine="fast",
         ).collect()
-    with pytest.raises(CrossMatchError, match="twomass': jdate"):
+    with pytest.raises(CrossMatchError, match="'twomass' has no column 'jdate'"):
         _match(gaia, twomass.drop("jdate"), spec)
     with pytest.raises(CrossMatchError, match="declare epoch or epoch_column"):
         _match(gaia, twomass, spec, epoch=None, epoch_column=None)
@@ -432,7 +432,7 @@ def test_target_epoch_converts_the_epoch_column(unit):
 
 
 def test_observation_inventory_converts_epochs():
-    from xmatcher.observations import source_inventory
+    from xmatcher.releases.observations import source_inventory
 
     frame = pl.DataFrame(
         {"designation": ["a"], "RAJ2000": [1.0], "DEJ2000": [2.0], "jdate": [J2000]}

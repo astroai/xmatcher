@@ -60,8 +60,12 @@ def test_detect_format(tmp_path: Path) -> None:
     assert detect_format("out.hats", output=True) == "hats"
     pq.write_table(_catalogue(10), tmp_path / "part.parquet")
     assert detect_format(tmp_path) == "parquet"
-    with pytest.raises(InputError):
+    assert detect_format("a.csv.gz") == "csv"
+    with pytest.raises(InputError, match=r"end its name in \.parquet"):
         detect_format("a.txt", output=True)
+    for name in ("a.fits.gz", "a.csv.gz", "a.parquet.gz"):
+        with pytest.raises(InputError, match="outputs are not compressed"):
+            detect_format(name, output=True)
 
 
 def test_parquet_fits_round_trip_keeps_types_and_nulls(tmp_path: Path) -> None:
@@ -189,7 +193,7 @@ def test_hats_needs_valid_positions_and_columns(tmp_path: Path) -> None:
         convert(tmp_path / "bad.parquet", tmp_path / "bad.hats")
     assert not (tmp_path / "bad.hats").exists()
     pq.write_table(pa.table({"x": [1.0], "y": [2.0]}), tmp_path / "nopos.parquet")
-    with pytest.raises(InputError, match="RA column"):
+    with pytest.raises(InputError, match="No RA/Dec columns recognised"):
         convert(tmp_path / "nopos.parquet", tmp_path / "nopos.hats")
     convert(tmp_path / "nopos.parquet", tmp_path / "pos.hats", ra_column="x", dec_column="y")
     assert (tmp_path / "pos.hats" / "hats.properties").read_text().count("hats_col_ra=x") == 1
@@ -277,7 +281,9 @@ def test_overwrite_replaces_trees_and_directories(tmp_path: Path) -> None:
         (pa.uint16(), [0, None, 65534]),
         (pa.uint8(), [0, None, 254]),
         (pa.int8(), [-128, None, 3]),
-        (pa.uint64(), [0, None, 2**63]),
+        (pa.uint16(), [0, None, 65535]),
+        (pa.uint32(), [0, None, 2**32 - 1]),
+        (pa.uint64(), [0, None, 2**63 - 1]),
     ],
 )
 def test_fits_integer_nulls_never_mask_real_values(
@@ -291,10 +297,78 @@ def test_fits_integer_nulls_never_mask_real_values(
 
     header = fits.getheader(tmp_path / "a.fits", 1)
     assert "TNULL1" in header and "TNULL2" not in header  # only the column with nulls
+    from astropy.table import Table
+
+    column = Table.read(tmp_path / "a.fits")["x"]
+    assert [None if m else int(v) for v, m in zip(column.data, column.mask, strict=True)] == values
     convert(tmp_path / "a.fits", tmp_path / "b.parquet")
     back = pq.read_table(tmp_path / "b.parquet")
     assert back.column("x").to_pylist() == values
     assert back.column("full").to_pylist() == [1, 2, 3]
+
+
+def test_fits_refuses_nulls_beside_the_largest_unsigned_values(tmp_path: Path) -> None:
+    pq.write_table(pa.table({"x": pa.array([None, 2**63], pa.uint64())}), tmp_path / "a.parquet")
+    with pytest.raises(InputError, match="holds nulls and values above"):
+        convert(tmp_path / "a.parquet", tmp_path / "a.fits")
+
+
+def test_fits_arrays_keep_their_nulls_and_values(tmp_path: Path) -> None:
+    """Null elements and null arrays, integers above 2**53, strings and one-element arrays."""
+    big = 2**53 + 1
+    columns = {
+        "ints": pa.array([[big, None], None, [3, 4]], pa.list_(pa.int64(), 2)),
+        "u16": pa.array([[65535, 0], [None, 1], [2, 3]], pa.list_(pa.uint16(), 2)),
+        "text": pa.array([["ab", "c"], ["def", ""], ["g", "h"]], pa.list_(pa.string(), 2)),
+        "one": pa.array([[big], [2], None], pa.list_(pa.int64(), 1)),
+        "flags": pa.array([[True, False], [False, True], [True, True]], pa.list_(pa.bool_(), 2)),
+    }
+    pq.write_table(pa.table(columns), tmp_path / "a.parquet")
+    convert(tmp_path / "a.parquet", tmp_path / "a.fits")
+    from astropy.table import Table
+
+    at = Table.read(tmp_path / "a.fits")
+    assert at["ints"].tolist() == [[big, None], [None, None], [3, 4]]
+    assert at["u16"].tolist() == [[65535, 0], [None, 1], [2, 3]]
+    assert at["one"].tolist() == [big, 2, None]
+    assert at["flags"].tolist() == columns["flags"].to_pylist()
+    convert(tmp_path / "a.fits", tmp_path / "b.parquet")
+    back = pq.read_table(tmp_path / "b.parquet")
+    assert back["text"].to_pylist() == columns["text"].to_pylist()
+    assert back["ints"].to_pylist() == [[big, None], [None, None], [3, 4]]
+
+
+def test_fits_array_shape_is_kept(tmp_path: Path) -> None:
+    from astropy.io import fits
+
+    image = np.arange(12, dtype=">i4").reshape(2, 2, 3)
+    column = fits.Column("m", "6J", dim="(3,2)", array=image)
+    fits.BinTableHDU.from_columns([column]).writeto(tmp_path / "a.fits")
+    convert(tmp_path / "a.fits", tmp_path / "b.fits")
+    assert np.array_equal(fits.getdata(tmp_path / "b.fits")["m"], image)
+
+
+@pytest.mark.parametrize(
+    ("table", "message"),
+    [
+        ({f"c{i}": [1] for i in range(1000)}, "at most 999 columns and this one has 1000"),
+        ({"δ": [1]}, "cannot hold the column name 'δ'"),
+        ({"": [1]}, "cannot hold the column name ''"),
+        ({"parts": [[1, 2], [3]]}, "cannot hold column 'parts' of type list"),
+    ],
+)
+def test_fits_refuses_what_it_cannot_hold(tmp_path: Path, table: dict, message: str) -> None:
+    pq.write_table(pa.table(table), tmp_path / "a.parquet")
+    with pytest.raises(InputError, match=message):
+        convert(tmp_path / "a.parquet", tmp_path / "a.fits")
+    assert [p.name for p in tmp_path.iterdir()] == ["a.parquet"]
+
+
+def test_fits_leaves_out_a_unit_it_cannot_hold(tmp_path: Path, caplog) -> None:
+    schema = pa.schema([pa.field("x", pa.int64(), metadata={"unit": "µJy"})])
+    pq.write_table(pa.table({"x": [1]}, schema=schema), tmp_path / "a.parquet")
+    convert(tmp_path / "a.parquet", tmp_path / "a.fits")
+    assert "'µJy' of column 'x'" in caplog.text
 
 
 def test_fits_integer_without_nulls_round_trips_the_minimum(tmp_path: Path) -> None:
@@ -410,3 +484,109 @@ def test_convert_rejects_invalid_numeric_options_before_reading(tmp_path, option
 
     with pytest.raises(OptionError, match=next(iter(option))):
         convert(tmp_path / "missing.parquet", tmp_path / "out.hats", **option)
+
+
+@pytest.mark.parametrize("suffix", [".fits", ".csv"])
+def test_dates_and_categories_are_written_as_strings(tmp_path: Path, suffix: str) -> None:
+    import datetime as dt
+
+    import polars as pl
+
+    from xmatcher.io_utils import scan_frame, write_frame
+
+    when = dt.datetime(2024, 5, 6, 7, 8, 9, 250000)
+    frame = pl.DataFrame(
+        {
+            "id": [1, 2],
+            "day": [dt.date(2024, 5, 6), None],
+            "when": [when, None],
+            "band": pl.Series(["g", None], dtype=pl.Categorical),
+            "none": [None, None],
+        }
+    )
+    write_frame(frame, tmp_path / f"match{suffix}")
+    frame.write_parquet(tmp_path / "a.parquet")
+    convert(tmp_path / "a.parquet", tmp_path / f"converted{suffix}")
+    for name in ("match", "converted"):
+        back = scan_frame(tmp_path / f"{name}{suffix}").collect()
+        assert back["day"].to_list() == ["2024-05-06", None]
+        assert back["when"].to_list() == ["2024-05-06T07:08:09.250000", None]
+        assert back["band"].to_list() == ["g", None]
+        assert back["none"].to_list() == [None, None]
+
+
+def test_convert_never_replaces_a_directory_with_other_files(tmp_path: Path) -> None:
+    pq.write_table(_catalogue(10), tmp_path / "a.parquet")
+    out = tmp_path / "out.hats"
+    out.mkdir()
+    (out / "notes.txt").write_text("keep me")
+    with pytest.raises(InputError, match=r"also holds 'notes\.txt'"):
+        convert(tmp_path / "a.parquet", out, overwrite=True)
+    assert (out / "notes.txt").read_text() == "keep me"
+
+
+def test_convert_expands_the_home_directory(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    pq.write_table(_catalogue(10), tmp_path / "a.parquet")
+    convert("~/a.parquet", "~/b.csv", columns=["id", "ra"])
+    assert (tmp_path / "b.csv").is_file()
+
+
+@pytest.mark.parametrize("name", ["a.fits", "a.csv"])
+def test_compressed_inputs_are_read(tmp_path: Path, name: str) -> None:
+    import gzip
+
+    from xmatcher import CrossMatch
+    from xmatcher.io_utils import scan_frame
+
+    pq.write_table(_catalogue(20).select(["id", "ra", "dec"]), tmp_path / "a.parquet")
+    convert(tmp_path / "a.parquet", tmp_path / name)
+    (tmp_path / f"{name}.gz").write_bytes(gzip.compress((tmp_path / name).read_bytes()))
+    convert(tmp_path / f"{name}.gz", tmp_path / "b.parquet")
+    assert pq.read_table(tmp_path / "b.parquet")["id"].to_pylist() == list(range(20))
+    assert scan_frame(tmp_path / f"{name}.gz").collect().height == 20
+    matched = CrossMatch().crossmatch(
+        str(tmp_path / f"{name}.gz"), str(tmp_path / "a.parquet"), radius_arcsec=0.1
+    )
+    assert matched.height >= 20
+    (tmp_path / f"cut.{name}.gz").write_bytes((tmp_path / f"{name}.gz").read_bytes()[:60])
+    with pytest.raises(InputError, match="Could not read"):
+        scan_frame(tmp_path / f"cut.{name}.gz").collect()
+
+
+def test_parquet_directory_keeps_the_columns_of_every_file_and_level(tmp_path: Path) -> None:
+    root = tmp_path / "ds"
+    for survey, table in {
+        "des": {"id": pa.array([1], pa.int32()), "mag": pa.array([20], pa.int64())},
+        "ps1": {"id": pa.array([2**40], pa.int64()), "mag": [21.5], "flag": ["ok"]},
+    }.items():
+        (root / f"survey={survey}").mkdir(parents=True)
+        pq.write_table(pa.table(table), root / f"survey={survey}" / "part0.parquet")
+    (root / "README.txt").write_text("two surveys")
+    (root / "_temporary").mkdir()
+    pq.write_table(pa.table({"id": [9]}), root / "_temporary" / "part0.parquet")
+    convert(root, tmp_path / "a.parquet")
+    assert pq.read_table(tmp_path / "a.parquet").to_pylist() == [
+        {"id": 1, "mag": 20.0, "flag": None, "survey": "des"},
+        {"id": 2**40, "mag": 21.5, "flag": "ok", "survey": "ps1"},
+    ]
+    convert(root, tmp_path / "b.parquet", columns=["survey", "id"])
+    assert pq.read_table(tmp_path / "b.parquet")["survey"].to_pylist() == ["des", "ps1"]
+    pq.write_table(pa.table({"id": ["text"]}), root / "part1.parquet")
+    with pytest.raises(InputError, match="do not agree on their column types"):
+        convert(root, tmp_path / "c.parquet")
+
+
+def test_convert_picks_one_of_several_fits_tables(tmp_path: Path) -> None:
+    from astropy.io import fits
+
+    tables = [
+        fits.BinTableHDU.from_columns([fits.Column("id", "K", array=[i])], name=name)
+        for i, name in enumerate(["STARS", "GALAXIES"])
+    ]
+    fits.HDUList([fits.PrimaryHDU(), *tables]).writeto(tmp_path / "a.fits")
+    with pytest.raises(InputError, match=r"2 tables, in HDUs 1 \(STARS\), 2 \(GALAXIES\)"):
+        convert(tmp_path / "a.fits", tmp_path / "a.parquet")
+    for hdu, expected in ((2, 1), ("STARS", 0)):
+        convert(tmp_path / "a.fits", tmp_path / "a.parquet", hdu=hdu, overwrite=True)
+        assert pq.read_table(tmp_path / "a.parquet")["id"].to_pylist() == [expected]

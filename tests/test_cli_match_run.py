@@ -110,12 +110,12 @@ def test_summary_json_describes_the_run(inputs, tmp_path, capsys):
     assert record["operation"] == "crossmatch"
     assert record["inputs"] == inputs[:2]
     assert record["output"] == str(out)
-    assert (record["rows"], record["pairs"], record["matched_fraction"]) == (2, 2, 1.0)
+    assert (record["rows"], record["pairs"], record["matched_fraction"]) == (2, 2, None)
     assert 0 < record["median_sep_arcsec"] <= record["max_sep_arcsec"] < 1
     assert record["qa_status"] == "PASS"
     assert record["wall_seconds"] > 0
     assert record["warnings"] == []
-    assert f"Results written to {out} in " in capsys.readouterr().err
+    assert f"2 rows written to {out} in " in capsys.readouterr().err
 
 
 def test_summary_json_on_stdout_needs_an_output_file(inputs, capsys):
@@ -150,7 +150,7 @@ def test_quiet_prints_no_summary_line(inputs, tmp_path, capsys):
     assert main(["match", *inputs[:2], "-q"]) == 0
     captured = capsys.readouterr()
     assert "sep_arcsec" in captured.out
-    assert "Matched" not in captured.err
+    assert captured.err == ""
 
 
 def test_no_clobber_refuses_an_existing_output(inputs, tmp_path, capsys):

@@ -12,6 +12,7 @@ N-way association (:mod:`xmatcher.nway`).
 
 from __future__ import annotations
 
+import logging
 import math
 
 import numpy as np
@@ -26,8 +27,10 @@ from .alignment import (
     _PROPAGATED_COV_NN,
     _astrometric_covariance_mas,
 )
-from .exceptions import CrossMatchError
+from .exceptions import CrossMatchError, InputError
 from .sources import CatalogueSource, position_error_to_arcsec_factor
+
+logger = logging.getLogger(__name__)
 
 # The largest angular radius on the sphere (180 degrees).
 _MAX_RADIUS_ARCSEC = 648_000.0
@@ -48,21 +51,36 @@ def _first_occurrence_indices(sorted_array: np.ndarray) -> np.ndarray:
 def _positional_error_arrays(
     df: pl.DataFrame, src: CatalogueSource
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Convert and validate declared RA/Dec errors before using them."""
+    """The declared RA/Dec errors in arcsec.
+
+    A missing (null, NaN) or negative error is the catalogue's default error,
+    and an error without one.
+    """
     factor = position_error_to_arcsec_factor(src.pos_err_units)
-    errors = tuple(
-        df[column].to_numpy().astype(float) * factor
+    ra_err, dec_err = (
+        df[column].cast(pl.Float64).to_numpy(writable=True) * factor
         for column in (src.ra_err_column, src.dec_err_column)
     )
-    for axis, values in zip(("RA", "Dec"), errors, strict=True):
-        bad = ~np.isfinite(values) | (values < 0.0)
-        if bad.any():
-            row = int(np.flatnonzero(bad)[0])
-            raise CrossMatchError(
-                f"Catalogue '{src.name}' has a non-finite or negative {axis} position error "
-                f"at row {row}."
+    bad = ~np.isfinite(ra_err) | (ra_err < 0.0) | ~np.isfinite(dec_err) | (dec_err < 0.0)
+    if bad.any():
+        default = _default_pos_error(src)
+        if default is None:
+            raise InputError(
+                f"'{src.name}': {int(bad.sum())} of {bad.size} rows have no usable positional "
+                f"error in {src.ra_err_column}/{src.dec_err_column} (first at row "
+                f"{int(np.flatnonzero(bad)[0])}). Set default_pos_error_arcsec for them, or "
+                "remove them.",
+                source=src.name,
             )
-    return errors[0], errors[1]
+        logger.info(
+            "'%s': %d of %d rows have no usable positional error and take the default %s arcsec.",
+            src.name,
+            int(bad.sum()),
+            bad.size,
+            default,
+        )
+        ra_err[bad] = dec_err[bad] = default
+    return ra_err, dec_err
 
 
 def _default_pos_error(src: CatalogueSource) -> float | None:

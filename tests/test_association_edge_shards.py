@@ -6,7 +6,7 @@ from pathlib import Path
 
 import polars as pl
 
-from xmatcher.association import (
+from xmatcher.releases.association import (
     ASSOCIATION_RELEASE_SCHEMA_VERSION,
     AssociationComponentMember,
     construct_association_components_from_edge_shards,

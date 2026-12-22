@@ -1,4 +1,8 @@
-"""Authenticated ``requests`` sessions for the archives, from the environment."""
+"""Authenticated ``requests`` sessions for the archives, from the environment.
+
+``XMATCHER_<ARCHIVE>_USER`` and ``XMATCHER_<ARCHIVE>_PASSWORD`` hold the
+credentials of an archive, for each of :data:`ARCHIVES`.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +12,8 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+#: Archives whose credentials are read from the environment.
+ARCHIVES = ("noao_datalab", "cds", "esa_gaia", "cadc")
 #: ``(connect, read)`` seconds for a request on an authenticated archive
 #: session; ``requests`` itself never times out. A call giving its own
 #: timeout keeps it.
@@ -52,15 +58,7 @@ class AuthConfig:
         logger.debug("Loading authentication details from environment...")
         loaded_auth = {}
 
-        known_services = [
-            "noao_datalab",
-            "cds",
-            "esa_gaia",
-            "gaia_archive",
-            "vizier",
-            "cadc",
-        ]
-        for service_name in known_services:
+        for service_name in ARCHIVES:
             env_prefix = f"XMATCHER_{service_name.upper()}"
             username = os.environ.get(f"{env_prefix}_USER")
             password = os.environ.get(f"{env_prefix}_PASSWORD")
@@ -73,10 +71,6 @@ class AuthConfig:
     def get_auth_session(self, service_name: str) -> Any | None:
         """Return the authenticated session for *service_name*, or None."""
         session = self._auth_sessions.get(service_name)
-        if session is None:
-            legacy_name = {"cds": "vizier", "esa_gaia": "gaia_archive"}.get(service_name)
-            if legacy_name is not None:
-                session = self._auth_sessions.get(legacy_name)
         if session:
             logger.debug("Retrieved auth session for '%s'.", service_name)
         else:

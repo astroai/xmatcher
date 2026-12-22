@@ -38,10 +38,11 @@ target-epoch positions from :func:`xmatcher.alignment.align_to_epoch`.
 """
 
 import dataclasses
+import difflib
 import logging
 import math
-from collections.abc import Iterable
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field, fields
 
 import numpy as np
 import polars as pl
@@ -59,6 +60,7 @@ from .astro_utils import (
     validate_observer,
 )
 from .exceptions import CrossMatchError, InputError, OptionError
+from .inputs import check_units, number
 from .positions import (
     _MAX_RADIUS_ARCSEC,
     _arcsec_to_chord,
@@ -126,11 +128,10 @@ class MatchSpec:
     # primary[lr_color_column]`` (e.g. W1 - G) instead of the secondary
     # magnitude alone.
     lr_color_column: str | None = None
-    # Prior Q factor for Likelihood Ratio matcher: probability that a
-    # primary source has a detectable counterpart in the secondary catalogue.
-    # Default 0.8 is a safe empirical value (Sutherland & Saunders 1992);
-    # results are generally robust to choices in [0.5, 1.0].
-    lr_q: float = 0.8
+    # Likelihood Ratio matcher: the fraction of primary sources that have a
+    # detectable counterpart in the secondary catalogue.  None fits it to the
+    # data.
+    lr_q: float | None = None
     # Photometric columns for the Random Forest ML matcher (matcher="ml").
     # Color differences |mag_L - mag_R| on these columns become features
     # alongside separation and local density.  Requires scikit-learn.
@@ -143,10 +144,10 @@ class MatchSpec:
     # Path to save/load a pre-trained XGBoost model (joblib format).
     # Mirrors ml_model_path for the XGBoost matcher (matcher="xgb").
     xgb_model_path: str | None = None
-    # Flux/magnitude columns for the macauff matcher (matcher="macauff").
-    # Magnitude differences on these columns are combined with the AUF
-    # positional probability to produce improved match scores.
-    macauff_flux_columns: list[str] = field(default_factory=list)
+    # Magnitude columns, in both catalogues, for the macauff matcher
+    # (matcher="macauff"): their differences are combined with the AUF
+    # positional probability.
+    macauff_magnitude_columns: list[str] = field(default_factory=list)
     join_type: str = "1and2"
     # "best": each primary keeps its top-ranked counterpart (a counterpart may
     # serve several primaries). "all": every admitted pair. "unique": a greedy
@@ -156,8 +157,8 @@ class MatchSpec:
     # rows (STILTS ``find=best``, TOPCAT's symmetric best match), a subset of
     # "unique".
     find: str = "best"
-    # Bayesian-prior columns. When non-empty and present in both catalogues,
-    # add empirical photometric KDE terms to the requested ``p_match`` score.
+    # Magnitude columns, in both catalogues, whose differences add a
+    # photometric likelihood ratio to ``p_match``.
     prior_columns: list[str] = field(default_factory=list)
     # Request a positional-only ``p_match`` score even with no photometric
     # priors. Both catalogues must provide positional errors or explicit floors.
@@ -207,24 +208,18 @@ class MatchSpec:
     diagnostics: bool = False
 
     def __post_init__(self) -> None:
-        try:
-            self.radius_arcsec = float(self.radius_arcsec)
-            self.max_error = float(self.max_error)
-            self.lr_q = float(self.lr_q)
-            if self.target_epoch is not None:
-                self.target_epoch = float(self.target_epoch)
-        except (TypeError, ValueError) as exc:
-            raise OptionError(
-                "radius_arcsec, max_error, lr_q, and target_epoch must be numeric"
-            ) from exc
-        if not math.isfinite(self.radius_arcsec) or not 0.0 < self.radius_arcsec <= 648_000.0:
-            raise OptionError("radius_arcsec must be finite and in (0, 648000]")
-        if not math.isfinite(self.max_error) or self.max_error <= 0.0:
-            raise OptionError("max_error must be finite and positive")
-        if not math.isfinite(self.lr_q) or not 0.0 <= self.lr_q <= 1.0:
-            raise OptionError("lr_q must be finite and in [0, 1]")
-        if self.target_epoch is not None and not math.isfinite(self.target_epoch):
-            raise OptionError("target_epoch must be finite")
+        self.radius_arcsec = number(self.radius_arcsec, "radius_arcsec", "arcsec")
+        self.max_error = number(self.max_error, "max_error")
+        if self.lr_q is not None:
+            self.lr_q = number(self.lr_q, "lr_q")
+        if self.target_epoch is not None:
+            self.target_epoch = number(self.target_epoch, "target_epoch")
+        if not 0.0 < self.radius_arcsec <= 648_000.0:
+            raise OptionError("radius_arcsec must be in (0, 648000]")
+        if self.max_error <= 0.0:
+            raise OptionError("max_error must be positive")
+        if self.lr_q is not None and not 0.0 <= self.lr_q <= 1.0:
+            raise OptionError("lr_q must be in [0, 1]")
         try:
             self.extra_distance_cols = {
                 name: float(weight) for name, weight in self.extra_distance_cols.items()
@@ -280,8 +275,62 @@ class MatchSpec:
             raise OptionError(
                 "pm_prior widens positional errors at target_epoch and requires target_epoch"
             )
+        if self.pm_prior and not self.uses_errors:
+            raise OptionError(
+                f"pm_prior widens positional errors, which matcher={self.matcher!r} does not use"
+            )
         if self.pm_prior_magnitude_column and not self.pm_prior:
             raise OptionError("pm_prior_magnitude_column requires pm_prior")
+
+    @property
+    def uses_errors(self) -> bool:
+        """Whether the match reads positional errors."""
+        return (
+            self.matcher in ("skyerr", "skyellipse", "lr")
+            or self.probabilistic
+            or bool(self.prior_columns)
+        )
+
+
+# The matchers that read each matcher-specific option.
+_MATCHER_OPTIONS: dict[str, tuple[str, ...]] = {
+    "max_error": ("skyerr", "skyellipse"),
+    "lr_magnitude_column": ("lr",),
+    "lr_color_column": ("lr",),
+    "lr_q": ("lr",),
+    "ml_color_columns": ("ml", "xgb"),
+    "ml_model_path": ("ml",),
+    "xgb_model_path": ("xgb",),
+    "macauff_magnitude_columns": ("macauff",),
+}
+# The options an ID join reads.
+_ID_JOIN_OPTIONS = frozenset({"join_type", "filter_expr"})
+
+
+def require_used_options(spec: MatchSpec, *, id_join: bool = False) -> None:
+    """Raise when ``spec`` sets an option its match would not read."""
+    default = MatchSpec()
+    changed = [
+        f.name for f in fields(MatchSpec) if getattr(spec, f.name) != getattr(default, f.name)
+    ]
+    if id_join:
+        unused = [name for name in changed if name not in _ID_JOIN_OPTIONS]
+        if unused:
+            raise OptionError(f"id_join matches identifiers and does not use {', '.join(unused)}.")
+        return
+    for name in changed:
+        matchers = _MATCHER_OPTIONS.get(name)
+        if matchers and spec.matcher not in matchers:
+            raise OptionError(
+                f"{name} has no effect with matcher={spec.matcher!r}; it is an option of "
+                + " and ".join(f"matcher={m!r}" for m in matchers)
+                + "."
+            )
+    if spec.extra_distance_cols and spec.find == "all":
+        raise OptionError(
+            "extra_distance_cols ranks the candidates of a source, and find='all' keeps them "
+            "all; use find='best', 'unique' or 'mutual'."
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -298,6 +347,7 @@ def _validate_coordinate_frames(
     if id_join:
         return
     for source in sources:
+        check_units(source)
         validate_epoch_unit(source.epoch_unit)
         validate_observer(source.observer)
     frames = set()
@@ -376,6 +426,19 @@ def _motion_columns(src: CatalogueSource) -> list[str]:
     return [name for name in names if name]
 
 
+def require_positions(src: CatalogueSource, columns: Iterable[str]) -> None:
+    """Raise unless the RA and Dec columns of ``src``, which has ``columns``, are known."""
+    if src.ra_column and src.dec_column:
+        return
+    names = list(columns)
+    listed = ", ".join(names[:12]) + (", ..." if len(names) > 12 else "")
+    raise InputError(
+        f"Cannot tell the RA and Dec columns of '{src.name}' (columns: {listed}); "
+        "name them with ra_column and dec_column.",
+        source=src.name,
+    )
+
+
 def match_columns(src: CatalogueSource, spec: MatchSpec, *, side: int) -> dict[str, str]:
     """The columns of one catalogue a match with ``spec`` reads, with their roles.
 
@@ -391,17 +454,12 @@ def match_columns(src: CatalogueSource, spec: MatchSpec, *, side: int) -> dict[s
             if name:
                 needed.setdefault(name, role)
 
-    uses_errors = (
-        spec.matcher in ("skyerr", "skyellipse", "lr")
-        or spec.probabilistic
-        or bool(spec.prior_columns)
-    )
     moves = spec.pairwise_epochs or (
         spec.target_epoch is not None
         and bool(src.pm_ra_column or src.pm_dec_column or spec.pm_prior)
     )
     need([src.ra_column, src.dec_column], "coordinate")
-    if uses_errors:
+    if spec.uses_errors:
         need(_error_columns(src), "positional error")
     if moves:
         need(_motion_columns(src), "epoch/motion")
@@ -414,10 +472,33 @@ def match_columns(src: CatalogueSource, spec: MatchSpec, *, side: int) -> dict[s
     if spec.matcher in ("ml", "xgb"):
         need(spec.ml_color_columns, "ml_color_columns")
     if spec.matcher == "macauff":
-        need(spec.macauff_flux_columns, "macauff_flux_columns")
+        need(spec.macauff_magnitude_columns, "macauff_magnitude_columns")
     if spec.matcher == "lr":
         need([spec.lr_magnitude_column if side == 1 else spec.lr_color_column], "lr")
     return needed
+
+
+def require_columns(
+    needed: Iterable[tuple[CatalogueSource, Iterable[str], Mapping[str, str]]],
+) -> None:
+    """Raise when a column a match reads is missing from its catalogue.
+
+    ``needed`` holds each catalogue's source, the columns it has, and the
+    columns to read with their roles (:func:`match_columns`).
+    """
+    problems = []
+    for src, available, columns in needed:
+        names = set(available)
+        for column, role in columns.items():
+            if column in names:
+                continue
+            close = difflib.get_close_matches(column, names, n=3) or [
+                name for name in sorted(names) if name.lower() == column.lower()
+            ]
+            hint = f"; did you mean {', '.join(close)}?" if close else ""
+            problems.append(f"'{src.name}' has no column '{column}' ({role}{hint})")
+    if problems:
+        raise InputError("; ".join(problems) + ".")
 
 
 def _require_declared_columns(
@@ -427,34 +508,20 @@ def _require_declared_columns(
     right_src: CatalogueSource,
     spec: MatchSpec,
 ) -> None:
-    """Raise when a column the request uses is missing from the data.
-
-    A declared error, epoch or motion column, or a requested scoring column,
-    that is absent from the frame used to degrade silently (no matches, a
-    positional-only score, or a skipped term).  Every column the request will
-    read must be present.
-    """
-    available = (set(left_columns), set(right_columns))
-    if spec.pm_prior_magnitude_column and not any(
-        spec.pm_prior_magnitude_column in names for names in available
-    ):
+    """Raise when a column the request reads is missing from the data."""
+    left_columns, right_columns = set(left_columns), set(right_columns)
+    prior = spec.pm_prior_magnitude_column
+    if prior and prior not in left_columns | right_columns:
         raise InputError(
-            f"pm_prior_magnitude_column '{spec.pm_prior_magnitude_column}' is in neither "
-            f"'{left_src.name}' nor '{right_src.name}'."
+            f"pm_prior_magnitude_column '{prior}' is in neither '{left_src.name}' nor "
+            f"'{right_src.name}'."
         )
-    problems = []
-    for side, src in enumerate((left_src, right_src)):
-        missing = [
-            f"{name} ({role})"
-            for name, role in match_columns(src, spec, side=side).items()
-            if name not in available[side]
+    require_columns(
+        [
+            (left_src, left_columns, match_columns(left_src, spec, side=0)),
+            (right_src, right_columns, match_columns(right_src, spec, side=1)),
         ]
-        if missing:
-            problems.append(f"'{src.name}': {', '.join(missing)}")
-    if problems:
-        raise InputError(
-            "Columns the match needs are missing from the data: " + "; ".join(problems)
-        )
+    )
 
 
 def _skyellipse_search_chord_max(
@@ -1491,6 +1558,8 @@ def _motion_state(df: pl.DataFrame, src: CatalogueSource, *, require_motion: boo
     missing = ~(np.isfinite(pmra) & np.isfinite(pmdec)) & np.isfinite(epoch)
     if np.any(missing):
         _report_missing_motion(src, "pairwise epochs", int(missing.sum()), df.height, pm_prior=None)
+        # A row with one finite component has no measured motion.
+        pmra, pmdec = np.where(missing, np.nan, pmra), np.where(missing, np.nan, pmdec)
     complete, parallax, radial_velocity = _space_motion_rows(
         df,
         src,
@@ -1731,10 +1800,8 @@ def sky_match(
         target_epoch=spec.target_epoch,
         pairwise_epochs=spec.pairwise_epochs,
     )
-    if not left_src.ra_column or not left_src.dec_column:
-        raise CrossMatchError(f"RA/Dec columns unknown for '{left_src.name}'.")
-    if not right_src.ra_column or not right_src.dec_column:
-        raise CrossMatchError(f"RA/Dec columns unknown for '{right_src.name}'.")
+    require_positions(left_src, left_lf.collect_schema().names())
+    require_positions(right_src, right_lf.collect_schema().names())
     _require_declared_columns(
         left_lf.collect_schema().names(),
         right_lf.collect_schema().names(),
@@ -1901,6 +1968,10 @@ def _positioned(
             frame.height,
         )
         frame, positions = frame.filter(present), positions.filter(present)
+    # The engines and the separations work in double precision whatever the type.
+    frame = frame.with_columns(
+        positions["ra"].alias(src.ra_column), positions["dec"].alias(src.dec_column)
+    )
     require_finite_coordinates(
         positions["ra"].to_numpy(), positions["dec"].to_numpy(), label=f"catalogue '{src.name}'"
     )
@@ -1935,9 +2006,11 @@ def _match_diagnostics(
       admitted candidate (NaN, written null, when it has none);
     * ``shared_right_count``: primaries that admit the pair's secondary;
     * ``chance_match_prob``: ``1 - exp(-pi sep^2 n_bg)``, the probability of
-      an unrelated secondary at least this close, with ``n_bg`` the
+      an unrelated secondary at least this close. ``n_bg`` is the
       secondary's density in the annulus ``[R, max(5R, R + 10")]`` around the
-      primary (as for ``matcher="auf"``).
+      primary (as for ``matcher="auf"``), with one extra source at the mean
+      density of all the primaries' annuli.  That mean counts one source more
+      than they hold: empty annuli do not make a chance match impossible.
     """
     n = left_idx.size
     n_within = np.bincount(left_idx, minlength=left.height)[left_idx]
@@ -1970,8 +2043,11 @@ def _match_diagnostics(
         right[right_src.dec_column].cast(pl.Float64).to_numpy(),
     )
     annulus = search.count(l_ra, l_dec, outer) - search.count(l_ra, l_dec, radius)
+    area = math.pi * (outer**2 - radius**2)
     density = np.zeros(left.height)
-    density[primaries] = annulus / (math.pi * (outer**2 - radius**2))
+    if primaries.size:
+        mean = (float(annulus.sum()) + 1.0) / (primaries.size * area)
+        density[primaries] = (annulus + 1.0) / (area + 1.0 / mean)
     chance = -np.expm1(-math.pi * seps**2 * density[left_idx])
     return {
         "n_within": n_within.astype(np.int64),

@@ -153,7 +153,7 @@ def test_fits_read_rejects_a_non_table_hdu(tmp_path):
     from astropy.io import fits
 
     fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU([[1, 2]])]).writeto(path)
-    with pytest.raises(InputError, match="Could not read a table"):
+    with pytest.raises(InputError, match="holds no table"):
         io_utils.scan_frame(path)
 
 
@@ -289,14 +289,35 @@ def test_polars_to_astropy_nullable_columns():
     assert back["flag"].to_list() == [True, None]
 
 
-def test_multi_d_columns_are_dropped():
-    """Multi-dimensional columns are skipped entirely."""
+def test_array_columns_become_fixed_size_arrays_and_complex_ones_are_named(caplog):
     import numpy as np
-    from astropy.table import Table
+    from astropy.table import MaskedColumn, Table
 
-    t = Table({"vec": [np.array([[1.0, 2.0]]), np.array([[3.0, 4.0]])]})
+    t = Table(
+        {
+            "vec": np.array([[1.0, 2.0], [3.0, 4.0]]),
+            "image": np.arange(8).reshape(2, 2, 2),
+            "ids": MaskedColumn([[1, 2], [3, 4]], mask=[[False, True], [False, False]]),
+            "vis": np.array([1 + 2j, 3j]),
+        }
+    )
     df = io_utils.astropy_table_to_polars(t)
-    assert df.width == 0
+    assert df["vec"].to_list() == [[1.0, 2.0], [3.0, 4.0]]
+    assert df["image"].to_list() == [[0, 1, 2, 3], [4, 5, 6, 7]]
+    assert df["ids"].to_list() == [[1, None], [3, 4]]
+    assert df.columns == ["vec", "image", "ids"]
+    assert "['vis']" in caplog.text
+
+
+def test_fits_string_arrays_are_read_element_by_element(tmp_path):
+    import numpy as np
+    from astropy.io import fits
+
+    names = np.array([["abc", "de"], ["x", "yz"]])
+    column = fits.Column("names", "6A", dim="(3,2)", array=names)
+    fits.BinTableHDU.from_columns([column]).writeto(tmp_path / "a.fits")
+    frame = io_utils.scan_frame(tmp_path / "a.fits").collect()
+    assert frame["names"].to_list() == names.tolist()
 
 
 def test_polars_to_astropy_accepts_lazyframe():
@@ -370,3 +391,94 @@ def test_write_hats_collects_lazy_frame(tmp_path):
     io_utils.write_hats(lf, hats_dir)
 
     assert scan_hats(hats_dir).collect().sort("ra").equals(lf.collect())
+
+
+@pytest.mark.parametrize(
+    ("name", "schema", "message"),
+    [
+        ("out.txt", None, "Cannot tell the format of the output"),
+        ("out.csv.gz", None, "outputs are not compressed"),
+        ("folder.csv", None, "is a directory; name a file"),
+        ("busy.hats", None, "contains other files"),
+        ("file.csv/out.csv", None, "is not writable"),
+        ("out.csv", {"shape": pl.List(pl.Float64)}, "CSV cannot hold column 'shape'"),
+        ("out.fits", {"shape": pl.List(pl.Float64)}, "FITS cannot hold column 'shape'"),
+        ("out.fits", {"α": pl.Float64}, "FITS cannot hold the column name 'α'"),
+        ("out.parquet", {"id": pl.Int128}, "Column 'id' has type Int128"),
+        ("vos:cat/out.xyz", None, "Cannot tell the format of the output"),
+    ],
+)
+def test_check_output_refuses(tmp_path, name, schema, message):
+    (tmp_path / "folder.csv").mkdir()
+    (tmp_path / "file.csv").write_text("a\n1\n")
+    (tmp_path / "busy.hats").mkdir()
+    (tmp_path / "busy.hats" / "notes.txt").write_text("")
+    path = name if name.startswith("vos:") else tmp_path / name
+    with pytest.raises(InputError, match=message):
+        io_utils.check_output(path, None if schema is None else pl.Schema(schema))
+
+
+def test_check_output_accepts_and_writes_nothing(tmp_path):
+    schema = pl.Schema(
+        {
+            "id": pl.Int64,
+            "day": pl.Date,
+            "band": pl.Categorical(),
+            "vector": pl.Array(pl.Float32, 3),
+        }
+    )
+    (tmp_path / "finder.hats").mkdir()
+    (tmp_path / "finder.hats" / ".DS_Store").write_text("")
+    for name in ("new/deep/out.fits", "out.parquet", "out.hats", "finder.hats"):
+        io_utils.check_output(tmp_path / name, schema)
+    io_utils.check_output("vos:cat/out.csv", pl.Schema({"id": pl.Int64}))
+    assert [p.name for p in tmp_path.iterdir()] == ["finder.hats"]
+
+
+def test_hats_output_replaces_a_directory_the_finder_visited(tmp_path):
+    frame = pl.DataFrame({"id": [1], "ra": [10.0], "dec": [1.0]})
+    for _ in range(2):
+        io_utils.write_frame(frame, tmp_path / "out.hats")
+        (tmp_path / "out.hats" / ".DS_Store").write_text("")
+    io_utils.write_frame(frame, tmp_path / "out.hats")
+    assert not (tmp_path / "out.hats" / ".DS_Store").exists()
+
+
+def test_the_only_fits_table_is_read_wherever_it_is(tmp_path):
+    import numpy as np
+    from astropy.io import fits
+
+    from xmatcher.cli.plan import _rows
+    from xmatcher.sources import CatalogueSource
+
+    path = tmp_path / "a.fits"
+    table = fits.BinTableHDU.from_columns([fits.Column("id", "K", array=[4, 5])])
+    image = fits.CompImageHDU(np.zeros((8, 8), dtype=np.int16))
+    fits.HDUList([fits.PrimaryHDU(), image, fits.ImageHDU([[1]]), table]).writeto(path)
+    assert io_utils.scan_frame(path).collect()["id"].to_list() == [4, 5]
+    assert _rows(CatalogueSource(name="a", is_local=True, path=path)) == 2
+    with pytest.raises(InputError, match="HDU 2 of FITS file .* is not a table; its tables: 3"):
+        io_utils.read_fits_batches(path, hdu=2)
+
+
+def test_unreadable_inputs_are_input_errors(tmp_path):
+    from astropy.io import fits
+
+    from xmatcher.convert import convert
+
+    junk = tmp_path / "junk.parquet"
+    junk.write_bytes(b"not parquet")
+    with pytest.raises(InputError, match="Could not read Parquet file"):
+        io_utils.scan_frame(junk)
+    with pytest.raises(InputError, match="Could not read the Parquet input"):
+        convert(junk, tmp_path / "out.csv")
+    for name in ("nope.parquet", "nope.csv", "nope.fits"):
+        with pytest.raises(InputError, match="does not exist"):
+            io_utils.scan_frame(tmp_path / name)
+
+    twice = tmp_path / "twice.fits"
+    columns = [fits.Column("id", "K", array=[1]), fits.Column("zz", "K", array=[2])]
+    fits.BinTableHDU.from_columns(columns).writeto(twice)
+    twice.write_bytes(twice.read_bytes().replace(b"'zz      '", b"'id      '"))
+    with pytest.raises(InputError, match="several columns named 'id'"):
+        io_utils.scan_frame(twice)

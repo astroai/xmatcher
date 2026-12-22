@@ -238,5 +238,5 @@ def test_torchsky_skyerr_rejects_nan_sigma() -> None:
         ra_err_column="ra_err",
         dec_err_column="dec_err",
     )
-    with pytest.raises(CrossMatchError, match="non-finite or negative RA position error"):
+    with pytest.raises(CrossMatchError, match="1 of 1 rows have no usable positional error"):
         sky_match(left_src, right_src, left.lazy(), right.lazy(), spec, engine="torchsky").collect()

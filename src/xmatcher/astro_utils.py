@@ -16,53 +16,51 @@ from .exceptions import CrossMatchError
 
 logger = logging.getLogger(__name__)
 
-_RA_PATTERNS = [
-    "ra",
-    "raj2000",
-    "ra_icrs",
-    "ra_deg",
-    "alpha",
-    "rightascension",
-    "ra_j2000",
-    "_raj2000",
-]
-_DEC_PATTERNS = [
-    "dec",
-    "dej2000",
-    "de_icrs",
-    "dec_deg",
-    "delta",
-    "declination",
-    "dec_j2000",
-    "_dej2000",
-    "de",
-]
+# The RA and Dec columns of common catalogues, most usual first, in lower-case
+# letters and digits only.
+_COORDINATE_COLUMNS = (
+    ("ra", "dec"),
+    ("ra", "de"),
+    ("raj2000", "dej2000"),  # VizieR
+    ("raj2000", "decj2000"),
+    ("raicrs", "deicrs"),
+    ("raicrs", "decicrs"),
+    ("radeg", "decdeg"),
+    ("radeg", "dedeg"),  # CDS machine-readable tables
+    ("rad", "decd"),  # SIMBAD (RA_d, DEC_d)
+    ("alphaj2000", "deltaj2000"),  # SExtractor
+    ("alphawinj2000", "deltawinj2000"),
+    ("ramean", "decmean"),  # Pan-STARRS
+    ("coordra", "coorddec"),  # Rubin
+    ("rightascension", "declination"),
+    ("alpha", "delta"),
+)
 
 
 def find_coord_columns(columns: Sequence[str]) -> tuple[str | None, str | None]:
-    """Best-effort detection of RA/Dec columns from a list of column names.
+    """The RA and Dec columns among ``columns`` by their usual names, or ``(None, None)``.
 
-    Matching is case-insensitive and tolerant of separators (``RA (deg)`` →
-    ``ra``). Returns ``(None, None)`` if no confident match is found.
+    Case and separators do not count (``RA (deg)`` is ``radeg``).  The
+    ``c.ra``/``c.dec`` of an astropy sky-coordinate column are found when the
+    table has one such column.
     """
-
-    def normalise(name: str) -> str:
-        return "".join(ch for ch in name.lower() if ch.isalnum())
-
-    norm_map: dict[str, str] = {}
-    for original in columns:
-        norm_map.setdefault(normalise(original), original)
-
-    ra_col = next((norm_map[normalise(p)] for p in _RA_PATTERNS if normalise(p) in norm_map), None)
-    dec_col = next(
-        (norm_map[normalise(p)] for p in _DEC_PATTERNS if normalise(p) in norm_map), None
-    )
-
-    if ra_col and dec_col:
-        logger.info("Auto-detected coordinate columns: RA='%s', Dec='%s'", ra_col, dec_col)
-    else:
-        logger.debug("Could not auto-detect RA/Dec columns from %s", list(columns))
-    return ra_col, dec_col
+    names: dict[str, str] = {}
+    for name in columns:
+        names.setdefault("".join(ch for ch in name.lower() if ch.isalnum()), name)
+    found = [(names[ra], names[dec]) for ra, dec in _COORDINATE_COLUMNS if {ra, dec} <= set(names)]
+    if not found:
+        present = set(columns)
+        found = [
+            (name, f"{name[:-2]}dec")
+            for name in columns
+            if name.endswith(".ra") and f"{name[:-2]}dec" in present
+        ]
+        found = found if len(found) == 1 else []
+    if not found:
+        logger.debug("No RA/Dec columns recognised in %s", list(columns))
+        return None, None
+    logger.info("Coordinate columns: RA '%s', Dec '%s'", *found[0])
+    return found[0]
 
 
 def validate_coordinates(ra: np.ndarray, dec: np.ndarray) -> None:

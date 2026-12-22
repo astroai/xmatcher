@@ -32,12 +32,42 @@ def _frame(result: str | Path | pl.DataFrame | pl.LazyFrame) -> pl.LazyFrame:
         return result.lazy()
     if isinstance(result, pl.LazyFrame):
         return result
-    from .io_utils import scan_frame
+    from .io_utils import is_hats_dir, resolve_local_hats_root, scan_frame
 
     path = Path(result).expanduser()
-    if not path.is_file():
-        raise InputError(f"Match result '{result}' is not a file.")
-    return scan_frame(path)
+    if path.is_file():
+        return scan_frame(path)
+    if path.is_dir() and is_hats_dir(root := resolve_local_hats_root(path)):
+        from .hats_export import scan_hats
+
+        return scan_hats(root)
+    raise InputError(f"Match result '{result}' is not a file or a HATS directory.")
+
+
+def _matched_fraction(lf: pl.LazyFrame, paired: pl.Expr) -> float | None:
+    """The fraction of sources that have a counterpart; ``None`` when every row is a pair.
+
+    The sources are those of the catalogue whose unmatched rows the join kept
+    (the first one, for a full outer join, whose columns come first). A row
+    without a counterpart has values of one catalogue only, which tells its
+    columns; a source with several counterparts counts once.
+    """
+    names = [c for c in lf.collect_schema().names() if c not in ("sep_arcsec", *DIAGNOSTIC_COLUMNS)]
+    alone = lf.filter(~paired)
+    columns: list[str] = []
+    kept = alone
+    while names:
+        counts = kept.select(pl.col(names).count()).collect().row(0, named=True)
+        filled = [c for c in names if counts[c]]
+        if not filled or filled == columns:
+            break
+        columns = filled if columns else filled[:1]
+        kept = alone.filter(pl.any_horizontal(pl.col(columns).is_not_null()))
+    if not columns:
+        return None
+    unmatched = kept.select(pl.len()).collect().item()
+    matched = lf.filter(paired).select(columns).unique().select(pl.len()).collect().item()
+    return matched / (matched + unmatched)
 
 
 def summarize_match(
@@ -45,10 +75,12 @@ def summarize_match(
 ) -> dict[str, Any]:
     """Statistics and checks of a pairwise match result.
 
-    ``rows`` counts every row and ``pairs`` those with a separation
-    (``matched_fraction`` is their ratio: 1 for an inner join, the fraction
-    of kept sources with a counterpart for a left or outer join).
-    ``radius_arcsec``, when given, is checked against every separation.
+    ``result`` is a frame, a file or a HATS directory. ``rows`` counts every
+    row and ``pairs`` those with a separation. When the join kept unmatched
+    sources, ``matched_fraction`` is the fraction of that catalogue's sources
+    that have a counterpart, each counted once; a result of pairs only cannot
+    tell and has no such entry. ``radius_arcsec``, when given, is checked
+    against every separation.
     With diagnostics columns, ``crowded_fraction`` is the fraction of pairs
     whose primary had several candidates, ``shared_counterpart_fraction``
     those whose secondary had several primaries, and
@@ -85,7 +117,10 @@ def summarize_match(
             ((chance < 0) | (chance > 1) | chance.is_null()).sum().alias("invalid_chance"),
         ]
     summary: dict[str, Any] = lf.select(aggregates).collect().row(0, named=True)
-    summary["matched_fraction"] = summary["pairs"] / summary["rows"] if summary["rows"] else None
+    if summary["pairs"] < summary["rows"]:
+        fraction = _matched_fraction(lf, paired)
+        if fraction is not None:
+            summary["matched_fraction"] = fraction
     summary["diagnostics"] = diagnostics
 
     checks: list[dict[str, str]] = []
@@ -93,13 +128,15 @@ def summarize_match(
     def check(name: str, status: str, detail: str) -> None:
         checks.append({"check": name, "status": status, "detail": detail})
 
+    if not summary["pairs"]:
+        check("pairs", "WARN", "the result holds no matched pair")
     invalid = summary.pop("invalid_separations")
     check(
         "separations",
         "FAIL" if invalid else "PASS",
         f"{invalid} separations are negative or not finite" if invalid else "finite, >= 0",
     )
-    if radius_arcsec is not None:
+    if radius_arcsec is not None and summary["pairs"]:
         worst = summary["max_sep_arcsec"]
         over = worst is not None and worst > radius_arcsec * (1 + 1e-9)
         check(

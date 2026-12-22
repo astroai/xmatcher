@@ -2,7 +2,7 @@
 
 This page covers the public API of xmatcher 0.7.3, including the names in
 `xmatcher.__all__`, plus the modules named in their own sections below
-(`xmatcher.convert`, `xmatcher.mirror`, `xmatcher.association`). Any other
+(`xmatcher.convert`, `xmatcher.mirror`, `xmatcher.releases`). Any other
 module or name is internal.
 
 xmatcher needs Python 3.12 or later. `torchsky>=0.6.0` (sky indexing and
@@ -165,10 +165,9 @@ files, a pairwise match whose projected inputs exceed the budget runs on the
 bounded-memory spill path (partitioned by sky zone under `scratch_dir`) and
 writes `output_file` (`.parquet`, `.csv` or `.hats`) directly. It estimates
 its candidate pairs first: more than the free disk is an error, more than
-the budget a warning (an error under `fallback_policy="error"`); see the
-[user guide](usage.md#pairwise-spill-matching-on-one-machine). With HATS or
-remote inputs the budget does not apply: a warning (an `OptionError` under
-`fallback_policy="error"`), and the match runs without it.
+the budget a warning; see the
+[user guide](usage.md#pairwise-spill-matching-on-one-machine). A budget with
+HATS or remote inputs is an `OptionError`.
 
 ---
 
@@ -339,9 +338,8 @@ per-catalogue error floor), used in full. Candidates pass a $\chi^2_2$ gate
   best-first, with a certified bound on the omitted posterior mass; `0`
   enumerates every hypothesis.
 - `hats_threshold`: maximum rows per HEALPix pixel for `.hats` output.
-- `engine`: only `"auto"` and `"fast"` are meaningful. Any other value logs a
-  warning and runs in process, or raises `CrossMatchError` under
-  `fallback_policy="error"`.
+- `engine`: `"auto"` or `"fast"`; the association runs in process, and any
+  other engine is an `OptionError`.
 
 Photometric terms are learnt by EM, as for `matcher="lr"`:
 `lr_magnitude_column` (every secondary) or `lr_magnitude_column_<n>`
@@ -374,7 +372,6 @@ on collision; null for absent members):
 **`crossmatch_multi(..., matcher="lr")` with three or more catalogues** runs
 the same association with these differences:
 
-- `lr_q` (default `0.8`) is every secondary's completeness;
 - a magnitude column (`lr_magnitude_column` or `lr_magnitude_column_<n>`) is
   required for every secondary;
 - the posterior column is `reliability` instead of `p_match`; `sep_arcsec_<k>`,
@@ -497,7 +494,7 @@ Invalid field values raise `ValueError` at construction.
 ### `MatchSpec`
 
 `xmatcher.MatchSpec` (defined in `xmatcher.matchers`): the matching criteria.
-Invalid values (unknown `matcher`, `join_type`, `find` or `fallback_policy`,
+Invalid values (unknown `matcher`, `join_type` or `find`,
 non-finite or out-of-range numbers) raise `ValueError` at construction.
 
 | Field | Type | Default | Description |
@@ -507,11 +504,11 @@ non-finite or out-of-range numbers) raise `ValueError` at construction.
 | `max_error` | `float` | `3.0` | $N$-$\sigma$ cap for `skyerr`; cap on the Mahalanobis distance for `skyellipse` ($d_{\text{M}}^2 \le$ `max_error`²). |
 | `lr_magnitude_column` | `str \| None` | `None` | Secondary magnitude column for `matcher="lr"` (required there); `lr_magnitude_column_<n>` names catalogue `n`'s column in $N$-way matches. |
 | `lr_color_column` | `str \| None` | `None` | Primary magnitude column; the LR photometric term becomes the colour secondary magnitude − this column (e.g. W1 − G). |
-| `lr_q` | `float` | `0.8` | Prior completeness $Q$ of the secondary catalogue, in $[0, 1]$. |
+| `lr_q` | `float \| None` | `None` | Completeness $Q$ of the secondary catalogue, in $[0, 1]$; `None` fits it by EM. |
 | `ml_color_columns` | `list[str]` | `[]` | Magnitude/colour features of `ml` and `xgb`, which require them; a missing value is a missing feature, not a perfect match. |
 | `ml_model_path` | `str \| None` | `None` | Random Forest model file: loaded when it exists (it must be an xmatcher model for the same features), else written atomically after training. A pickle: load only files you trust. |
 | `xgb_model_path` | `str \| None` | `None` | As `ml_model_path`, for the XGBoost model. |
-| `macauff_flux_columns` | `list[str]` | `[]` | Magnitude columns of `macauff`, each holding the same band in both catalogues (`<column>_err` gives its errors). |
+| `macauff_magnitude_columns` | `list[str]` | `[]` | Magnitude columns of `macauff`, each holding the same band in both catalogues (`<column>_err` gives its errors). |
 | `join_type` | `str` | `"1and2"` | `"1and2"`, `"1or2"`, `"all"`, `"all1"`, `"all2"`, `"1not2"`, `"2not1"`. |
 | `find` | `str` | `"best"` | `"best"`, `"all"`, `"unique"` (one-to-one) or `"mutual"` (mutual best pairs); see [algorithms §3](algorithms.md#one-to-one-matching-findunique-findmutual). Not available for the $N$-way association, `ray-union`, `ray-anchor` or the bounded-memory path. |
 | `prior_columns` | `list[str]` | `[]` | Nonempty: Bayesian `p_match` scoring with a magnitude-difference likelihood ratio per column. Columns must exist in both catalogues and hold the same quantity; a pair missing a value gets no evidence from it. |
@@ -523,7 +520,7 @@ non-finite or out-of-range numbers) raise `ValueError` at construction.
 | `filter_expr` | `str \| None` | `None` | Polars SQL `WHERE` clause applied after scoring and `find` selection; a rejected best match is not replaced. Uses input column names with the result suffixes. Malformed expressions and unknown columns raise `CrossMatchError`. |
 | `extra_distance_cols` | `dict[str, float]` | `{}` | Columns and nonnegative weights for $N$-dimensional `find="best"` ranking. Columns must exist on both sides with finite numeric values, or `CrossMatchError` is raised. |
 | `diagnostics` | `bool` | `False` | Add `n_within`, `second_sep_arcsec`, `shared_right_count` and `chance_match_prob` to each pair, counted over every admitted candidate ([algorithms §4](algorithms.md#4-score-columns)). Two-catalogue in-memory matches only (`crossmatch`, `crossmatch_request`). |
-| `fallback_policy` | `str` | `"warn"` | `"warn"` logs and substitutes a supported engine or matcher; `"error"` raises (an `OptionError` for an engine fallback) when the request cannot be honoured as given (CLI `--fallback-policy error`). See [capabilities](#engine-capabilities). |
+| `require_motion` | `bool` | `False` | Fail when a row cannot be moved to `target_epoch` (no proper motion or no epoch), instead of matching it at its catalogue position with a warning. |
 
 Result columns: every positional match adds `sep_arcsec` (great-circle
 separation). Scoring adds `p_match` (`probabilistic` or `prior_columns`),
@@ -566,7 +563,8 @@ Supply `astrometric_covariance_columns` through Python or YAML.
 
 `xmatcher.CatalogueSource` (defined in `xmatcher.sources`) is the resolved
 input that `CatalogueResolver.resolve_source` returns and that `project_hats`, `export_hats`,
-`scan_hats` and the observation functions accept. It carries `name`,
+`scan_hats` and the observation functions accept; every match method takes one
+as a catalogue too. It carries `name`,
 `is_local`, the column and astrometry fields of `SideOverrides` (with
 `pos_err_units="arcsec"`, `frame="icrs"`, `epoch_unit="jyear"` and
 `observer="barycentric"` as defaults), the access fields
@@ -589,8 +587,8 @@ counterparts.
 | `fast` | torchsky `SkyIndex` (`match_within`, `match_nearest`): exact declination-zone index | In process; both sides materialized as CPU tensors; torch intra-op threads | All matchers; `extra_distance_cols` ranking. |
 | `torchsky` | `torchsky.catalogs.crossmatch_sky` | In process | `sky` and `skyerr` only; `extra_distance_cols` or another matcher raises `CrossMatchError`. |
 | `astropy` | Astropy `match_to_catalog_sky` (`sky`, `find="best"`) or `search_around_sky` | In process | `sky`, `skyerr`, `skyellipse`, and candidates for the scoring matchers; `extra_distance_cols` ranking as `fast`. |
-| `stilts` | STILTS `tmatch2` | Java subprocess; needs a working `stilts` command | Explicit reference engine. `sky` and `skyerr`. Other matchers, target-epoch `skyerr`, `extra_distance_cols`, `prior_columns`, probabilistic scoring and `filter_expr` fall back to `fast` (or raise under `fallback_policy="error"`); so does a failed STILTS run. |
-| `ray` | Depth-5 HEALPix pixel batches (cdshealpix); each Ray task queries a torchsky `SkyIndex` over its pixel's neighbours | Ray tasks; inputs materialized and results collected on the coordinator | All pairwise matchers and `extra_distance_cols`. Falls back to `fast` when Ray is missing or a private local Ray cluster fails to start (raises under `fallback_policy="error"`). A remote cluster that cannot be joined always raises; see [Running on a Ray cluster](ray-cluster.md). |
+| `stilts` | STILTS `tmatch2` | Java subprocess; needs a working `stilts` command | Explicit reference engine. `sky` and `skyerr`. Other matchers, `pairwise_epochs` and `extra_distance_cols` raise `OptionError`; a failed STILTS run is an error. |
+| `ray` | Depth-5 HEALPix pixel batches (cdshealpix); each Ray task queries a torchsky `SkyIndex` over its pixel's neighbours | Ray tasks; inputs materialized and results collected on the coordinator | All pairwise matchers and `extra_distance_cols`. An error when Ray is missing or no cluster can be started or joined; see [Running on a Ray cluster](ray-cluster.md). |
 | `ray-union` | Mirrored HATS partitions; per-chunk neighbourhoods with torchsky's sky index | Ray tasks; HATS output | `sky`, `skyerr`, `skyellipse`; full-outer joins only; handles mixed-order and RING inputs and uncertainty/epoch halos. |
 | `ray-anchor` | Mirrored HATS partitions; per anchor partition a torchsky `SkyIndex` (`match_nearest` with `k=2`, `count_within`) | One Ray task per anchor partition; resumable; HATS output | `sky` only; best counterpart per survey plus `sep_second`, `n_within`, `crowded`, `pm_warn`, `quality`. |
 
@@ -624,27 +622,27 @@ the request features it limits, each with the allowed values and the reason:
 | Path | On a gap | Limits |
 |---|---|---|
 | `fast`, `torchsky` | — | none (`torchsky` checks its matchers itself) |
-| `astropy`, `ray` | fallback to torchsky's association | `matcher="lr"` |
-| `stilts` | fallback to `fast` | `sky`/`skyerr` only; no target-epoch `skyerr`, `pairwise_epochs`, `extra_distance_cols`, priors, probabilistic scoring, `filter_expr` |
+| `astropy`, `ray` | `OptionError` | no `matcher="lr"` |
+| `stilts` | `OptionError` | `sky`/`skyerr` only; no `pairwise_epochs`, `extra_distance_cols` |
 | `spill` (bounded memory) | `OptionError` | no ID join; joins `1and2`/`1or2`/`all`; `sky`/`skyerr`; `find` `best`/`all`; no `pairwise_epochs`, priors, probabilistic scoring, `extra_distance_cols`, `filter_expr`, diagnostics |
-| `non-local` (HATS or remote inputs) | fallback to no budget | no `memory_budget_bytes` |
+| `non-local` (HATS or remote inputs) | `OptionError` | no `memory_budget_bytes` |
 | `hats-input` | `OptionError` | no `columns_N` |
 | `hats-native` (pixel tasks) | reroute to one global match | `sky`/`skyerr`/`skyellipse`; no priors, probabilistic scoring, `extra_distance_cols`, diagnostics, `pairwise_epochs` |
 | `ray-union` | `OptionError` | no ID join; `sky`/`skyerr`/`skyellipse`; `find="all"`; joins `1or2`/`all`; no `pairwise_epochs`, priors, probabilistic scoring, `extra_distance_cols`, `filter_expr`, diagnostics, `columns_N`, region, `memory_budget_bytes` |
 | `ray-anchor` | `OptionError` | no ID join; `sky`; `find="best"`; join `all1`; no `pm_prior`, `pairwise_epochs`, priors, probabilistic scoring, `extra_distance_cols`, `filter_expr`, diagnostics, `columns_N`, region, `memory_budget_bytes` |
 | `sequential` (`crossmatch_multi`, `union_match`) | `OptionError` | no `pairwise_epochs`, diagnostics, target-epoch uncertainties (`skyerr`/`skyellipse` or `pm_prior` at a `target_epoch`), `memory_budget_bytes` (beyond a two-catalogue union) |
 | `lr-association` ($N \ge 3$, `matcher="lr"`) | `OptionError` | joins `1and2`/`all1`; no priors, probabilistic scoring, `extra_distance_cols`, `filter_expr` |
-| `fof`, `nway` | `OptionError` | `fof`: `find="all"`; both: no `pairwise_epochs`, diagnostics |
+| `fof`, `nway` | `OptionError` | `fof`: `find="all"`, `sky`/`skyerr`/`skyellipse`; both: no `pairwise_epochs`, diagnostics |
 | `cds-server`, `tap-server` | reroute to a download | `sky`, `find="all"`, `1and2`; no ID join, epoch options, priors, scoring, extra columns, filter, diagnostics, `columns_N`, region |
 
-A **fallback** obeys `fallback_policy` (a warning, or an `OptionError` under
-`"error"`); a **reroute** is logged and never an error. The functions:
+A **reroute** gives an internal shortcut up for a general path that honours the
+request in full; it is logged and never an error. The functions:
 
 - `first_gap(path, features)`: the first feature `path` cannot honour (a
   `Gap` with its `message()`), or `None`;
 - `require(path, features)`: raise `OptionError` on a gap;
-- `fall_back(path, features, fallback_policy)`: whether the path gives way,
-  warning, logging or raising as its gap kind says;
+- `require_read(path, params)`: raise `OptionError` when `params` sets an
+  option that only other paths read;
 - `spec_features(spec)` and `request_features(req)`: the features of a
   `MatchSpec` or `MatchRequest`;
 - `remote_union(sources, params)`: whether `union_match` sends a full-sky
@@ -684,10 +682,11 @@ from xmatcher import (
 | Name | Signature | Description |
 |---|---|---|
 | `FrameLike` | type alias | `pl.DataFrame \| pl.LazyFrame`. |
-| `scan_frame` | `(path: str \| Path) -> pl.LazyFrame` | Lazy scan of `.parquet`, `.csv`, `.tsv` and `.tab`. `.fits`/`.fit`/`.fts` files are read eagerly through `xmatcher.io_utils.read_fits_batches` (torchfits; Astropy for Astropy-serialized masks or a table torchfits rejects), with NaN floats and blank strings read as nulls as Astropy does, and returned as a lazy frame. Other suffixes, including HATS directories, raise `InputError`; use `scan_hats` for HATS. |
+| `scan_frame` | `(path: str \| Path) -> pl.LazyFrame` | Lazy scan of `.parquet`, `.csv`, `.tsv` and `.tab`. `.fits`/`.fit`/`.fts` files are read eagerly through `xmatcher.io_utils.read_fits_batches` (torchfits; Astropy for Astropy-serialized masks or a table torchfits rejects), with NaN floats and blank strings read as nulls as Astropy does, and returned as a lazy frame; a file with several tables is refused. CSV and FITS files may be gzip-compressed (`.csv.gz`, `.fits.gz`). Other suffixes, including HATS directories, raise `InputError`; use `scan_hats` for HATS. |
+| `check_output` | `(path: str \| Path, schema: pl.Schema \| None = None) -> None` | Raises `InputError` when `write_frame` could not write `path`: an unknown or `.gz` suffix, a destination it would not replace, or (with `schema`) a column the format cannot hold. Call it before a long computation; `write_frame` calls it first. In `xmatcher.io_utils`. |
 | `write_frame` | `(frame: FrameLike, output_file: str \| Path, *, ra_column: str = "ra", dec_column: str = "dec", hats_threshold: int = 100_000, fallback_positions: Sequence[tuple[str, str]] = ()) -> None` | Format by suffix. `.parquet` and `.csv` use Polars streaming sinks; `.tsv`/`.tab` are tab-separated; `.fits`/`.fit`/`.fts` are standard binary tables streamed by the `convert` writer (`TNULL` integer nulls, NaN float nulls, blank string nulls) from a staged Parquet copy. A single-file output goes to a temporary file beside it and is renamed into place, so an interrupted write leaves the previous file. `.hats` writes a HATS tree partitioned on `ra_column`/`dec_column` with at most `hats_threshold` rows per pixel. With `fallback_positions` (other catalogues' `(ra, dec)` columns), a `.hats` output adds `_union_ra`/`_union_dec`, the first non-null position per row, and partitions on them. A `vos:` output is staged locally and uploaded. |
 | `is_hats_dir` | `(path: str \| Path) -> bool` | `True` when `path` is a directory containing a `properties` (or `hats.properties`) file. A bare `_metadata` file does not count. |
-| `astropy_table_to_polars` | `(table) -> pl.DataFrame` | Converts through Arrow/NumPy buffers. Multidimensional columns are dropped, byte-string columns decoded as UTF-8, masked values become nulls. |
+| `astropy_table_to_polars` | `(table) -> pl.DataFrame` | Converts through Arrow/NumPy buffers. Array columns become `pl.Array` columns, byte-string columns decoded as UTF-8, masked values become nulls. |
 | `polars_to_astropy` | `(frame: FrameLike) -> astropy.table.Table` | Collects a lazy frame; nullable columns become `MaskedColumn`. |
 
 ### `fill_missing_motion`
@@ -811,10 +810,12 @@ def convert(
 ) -> ConvertReport
 ```
 
-- Formats come from the paths: `.fits`, `.fit`, `.fts`, `.fits.gz`;
-  `.parquet` (a file, or as input a directory of Parquet files); `.csv`,
-  `.tsv`, `.tab`; `.hats`, or as input any HATS directory. Every pair works
-  in both directions, with memory bounded by `batch_rows`.
+- Formats come from the paths: `.fits`, `.fit`, `.fts`; `.parquet` (a file,
+  or as input a directory of Parquet files, with the columns of every file and
+  the keys of a hive layout); `.csv`, `.tsv`, `.tab`; `.hats`, or as input any
+  HATS directory. FITS and CSV inputs may be gzip-compressed (`.fits.gz`,
+  `.csv.gz`); a `.gz` output is refused. Every pair works in both directions,
+  with memory bounded by `batch_rows`.
 - FITS is read by `xmatcher.io_utils.read_fits_batches`: torchfits streams
   it (`TNULL` integers become nulls), and Astropy reads it whole when Astropy
   serialized its masks or torchfits rejects it. It is written as one
@@ -840,7 +841,7 @@ def convert(
   declares, an `epoch` with a non-HATS output, and a value that is not a
   finite Julian year (a JD, say) raise an error before anything is written.
 - `columns` selects and orders columns; `hdu` names the FITS table HDU
-  (default 1).
+  (default: the file's only table).
 - Reading a HATS tree drops `_healpix_29` unless `keep_healpix29=True`;
   writing one adds it. Row order follows the source, except that HATS output
   is ordered spatially.
@@ -933,15 +934,15 @@ def export_hats(
 
 ---
 
-## HATS quality checks and repair
+## HATS quality checks
 
 `xmatcher.qa_hats` runs the checks of [`xmatcher qa-hats`](cli.md#xmatcher-qa-hats)
-and returns the report it writes:
+and returns the report, which it also writes to `output_dir` when given:
 
 ```python
 def qa_hats(
     hats_path: str | Path,
-    output_dir: str | Path,
+    output_dir: str | Path | None = None,
     *,
     id_cols: Sequence[str] | None = None,
     phot_cols: Sequence[str] | None = None,
@@ -961,19 +962,23 @@ def qa_hats(
 ```
 
 `report["overall_verdict"]` is `"PASS"`, `"WARN"` or `"FAIL"`, and the report
-holds each layer's checks. `QAConfig` is the same settings as a dataclass.
+holds each layer's checks; `xmatcher.hats_qa.format_report(report)` is the text
+the command prints. A column name that is not in the files raises `OptionError`,
+and a path that is not a HATS catalogue `InputError`; damage inside the tree
+is a finding of the report, never an exception.
 
 - `err_cols` are photometric error or inverse-variance columns (layer 5).
   Positional errors (layer 4) are the first known RA/Dec error pair
   (`ra_error`/`dec_error`, `raMeanErr`/`decMeanErr`, ...) or the columns
-  `column_kinds` gives a positional kind.
+  `column_kinds` gives a positional kind. `e_RA_ICRS`/`e_DE_ICRS`, in mas or
+  arcsec depending on the VizieR catalogue, are summarised as stored.
 - `column_kinds` maps a column to what it is, overriding name detection,
   `phot_cols` and `err_cols` for that column: `mag` or `flux` (photometry;
   a `mag` column is also in the Gaia colour locus), `phot_error` (must be
   positive), `phot_ivar` (0 is no measurement), `pos_error_mas`,
   `pos_error_arcsec`, `pos_error_deg`, `pos_ivar_deg2`, or `ignore`
-  (`xmatcher.hats_qa.COLUMN_KINDS`). Another kind raises `CrossMatchError`.
-- `gaia_checks` (`xmatcher.hats_qa.GaiaChecks`, a frozen dataclass) holds the
+  (`xmatcher.hats_qa.COLUMN_KINDS`). Another kind raises `OptionError`.
+- `gaia_checks` (`xmatcher.GaiaChecks`, a frozen dataclass) holds the
   thresholds of the `gaia_ref` checks: `pm_min_mas_yr=50`,
   `pm_radius_arcsec=1.5`, `pm_unknown_epoch_radius_arcsec=5`,
   `locus_radius_arcsec=1`, `locus_g_min=15`, `locus_g_max=18`,
@@ -986,22 +991,6 @@ holds each layer's checks. `QAConfig` is the same settings as a dataclass.
   structure checks of layer 1 or the access check of layer 6, which walks
   every directory and file and reports the exact number of violations
   (`acl.n_violations`; the first 20 are listed).
-
-`xmatcher.repair_hats` repairs a HATS tree without exposing a half-written
-one: each function writes to a staging directory, or rewrites only the files
-it must, atomically. They return a summary dict.
-
-| Function | What it does |
-|---|---|
-| `repair_string_photometry_tree(src_path, staging_dir, ...)` | Rebuilds the tree in `staging_dir` with string-typed photometry and morphology columns (scalar, or space- or comma-separated per band, as in J-PLUS and J-PAS) cast to numbers or numeric lists, streaming each file. Columns are found from every file's schema and a sample of 16 files; name, identifier and unit columns are never cast. Placeholder values (`99`, `-99`, `-999`, empty) become null only in magnitude-like columns; flux and inverse-variance columns only lose non-finite values. A value holding several numbers where one is expected, or an explicit column missing from the tree, raises. The staging directory must not be, contain or lie inside the source. |
-| `deduplicate_hats_tree(src_path, staging_dir, *, id_cols, epoch=None)` | Writes the tree to `staging_dir` with one row per `id_cols` key, within and across partitions, keeping the row with the most finite values, and updates the row counts and metadata. Duplicates are found through hash buckets on disk, so memory stays bounded; file names and the schema are kept. |
-| `fix_acl_public(root_path, *, dry_run=False)` | Adds world read and traverse permission (`o+rX`) to a tree, leaving owner, group and special bits alone, and skips paths it may not change. |
-| `upgrade_hats_metadata_additive(root_path, *, epoch=None, survey_id=None, generate_parquet_metadata=False, dry_run=False)` | Writes or updates `hats.properties` (HATS v1.0, with `hats_coordinate_epoch` and `hats_cols_survey_id`) next to a legacy `properties` file, which stays, and optionally `_common_metadata` and `_metadata`; data files are not touched. |
-| `repair_partitions_surgical(root_path, *, recompute_hp29=False, dedup_id_cols=None, epoch=None, backup_dir=None, dry_run=False)` | Scans every partition in bounded batches and rewrites only those with a wrong or null `_healpix_29` or duplicate identifiers (across all the files of one `Npix=N/` partition), after backing them up. The partition index is updated in its own format and place (CSV or Parquet, root or `dataset/`); an index that disagrees with the files raises. |
-| `verify_and_swap_staged_tree(staged_path, target_path, *, qa_output_dir, ...)` | Runs `qa_hats` on a staged tree and swaps it into `target_path` atomically only if every layer passes (with `allow_warn=True`, if none fails), keeping a backup and rolling back on error. |
-
-`scripts/canfar/repair_upstream_hats.py` applies these to the shared trees on
-CANFAR, in batches, and defaults to a dry run.
 
 ---
 
@@ -1017,7 +1006,11 @@ from xmatcher.storage import open_storage
 
 - `sync_catalogue(src, *, cache_root=None, ...) -> SyncStats` mirrors a
   `CatalogueSource`; `ensure_mirrored(src, ...) -> CatalogueSource` mirrors
-  when needed and returns a source pointing at the local copy.
+  when needed and returns a source pointing at the local copy. A TAP table is
+  counted first and refused above `max_rows` rows (default 1,000,000).
+  `auth_session` holds the credentials of the source's archive
+  (`CatalogueResolver().auth_config.get_auth_session(src.archive)`); they are
+  sent to that archive's host only.
   `open_storage(root)` returns a storage backend for a POSIX path or a `vos:`
   URI. Its `parquet_footers(rel)`, `parquet_row_count(rel)` and
   `parquet_schema(rel)` read only the Parquet footers of a file or an
@@ -1028,8 +1021,7 @@ from xmatcher.storage import open_storage
   `~/.cache/xmatcher`. A catalogue is stored under
   `<cache>/<name>/<version>/`.
 - **Cache roots.** `xmatcher.storage.all_cache_roots(cache_cfg)` returns the
-  writable roots (primary, then `replica_roots(cache_cfg)`: `cache.replica_roots`
-  followed by the legacy `cache.roots`). `community_roots(cache_cfg)` returns
+  writable roots (primary, then `cache.replica_roots`). `community_roots(cache_cfg)` returns
   the read-only roots (`XMATCHER_COMMUNITY_ROOTS`, else
   `cache.community_roots`, else an empty list). `assert_writable(path, label)` raises
   `xmatcher.ReadOnlyRootError` (a `ConfigError`) for a path inside a read-only
@@ -1079,15 +1071,15 @@ from xmatcher.storage import open_storage
 
 ---
 
-## Association contract & provenance graph (`xmatcher.association`)
+## Association contract & provenance graph (`xmatcher.releases.association`)
 
-`xmatcher.association` implements the content-addressed association contract
+`xmatcher.releases.association` implements the content-addressed association contract
 `xmatch.association.v1`: candidate associations, component graphs and
 identity continuity between releases. The normative schema is in
 [association-v1.md](association-v1.md).
 
 ```python
-from xmatcher.association import (
+from xmatcher.releases.association import (
     AssociationComponent,
     AssociationComponentMember,
     AssociationDecision,
@@ -1109,7 +1101,7 @@ from xmatcher.association import (
 #### `AssociationRecord`
 
 A frozen dataclass for one evaluated candidate pair. Construction validates
-every field and raises `ValueError` on violations.
+every field and raises `ReleaseError` on violations.
 
 | Field | Meaning |
 |---|---|
@@ -1180,6 +1172,9 @@ CrossMatchError          (base class; matching and request errors)
 ├── ConfigError          (missing, malformed or invalid registry YAML)
 │   └── ReadOnlyRootError (a write inside a read-only community root)
 ├── InputError           (unreadable or unsupported input or output)
+│   └── ReleaseError     (an invalid release, or an invalid record or table for
+│       │                 one; also a ValueError; in xmatcher.releases.release_io)
+│       └── ReleaseExistsError (the release path exists; also a FileExistsError)
 ├── OptionError          (invalid MatchSpec/MatchRequest value, or an option
 │                         combination no execution path runs; also a ValueError)
 ├── UnknownOptionError   (unknown **params keyword; also a TypeError)
@@ -1195,13 +1190,13 @@ caused the error; `InputError(message, *, source=None)` sets it. One
 
 ## Catalogue and model-training products
 
-`xmatcher.observations` supplies `source_inventory`, `namespaced_source_id`,
+`xmatcher.releases.observations` supplies `source_inventory`, `namespaced_source_id`,
 `normalize_photometry`, `normalize_property_evidence`,
 `required_observation_columns`, `validate_source_inventory`,
 `write_observation_release` and `verify_observation_release`.
-`xmatcher.candidates` supplies `write_candidate_release`,
+`xmatcher.releases.candidates` supplies `write_candidate_release`,
 `verify_candidate_release` and `normalize_candidate_hypotheses`.
-All of them are also exported from `xmatcher`. See
+See [Publishing releases](releases.md) for what these modules are for, and
 [observation mappings](observations.md) and the
 [catalogue-to-model pipeline](catalogue-pipeline.md) for contracts and
 examples.

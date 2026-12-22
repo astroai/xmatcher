@@ -224,13 +224,15 @@ def build_qa_hats_parser():
     parser = new_parser(
         "xmatcher qa-hats",
         description=(
-            "Run the bounded-memory 6-layer Per-HATS QA suite on a local HATS v0/v1.0\n"
-            "catalogue and emit qa_report.json + QA_REPORT.md with PASS/WARN/FAIL verdicts.\n\n"
+            "Check a local HATS v0/v1.0 catalogue in six layers (structure, coordinates,\n"
+            "identifiers, astrometry, photometry, usability), in bounded memory, and print\n"
+            "each layer's PASS, WARN or FAIL verdict with its findings.\n\n"
             "Exit status: 0 for PASS/WARN, 1 if any layer reports FAIL, 2 when the check\n"
-            "cannot run."
+            "cannot run (not a HATS catalogue, a column that is not there)."
         ),
         epilog=(
             "Examples:\n"
+            "  xmatcher qa-hats ./survey.hats\n"
             "  xmatcher qa-hats /arc/projects/hats/gaia/dr4 --output-dir ./qa/gaia_dr4 --expect-acl public\n"
             "  xmatcher qa-hats /arc/projects/hats/ps1/otmo --output-dir ./qa/ps1 \\\n"
             "      --id-cols objID --epoch-col epochMean --epoch-format mjd \\\n"
@@ -239,15 +241,20 @@ def build_qa_hats_parser():
     )
     parser.add_argument(
         "hats_path",
-        help="Path to a local HATS catalogue directory.",
+        help="Path to a local HATS catalogue or collection directory.",
     )
     parser.add_argument(
         "-o",
         "--output-dir",
         dest="output_dir",
-        required=True,
         metavar="DIR",
-        help="Directory where qa_report.json and QA_REPORT.md will be written.",
+        help="Also write the full report to DIR, as qa_report.json and QA_REPORT.md.",
+    )
+    parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Print the full report as JSON on stdout.",
     )
     parser.add_argument(
         "--id-cols",
@@ -362,14 +369,16 @@ def build_qa_match_parser():
         epilog=(
             "Examples:\n"
             "  xmatcher match a.parquet b.parquet -r 1.5 --diagnostics -o matches.parquet\n"
-            "  xmatcher qa-match matches.parquet --radius-arcsec 1.5\n"
+            "  xmatcher qa-match matches.parquet -r 1.5\n"
             "  xmatcher qa-match matches.parquet --json > summary.json\n"
         ),
     )
-    parser.add_argument("result", help="Match result file (.parquet, .csv, .fits).")
+    parser.add_argument("result", help="Match result (.parquet, .csv, .fits or .hats).")
     parser.add_argument(
-        "--radius-arcsec",
+        "-r",
+        "--match-radius-arcsec",
         dest="radius_arcsec",
+        metavar="ARCSEC",
         type=bounded_float(0.0, math.inf, low_open=True),
         help="Check that no separation exceeds the match radius.",
     )
@@ -404,7 +413,10 @@ def build_convert_parser():
     parser.add_argument("source", help="Input FITS / Parquet / HATS / CSV path.")
     parser.add_argument("output", help="Output path; its suffix names the format.")
     parser.add_argument("--columns", help="Comma-separated columns to keep (in this order).")
-    parser.add_argument("--hdu", help="FITS table HDU (number or EXTNAME; default 1).")
+    parser.add_argument(
+        "--hdu",
+        help="FITS table to read (HDU number or EXTNAME); needed when a file holds several.",
+    )
     parser.add_argument("--ra-col", dest="ra_col", help="RA column for a HATS output.")
     parser.add_argument("--dec-col", dest="dec_col", help="Dec column for a HATS output.")
     parser.add_argument(
@@ -533,7 +545,7 @@ def run_qa_hats(argv: Sequence[str]) -> int:
     setup_logging(args.verbose)
     console = make_console(no_color=bool(args.no_color))
     try:
-        from ..hats_qa import GaiaChecks, qa_hats  # noqa: PLC0415 - keeps --help light
+        from ..hats_qa import GaiaChecks, format_report, qa_hats  # noqa: PLC0415 - light --help
 
         report = qa_hats(
             args.hats_path,
@@ -560,20 +572,13 @@ def run_qa_hats(argv: Sequence[str]) -> int:
         console.error("Interrupted.")
         return EXIT_INTERRUPTED
 
-    verdict = report["overall_verdict"]
-    verdicts_str = " ".join(
-        f"L{i}={v}" for i, v in enumerate(report["layer_verdicts"].values(), start=1)
-    )
-    msg = (
-        f"qa-hats {verdict}: {verdicts_str} "
-        f"({report['runtime']['elapsed_s']:.2f}s, peak {report['runtime']['peak_rss_mb']:.1f} MiB) "
-        f"-> {args.output_dir}"
-    )
-    if verdict == "FAIL":
-        console.error(msg)
-        return EXIT_FAILURE
-    console.info(msg)
-    return EXIT_OK
+    if args.as_json:
+        print(json.dumps(report, indent=2, default=str))
+    else:
+        console.info(format_report(report))
+        if args.output_dir:
+            console.info(f"Full report: {args.output_dir}/QA_REPORT.md and qa_report.json")
+    return EXIT_FAILURE if report["overall_verdict"] == "FAIL" else EXIT_OK
 
 
 def run_qa_match(argv: Sequence[str]) -> int:

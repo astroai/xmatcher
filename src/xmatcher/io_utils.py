@@ -13,7 +13,7 @@ that fast path. Conversions involving astropy ``Table`` go directly through
 
 Bytes-string columns from VOTable responses (e.g. raw ``bytes`` for ``char``
 TVP fields) are decoded to UTF-8 so polars sees ``pl.String`` instead of
-``pl.Binary``. Multi-D table columns (no polars equivalent) are dropped.
+``pl.Binary``. Array columns become fixed-size arrays.
 Masked values become nulls automatically.
 """
 
@@ -23,6 +23,7 @@ import shutil
 import tempfile
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import polars as pl
@@ -43,6 +44,64 @@ FITS_BATCH_ROWS = 262_144
 _HATS_MARKERS = ("properties", "hats.properties")
 
 FrameLike = pl.DataFrame | pl.LazyFrame
+
+
+def file_suffix(path: str | Path) -> str:
+    """The lower-case suffix that names a file's format.
+
+    ``.fits`` for ``cat.fits.gz`` and ``.csv`` for ``cat.csv.gz``: the readers
+    of those formats decompress.
+    """
+    name = Path(path).name.lower()
+    suffix = Path(name.removesuffix(".gz")).suffix
+    return suffix if suffix in (*CSV_SEPARATORS, *FITS_SUFFIXES) else Path(name).suffix
+
+
+def is_fits(path: str | Path) -> bool:
+    """True when the name of ``path`` is that of a FITS file."""
+    return file_suffix(path) in FITS_SUFFIXES
+
+
+def fits_units(path: str | Path) -> dict[str, str]:
+    """The units (``TUNIT``) that the columns of a FITS table declare."""
+    _, header = fits_table_header(path)
+    units = {
+        str(header.get(f"TTYPE{i}", "")).strip(): str(header.get(f"TUNIT{i}", "")).strip()
+        for i in range(1, header["TFIELDS"] + 1)
+    }
+    return {name: unit for name, unit in units.items() if unit}
+
+
+def check_output(path: str | Path, schema: pl.Schema | None = None) -> None:
+    """Raise :class:`InputError` when a result cannot be written to ``path``.
+
+    Checks the format the suffix names and the destination: its directory can
+    be created or written, and what stands at ``path`` can be replaced.  With
+    ``schema``, also checks that the format holds its column names and types.
+    Nothing is written.
+    """
+    from .convert import detect_format, format_problem
+    from .storage import assert_writable
+
+    fmt = detect_format(path, output=True)
+    for name, dtype in (schema or {}).items():
+        if dtype in (pl.Object, pl.Int128, pl.UInt128):
+            raise InputError(f"Column {name!r} has type {dtype}, which no output format holds.")
+    if schema is not None:
+        problem = format_problem(fmt, pl.DataFrame(schema=schema).to_arrow().schema)
+        if problem is not None:
+            raise InputError(problem)
+    if str(path).startswith("vos:"):
+        return
+    out = Path(path).expanduser()
+    assert_writable(out, "output")
+    if fmt == "hats":
+        _replaceable_hats(out)
+    elif out.is_dir():
+        raise InputError(f"Output '{path}' is a directory; name a file.")
+    parent = next(p for p in out.absolute().parents if p.exists())
+    if not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
+        raise InputError(f"Output '{path}' cannot be written: '{parent}' is not writable.")
 
 
 def is_hats_dir(path: str | Path) -> bool:
@@ -83,8 +142,9 @@ def resolve_local_hats_root(path: str | Path) -> Path:
 def astropy_table_to_polars(table) -> pl.DataFrame:
     """Convert an astropy ``Table`` to a polars ``DataFrame`` via Arrow/NumPy.
 
-    Multi-D columns are dropped (no polars equivalent) and ``bytes`` string
-    columns are decoded to UTF-8. Masked values become nulls.
+    Array columns become fixed-size arrays (flattened from two dimensions per
+    row up) and ``bytes`` string columns are decoded to UTF-8. Masked values
+    become nulls. Complex columns are dropped with a warning.
     """
     arrow = _astropy_table_to_arrow(table)
     if arrow.num_columns == 0:
@@ -99,15 +159,11 @@ def astropy_table_to_polars(table) -> pl.DataFrame:
 
 
 def _astropy_table_to_arrow(table) -> pa.Table:
-    """Arrow table of an astropy ``Table``'s one-dimensional columns (see above)."""
-    keep = [name for name in table.colnames if getattr(table[name], "ndim", 1) == 1]
-    dropped = set(table.colnames) - set(keep)
+    """Arrow table of an astropy ``Table`` (see :func:`astropy_table_to_polars`)."""
+    dropped = [name for name in table.colnames if table[name].dtype.kind == "c"]
     if dropped:
-        logger.debug(
-            "astropy_table_to_polars: dropping %d multi-dimensional column(s): %s",
-            len(dropped),
-            sorted(dropped),
-        )
+        logger.warning("Complex columns %s have no Arrow type and are dropped.", dropped)
+    keep = [name for name in table.colnames if name not in dropped]
     if not keep:
         return pa.table({})
 
@@ -121,6 +177,11 @@ def _astropy_table_to_arrow(table) -> pa.Table:
             else None
         )
         arr = np.asarray(col)
+        size = None
+        if arr.ndim > 1:
+            size = int(np.prod(arr.shape[1:]))
+            arr = arr.reshape(-1)
+            mask = mask if mask is None else mask.reshape(-1)
         if arr.dtype.byteorder not in ("=", "|"):
             arr = arr.astype(arr.dtype.newbyteorder("="))
         if arr.dtype.kind == "S":
@@ -137,7 +198,8 @@ def _astropy_table_to_arrow(table) -> pa.Table:
                     ],
                     dtype=object,
                 )
-        pa_cols[name] = pa.array(arr, mask=mask)
+        values = pa.array(arr, mask=mask)
+        pa_cols[name] = values if size is None else pa.FixedSizeListArray.from_arrays(values, size)
     return pa.table(pa_cols)
 
 
@@ -183,27 +245,54 @@ _ASTROPY_SERIALIZED = "--BEGIN-ASTROPY-SERIALIZED-COLUMNS--"
 FitsBatches = Callable[..., Iterator[pa.RecordBatch]]
 
 
-def _astropy_serialized(path: Path, hdu: int | str) -> bool:
-    """True when Astropy wrote the table HDU with serialized columns.
+def _is_table(header: Any) -> bool:
+    """True for a FITS table (a tile-compressed image is stored as one)."""
+    return header.get("XTENSION") in ("BINTABLE", "TABLE") and not header.get("ZIMAGE", False)
 
-    ``serialize_method="data_mask"`` stores each mask as a ``<name>.mask``
-    column described in ``COMMENT`` YAML; only Astropy rebuilds the masks.
-    An HDU that is missing or not a table is an :class:`InputError`.
+
+def fits_table_header(path: str | Path, hdu: int | str | None = None) -> tuple[int | str, Any]:
+    """The table HDU of a FITS file and its header.
+
+    Without ``hdu`` (a number or ``EXTNAME``), the file's only table, whatever
+    images come before it; a file with several tables, or none, is an
+    :class:`InputError`, as is an ``hdu`` that is missing or not a table.
     """
     from astropy.io import fits
 
     try:
         with fits.open(path, memmap=True) as hdus:
-            header = hdus[hdu].header
-    except (OSError, IndexError, KeyError) as exc:
+            if hdu is not None:
+                header = hdus[hdu].header
+            tables = {i: item.header for i, item in enumerate(hdus) if _is_table(item.header)}
+    except (OSError, IndexError, KeyError, ValueError) as exc:
+        where = "" if hdu is None else f" (HDU {hdu})"
+        raise InputError(f"Could not read a table from FITS file {path}{where}: {exc}") from exc
+    names = ", ".join(
+        f"{i} ({header['EXTNAME']})" if header.get("EXTNAME") else str(i)
+        for i, header in tables.items()
+    )
+    if hdu is not None:
+        if _is_table(header):
+            return hdu, header
         raise InputError(
-            f"Could not read a table from FITS file {path} (HDU {hdu}): {exc}"
-        ) from exc
-    if header.get("XTENSION") not in ("BINTABLE", "TABLE"):
-        raise InputError(
-            f"Could not read a table from FITS file {path}: HDU {hdu} is not a table "
-            "(pass the table HDU)."
+            f"HDU {hdu} of FITS file {path} is not a table; its tables: {names or 'none'}."
         )
+    if not tables:
+        raise InputError(f"FITS file {path} holds no table.")
+    if len(tables) > 1:
+        raise InputError(
+            f"FITS file {path} holds {len(tables)} tables, in HDUs {names}; extract one with "
+            "'xmatcher convert --hdu HDU' first."
+        )
+    return next(iter(tables.items()))
+
+
+def _astropy_serialized(header: Any) -> bool:
+    """True when Astropy wrote a FITS table with serialized columns.
+
+    ``serialize_method="data_mask"`` stores each mask as a ``<name>.mask``
+    column described in ``COMMENT`` YAML; only Astropy rebuilds the masks.
+    """
     return any(
         card.keyword == "COMMENT" and str(card.value).strip() == _ASTROPY_SERIALIZED
         for card in header.cards
@@ -227,24 +316,33 @@ def _mask_invalid(batch: pa.RecordBatch) -> pa.RecordBatch:
 def read_fits_batches(
     path: str | Path,
     *,
-    hdu: int | str = 1,
+    hdu: int | str | None = None,
     columns: Sequence[str] | None = None,
     batch_rows: int = FITS_BATCH_ROWS,
     mask_invalid: bool = False,
 ) -> tuple[pa.Schema, FitsBatches]:
     """Arrow schema and a re-iterable batch reader for one FITS table HDU.
 
+    ``hdu`` is a number or ``EXTNAME``; without it the file's only table is
+    read (:func:`fits_table_header`).
     The returned ``batches(names=None)`` restarts from the first row on every
     call, reading only ``names`` when given. Torchfits streams the table
     (``TNULL`` integers become nulls). Astropy reads it instead, whole, when
     Astropy serialized its columns (``<name>.mask`` mask columns, which only
-    Astropy turns back into nulls) or when Torchfits rejects the file.
+    Astropy turns back into nulls), when it has arrays of strings (which
+    Torchfits joins) or when Torchfits rejects the file.
     ``mask_invalid`` also turns NaN floats and empty strings into nulls, as
     Astropy's reader does by default; otherwise they are returned as stored.
     """
     path = Path(path)
     cols = list(columns) if columns else None
-    if _astropy_serialized(path, hdu):
+    hdu, header = fits_table_header(path, hdu)
+    names = [str(header.get(f"TTYPE{i + 1}", "")).strip() for i in range(header["TFIELDS"])]
+    if repeated := sorted({name for name in names if name and names.count(name) > 1}):
+        raise InputError(
+            f"FITS file {path} has several columns named {repeated[0]!r}; rename them first."
+        )
+    if _astropy_serialized(header):
         reason = "it has Astropy-serialized columns"
     else:
         from torchfits import table as fits_table
@@ -255,7 +353,11 @@ def read_fits_batches(
             ).schema
         except Exception as exc:  # noqa: BLE001 - Torchfits rejects the file or HDU
             reason = f"Torchfits cannot read it: {exc}"
-        else:
+            full = None
+        arrays = [field.name for field in full or () if _is_string_array(field)]
+        if arrays:
+            reason = f"its columns {arrays} hold arrays of strings"
+        elif full is not None:
             schema = _select_fields(full, cols, path)
 
             def scan(names: Sequence[str] | None = None) -> Iterator[pa.RecordBatch]:
@@ -278,12 +380,8 @@ def read_fits_batches(
         raise InputError(
             f"Could not read a table from FITS file {path} (HDU {hdu}): {exc}"
         ) from exc
-    dropped = [name for name in loaded.colnames if getattr(loaded[name], "ndim", 1) > 1]
     logger.warning(
-        "Reading %s with Astropy because %s; the table is loaded into memory%s.",
-        path,
-        reason,
-        f" and its multi-dimensional columns {dropped} are dropped" if dropped else "",
+        "Reading %s with Astropy because %s; the table is loaded into memory.", path, reason
     )
     table = _astropy_table_to_arrow(loaded)
     table = table.select(_select_fields(table.schema, cols, path).names)
@@ -292,6 +390,13 @@ def read_fits_batches(
         yield from (table.select(list(names)) if names else table).to_batches(batch_rows)
 
     return table.schema, from_memory
+
+
+def _is_string_array(field: pa.Field) -> bool:
+    """True for a FITS string column whose cells are arrays (``TDIM`` of two axes or more)."""
+    metadata = field.metadata or {}
+    form, dim = metadata.get(b"fits_tform", b""), metadata.get(b"fits_tdim", b"")
+    return form.endswith(b"A") and b"," in dim
 
 
 def _select_fields(schema: pa.Schema, columns: list[str] | None, path: Path) -> pa.Schema:
@@ -316,17 +421,42 @@ def scan_frame(path: str | Path) -> pl.LazyFrame:
     Parquet and CSV are scanned lazily (projection/predicate push-down; CSV
     types and nulls follow :mod:`xmatcher.csv_input`). FITS
     reads are eager and then exposed as a lazy frame (:func:`read_fits_batches`,
-    with NaN floats and empty strings read as nulls).
+    with NaN floats and empty strings read as nulls). CSV and FITS files may
+    be gzip-compressed (``.csv.gz``, ``.fits.gz``).
     """
-    p = Path(path)
-    suffix = p.suffix.lower()
+    p = Path(path).expanduser()
+    suffix = file_suffix(p)
+    if suffix in SUPPORTED_SUFFIXES and not p.exists():
+        raise InputError(f"Input '{p}' does not exist.")
     if suffix == ".parquet":
-        return pl.scan_parquet(p, glob=False)
+        frame = pl.scan_parquet(p, glob=False)
+        try:
+            frame.collect_schema()
+        except pl.exceptions.PolarsError as exc:
+            raise InputError(f"Could not read Parquet file {p}: {exc}") from exc
+        return frame
     if suffix in CSV_SEPARATORS:
         return scan_csv(p)
     if suffix in FITS_SUFFIXES:
         return _read_fits(p).lazy()
     raise InputError(f"Unsupported file format '{suffix}'. Supported: {sorted(SUPPORTED_SUFFIXES)}")
+
+
+def count_rows(path: str | Path) -> int:
+    """The rows of a table file or HATS directory, from its metadata where the format has it."""
+    p = Path(path).expanduser()
+    if p.is_dir() and is_hats_dir(root := resolve_local_hats_root(p)):
+        from .community import read_properties
+
+        nrows = (read_properties(root) or {}).get("hats_nrows")
+        if nrows is not None:
+            return int(nrows)
+        from .hats_export import scan_hats
+
+        return scan_hats(root).select(pl.len()).collect().item()
+    if file_suffix(p) in FITS_SUFFIXES:
+        return int(fits_table_header(p)[1]["NAXIS2"])
+    return scan_frame(p).select(pl.len()).collect().item()
 
 
 def frame_columns(frame: FrameLike) -> list[str]:
@@ -398,13 +528,14 @@ def write_hats(
     )
 
 
-def _replace_hats_output(staged: Path, out: Path) -> None:
+def _replaceable_hats(out: Path) -> bool:
+    """Whether a HATS tree stands at ``out``; anything else there is an error."""
     if out.is_symlink() or (out.exists() and not out.is_dir()):
         raise InputError(f"HATS output must be a directory: '{out}'")
     existing = {path.name for path in out.iterdir()} if out.exists() else set()
+    existing.discard(".DS_Store")  # left by the macOS Finder
     if not existing:
-        os.replace(staged, out)
-        return
+        return False
     if existing not in (
         {"dataset", "properties", "partition_info.csv"},
         {"dataset", "hats.properties", "partition_info.csv"},
@@ -412,6 +543,14 @@ def _replace_hats_output(staged: Path, out: Path) -> None:
         raise InputError(
             f"HATS output '{out}' contains other files. Choose a fresh output directory."
         )
+    return True
+
+
+def _replace_hats_output(staged: Path, out: Path) -> None:
+    if not _replaceable_hats(out):
+        (out / ".DS_Store").unlink(missing_ok=True)
+        os.replace(staged, out)
+        return
 
     # Promote a fresh tree so the old tiling cannot leak into the new result.
     backup = Path(tempfile.mkdtemp(prefix=f".{out.name}.previous-", dir=out.parent))
@@ -544,8 +683,6 @@ def _write_file(lf: pl.LazyFrame, out: Path) -> None:
             convert(staged, written)
             durable_replace(written, out)
         return
-    if suffix not in (".parquet", ".csv", ".tsv", ".tab"):
-        raise InputError(f"Unsupported output format '{suffix}'.")
     tmp = _tmp_path(out)
     try:
         if suffix == ".parquet":
@@ -578,6 +715,8 @@ def write_frame(
     :func:`xmatcher.convert.convert` (``TNULL`` integer nulls, NaN float nulls;
     a null string is written blank). A single-file output replaces an existing
     file atomically: an interrupted write leaves the previous file in place.
+    Dates, times and categoricals are written to FITS and CSV as strings. An
+    output that cannot be written is refused first (:func:`check_output`).
 
     When the suffix is ``.hats`` the result is written as a HATS catalogue
     directory.  ``ra_column`` and ``dec_column`` identify
@@ -593,6 +732,7 @@ def write_frame(
     A ``vos:`` output (e.g. ``vos:hats/xmatcher/full.hats``) is staged locally
     and uploaded through the storage layer.
     """
+    check_output(output_file, to_lazy(frame).collect_schema())
     if fallback_positions and Path(str(output_file).rstrip("/")).suffix.lower() == ".hats":
         frame, ra_column, dec_column = _with_union_position(
             frame, ra_column, dec_column, fallback_positions
@@ -607,7 +747,7 @@ def write_frame(
             epoch=epoch,
         )
         return
-    out = Path(output_file)
+    out = Path(output_file).expanduser()
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
         if out.suffix.lower() == ".hats":

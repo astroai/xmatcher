@@ -1,3 +1,4 @@
+import dataclasses
 import logging
 
 import numpy as np
@@ -218,7 +219,7 @@ def test_unknown_positional_error_units_fail_instead_of_assuming_arcsec():
 
 
 @pytest.mark.parametrize("invalid", [-0.1, np.nan, np.inf, -np.inf])
-def test_invalid_declared_position_errors_are_rejected_even_with_floor(invalid):
+def test_unusable_position_errors_take_the_default_or_are_refused(invalid):
     from xmatcher.positions import _pos_covariance, _pos_sigma_arcsec
 
     frame = pl.DataFrame({"rae": [invalid], "dee": [0.1], "rho": [0.0]})
@@ -229,10 +230,13 @@ def test_invalid_declared_position_errors_are_rejected_even_with_floor(invalid):
         corr_column="rho",
         default_pos_error_arcsec=0.01,
     )
-    with pytest.raises(CrossMatchError, match="position error"):
-        _pos_sigma_arcsec(frame, source)
-    with pytest.raises(CrossMatchError, match="position error"):
-        _pos_covariance(frame, source)
+    np.testing.assert_allclose(_pos_sigma_arcsec(frame, source), 0.01 * np.sqrt(2))
+    variance_ra, variance_dec, _ = _pos_covariance(frame, source)
+    np.testing.assert_allclose([variance_ra[0], variance_dec[0]], 0.01**2)
+    without = dataclasses.replace(source, default_pos_error_arcsec=None)
+    for read in (_pos_sigma_arcsec, _pos_covariance):
+        with pytest.raises(InputError, match="1 of 1 rows have no usable positional error"):
+            read(frame, without)
 
 
 @pytest.mark.parametrize("invalid", [np.nan, np.inf, -np.inf, -1.01, 1.01])
@@ -1783,8 +1787,8 @@ def test_pm_prior_no_epoch_skips_gracefully():
             "dec": [5.00005, 5.0],
         }
     )
-    src_a = _src("a")
-    src_b = _src("b")
+    src_a = _src("a", default_pos_error_arcsec=0.1)
+    src_b = _src("b", default_pos_error_arcsec=0.1)
 
     spec = MatchSpec(
         radius_arcsec=2.0,
@@ -1792,6 +1796,7 @@ def test_pm_prior_no_epoch_skips_gracefully():
         find="best",
         target_epoch=2016.0,
         pm_prior=True,
+        probabilistic=True,
     )
     out = sky_match(src_a, src_b, left.lazy(), right.lazy(), spec, engine="fast").collect()
     assert out.height >= 1
@@ -1956,12 +1961,12 @@ def test_pm_prior_magnitude_column_absent_is_an_error():
             "epoch": [2016.0],
         }
     )
-    src_a = _src("a", epoch_column="epoch", epoch=2000.0)
-    src_b = _src("b", epoch_column="epoch", epoch=2016.0)
+    src_a = _src("a", epoch_column="epoch", epoch=2000.0, default_pos_error_arcsec=0.1)
+    src_b = _src("b", epoch_column="epoch", epoch=2016.0, default_pos_error_arcsec=0.1)
 
     spec = MatchSpec(
         radius_arcsec=2.0,
-        matcher="sky",
+        matcher="skyerr",
         find="best",
         target_epoch=2016.0,
         pm_prior=True,
@@ -2700,7 +2705,7 @@ def test_ray_and_astropy_all_matchers_parity(_ray_cluster, matcher: str, find: s
         max_error=3.0,
         find=find,
         ml_color_columns=["mag", "color"] if matcher in ("ml", "xgb") else None,
-        macauff_flux_columns=["mag"] if matcher == "macauff" else None,
+        macauff_magnitude_columns=["mag"] if matcher == "macauff" else None,
     )
 
     fast_df = (

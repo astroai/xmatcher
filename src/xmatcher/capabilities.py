@@ -301,6 +301,9 @@ PATHS: dict[str, Path] = {
             "raise",
             {
                 "find": _only({"all"}, "it links every pair within the radius"),
+                "matcher": _only(
+                    {"sky", "skyerr", "skyellipse"}, "it links every pair, whatever its score"
+                ),
                 "pairwise_epochs": _off("it aligns every catalogue to one target_epoch"),
                 "diagnostics": _off("it reports bundles, not candidate counts"),
             },
@@ -330,6 +333,43 @@ PATHS: dict[str, Path] = {
         ),
     )
 }
+
+
+_MIRRORED = frozenset({"ray-union", "ray-anchor"})
+#: The options that only some paths read, with those paths.
+_OPTION_PATHS: dict[str, frozenset[str]] = {
+    **dict.fromkeys(
+        (
+            "no_sync",
+            "force_sync",
+            "synclimit",
+            "threads",
+            "cache_root",
+            "fresh_after",
+            "min_free_gb",
+            "task_rows",
+            "chunk_memory_gb",
+            "task_memory_scale",
+        ),
+        _MIRRORED,
+    ),
+    **dict.fromkeys(("max_tuples", "retries"), frozenset({"ray-union"})),
+    **dict.fromkeys(
+        ("anchor_id_name", "anchor_partitions", "read_threads"),
+        frozenset({"ray-anchor"}),
+    ),
+}
+_OPTION_DEFAULTS = {"anchor_id_name": "source_id"}
+
+
+def require_read(path: str, params: Mapping[str, Any]) -> None:
+    """Raise when ``params`` sets an option that ``path`` does not read."""
+    for option, readers in _OPTION_PATHS.items():
+        value = params.get(option)
+        if path in readers or not value or value == _OPTION_DEFAULTS.get(option):
+            continue
+        engines = " and ".join(f"engine={name!r}" for name in sorted(readers, reverse=True))
+        raise OptionError(f"{option} has no effect here; it is an option of {engines}.")
 
 
 def spec_features(spec: MatchSpec) -> dict[str, Any]:

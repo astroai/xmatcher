@@ -52,11 +52,11 @@ Publishing evaluated pairs as content-addressed records is a separate step ([sec
 | `matcher="ml"` | `ml_color_columns` | Random-forest score | `ml_score` | Ranking with colour features. |
 | `matcher="xgb"` | `ml_color_columns` | Gradient-boosted-tree score | `xgb_score` | As `ml`, with boosted trees. |
 | `matcher="auf"` | RA, Dec | Background-subtracted separation histogram | `auf_prob` | Empirical radial offset model. |
-| `matcher="macauff"` | RA, Dec; optional `macauff_flux_columns` | `auf` log-odds plus magnitude-difference log likelihood ratios | `macauff_prob` | `auf` with photometric re-weighting. |
+| `matcher="macauff"` | RA, Dec; optional `macauff_magnitude_columns` | `auf` log-odds plus magnitude-difference log likelihood ratios | `macauff_prob` | `auf` with photometric re-weighting. |
 | `epoch_candidates()` | RA, Dec and an epoch or epoch window per row (Julian years, JD or MJD: `epoch_unit`); a HATS reference with proper motions; rows without a finite position get no candidates | Closest approach over the window $\le R$ | `sep_arcsec`, `sep_max_arcsec`, `epoch_closest`, `rank` | Survey or literature rows against Gaia, each at its own epoch. |
 | `fof_match()` | RA, Dec, $\ge 2$ catalogues | Connected components of the match graph | `bundle_id`, `n_cats`, `_src_cats` | Grouping blends or multi-catalogue bundles. |
 
-$R$ is `radius_arcsec` and $N_\sigma$ is `max_error` (default 3). `matcher="lr"` (two catalogues) requires `lr_magnitude_column`; `skyerr` and `skyellipse` without error metadata on both sides fall back to `sky` with a warning, or fail under `fallback_policy="error"` (and always for target-epoch `skyerr`).
+$R$ is `radius_arcsec` and $N_\sigma$ is `max_error` (default 3). `matcher="lr"` (two catalogues) requires `lr_magnitude_column`; `skyerr` and `skyellipse` need error metadata, or `default_pos_error_arcsec`, on both sides.
 
 ---
 
@@ -78,7 +78,7 @@ The radius passed to the search depends on the matcher:
 - `skyerr`: $\min\left(R,\; N_\sigma(\max_i \sigma_{1,i} + \max_j \sigma_{2,j})\right)$, followed by the per-pair test in [section 4B](#b-sigma-adaptive-matching-matcherskyerr).
 - `skyellipse`: the covariance bound of [section 4C](#c-sky-ellipse--mahalanobis-distance-matcherskyellipse), capped at $R$.
 
-For `matcher="lr"` torchsky's `associate` runs its own gated search and no engine search runs; `engine="astropy"` or `"ray"` warns (or raises under `fallback_policy="error"`).
+For `matcher="lr"` torchsky's `associate` runs its own gated search and no engine search runs; `engine="astropy"`, `"ray"` or `"stilts"` is an error.
 
 ### Unit-vector chord search
 
@@ -254,7 +254,7 @@ Every path moves positions with one function, `xmatcher.alignment.align_to_epoch
 
 - A row moves when it has a finite proper motion and an epoch: its own (`epoch_column`) or, when that is null, the catalogue `epoch` (an information line counts these rows).
 - A catalogue that declares neither an epoch nor proper motions is taken to be at the target epoch (except for `skyerr`, whose uncertainty needs a date).
-- Any other row away from the target epoch that cannot move (no finite motion, a dated catalogue without motion columns, or no epoch at all) keeps its catalogue position: a warning that counts the rows, or an error under `fallback_policy="error"` and for target-epoch `skyerr`. `pm_prior` instead gives the dated ones the drift prior of §B (logged at information level).
+- Any other row away from the target epoch that cannot move (no finite motion, a dated catalogue without motion columns, or no epoch at all) keeps its catalogue position: a warning that counts the rows, or an error with `require_motion` and for target-epoch `skyerr`. `pm_prior` instead gives the dated ones the drift prior of §B (logged at information level).
 - A catalogue without proper-motion columns is at the target epoch when its nominal `epoch` is, even if an `epoch_column` dates each row (2MASS from the registry, at J2000.0); `pm_prior` measures each row's drift from its own date.
 - Epochs that are not plausible Julian years (1000–3000) are an error.
 
@@ -266,7 +266,7 @@ Every path moves positions with one function, `xmatcher.alignment.align_to_epoch
 
 Faint stars often lack measured proper motions. With `pm_prior=True` and a `target_epoch`, catalogues that declare an epoch but no proper-motion columns, and the rows of a catalogue with proper-motion columns whose motion is missing, receive an assumed drift uncertainty, following the approach of Wilson (2023). Rows with a measured motion get none. The coefficients below are `xmatcher`'s own assumed model; they have not been checked against that paper.
 
-The assumed 1-D proper-motion dispersion at Galactic latitude $b$ (computed from the J2000 Galactic pole) is
+The assumed proper-motion dispersion at Galactic latitude $b$ (computed from the J2000 Galactic pole), as the RMS of the total motion (both axes together, so $\sigma_\mu/\sqrt{2}$ per axis), is
 
 $$
 \sigma_\mu(b) = 3 + 7\exp\left(-\frac{|b|}{20^\circ}\right) \quad [\text{mas/yr}]
@@ -379,7 +379,7 @@ $$
 
 where $\sigma_1, \sigma_2$ are the radial errors of [section 4B](#b-sigma-adaptive-matching-matcherskyerr) (both catalogues need errors or `default_pos_error_arcsec`), so $\sigma^2$ is the combined per-axis variance. $f$ peaks at zero offset. The Rayleigh density $2\pi\Delta f(\Delta)$ is the density of the offset length, not a surface density, and would make $LR$ vanish for a coincident counterpart.
 
-**Background $n(m)$**: the secondary catalogue's surface density $\nu$ over its footprint (a HEALPix order-10 coverage map built from its positions) times the magnitude distribution of all its sources, $n(m) = \nu\,b(m)$.
+**Background $n(m)$**: the surface density $\nu$ of the secondary sources that are nobody's counterpart, times the magnitude distribution of all the secondary's sources, $n(m) = \nu\,b(m)$. $\nu$ is one number for the catalogue, fitted with the match by maximum likelihood, over a footprint built from the secondary's positions (a HEALPix order-10 coverage map). A catalogue cut out around the primaries therefore looks denser than the sky is: give `lr` the whole field.
 
 **Counterpart distribution $q(m)$**: learnt by EM from the match posteriors. $b$ and $q$ are histograms of the secondary's `lr_magnitude_column` with $\min(50, \lfloor\sqrt{n}\rfloor)$ bins spanning its finite values. With fewer than 10 finite magnitudes the LR is positional only (a warning is logged). With `lr_color_column`, the feature is the colour $m_2 - m_1$ (secondary magnitude minus that primary column), and both distributions are learnt from the candidate pairs.
 
@@ -391,7 +391,7 @@ $$
 R_{ij} = \frac{\pi\,LR_{ij}}{(1 - \pi) + \pi\sum_k LR_{ik}}, \qquad \pi = Q\,(1 - 10^{-4})
 $$
 
-where $Q$ = `lr_q` (default 0.8) is the prior probability that a primary has a counterpart in the secondary catalogue. torchsky's default exclusive model also discounts $LR_{ij}$ by the probability that no other primary takes $j$ (belief propagation); this changes the result only where primaries share candidates. `find="best"` keeps each primary's highest-reliability candidate.
+where $Q$ is the prior probability that a primary has a counterpart in the secondary catalogue: `lr_q`, or fitted by EM when that is not given. torchsky's default exclusive model also discounts $LR_{ij}$ by the probability that no other primary takes $j$ (belief propagation); this changes the result only where primaries share candidates. `find="best"` keeps each primary's highest-reliability candidate.
 
 ---
 
@@ -440,7 +440,7 @@ w_h = \prod_{c \in S}\frac{\pi_c\,\rho_c}{\nu_c}\prod_{c \notin S}(1 - \pi_c)\; 
 $$
 
 - $M_S$ is the exact Gaussian marginal likelihood that all present positions (the primary's included) come from one true position with a flat prior, using each row's full $2\times 2$ covariance (Budavári & Szalay 2008, eq. 18, generalised from isotropic errors). Every catalogue needs positional errors or `default_pos_error_arcsec`.
-- $\pi_c$ is catalogue $c$'s completeness times the gate acceptance $1 - 10^{-4}$. With `matcher="lr"` the completeness is `lr_q` (default 0.8); `nway_match` fits it by EM unless `lr_q` is given.
+- $\pi_c$ is catalogue $c$'s completeness times the gate acceptance $1 - 10^{-4}$. The completeness is fitted by EM unless `lr_q` gives it.
 - $\nu_c$ is catalogue $c$'s background surface density over its footprint.
 - $\rho_c = q_c/b_c$ is the photometric ratio of the member (1 without terms): the secondary's magnitude (`lr_magnitude_column`, or `lr_magnitude_column_<n>` for catalogue $n$), the colour against `lr_color_column`, and, for `nway_match`, one colour term secondary − primary per `prior_columns` entry. Each is a histogram ratio learnt by EM, as in [section 6A](#a-sutherland--saunders-1992-likelihood-ratio-matcherlr).
 
@@ -490,7 +490,7 @@ No feature is rescaled per run, so a saved model applies to other data.
 - **Pseudo-labels**: per primary, the candidate with the smallest normalised separation is positive; every other candidate is negative. Up to 1000 random primary/secondary pairings separated by more than $10R$ (fixed seed) are added as further negatives.
 - **Out-of-fold scores**: the primaries are split into 5 folds (fixed seed), and each pair is scored by a model trained on the other four, never by one that saw its own label.
 - **Models**: `matcher="ml"` is scikit-learn's `RandomForestClassifier` (100 trees, depth 6, balanced class weights); `matcher="xgb"` is XGBoost's `XGBClassifier` (100 trees, depth 4).
-- **Too little to learn from**: with fewer than 10 primaries with candidates, or no negatives, the score is null and `find="best"` keeps the nearest candidate, with a warning; `fallback_policy="error"` raises instead.
+- **Too little to learn from**: fewer than 10 primaries with candidates, or no negatives, is an error: match more sources, or load a trained model.
 - **Model files**: `ml_model_path` / `xgb_model_path` (CLI `--ml-model-path` / `--xgb-model-path`). An existing file is loaded and scores every pair; it must be an xmatcher model for the same matcher and feature list, or the match fails. Otherwise a model trained on all pairs is written there atomically, with its matcher, feature list, radius and xmatcher version. Model files are pickles: load only files you trust.
 
 Because the positive labels are nearest neighbours, a trained model learns the nearest-neighbour choice, corrected by the photometry and density.
@@ -601,7 +601,7 @@ keeps the best or one-to-one pairs:
 | `n_within` | $\ge 1$ | Admitted candidates of the pair's primary. |
 | `second_sep_arcsec` | $[0, R]$ or null | Separation of the primary's nearest *other* candidate; null when it has none. |
 | `shared_right_count` | $\ge 1$ | Primaries that admit the pair's secondary. |
-| `chance_match_prob` | $[0, 1]$ | $1 - e^{-\pi s^2 n_{\text{bg}}}$: the probability that an unrelated secondary lies within the pair's separation $s$, with $n_{\text{bg}}$ the secondary density in the annulus $[R, \max(5R, R + 10'')]$ around the primary. |
+| `chance_match_prob` | $[0, 1]$ | $1 - e^{-\pi s^2 n_{\text{bg}}}$: the probability that an unrelated secondary lies within the pair's separation $s$, with $n_{\text{bg}}$ the secondary density in the annulus $[R, \max(5R, R + 10'')]$ around the primary, plus one source at the mean density of all the primaries' annuli: never 0, however sparse the field. |
 
 A pair with `n_within = 1`, `shared_right_count = 1` and a small
 `chance_match_prob` is unambiguous. Two-catalogue in-memory matches only:
@@ -624,7 +624,7 @@ A field with no excess of close pairs over the background scores near 0; no othe
 
 ### `macauff`
 
-For each `macauff_flux_columns` entry, with $\Delta m = m_1 - m_2$:
+For each `macauff_magnitude_columns` entry, with $\Delta m = m_1 - m_2$:
 
 - $P(\Delta m \mid \text{match})$ is a Gaussian density with $\sigma = \sqrt{\sigma_{m,1}^2 + \sigma_{m,2}^2}$ from `<column>_err` columns when both catalogues have them (rows without a finite positive error, and catalogues without the columns, use 0.1 mag);
 - $P(\Delta m \mid \text{no match})$ is a histogram, in 0.1 mag bins with half a count added to every bin, of $\Delta m$ over 20,000 random pairings of the two catalogues' finite values (fixed seed); beyond the sampled range it is that half count;

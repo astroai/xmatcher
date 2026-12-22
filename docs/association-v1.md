@@ -2,7 +2,7 @@
 
 > [!NOTE]
 > This document is the normative schema and release directory specification for the `xmatch.association.v1` contract.
-> - For the Python API reference, see [`docs/api.md`](api.md#association-contract--provenance-graph-xmatcherassociation).
+> - For the Python API reference, see [`docs/api.md`](api.md#association-contract--provenance-graph-xmatcherreleasesassociation).
 > - For the graph association and identity algorithm formulation, see [`docs/algorithms.md`](algorithms.md#9-provenance-identity-deterministic-association-xmatchassociationv1).
 
 This contract records evaluated source/candidate pairs. It does not define a
@@ -43,7 +43,7 @@ Scores must declare one of three semantics:
 
 `calibration_id` must be null for the other two semantics.
 
-The packaged `xmatcher/fixtures/association_v1.json` file includes a unique selection,
+The packaged `xmatcher/releases/fixtures/association_v1.json` file includes a unique selection,
 an ambiguous crowded-field candidate pair, and an unpropagated-epoch example.
 Consumers must parse every record with `AssociationRecord.from_mapping` and
 must preserve unknown flags.
@@ -65,7 +65,7 @@ parent is lineage between immutable releases; it does not assert that graph
 components or release-scoped object IDs remain stable across releases.
 
 ```python
-from xmatcher.association import (
+from xmatcher.releases.association import (
     iter_association_release,
     verify_association_release,
     write_association_release,
@@ -112,7 +112,7 @@ parent component release, representing new components, continuity/splits, and
 merges respectively.
 
 ```python
-from xmatcher.association import (
+from xmatcher.releases.association import (
     AssociationComponent,
     AssociationComponentMember,
     verify_association_release,
@@ -162,7 +162,7 @@ matches cannot be mislabeled as identity equivalence. `xmatcher` never infers th
 rows from equal bare IDs.
 
 ```python
-from xmatcher.association import (
+from xmatcher.releases.association import (
     AssociationComponentMember,
     AssociationMemberEquivalence,
     write_association_member_equivalence_release,
@@ -225,7 +225,7 @@ being written, or in the system temporary directory while verifying, so the
 check does not need all keys in memory.
 
 ```python
-from xmatcher.association import (
+from xmatcher.releases.association import (
     AssociationDecision,
     construct_association_components,
     verify_association_component_delta_release,

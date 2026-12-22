@@ -11,8 +11,8 @@ Steps (rows = ``--rows``):
 
 - ``observations.*``: inventory and three-band photometry of one catalogue,
   then a release with three bands and one evidence mapping, and its check;
-- ``candidates.release``: two catalogues of ``--candidate-rows`` rows each
-  (the spill matcher dominates this step);
+- ``candidates.release``: two catalogues of ``--candidate-rows`` rows each,
+  matched, written and verified;
 - ``association.*``: components of ``rows`` random edges read from a Parquet
   shard, their component release and its check; an association release of
   ``--association-records`` records, a child release of the same size with
@@ -40,7 +40,7 @@ import numpy as np
 import polars as pl
 
 from xmatcher import CatalogueResolver
-from xmatcher.association import (
+from xmatcher.releases.association import (
     AssociationDecision,
     AssociationProvenance,
     AssociationRecord,
@@ -52,8 +52,8 @@ from xmatcher.association import (
     write_association_component_release,
     write_association_release,
 )
-from xmatcher.candidates import write_candidate_release
-from xmatcher.observations import (
+from xmatcher.releases.candidates import write_candidate_release
+from xmatcher.releases.observations import (
     normalize_photometry,
     source_inventory,
     verify_observation_release,
@@ -255,7 +255,7 @@ def _association(work: Path, rows: int, records: int, results: dict[str, float])
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--rows", type=int, default=200_000)
-    parser.add_argument("--candidate-rows", type=int, default=20_000)
+    parser.add_argument("--candidate-rows", type=int, default=200_000)
     parser.add_argument("--association-records", type=int, default=50_000)
     parser.add_argument("--json", type=Path, help="write the timings here")
     args = parser.parse_args(argv)

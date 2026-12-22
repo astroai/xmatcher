@@ -16,9 +16,9 @@ def test_tap_success_deletes_only_its_own_job():
     server = FakeTAPServer(make_rows(3))
     try:
         service = pyvo.dal.TAPService(server.url)
-        unrelated = service.submit_job("SELECT id FROM t ORDER BY id LIMIT 1")
+        unrelated = service.submit_job("SELECT TOP 1 id FROM t ORDER BY id")
         try:
-            result = tap.execute_tap_query(service, "SELECT id FROM t ORDER BY id LIMIT 3")
+            result = tap.execute_tap_query(service, "SELECT TOP 3 id FROM t ORDER BY id")
             assert list(result["id"]) == [0, 1, 2]
             assert set(server.jobs) == {unrelated.job_id}
         finally:
@@ -32,7 +32,7 @@ def test_tap_server_error_deletes_its_job():
     try:
         service = pyvo.dal.TAPService(server.url)
         with (
-            patch.object(tap_fake, "_JOB_XML", tap_fake._JOB_XML.replace("COMPLETED", "ERROR")),
+            patch.object(tap_fake, "_JOB_XML", tap_fake._JOB_XML.replace("{phase}", "ERROR")),
             pytest.raises(TapError, match="did not complete: ERROR"),
         ):
             tap.execute_tap_query(service, "SELECT id FROM t")
@@ -66,9 +66,30 @@ def test_tap_overflow_raises_instead_of_returning_truncated_rows():
         with pytest.raises(TapError, match="truncated by the service at 3 rows"):
             tap.execute_tap_query(service, "SELECT id FROM t")
         # Exactly the cap the caller asked for is not a truncation.
-        result = tap.execute_tap_query(service, "SELECT id FROM t ORDER BY id LIMIT 3", maxrec=3)
+        result = tap.execute_tap_query(service, "SELECT TOP 3 id FROM t ORDER BY id", maxrec=3)
         assert len(result) == 3
         assert server.jobs == {}
+    finally:
+        server.shutdown()
+
+
+def test_tap_job_error_carries_the_service_message():
+    server = FakeTAPServer(make_rows(3))
+    try:
+        service = pyvo.dal.TAPService(server.url)
+        with pytest.raises(TapError, match=r"ERROR: Unknown column t\.\"id\""):
+            tap.execute_tap_query(service, 'SELECT t."id" FROM t AS t ORDER BY t."id"')
+        assert not server.jobs
+    finally:
+        server.shutdown()
+
+
+def test_quoted_result_columns_lose_their_quotes():
+    """CADC names a result column as the query wrote it."""
+    server = FakeTAPServer([{"&quot;id&quot;": 1}], cols=("&quot;id&quot;",))
+    try:
+        result = tap.execute_tap_query(pyvo.dal.TAPService(server.url), 'SELECT "id" FROM t')
+        assert result.colnames == ["id"]
     finally:
         server.shutdown()
 
@@ -78,7 +99,7 @@ def test_tap_job_past_its_timeout_raises_and_is_deleted():
     try:
         service = pyvo.dal.TAPService(server.url)
         with (
-            patch.object(tap_fake, "_JOB_XML", tap_fake._JOB_XML.replace("COMPLETED", "EXECUTING")),
+            patch.object(tap_fake, "_JOB_XML", tap_fake._JOB_XML.replace("{phase}", "EXECUTING")),
             pytest.raises(TapError, match="still EXECUTING"),
         ):
             tap.execute_tap_query(service, "SELECT id FROM t", timeout_s=0.3)
@@ -166,3 +187,19 @@ def test_service_cache_is_bounded_and_keyed_by_session(monkeypatch):
     assert ("https://one.example.org/tap", first) not in tap._service_cache
     with pytest.raises(TypeError, match="requests.Session"):
         tap.get_tap_service("https://three.example.org/tap", auth_session=object())
+
+
+def test_credentials_stay_on_the_host_of_their_service():
+    import requests
+
+    from xmatcher.auth import _make_basic_auth_session
+
+    session = _make_basic_auth_session("user", "secret")
+    tap.get_tap_service("https://archive.example/tap", auth_session=session)
+
+    def sent(url: str) -> bool:
+        return "Authorization" in session.prepare_request(requests.Request("GET", url)).headers
+
+    assert sent("https://archive.example/tap/async/1/results/result")
+    assert not sent("https://elsewhere.example/results/1")
+    assert not sent("http://archive.example/tap/async/1")

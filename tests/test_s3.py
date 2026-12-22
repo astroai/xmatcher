@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import io
 import threading
 import urllib.parse
 from collections.abc import Iterator
@@ -509,3 +510,48 @@ def test_s3_unsized_short_download_fails_the_index_size_check(
         with pytest.raises(OSError, match="failed to download"):
             mirror.sync_catalogue(src, cache_root=str(tmp_path / "cache"), rate_limit_rps=0.0)
     assert "size mismatch" in caplog.text
+
+
+class _Cut:
+    """A response whose body ends after ``sent`` bytes of ``body``."""
+
+    def __init__(self, body: bytes, sent: int) -> None:
+        self.headers = {"Content-Length": str(len(body))}
+        self._stream = io.BytesIO(body[:sent])
+        self.read = self._stream.read
+
+    def __enter__(self) -> _Cut:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+def test_download_asks_again_for_a_body_cut_short(monkeypatch) -> None:
+    from xmatcher import http_retry
+
+    monkeypatch.setattr(http_retry.time, "sleep", lambda seconds: None)
+    answers = [_Cut(b"0123456789", 4), _Cut(b"0123456789", 10)]
+    out = io.BytesIO()
+    http_retry.download(lambda: answers.pop(0), out, "s3://b/key")
+    assert out.getvalue() == b"0123456789" and not answers
+    with pytest.raises(OSError, match="truncated download of s3://b/key: received 4 of 10 bytes"):
+        http_retry.download(lambda: _Cut(b"0123456789", 4), out, "s3://b/key")
+
+
+def test_s3_reads_survive_a_dropped_connection(monkeypatch, tmp_path: Path) -> None:
+    from xmatcher import http_retry
+
+    monkeypatch.setattr(http_retry.time, "sleep", lambda seconds: None)
+    reader = S3Remote("s3://b/tree", endpoint="http://127.0.0.1:1")
+    answers = [_Cut(b"payload", sent) for sent in (3, 7, 3, 7)]
+    monkeypatch.setattr(S3Remote, "_open", lambda self, url: answers.pop(0))
+    assert reader.read_bytes("x") == b"payload"
+    reader.stage_in("x", tmp_path / "x")
+    assert (tmp_path / "x").read_bytes() == b"payload"
+
+
+def test_s3_truncated_page_without_a_token_is_an_error() -> None:
+    page = b"<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>"
+    with pytest.raises(OSError, match="names no next page"):
+        parse_s3_objects(page)
