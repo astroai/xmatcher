@@ -779,7 +779,7 @@ Model files are pickles, so load only files you trust.
 counterparts: the observed candidate count minus the background expected from
 the secondary's density around the primaries, fitted non-increasing with
 separation. `macauff` adds a magnitude-difference log likelihood ratio per
-`macauff_flux_columns` column. They are inspired by, not reproductions of,
+`macauff_magnitude_columns` column. They are inspired by, not reproductions of,
 Wilson & Naylor's AUF and macauff. Details:
 [algorithms §11](algorithms.md#11-empirical-separation-model-matcherauf-matchermacauff).
 
@@ -787,7 +787,7 @@ Wilson & Naylor's AUF and macauff. Details:
 spec = MatchSpec(
     radius_arcsec=2.0,
     matcher="macauff",
-    macauff_flux_columns=["g_mag", "r_mag"],
+    macauff_magnitude_columns=["g_mag", "r_mag"],
 )
 result = cm.crossmatch_request(
     MatchRequest(cat1="ground_based.parquet", cat2="space_telescope.parquet", spec=spec)

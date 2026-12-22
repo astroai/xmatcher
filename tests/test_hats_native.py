@@ -409,7 +409,7 @@ def test_hats_native_ray_engine_matchers(tmp_path: Path, matcher: str):
         max_error=3.0,
         lr_magnitude_column="mag" if matcher == "lr" else None,
         ml_color_columns=["mag", "color"] if matcher == "ml" else None,
-        macauff_flux_columns=["mag"] if matcher == "macauff" else None,
+        macauff_magnitude_columns=["mag"] if matcher == "macauff" else None,
     )
     if not ray.is_initialized():
         ray.init(ignore_reinit_error=True, logging_level=40)

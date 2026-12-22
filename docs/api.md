@@ -509,7 +509,7 @@ non-finite or out-of-range numbers) raise `ValueError` at construction.
 | `ml_color_columns` | `list[str]` | `[]` | Magnitude/colour features of `ml` and `xgb`, which require them; a missing value is a missing feature, not a perfect match. |
 | `ml_model_path` | `str \| None` | `None` | Random Forest model file: loaded when it exists (it must be an xmatcher model for the same features), else written atomically after training. A pickle: load only files you trust. |
 | `xgb_model_path` | `str \| None` | `None` | As `ml_model_path`, for the XGBoost model. |
-| `macauff_flux_columns` | `list[str]` | `[]` | Magnitude columns of `macauff`, each holding the same band in both catalogues (`<column>_err` gives its errors). |
+| `macauff_magnitude_columns` | `list[str]` | `[]` | Magnitude columns of `macauff`, each holding the same band in both catalogues (`<column>_err` gives its errors). |
 | `join_type` | `str` | `"1and2"` | `"1and2"`, `"1or2"`, `"all"`, `"all1"`, `"all2"`, `"1not2"`, `"2not1"`. |
 | `find` | `str` | `"best"` | `"best"`, `"all"`, `"unique"` (one-to-one) or `"mutual"` (mutual best pairs); see [algorithms §3](algorithms.md#one-to-one-matching-findunique-findmutual). Not available for the $N$-way association, `ray-union`, `ray-anchor` or the bounded-memory path. |
 | `prior_columns` | `list[str]` | `[]` | Nonempty: Bayesian `p_match` scoring with a magnitude-difference likelihood ratio per column. Columns must exist in both catalogues and hold the same quantity; a pair missing a value gets no evidence from it. |

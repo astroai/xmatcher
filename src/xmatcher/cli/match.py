@@ -545,9 +545,8 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
         default=None,
         metavar="FRACTION",
         help=more(
-            "Prior fraction of primary sources expected to have a counterpart in a "
-            "comparison catalogue (0-1). Default: 0.8 for a pairwise likelihood-ratio "
-            "match; fitted by EM per catalogue for --nway."
+            "Fraction of primary sources that have a counterpart in a comparison "
+            "catalogue (0-1). Default: fitted to the data."
         ),
     )
     g_msm.add_argument(
@@ -567,7 +566,7 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_msm.add_argument(
         "--macauff-magnitude-columns",
-        dest="macauff_flux_cols",
+        dest="macauff_magnitude_columns",
         metavar="COLUMNS",
         help=more(
             "Shared magnitude columns for macauff photometric likelihoods (comma-separated). "
@@ -818,7 +817,7 @@ def build_params(
         ml_color_columns=split_csv(args.ml_color_cols),
         ml_model_path=args.ml_model_path,
         xgb_model_path=args.xgb_model_path,
-        macauff_flux_columns=split_csv(args.macauff_flux_cols),
+        macauff_magnitude_columns=split_csv(args.macauff_magnitude_columns),
         pm_prior=args.pm_prior,
         pm_prior_magnitude_column=args.pm_prior_mag_col,
         ra=args.ra,

@@ -2698,7 +2698,7 @@ def test_ray_and_astropy_all_matchers_parity(_ray_cluster, matcher: str, find: s
         max_error=3.0,
         find=find,
         ml_color_columns=["mag", "color"] if matcher in ("ml", "xgb") else None,
-        macauff_flux_columns=["mag"] if matcher == "macauff" else None,
+        macauff_magnitude_columns=["mag"] if matcher == "macauff" else None,
     )
 
     fast_df = (

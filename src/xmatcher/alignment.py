@@ -539,7 +539,11 @@ def align_to_epoch(
         lf = lf.with_columns(_sigma_expr(src, _EPOCH_SIGMA))
     has_motion = bool(src.pm_ra_column and src.pm_dec_column)
     if not (has_motion or pm_prior or strict or src.epoch is not None or src.epoch_column):
-        # Neither an epoch nor a motion declared: taken to be at the target epoch.
+        logger.warning(
+            "'%s' declares no epoch and no proper motions: its positions are taken to be at %s.",
+            src.name,
+            target,
+        )
         return lf.collect() if eager else lf
 
     # Each row's epoch: its own when the catalogue can move (the catalogue

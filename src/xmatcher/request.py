@@ -30,7 +30,7 @@ from typing import Any
 
 from . import capabilities
 from .exceptions import OptionError, UnknownOptionError
-from .matchers import MatchSpec
+from .matchers import MatchSpec, require_used_options
 from .resolver import FrameInput
 from .side_options import SIDE_SOURCE_OPTIONS
 
@@ -274,8 +274,7 @@ class MatchRequest:
             self.probabilistic = True
             if not self.spec.probabilistic:
                 self.spec = replace(self.spec, probabilistic=True)
-        elif self.id_join and self.spec.prior_columns:
-            raise OptionError("prior_columns require positional matching, not id_join")
+        require_used_options(self.spec, id_join=self.id_join)
 
     # ----------------------------------------------------------------- factory
     @classmethod
@@ -327,11 +326,11 @@ class MatchRequest:
             lr_magnitude_column=params.get("lr_magnitude_column_2")
             or params.get("lr_magnitude_column"),
             lr_color_column=params.get("lr_color_column"),
-            lr_q=float(params.get("lr_q", 0.8)),
+            lr_q=params.get("lr_q"),
             ml_color_columns=list(params.get("ml_color_columns") or []),
             ml_model_path=params.get("ml_model_path"),
             xgb_model_path=params.get("xgb_model_path"),
-            macauff_flux_columns=list(params.get("macauff_flux_columns") or []),
+            macauff_magnitude_columns=list(params.get("macauff_magnitude_columns") or []),
             pm_prior=bool(params.get("pm_prior")),
             pm_prior_magnitude_column=params.get("pm_prior_magnitude_column"),
             require_motion=params.get("require_motion", False),

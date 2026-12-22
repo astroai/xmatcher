@@ -17,7 +17,7 @@ from typing import Any
 import polars as pl
 
 from . import io_utils
-from .exceptions import CrossMatchError
+from .exceptions import CrossMatchError, OptionError
 
 #: URL schemes naming a remote HATS tree the mirror can read.
 REMOTE_HATS_SCHEMES = ("http://", "https://", "vos:", "s3://", "hf://")
@@ -143,6 +143,23 @@ class CatalogueSource:
     # convention) or "earth" (seen from the Earth at each row's epoch, so a
     # nearby star carries its annual parallax; e.g. 2MASS).
     observer: str = "barycentric"
+
+    def __post_init__(self) -> None:
+        for what, one, two, advice in (
+            (
+                "Positional errors",
+                "ra_err_column",
+                "dec_err_column",
+                "; when one column holds the error of either axis, name it for both",
+            ),
+            ("Proper motions", "pm_ra_column", "pm_dec_column", ""),
+        ):
+            given, other = (one, two) if getattr(self, one) else (two, one)
+            if getattr(self, given) and not getattr(self, other):
+                raise OptionError(
+                    f"'{self.name}' has {given}='{getattr(self, given)}' but no {other}. "
+                    f"{what} need both{advice}."
+                )
 
     def lazy(self) -> pl.LazyFrame:
         """Return the catalogue as a LazyFrame (local sources only)."""

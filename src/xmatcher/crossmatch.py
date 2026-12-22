@@ -41,9 +41,12 @@ from .astro_utils import (
 )
 from .exceptions import CrossMatchError, InputError, OptionError
 from .matchers import (
+    _local_match,
+    _positioned,
     _validate_coordinate_frames,
     id_join,
     match_columns,
+    require_columns,
     sky_match,
 )
 from .request import MatchRequest, MatchSpec, _parse_columns, check_match_params
@@ -941,32 +944,14 @@ class CrossMatch:
         )
 
         frames = [s.lazy().collect() for s in sources]
-        orig_cols = [list(f.columns) for f in frames]
-        if req.spec.target_epoch is not None:
-            from .alignment import align_to_epoch, epoch_source
-
-            frames = [
-                align_to_epoch(
-                    frame,
-                    source,
-                    req.spec.target_epoch,
-                    matcher=req.spec.matcher,
-                    pm_prior=req.spec.pm_prior,
-                    magnitude_column=req.spec.pm_prior_magnitude_column,
-                    require_motion=req.spec.require_motion,
-                )
-                for frame, source in zip(frames, sources, strict=True)
-            ]
-            matched_sources = [epoch_source(source) for source in sources]
-        else:
-            matched_sources = sources
-
-        for frame, source in zip(frames, matched_sources, strict=True):
-            require_finite_coordinates(
-                frame[source.ra_column or "ra"].to_numpy(),
-                frame[source.dec_column or "dec"].to_numpy(),
-                label=f"catalogue '{source.name}'",
-            )
+        require_columns(
+            (source, frame.columns, match_columns(source, req.spec, side=min(n, 1)))
+            for n, (source, frame) in enumerate(zip(sources, frames, strict=True))
+        )
+        placed = [
+            _positioned(frame, source, req.spec)
+            for frame, source in zip(frames, sources, strict=True)
+        ]
         # --- All cross-catalogue edges -----------------------------------
         # Node IDs: [0..N0) for cat0, [N0..N0+N1) for cat1, etc.
         from scipy.sparse import coo_matrix
@@ -977,7 +962,10 @@ class CrossMatch:
             offsets.append(offsets[-1] + f.height)
         total_nodes = offsets[-1]
 
-        # All cross-catalogue edges are needed for genuine transitive closure.
+        # All cross-catalogue edges are needed for genuine transitive closure;
+        # a row without a position has none and stays on its own.
+        from .ray_engine import ray_zone_match
+
         p_ra_col = sources[0].ra_column or "ra"
         p_dec_col = sources[0].dec_column or "dec"
 
@@ -986,32 +974,13 @@ class CrossMatch:
         edge_to: list[np.ndarray] = []
         for i in range(n_total - 1):
             for j in range(i + 1, n_total):
-                if frames[i].height == 0 or frames[j].height == 0:
+                (left, left_rows, left_src), (right, right_rows, right_src) = placed[i], placed[j]
+                if left.height == 0 or right.height == 0:
                     continue
-                if engine_choice == "ray":
-                    from .ray_engine import ray_zone_match
-
-                    l_idx, r_idx, _ = ray_zone_match(
-                        frames[i],
-                        frames[j],
-                        matched_sources[i],
-                        matched_sources[j],
-                        replace(req.spec, find="all"),
-                    )
-                else:
-                    from . import matchers as _matchers
-
-                    l_idx, r_idx, _ = _matchers._local_match(
-                        frames[i],
-                        frames[j],
-                        matched_sources[i],
-                        matched_sources[j],
-                        replace(req.spec, find="all"),
-                    )
-                edge_from.append(offsets[i] + np.asarray(l_idx, dtype=np.int64))
-                edge_to.append(offsets[j] + np.asarray(r_idx, dtype=np.int64))
-
-        frames = [f.select(cols) for f, cols in zip(frames, orig_cols, strict=True)]
+                find_pairs = ray_zone_match if engine_choice == "ray" else _local_match
+                l_idx, r_idx, _ = find_pairs(left, right, left_src, right_src, req.spec)
+                edge_from.append(offsets[i] + left_rows[l_idx])
+                edge_to.append(offsets[j] + right_rows[r_idx])
 
         rows_from = np.concatenate(edge_from) if edge_from else np.zeros(0, dtype=np.int64)
         rows_to = np.concatenate(edge_to) if edge_to else np.zeros(0, dtype=np.int64)
@@ -1039,8 +1008,13 @@ class CrossMatch:
         # float columns are NaN-ignoring means, and each catalogue's RA/Dec
         # pair is a unit-vector mean so bundles across RA=0/360 stay put.
         bundle = "_xmatcher_fof_bundle"
-        primary = frames[0].with_columns(
-            pl.Series(bundle, component[offsets[0] : offsets[1]], dtype=pl.Int64)
+        added = ("bundle_id", "n_cats", "_src_cats")
+        names, _ = result_names(frames[0].columns, [], added)
+        p_ra_col, p_dec_col = names.get(p_ra_col, p_ra_col), names.get(p_dec_col, p_dec_col)
+        primary = (
+            frames[0]
+            .rename(names)
+            .with_columns(pl.Series(bundle, component[offsets[0] : offsets[1]], dtype=pl.Int64))
         )
         result = (
             primary.group_by(bundle, maintain_order=True)
@@ -1048,16 +1022,12 @@ class CrossMatch:
             .with_columns(pl.lit("1").alias("_src_cats"), pl.lit(1, dtype=pl.Int64).alias("n_cats"))
         )
 
-        taken = set(frames[0].columns) | {"bundle_id", "n_cats", "_src_cats", bundle}
+        taken = {*result.columns, *added}
         for j in range(1, n_total):
             source = sources[j]
-            renames: dict[str, str] = {}
-            for column in frames[j].columns:
-                name = column
-                while name in taken:
-                    name += f"_{j + 1}"
-                renames[column] = name
-                taken.add(name)
+            _, renamed = result_names(taken, frames[j].columns, (), f"_{j + 1}")
+            renames = {column: renamed.get(column, column) for column in frames[j].columns}
+            taken.update(renames.values())
             members = frames[j].with_columns(
                 pl.Series(bundle, component[offsets[j] : offsets[j + 1]], dtype=pl.Int64)
             )
@@ -1770,8 +1740,8 @@ class CrossMatch:
         if isinstance(value, bool) or not np.isfinite(value) or int(value) != value or value < 0:
             raise CrossMatchError("max_tuples_per_source must be an integer >= 0")
         lr_q = params.get("lr_q")
-        if lr_q is not None and not (np.isfinite(float(lr_q)) and 0.0 <= float(lr_q) <= 1.0):
-            raise CrossMatchError("lr_q must be finite and in [0, 1]")
+        if lr_q is not None and not 0.0 <= float(lr_q) <= 1.0:
+            raise OptionError("lr_q must be finite and in [0, 1]")
         return self._nway_impl(
             catalogues,
             output_file,
@@ -1806,7 +1776,6 @@ class CrossMatch:
         params: dict[str, Any],
     ) -> pl.DataFrame | None:
         """Resolve, localise and epoch-align the inputs, then associate them N-way."""
-        from . import alignment as _alignment
         from . import nway as _nway
 
         if not np.isfinite(radius_arcsec) or radius_arcsec <= 0:
@@ -1842,19 +1811,25 @@ class CrossMatch:
             self.catalogues.resolve_source(cat_input, _side_overrides(params, i))
             for i, cat_input in enumerate(catalogues, start=1)
         ]
-        target_epoch = params.get("target_epoch")
-        pm_prior = bool(params.get("pm_prior", False))
-        pm_prior_magnitude_column = params.get("pm_prior_magnitude_column")
-        _validate_coordinate_frames(sources, target_epoch=target_epoch)
-        req = MatchRequest._from_checked_params(
+        # Hypotheses are scored with full covariances, which the alignment for
+        # "skyellipse" transports to the target epoch.
+        spec = MatchSpec(
+            radius_arcsec=radius_arcsec,
+            matcher="skyellipse",
+            prior_columns=same_band_columns,
+            target_epoch=params.get("target_epoch"),
+            pm_prior=bool(params.get("pm_prior")),
+            pm_prior_magnitude_column=params.get("pm_prior_magnitude_column"),
+            require_motion=bool(params.get("require_motion")),
+        )
+        _validate_coordinate_frames(sources, target_epoch=spec.target_epoch)
+        req = MatchRequest(
             catalogues[0],
             catalogues[1],
+            spec,
             ra=params.get("ra"),
             dec=params.get("dec"),
             radius_deg=params.get("radius_deg"),
-            radius_arcsec=radius_arcsec,
-            target_epoch=target_epoch,
-            probabilistic=True,
         )
         sources = self._local_sources(
             sources, req, load_hats=True, progress_cb=progress_cb, purpose="N-way association"
@@ -1862,40 +1837,25 @@ class CrossMatch:
         catalogue_epoch, positions = sources[0].epoch, _position_columns(sources[0])
 
         frames = [s.lazy().collect() for s in sources]
-
-        if target_epoch is not None:
-            # N-way association scores with full covariances: transport them.
-            frames = [
-                _alignment.align_to_epoch(
-                    frame,
-                    source,
-                    float(target_epoch),
-                    matcher="skyellipse",
-                    pm_prior=pm_prior,
-                    magnitude_column=pm_prior_magnitude_column,
-                    require_motion=bool(params.get("require_motion")),
-                )
-                for frame, source in zip(frames, sources, strict=True)
-            ]
-            sources = [_alignment.epoch_source(source) for source in sources]
-
-        for frame, source in zip(frames, sources, strict=True):
-            require_finite_coordinates(
-                frame[source.ra_column or "ra"].to_numpy(),
-                frame[source.dec_column or "dec"].to_numpy(),
-                label=f"catalogue '{source.name}'",
-            )
-        for column in same_band_columns:
-            if any(column not in frame.columns for frame in frames):
-                raise CrossMatchError(
-                    f"N-way prior column '{column}' must exist in every catalogue"
-                )
+        require_columns(
+            (source, frame.columns, match_columns(source, spec, side=min(n, 1)))
+            for n, (source, frame) in enumerate(zip(sources, frames, strict=True))
+        )
+        require_columns(
+            (source, frame.columns, {name: "lr_magnitude_column"} if name else {})
+            for source, frame, name in zip(sources[1:], frames[1:], magnitude_columns, strict=True)
+        )
+        if color_column:
+            require_columns([(sources[0], frames[0].columns, {color_column: "lr_color_column"})])
+        placed = [
+            _positioned(frame, source, spec) for frame, source in zip(frames, sources, strict=True)
+        ]
 
         if progress_cb is not None:
             progress_cb("associating catalogues")
         assoc = _nway.nway_associate(
-            frames,
-            sources,
+            [frame for frame, _, _ in placed],
+            [source for _, _, source in placed],
             radius_arcsec=float(radius_arcsec),
             magnitude_columns=magnitude_columns,
             color_column=color_column,
@@ -1905,7 +1865,7 @@ class CrossMatch:
         )
         result = _nway.build_nway_frame(
             frames,
-            assoc,
+            _nway.with_row_numbers(assoc, [rows for _, rows, _ in placed], frames[0].height),
             find=find,
             keep_unmatched=keep_unmatched,
             score_column=score_column,

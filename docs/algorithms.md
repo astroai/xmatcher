@@ -52,7 +52,7 @@ Publishing evaluated pairs as content-addressed records is a separate step ([sec
 | `matcher="ml"` | `ml_color_columns` | Random-forest score | `ml_score` | Ranking with colour features. |
 | `matcher="xgb"` | `ml_color_columns` | Gradient-boosted-tree score | `xgb_score` | As `ml`, with boosted trees. |
 | `matcher="auf"` | RA, Dec | Background-subtracted separation histogram | `auf_prob` | Empirical radial offset model. |
-| `matcher="macauff"` | RA, Dec; optional `macauff_flux_columns` | `auf` log-odds plus magnitude-difference log likelihood ratios | `macauff_prob` | `auf` with photometric re-weighting. |
+| `matcher="macauff"` | RA, Dec; optional `macauff_magnitude_columns` | `auf` log-odds plus magnitude-difference log likelihood ratios | `macauff_prob` | `auf` with photometric re-weighting. |
 | `epoch_candidates()` | RA, Dec and an epoch or epoch window per row (Julian years, JD or MJD: `epoch_unit`); a HATS reference with proper motions; rows without a finite position get no candidates | Closest approach over the window $\le R$ | `sep_arcsec`, `sep_max_arcsec`, `epoch_closest`, `rank` | Survey or literature rows against Gaia, each at its own epoch. |
 | `fof_match()` | RA, Dec, $\ge 2$ catalogues | Connected components of the match graph | `bundle_id`, `n_cats`, `_src_cats` | Grouping blends or multi-catalogue bundles. |
 
@@ -624,7 +624,7 @@ A field with no excess of close pairs over the background scores near 0; no othe
 
 ### `macauff`
 
-For each `macauff_flux_columns` entry, with $\Delta m = m_1 - m_2$:
+For each `macauff_magnitude_columns` entry, with $\Delta m = m_1 - m_2$:
 
 - $P(\Delta m \mid \text{match})$ is a Gaussian density with $\sigma = \sqrt{\sigma_{m,1}^2 + \sigma_{m,2}^2}$ from `<column>_err` columns when both catalogues have them (rows without a finite positive error, and catalogues without the columns, use 0.1 mag);
 - $P(\Delta m \mid \text{no match})$ is a histogram, in 0.1 mag bins with half a count added to every bin, of $\Delta m$ over 20,000 random pairings of the two catalogues' finite values (fixed seed); beyond the sampled range it is that half count;

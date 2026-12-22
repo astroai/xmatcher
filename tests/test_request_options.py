@@ -89,7 +89,9 @@ def test_columns_naming_absent_columns_are_an_error(wide_pair):
 
 def test_declared_error_columns_absent_from_the_data_are_an_error(wide_pair):
     a, b = wide_pair
-    with pytest.raises(InputError, match="missing from the data: .*e_ra_typo"):
+    with pytest.raises(
+        InputError, match="no column 'e_ra_typo' .positional error; did you mean e_ra"
+    ):
         CrossMatch().crossmatch(
             str(a),
             str(b),

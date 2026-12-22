@@ -10,13 +10,12 @@ from __future__ import annotations
 
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import polars as pl
 
 from . import _torchsky
-from .alignment import drop_epoch_columns
 from .exceptions import CrossMatchError
 from .positions import _pos_covariance, _pos_sigma_arcsec, _ts_tensor
 from .results import LOG_LR_COLUMN, PMATCH_COLUMN, SEP_COLUMN, result_names
@@ -227,6 +226,7 @@ def nway_associate(
                 left=frames[0],
                 color_column=color_column,
                 label=sources[c].name,
+                left_label=sources[0].name,
             )
         ]
         for column in same_band_columns:
@@ -238,6 +238,7 @@ def nway_associate(
                     left=frames[0],
                     color_column=column,
                     label=sources[c].name,
+                    left_label=sources[0].name,
                 )
             )
         terms.append(tuple(term for term in found if term is not None))
@@ -300,6 +301,29 @@ def nway_associate(
     )
 
 
+def with_row_numbers(
+    assoc: NWayAssociation, rows: list[np.ndarray], n_primary: int
+) -> NWayAssociation:
+    """``assoc`` of some rows of each catalogue, in the catalogues' own row numbers.
+
+    ``rows[c]`` holds the row number of each associated row of catalogue
+    ``c``, and ``n_primary`` counts the primary's rows: those that were not
+    associated get a NaN ``p_any``.
+    """
+    members = np.column_stack(
+        [
+            np.where(index >= 0, numbers[index] if numbers.size else -1, -1)
+            for index, numbers in zip(assoc.members.T, rows, strict=True)
+        ]
+    )
+    per_primary = {}
+    for name in ("p_any", "residual_mass"):
+        values = np.full(n_primary, np.nan)
+        values[rows[0]] = getattr(assoc, name)
+        per_primary[name] = values
+    return replace(assoc, members=members, **per_primary)
+
+
 def build_nway_frame(
     frames: list[pl.DataFrame],
     assoc: NWayAssociation,
@@ -325,7 +349,6 @@ def build_nway_frame(
             f"find must be one of {sorted(_NWAY_FIND_MODES)} for N-way association, got {find!r}"
         )
     n_cats = len(frames)
-    frames = [drop_epoch_columns(frame) for frame in frames]
     mem = assoc.members
     keep = (mem[:, 1:] >= 0).any(axis=1)
     if find == "best":
@@ -378,7 +401,7 @@ def build_nway_frame(
     extra_columns += [
         pl.Series(score_column, post, dtype=pl.Float64).fill_nan(None),
         pl.Series(LOG_LR_COLUMN, lr, dtype=pl.Float64).fill_nan(None),
-        pl.Series(NWAY_P_ANY_COLUMN, p_any, dtype=pl.Float64),
+        pl.Series(NWAY_P_ANY_COLUMN, p_any, dtype=pl.Float64).fill_nan(None),
         pl.Series(NWAY_BEST_COLUMN, best, dtype=pl.Boolean),
     ]
     return result.with_columns(extra_columns)
