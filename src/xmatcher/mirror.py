@@ -64,7 +64,7 @@ from typing import Any
 import polars as pl
 
 from . import io_utils
-from .exceptions import CrossMatchError, TapError
+from .exceptions import CrossMatchError, InputError, TapError
 from .hats_properties import hats_properties, partition_rel, write_hats_metadata
 from .hf import HFRemote, is_hf_uri
 from .http_retry import DEFAULT_DELAY_S, backoff_sleep, retry_after_seconds
@@ -382,8 +382,22 @@ def _http_hats_properties(root: str, bucket: TokenBucket) -> tuple[dict[str, Any
             continue
         row_count = _hats_property_count(body)
         if row_count is not None:
-            return {"rel": rel, "size": size, "sha256": hashlib.sha256(body).hexdigest()}, row_count
+            entry = _properties_entry(rel, size, body, row_count)
+            return {**entry, "sha256": hashlib.sha256(body).hexdigest()}, row_count
     return None
+
+
+def _properties_entry(rel: str, size: int | None, body: bytes, row_count: int) -> dict[str, Any]:
+    """The listing entry of a properties file, with what it says of the partitions."""
+    suffix = _properties_dict(body).get("hats_npix_suffix") or ".parquet"
+    return {"rel": rel, "size": size, "nrows": row_count, "npix_suffix": suffix}
+
+
+def _pixel_file(loc: str, npix_suffix: str) -> str | None:
+    """The file of a listed partition, or ``None`` when it is a directory of files."""
+    if loc.endswith(".parquet"):
+        return loc
+    return None if npix_suffix == "/" else f"{loc}{npix_suffix}"
 
 
 _COLLECTION_PROPERTIES = "collection.properties"
@@ -647,68 +661,55 @@ def _http_partition_files_from_info(
             raise OSError(f"unsafe file_loc in {info_rel}; preserving the existing mirror")
         rel = f"{base}/{loc}" if base else loc
         rel = rel.replace("//", "/")
-        nfiles = _as_size(row.get("Nfiles"))
-        if not rel.endswith(".parquet") and nfiles is not None and nfiles > 1:
-            names, complete = _http_listing(f"{root}/{rel}", bucket)
-            parts = [name.strip("/") for name in names if name.lower().endswith(".parquet")]
-            if not complete or len(parts) != nfiles:
-                raise OSError(
-                    f"partition {loc!r} advertised by {info_rel} is incomplete; "
-                    "preserving the existing mirror"
-                )
-            for part in parts:
-                if Path(part).name != part:
-                    raise OSError(f"unsafe partition filename in {info_rel}")
-                candidate = f"{rel}/{part}"
-                found, remote_size = _http_probe(f"{root}/{candidate}", bucket)
-                if not found:
-                    raise OSError(
-                        f"partition file {candidate!r} advertised by {info_rel} "
-                        "is unavailable; preserving the existing mirror"
-                    )
-                files.append(
-                    {
-                        "rel": candidate,
-                        "size": (
-                            remote_size
-                            if remote_size is not None
-                            else _as_size(row.get("file_size"))
-                        ),
-                    }
-                )
-            continue
-        candidates = (rel,) if rel.endswith(".parquet") else (rel, f"{rel}.parquet")
-        expected_count = _as_size(row.get("count"))
-        if probe_pixels:
-            for candidate in candidates:
-                found, remote_size = _http_probe(f"{root}/{candidate}", bucket)
-                if found:
-                    listed_size = _as_size(row.get("file_size"))
-                    entry_dict: dict[str, Any] = {
-                        "rel": candidate,
-                        "size": remote_size if remote_size is not None else listed_size,
-                    }
-                    if expected_count is not None:
-                        entry_dict["count"] = expected_count
-                    files.append(entry_dict)
-                    break
-            else:
+        nfiles = _as_size(row.get("Nfiles")) or 1
+        single = _pixel_file(rel, properties.get("npix_suffix", ".parquet"))
+        if single is not None and (nfiles == 1 or single == rel):
+            entry_dict: dict[str, Any] = {"rel": single, "size": _as_size(row.get("file_size"))}
+            if (expected_count := _as_size(row.get("count"))) is not None:
+                entry_dict["count"] = expected_count
+            if not probe_pixels:
+                # CSV listings on large trees (e.g. PS1 otmo, ~27k pixels) would spend
+                # hours on HEAD probes before any GET; trust the HATS path convention.
+                files.append({**entry_dict, "generation": generation})
+                continue
+            found, remote_size = _http_probe(f"{root}/{single}", bucket)
+            if found:
+                if remote_size is not None:
+                    entry_dict["size"] = remote_size
+                files.append(entry_dict)
+                continue
+            if single == rel:
                 raise OSError(
                     f"partition {loc!r} advertised by {info_rel} is unavailable; "
                     "preserving the existing mirror"
                 )
-        else:
-            # CSV listings on large trees (e.g. PS1 otmo, ~27k pixels) would spend
-            # hours on HEAD probes before any GET; trust the HATS path convention.
-            candidate = candidates[-1] if not rel.endswith(".parquet") else rel
-            entry_dict = {
-                "rel": candidate,
-                "size": _as_size(row.get("file_size")),
-                "generation": generation,
-            }
-            if expected_count is not None:
-                entry_dict["count"] = expected_count
-            files.append(entry_dict)
+        # A directory of files: the server's index of it names them.
+        names, complete = _http_listing(f"{root}/{rel}", bucket)
+        parts = [name.strip("/") for name in names if name.lower().endswith(".parquet")]
+        if not complete or not parts:
+            raise OSError(
+                f"partition {loc!r} advertised by {info_rel} is unavailable; "
+                "preserving the existing mirror"
+            )
+        if nfiles not in (1, len(parts)):
+            raise OSError(
+                f"partition {loc!r} advertised by {info_rel} is incomplete; "
+                "preserving the existing mirror"
+            )
+        for part in parts:
+            if Path(part).name != part:
+                raise OSError(f"unsafe partition filename in {info_rel}")
+            candidate = f"{rel}/{part}"
+            if not probe_pixels:
+                files.append({"rel": candidate, "size": None, "generation": generation})
+                continue
+            found, remote_size = _http_probe(f"{root}/{candidate}", bucket)
+            if not found:
+                raise OSError(
+                    f"partition file {candidate!r} advertised by {info_rel} "
+                    "is unavailable; preserving the existing mirror"
+                )
+            files.append({"rel": candidate, "size": remote_size})
 
     files.append(properties)
     metadata_files = (
@@ -989,7 +990,8 @@ def _storage_hats_listing(reader: Any, ident: str) -> list[dict[str, Any]]:
     with tempfile.TemporaryDirectory(prefix="xmatcher-hats-list-") as directory:
         props_path = Path(directory) / Path(props_rel).name
         storage.stage_in(props_rel, props_path)
-        row_count = _hats_property_count(props_path.read_bytes())
+        props_body = props_path.read_bytes()
+        row_count = _hats_property_count(props_body)
         if row_count is None:
             raise OSError(f"invalid HATS properties at {ident}; preserving the existing mirror")
 
@@ -1040,8 +1042,9 @@ def _storage_hats_listing(reader: Any, ident: str) -> list[dict[str, Any]]:
             return sorted(children.get(rel.strip("/"), ()))
         return storage.list(rel)
 
+    properties = _properties_entry(props_rel, size(props_rel), props_body, row_count)
     out: list[dict[str, Any]] = [
-        {"rel": props_rel, "size": size(props_rel)},
+        properties,
         {"rel": info_rel, "size": size(info_rel)},
     ]
     for row in info.rows(named=True):
@@ -1066,10 +1069,9 @@ def _storage_hats_listing(reader: Any, ident: str) -> list[dict[str, Any]]:
                     )
                 out.append({"rel": candidate, "size": size(candidate)})
             continue
-        candidates = (rel,) if rel.endswith(".parquet") else (rel, f"{rel}.parquet")
         expected_count = _as_size(row.get("count"))
-        found = next((candidate for candidate in candidates if exists(candidate)), None)
-        if found is not None:
+        found = _pixel_file(rel, properties["npix_suffix"])
+        if found is not None and exists(found):
             found_size = size(found)
             entry_dict: dict[str, Any] = {
                 "rel": found,
@@ -1264,6 +1266,32 @@ def _remove_storage_tree(cache: Storage, rel: str) -> None:
 # --------------------------------------------------------------------------- #
 # HATS mirroring
 # --------------------------------------------------------------------------- #
+def _is_partition(rel: str) -> bool:
+    """True for the data files of a HATS tree."""
+    return "Norder=" in rel and Path(rel).name not in _HATS_METADATA_NAMES
+
+
+def _assert_every_row(
+    name: str, url: str, remote: list[dict[str, Any]], held: dict[str, dict[str, Any]]
+) -> None:
+    """Refuse listed partitions that hold fewer (or more) rows than the tree declares.
+
+    A partition the listing leaves out is not a failed download, so the row
+    count is the only sign of it.
+    """
+    declared = next((entry["nrows"] for entry in remote if "nrows" in entry), None)
+    rows = [held[e["rel"]].get("rows") for e in remote if _is_partition(e["rel"])]
+    if declared is None or None in rows or sum(rows) == declared:
+        return
+    found = sum(rows)
+    raise InputError(
+        f"The HATS catalogue '{name}' at {url} declares {declared:,} rows but its "
+        f"{len(rows):,} listed partition files hold {found:,}: "
+        + (f"{declared - found:,} rows are missing there. " if found < declared else "")
+        + "The copy is not used; try again later, or report it to the archive."
+    )
+
+
 def _mirror_remote_hats(
     src: CatalogueSource,
     cache: Storage,
@@ -1382,10 +1410,10 @@ def _mirror_remote_hats(
                     f"size mismatch for {rel}: received {received} bytes, expected {expected_size}"
                 )
             num_rows: int | None = None
-            if rel.lower().endswith(".parquet"):
-                num_rows = _verify_parquet_file(local_tmp, expected_rows=entry.get("count"))
-            elif Path(rel).name in ("_common_metadata", "_metadata"):
+            if Path(rel).name in ("_common_metadata", "_metadata"):
                 _verify_parquet_metadata_file(local_tmp)
+            elif _is_partition(rel) or rel.lower().endswith(".parquet"):
+                num_rows = _verify_parquet_file(local_tmp, expected_rows=entry.get("count"))
             # LocalStorage publishes each .part file with fsync + os.replace. VOSpace lacks
             # that guarantee, so keep one prior file beside the staged update
             # for rollback if its upload fails.
@@ -1525,8 +1553,8 @@ def _mirror_remote_hats(
         progress_cb(f"sync {src.name}: {len(data_todo) + len(metadata_todo)} file(s) to fetch")
     try:
         fetch_phase(data_todo)
-        data_phase_succeeded = stats.failed == failed_before
-        if data_phase_succeeded:
+        if stats.failed == failed_before:
+            _assert_every_row(src.name, fetch.access_identifier or "", remote, files_existing)
             fetch_phase(metadata_todo)
     except BaseException:
         # Interrupted (Ctrl-C, worker shutdown): keep what already landed.

@@ -118,6 +118,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `xmatcher sync` over HTTP fetches the files of `Npix=N/` directory partitions
+  (`hats_npix_suffix=/`); it stored the server's HTML index of the directory
+  as the partition. A remote tree whose partitions hold fewer rows than its
+  `hats_nrows` is refused with the number missing, and the previous copy kept.
+- S3 and Hugging Face downloads cut off part-way are requested again, and a
+  truncated S3 listing without a next page is an error.
 - Dates, times and categoricals are written to FITS and CSV as strings, and a
   column the output format cannot hold is refused by name.
 - `convert --overwrite` no longer deletes a directory that holds files other

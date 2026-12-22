@@ -28,7 +28,7 @@ import polars as pl
 import pytest
 
 from xmatcher import hats_native, mirror
-from xmatcher.exceptions import CrossMatchError
+from xmatcher.exceptions import CrossMatchError, InputError
 from xmatcher.sources import CatalogueSource
 from xmatcher.storage import LocalStorage, Storage
 
@@ -740,6 +740,83 @@ def test_hats_over_http_mirror(tmp_path: Path, monkeypatch, scenario: str) -> No
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=5)
+
+
+@pytest.fixture()
+def http_tree(tmp_path: Path) -> Iterator[tuple[Path, CatalogueSource]]:
+    """A three-partition HATS tree and the source of its copy on an HTTP server."""
+    frame = pl.DataFrame({"id": range(120), "ra": [i * 3.0 for i in range(120)], "dec": 5.0})
+    tree = tmp_path / "serve" / "cat"
+    mirror._write_hats_native(frame, tree, ra_column="ra", dec_column="dec")
+    httpd = ThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        functools.partial(SimpleHTTPRequestHandler, directory=str(tree.parent)),
+    )
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    yield (
+        tree,
+        CatalogueSource(
+            name="remote-hats",
+            is_local=False,
+            access_method="hats",
+            access_identifier=f"http://127.0.0.1:{httpd.server_address[1]}/cat",
+            ra_column="ra",
+            dec_column="dec",
+        ),
+    )
+    httpd.shutdown()
+    httpd.server_close()
+    thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("listing", ["csv", "parquet"])
+def test_http_directory_partitions_are_mirrored_file_by_file(
+    tmp_path: Path, http_tree, listing: str
+) -> None:
+    """``hats_npix_suffix=/``: the server's index of ``Npix=N/`` is not a partition."""
+    tree, src = http_tree
+    pixels = hats_native.list_hats_pixels(tree)
+    assert len(pixels) > 2
+    for _, _, file in pixels:
+        directory = file.with_suffix("")
+        directory.mkdir()
+        rows = pl.read_parquet(file)
+        rows.head(1).write_parquet(directory / "part0.parquet")
+        rows.tail(-1).write_parquet(directory / "part1.parquet")
+        file.unlink()
+    with (tree / "hats.properties").open("a") as handle:
+        handle.write("hats_npix_suffix=/\n")
+    info = pl.read_csv(tree / "partition_info.csv")
+    info = info.select(c for c in info.columns if c != "file_loc")
+    if listing == "parquet":
+        locs = [f"Norder={o}/Dir=0/Npix={p}" for o, p in info.select("Norder", "Npix").rows()]
+        info.with_columns(pl.Series("file_loc", locs)).write_parquet(
+            tree / "dataset" / "partition_info.parquet"
+        )
+    else:
+        info.write_csv(tree / "partition_info.csv")
+    cache = str(tmp_path / "cache")
+    mirror.sync_catalogue(src, cache_root=cache, rate_limit_rps=0.0)
+    root, rel = mirror.locate_mirrored(src, cache_root=cache)
+    files = sorted((Path(root) / rel / "dataset").glob("Norder=*/Dir=*/Npix=*/*.parquet"))
+    assert len(files) == 2 * len(pixels)
+    assert sorted(pl.read_parquet(files)["id"]) == list(range(120))
+
+
+def test_http_tree_short_of_its_declared_rows_is_refused(tmp_path: Path, http_tree) -> None:
+    """A partition that no listing names leaves no failed download, only missing rows."""
+    tree, src = http_tree
+    cache = str(tmp_path / "cache")
+    mirror.sync_catalogue(src, cache_root=cache, rate_limit_rps=0.0)
+    (tree / "partition_info.csv").unlink()  # the listing is now the server's index
+    lost = hats_native.list_hats_pixels(tree)[0][2]
+    rows = pl.read_parquet(lost).height
+    lost.unlink()
+    with pytest.raises(InputError, match=f"declares 120 rows .* hold {120 - rows}: {rows} rows"):
+        mirror.sync_catalogue(src, cache_root=cache, rate_limit_rps=0.0)
+    # The complete copy of the previous sync still stands.
+    assert _mirror_rows(cache, src).height == 120
 
 
 def test_remote_hats_zero_row_partition_is_mirrored_with_schema(tmp_path: Path) -> None:
