@@ -61,7 +61,7 @@ local mirror: run `xmatcher sync` first
 `engine="ray-union"` / `engine="ray-anchor"`, which mirror their inputs on
 demand.
 
-### Lazy results and output files
+### Results and output files
 
 ```python
 import polars as pl

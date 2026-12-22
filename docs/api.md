@@ -130,8 +130,9 @@ def crossmatch(
 ) -> pl.DataFrame | None
 ```
 
-`FrameInput` is `str | Path | pl.DataFrame | pl.LazyFrame`. Builds a
-`MatchRequest` from the arguments and runs it. There is no `spec=` parameter;
+`FrameInput` is a path or a name, or a table: a Polars, pandas, Astropy or
+PyArrow table, a NumPy structured array, a dictionary of columns, or a
+`SkyCoord`. Builds a `MatchRequest` from the arguments and runs it. There is no `spec=` parameter;
 pass a `MatchSpec` through `crossmatch_request`.
 
 - `catalogue_1`, `catalogue_2`: a local file (`.parquet`, `.csv`,
@@ -690,14 +691,14 @@ from xmatcher import (
 ```python
 from xmatcher import fill_missing_motion
 
-fill_missing_motion(
-    frame,                       # pl.DataFrame | pl.LazyFrame
-    companion,                   # pl.DataFrame | pl.LazyFrame, one row per key
+def fill_missing_motion(
+    frame: pl.DataFrame | pl.LazyFrame,
+    companion: pl.DataFrame | pl.LazyFrame,  # one row per key
     *,
-    key="source_id",
-    columns=("pmra", "pmdec", "parallax"),
-    flag="motion_filled",        # None: no flag column
-)  # -> same kind of frame as `frame`
+    key: str = "source_id",
+    columns: Sequence[str] = ("pmra", "pmdec", "parallax"),
+    flag: str | None = "motion_filled",  # None: no flag column
+) -> pl.DataFrame | pl.LazyFrame  # as `frame`
 ```
 
 Copies proper motions into the rows of `frame` that lack them. A row is filled
@@ -715,21 +716,21 @@ column, a companion key on several rows, or an existing `flag` column.
 ```python
 from xmatcher import epoch_candidates
 
-epoch_candidates(
-    measurements,                # pl.DataFrame, ICRS ra/dec in degrees
-    reference,                   # str | Path: a local HATS tree
+def epoch_candidates(
+    measurements: pl.DataFrame,  # ICRS positions in degrees
+    reference: str | Path,  # a local HATS tree
     *,
-    radius,                      # arcsec: a column name or one value
-    epoch,                       # a known-epoch column, or (start, end) columns
-    max_pm_mas_yr=None,          # bound on the reference's proper motions
-    ra="ra",
-    dec="dec",
-    columns=None,                # reference columns to return
-    pm=("pmra", "pmdec"),        # None: a static reference
-    reference_epoch=None,        # default: hats_coordinate_epoch or hats_epoch
-    epoch_unit="jyear",          # or "jd", "mjd"
-    workers=1,
-)  # -> pl.DataFrame
+    radius: str | float,  # arcsec: a column name or one value
+    epoch: str | tuple[str, str],  # a column of epochs, or of starts and ends
+    max_pm_mas_yr: float | None = None,  # bound on the reference's proper motions
+    ra: str = "ra",
+    dec: str = "dec",
+    columns: Sequence[str] | None = None,  # reference columns to return
+    pm: tuple[str, str] | None = ("pmra", "pmdec"),  # None: a static reference
+    reference_epoch: float | None = None,  # default: that of hats.properties
+    epoch_unit: str = "jyear",  # or "jd", "mjd"
+    workers: int = 1,
+) -> pl.DataFrame
 ```
 
 Every reference source that comes within `radius` of each measurement during
