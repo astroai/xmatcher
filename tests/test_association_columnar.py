@@ -65,21 +65,21 @@ def _reference_groups(
     """Plain dict union-find: the definition the sparse-graph call must reproduce."""
     parent: dict[tuple[str, str], tuple[str, str]] = {}
 
-    def find(key: tuple[str, str]) -> tuple[str, str]:
+    def matches(key: tuple[str, str]) -> tuple[str, str]:
         parent.setdefault(key, key)
         while parent[key] != key:
             key = parent[key]
         return key
 
     for key in isolated:
-        find(key)
+        matches(key)
     for source, candidate in edges:
-        left = find(("cat:a", source))
-        right = find(("cat:a" if same_release else "cat:b", candidate))
+        left = matches(("cat:a", source))
+        right = matches(("cat:a" if same_release else "cat:b", candidate))
         parent[left] = right
     groups: dict[tuple[str, str], set[tuple[str, str]]] = {}
     for key in parent:
-        groups.setdefault(find(key), set()).add(key)
+        groups.setdefault(matches(key), set()).add(key)
     return {frozenset(group) for group in groups.values()}
 
 

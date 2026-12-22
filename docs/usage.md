@@ -121,7 +121,7 @@ complete.
 
 ```bash
 xmatcher convert gaia_field.fits gaia_field.hats
-xmatcher convert survey.parquet survey.hats --ra-col RA_ICRS --dec-col DE_ICRS
+xmatcher convert survey.parquet survey.hats --ra-column RA_ICRS --dec-column DE_ICRS
 xmatcher convert gaia_field.hats gaia_field.parquet --columns source_id,ra,dec
 xmatcher convert survey.hats survey.fits --overwrite
 ```
@@ -180,8 +180,8 @@ xmatcher match gaia my_catalog.csv --cone-ra-deg 279.23 --cone-dec-deg 38.78 \
 
 Two server-side routes skip the download: a local-vs-CDS match uses the CDS
 XMatch service, and two remote tables on the same TAP endpoint are joined
-there. Both apply only to `matcher="sky"`, `find="all"`, inner joins
-(`1and2`), automatic engine selection, and no explicit region, ID join,
+there. Both apply only to `match_method="angular-separation"`, `matches="all"`, inner joins
+(`matched`), automatic engine selection, and no explicit region, ID join,
 post-filter, N-D feature, column projection, target epoch or
 probabilistic/photometric scoring. Other requests download a region and match
 locally.
@@ -211,7 +211,7 @@ silently short table: narrow the region, or mirror the table with
 `xmatcher sync`, which pages through it.
 
 The cones around the local sources reach `radius_arcsec` beyond them, which
-also bounds `skyerr` and `skyellipse` pairs. With `target_epoch` or
+also bounds `scaled-positional-errors` and `error-ellipse` pairs. With `target_epoch` or
 `pairwise_epochs` they reach further, by how far a row can move over the
 epochs compared: 10.4″/yr (Barnard's star, the largest known proper motion)
 times the span between the target epoch and each catalogue's epoch (the
@@ -345,11 +345,11 @@ xmatcher sync hats:euclid_q1_ipac
 xmatcher sync hats:mmu_cfa_seccsn
 ```
 
-Other options: `--rate-limit` (requests per second per host, default 1.0; 0
+Other options: `--rate-limit-rps` (requests per second per host, default 1.0; 0
 disables throttling), `--workers` (parallel download workers, default 8),
 `--fresh-after DAYS` (skip the change probe for copies fully synced within that
 many days), and `--min-free-gib` (fail early when the cache filesystem has less
-free space; default 10 GiB, or `XMATCHER_MIN_FREE_GB`).
+free space; default 10 GiB, or `XMATCHER_MIN_FREE_GIB`).
 
 What a mirror provides:
 
@@ -390,13 +390,13 @@ cm = CrossMatch()
 ```
 
 `radius_arcsec` (CLI `-r`, default 1.0) is a hard ceiling on separation for
-every matcher, including the error-scaled ones: `skyerr` and `skyellipse` can
+every matcher, including the error-scaled ones: `scaled-positional-errors` and `error-ellipse` can
 only narrow it. Set it to the largest separation you are willing to accept.
 
 ### Per-catalogue column and error settings
 
-Small local files rarely carry the column metadata that `skyerr`,
-`skyellipse` and probabilistic scoring need. In Python, pass a
+Small local files rarely carry the column metadata that `scaled-positional-errors`,
+`error-ellipse` and probabilistic scoring need. In Python, pass a
 `SideOverrides` for each catalogue, or the keyword `KEY_N` (`ra_err_column_2`).
 On the CLI, the same keyword with dashes is the flag `--KEY-N VALUE` for any
 input catalogue `N` (`--ra-err-column-2 e_RAJ2000`).
@@ -421,52 +421,57 @@ catalogue suffix, e.g. `ra_err_column_3="e_ra"`.
 ### A match does what was asked, or fails
 
 `xmatcher` never replaces the matcher or engine you asked for, and never
-ignores an option: `skyerr` without positional errors, `engine="ray"` without
-Ray, `lr_magnitude_column` with `matcher="sky"` and `threads` without a Ray
+ignores an option: `scaled-positional-errors` without positional errors, `engine="ray"` without
+Ray, `lr_magnitude_column` with `match_method="angular-separation"` and `threads` without a Ray
 engine are all errors that say what is missing.
 
 What each execution path honours is one table, `xmatcher.capabilities.PATHS`,
 read by every engine gate. A gap does one of two things:
 
 - **an error** when the request asked for that path: an option combination it
-  does not run (`engine="ray-union"` with `find="best"`, a bounded-memory
-  match with `filter_expr`, `columns_1` on a HATS input) is an `OptionError`,
+  does not run (`engine="ray-union"` with `matches="best"`, a bounded-memory
+  match with `post_match_filter`, `columns_1` on a HATS input) is an `OptionError`,
   a usage error (CLI exit status 2);
 - **a reroute** when an internal optimisation gives way to a general path
   that honours the request in full (a CDS XMatch or TAP self-join to a
   download, HATS-native pixel tasks to one global match): logged at
   information level, never an error.
 
-### A. Simple positional matching (`matcher="sky"`)
+### A. Simple positional matching (`match_method="angular-separation"`)
 
 Fixed great-circle radius: $\text{sep} \le \theta_{\text{radius}}$.
 
 ```python
-spec = MatchSpec(radius_arcsec=1.2, matcher="sky", find="best")
+spec = MatchSpec(radius_arcsec=1.2, match_method="angular-separation", matches="best")
 result = cm.crossmatch_request(MatchRequest(cat1="cat_a.parquet", cat2="cat_b.parquet", spec=spec))
 ```
 
-`find="best"` keeps the nearest counterpart per row of the first catalogue
+`matches="best"` keeps the nearest counterpart per row of the first catalogue
 (ties go to the lowest row index of the second), so one source of the second
-catalogue can be the counterpart of several primaries; `find="all"` keeps every
-pair within the radius. `find="unique"` makes a one-to-one assignment: the
+catalogue can be the counterpart of several primaries; `matches="all"` keeps every
+pair within the radius. `matches="unique"` makes a one-to-one assignment: the
 best-ranked pairs are taken first and each source of either catalogue appears
 at most once, so a primary whose nearest counterpart is taken by a better pair
-gets its next candidate, or none. `find="mutual"` keeps only the pairs that are
+gets its next candidate, or none. `matches="mutual"` keeps only the pairs that are
 the best of both their sources, as STILTS `tmatch2 find=best` does: a subset of
-`find="unique"`
-([algorithms §3](algorithms.md#one-to-one-matching-findunique-findmutual)).
+`matches="unique"`
+([algorithms §3](algorithms.md#one-to-one-matching-matchesunique-matchesmutual)).
 
-### B. Per-row error radius (`matcher="skyerr"`)
+### B. Per-row error radius (`match_method="scaled-positional-errors"`)
 
-A pair is accepted when its separation is within `max_error` (default 3)
+A pair is accepted when its separation is within `max_normalized_offset` (default 3)
 times the sum of the two rows' radial errors, and within `radius_arcsec`.
-`find="best"` ranks by separation over that limit. Formulas and error sources:
-[algorithms §4B](algorithms.md#b-sigma-adaptive-matching-matcherskyerr).
+`matches="best"` ranks by separation over that limit. Formulas and error sources:
+[algorithms §4B](algorithms.md#b-sigma-adaptive-matching-match_methodscaled-positional-errors).
 
 ```python
 # Supply per-side columns/units, or configure equivalent metadata in xmatcher.yaml.
-spec = MatchSpec(radius_arcsec=2.0, matcher="skyerr", max_error=3.0, find="best")
+spec = MatchSpec(
+    radius_arcsec=2.0,
+    match_method="scaled-positional-errors",
+    max_normalized_offset=3.0,
+    matches="best",
+)
 req = MatchRequest(
     cat1="gaia_dr3.parquet",
     cat2="hst_sources.csv",
@@ -479,15 +484,17 @@ req = MatchRequest(
 result = cm.crossmatch_request(req)
 ```
 
-### C. Error ellipses (`matcher="skyellipse"`)
+### C. Error ellipses (`match_method="error-ellipse"`)
 
 Uses each row's full 2-D positional covariance (with a declared RA/Dec
 correlation column) and accepts a pair when its Mahalanobis distance is at most
-`max_error` and its separation within `radius_arcsec`; see
-[algorithms §4C](algorithms.md#c-sky-ellipse--mahalanobis-distance-matcherskyellipse).
+`max_normalized_offset` and its separation within `radius_arcsec`; see
+[algorithms §4C](algorithms.md#c-sky-ellipse--mahalanobis-distance-match_methoderror-ellipse).
 
 ```python
-spec = MatchSpec(radius_arcsec=5.0, matcher="skyellipse", max_error=3.0, find="best")
+spec = MatchSpec(
+    radius_arcsec=5.0, match_method="error-ellipse", max_normalized_offset=3.0, matches="best"
+)
 req = MatchRequest(
     cat1="chandra_xray.fits",
     cat2="vla_radio.parquet",
@@ -564,7 +571,7 @@ catalogue declaring neither an epoch nor motion is taken to be at the target
 epoch. Every engine applies these rules alike
 ([algorithms §5A](algorithms.md#a-epoch-propagation-target_epoch)). Two remedies:
 
-- `pm_prior=True` gives those rows the drift uncertainty of §E (with `skyerr`,
+- `pm_prior=True` gives those rows the drift uncertainty of §E (with `scaled-positional-errors`,
   without it such rows are an error rather than silently stationary);
 - `fill_missing_motion` copies the motion measured elsewhere into those rows
   before matching. For Gaia DR4 the non-single-star tables and `all_source`
@@ -599,7 +606,7 @@ result = cm.crossmatch(
     "twomass_field.parquet",
     radius_arcsec=1.0,
     pairwise_epochs=True,
-    find="mutual",
+    matches="mutual",
     epoch_1=2016.0,
     pm_ra_column_1="pmra",
     pm_dec_column_1="pmdec",
@@ -628,8 +635,8 @@ one when both qualify); the other needs epochs and stays where it was
 observed. Its rows without a date are matched at its catalogue `epoch`, and
 logged; without a catalogue `epoch` they are an error. `observer="earth"`
 matters only here: a match at one `target_epoch` applies no parallax. The output keeps catalogue positions, and `sep_arcsec` is the
-separation at each pair's date. Pairwise epochs work with `matcher="sky"`,
-every `find` mode and join type, and every in-memory engine (`fast`,
+separation at each pair's date. Pairwise epochs work with `match_method="angular-separation"`,
+every `matches` mode and join type, and every in-memory engine (`fast`,
 `astropy`, `torchsky`, `ray`).
 They exclude `target_epoch` and `pm_prior`, and are two-catalogue only: the
 bounded-memory path, `crossmatch_multi`, `union_match` and the Ray multi-catalogue
@@ -642,16 +649,16 @@ the rows of a catalogue with proper motions whose motion is missing,
 `pm_prior=True` (CLI `--pm-prior`, which requires `--target-epoch`) adds an
 assumed drift uncertainty, in quadrature, to each row's positional error. The
 dispersion depends on Galactic latitude and, with `pm_prior_magnitude_column`
-(CLI `--pm-prior-mag-col`), on a magnitude used as a distance proxy; the model
+(CLI `--pm-prior-magnitude-column`), on a magnitude used as a distance proxy; the model
 is in [algorithms §5B](algorithms.md#b-assumed-kinematic-drift-prior-pm_priortrue-wilson-2023).
 Rows with measured proper motions are propagated as in D and left unchanged
 by the prior. The drift enters error-aware matchers, so combine it
-with `skyerr` or `skyellipse` and positional errors on both sides:
+with `scaled-positional-errors` or `error-ellipse` and positional errors on both sides:
 
 ```python
 spec = MatchSpec(
     radius_arcsec=3.0,
-    matcher="skyerr",
+    match_method="scaled-positional-errors",
     target_epoch=2016.0,
     pm_prior=True,
     pm_prior_magnitude_column="rmag",  # optional magnitude proxy, catalogue 1
@@ -680,22 +687,22 @@ catalogue-specific uncertainty model. Generic TAP schema discovery does not
 invent positional errors; configure errors or supply per-side error columns for
 uncertainty-aware matching.
 
-### F. Likelihood-ratio counterpart identification (`matcher="lr"`)
+### F. Likelihood-ratio counterpart identification (`match_method="likelihood-ratio"`)
 
 The Sutherland & Saunders (1992) method, for cross-identification between
 surveys of different resolution (e.g. radio to optical), computed by torchsky
 (`catalogs.associate`). The ratio combines a Gaussian offset density with the
 second catalogue's magnitude distribution of counterparts against background,
 learnt by EM. So is the fraction of the first catalogue's sources that have a
-counterpart, unless `lr_q` (CLI `--lr-counterpart-fraction`) gives it. `lr_magnitude_column` (a column of the
+counterpart, unless `lr_counterpart_fraction` (CLI `--lr-counterpart-fraction`) gives it. `lr_magnitude_column` (a column of the
 second catalogue) is required, and both catalogues need positional errors or
 `default_pos_error_arcsec`. Formulas, gate and defaults:
-[algorithms §6A](algorithms.md#a-sutherland--saunders-1992-likelihood-ratio-matcherlr).
+[algorithms §6A](algorithms.md#a-sutherland--saunders-1992-likelihood-ratio-match_methodlikelihood-ratio).
 
 ```python
 spec = MatchSpec(
     radius_arcsec=2.5,
-    matcher="lr",
+    match_method="likelihood-ratio",
     lr_magnitude_column="r_mag",
 )
 result = cm.crossmatch_request(
@@ -708,29 +715,29 @@ result = cm.crossmatch_request(
     )
 )
 # Adds 'log_lr' (natural log of the likelihood ratio) and 'reliability' (R, in [0, 1]);
-# find="best" keeps the highest-reliability counterpart per primary row.
+# matches="best" keeps the highest-reliability counterpart per primary row.
 ```
 
-`lr_color_column="g_mag"` (a column of the first catalogue) replaces the
+`lr_primary_magnitude_column="g_mag"` (a column of the first catalogue) replaces the
 magnitude term with the colour secondary − primary.
 
-With three or more catalogues, `matcher="lr"` is one $N$-way association
+With three or more catalogues, `match_method="likelihood-ratio"` is one $N$-way association
 (torchsky `associate_many`), not a chain of pairwise matches. Each primary
 row's hypotheses combine one counterpart or none per catalogue, with a
 magnitude term per secondary (`lr_magnitude_column`, or
 `lr_magnitude_column_<n>` for catalogue `n`). Every catalogue needs positional
-errors or an explicit `default_pos_error_arcsec`. Only `join_type="1and2"` and
-`"all1"` are accepted, and `filter_expr`, `extra_distance_cols`,
+errors or an explicit `default_pos_error_arcsec`. Only `keep_rows="matched"` and
+`"all-from-1"` are accepted, and `post_match_filter`, `extra_distance_columns`,
 `prior_columns` and probabilistic scoring are rejected.
 
 ```python
 result = cm.crossmatch_multi(
     ["gaia.parquet", "allwise.parquet", "twomass.parquet"],
     radius_arcsec=5.0,
-    matcher="lr",
+    match_method="likelihood-ratio",
     lr_magnitude_column_2="W1mag",
     lr_magnitude_column_3="Jmag",
-    lr_color_column="phot_g_mean_mag",  # W1 - G and J - G
+    lr_primary_magnitude_column="phot_g_mean_mag",  # W1 - G and J - G
     # every catalogue needs positional errors
     ra_err_column_1="ra_error",
     dec_err_column_1="dec_error",
@@ -738,10 +745,10 @@ result = cm.crossmatch_multi(
     default_pos_error_arcsec_2=0.3,
     default_pos_error_arcsec_3=0.3,
 )
-# find="best" (the default): one row per primary with at least one counterpart,
+# matches="best" (the default): one row per primary with at least one counterpart,
 # its MAP hypothesis, with sep_arcsec_2, sep_arcsec_3, reliability, log_lr, p_any
-# and nway_best; absent members are null. join_type="all1" also keeps
-# primaries without a counterpart; find="all" keeps every hypothesis.
+# and nway_best; absent members are null. keep_rows="all-from-1" also keeps
+# primaries without a counterpart; matches="all" keeps every hypothesis.
 ```
 
 On the CLI, `--lr-magnitude-column` names the magnitude column of every
@@ -750,16 +757,16 @@ secondary, and `--lr-magnitude-column-N` that of catalogue `N` (e.g.
 
 `nway_match` (CLI `--nway`) runs the same association as its own output:
 one row per counterpart hypothesis with `p_match`, `log_lr`, `p_any` and
-`nway_best` (`find="all"` by default; `find="best"` keeps each primary's MAP
+`nway_best` (`matches="all"` by default; `matches="best"` keeps each primary's MAP
 hypothesis), one colour term secondary − primary per `prior_columns` entry
-(CLI `--priors`), and each catalogue's completeness fitted by EM unless
-`lr_q` (CLI `--lr-counterpart-fraction`) fixes it. Primaries with more than
-`max_tuples_per_source` hypotheses (CLI `--max-combinations-per-source`,
+(CLI `--prior-columns`), and each catalogue's completeness fitted by EM unless
+`lr_counterpart_fraction` (CLI `--lr-counterpart-fraction`) fixes it. Primaries with more than
+`max_combinations_per_source` hypotheses (CLI `--max-combinations-per-source`,
 default 10,000) are enumerated best-first with a bound on the mass left out.
 Other match options are an error. See
-[algorithms §6C](algorithms.md#c-simultaneous-n-way-association-nway_match-matcherlr-with-n-ge-3).
+[algorithms §6C](algorithms.md#c-simultaneous-n-way-association-nway_match-match_methodlikelihood-ratio-with-n-ge-3).
 
-### G. Machine-learning classifiers (`matcher="ml"`, `matcher="xgb"`)
+### G. Machine-learning classifiers (`match_method="ml"`, `match_method="xgb"`)
 
 `ml` uses a scikit-learn random forest and `xgb` XGBoost; both need the `ml`
 extra and `ml_color_columns`. Without a saved model, the classifier is trained
@@ -768,19 +775,19 @@ out-of-fold, by a model that did not see its label. The score is the
 nearest-neighbour choice corrected by the `ml_color_columns` photometry; it
 ranks candidates and is not a calibrated match probability. With fewer than
 10 primaries with candidates there is nothing to train on, which is an error. Features and training:
-[algorithms §7](algorithms.md#7-machine-learning-matchers-matcherml-matcherxgb).
+[algorithms §7](algorithms.md#7-machine-learning-matchers-match_methodml-match_methodxgb).
 
 ```python
 spec = MatchSpec(
     radius_arcsec=2.0,
-    matcher="xgb",
+    match_method="xgb",
     ml_color_columns=["g", "r", "i"],
     xgb_model_path="trained_crossmatch_model.joblib",
 )
 result = cm.crossmatch_request(
     MatchRequest(cat1="survey_a.parquet", cat2="survey_b.parquet", spec=spec)
 )
-# Adds 'xgb_score' in [0, 1] ('ml_score' for matcher="ml")
+# Adds 'xgb_score' in [0, 1] ('ml_score' for match_method="ml")
 ```
 
 `ml_model_path` / `xgb_model_path` (CLI `--ml-model-path`, `--xgb-model-path`):
@@ -789,7 +796,7 @@ must be an xmatcher model for the same matcher and features, or the match
 fails. Otherwise a model trained on all pairs is written there atomically.
 Model files are pickles, so load only files you trust.
 
-### H. AUF-inspired empirical scores (`matcher="auf"`, `matcher="macauff"`)
+### H. AUF-inspired empirical scores (`match_method="auf"`, `match_method="macauff"`)
 
 `auf` estimates, per separation bin, the fraction of candidates that are
 counterparts: the observed candidate count minus the background expected from
@@ -797,24 +804,24 @@ the secondary's density around the primaries, fitted non-increasing with
 separation. `macauff` adds a magnitude-difference log likelihood ratio per
 `macauff_magnitude_columns` column. They are inspired by, not reproductions of,
 Wilson & Naylor's AUF and macauff. Details:
-[algorithms §11](algorithms.md#11-empirical-separation-model-matcherauf-matchermacauff).
+[algorithms §11](algorithms.md#11-empirical-separation-model-match_methodauf-match_methodmacauff).
 
 ```python
 spec = MatchSpec(
     radius_arcsec=2.0,
-    matcher="macauff",
+    match_method="macauff",
     macauff_magnitude_columns=["g_mag", "r_mag"],
 )
 result = cm.crossmatch_request(
     MatchRequest(cat1="ground_based.parquet", cat2="space_telescope.parquet", spec=spec)
 )
-# Adds 'macauff_prob' in [0, 1] ('auf_prob' for matcher="auf")
+# Adds 'macauff_prob' in [0, 1] ('auf_prob' for match_method="auf")
 ```
 
 ### I. Bayesian pairwise qualification
 
 Set `probabilistic=True` (CLI `--probabilistic`) for a positional-only
-`p_match`, or set nonempty `prior_columns` (CLI `--priors`) to add a
+`p_match`, or set nonempty `prior_columns` (CLI `--prior-columns`) to add a
 magnitude-difference likelihood ratio per column. Both inputs must provide declared positional errors or
 explicit per-side error floors; every prior column must be present in both
 catalogues and have the same physical meaning:
@@ -838,12 +845,12 @@ See [Bayesian score assumptions](algorithms.md#6-probabilistic--bayesian-matcher
 
 ### J. Post-filters and feature-weighted ranking
 
-`filter_expr` (CLI `--post-match-filter`) is a Polars SQL `WHERE` clause evaluated
+`post_match_filter` (CLI `--post-match-filter`) is a Polars SQL `WHERE` clause evaluated
 on the matched pairs after selection; second-catalogue columns that collide
-with the first carry the `_2` suffix. A `find="best"` match rejected by the
+with the first carry the `_2` suffix. A `matches="best"` match rejected by the
 filter is not replaced by the next candidate.
 
-`extra_distance_cols` (CLI `--extra-distance-cols 'g:0.5,bp_rp:0.3'`) maps
+`extra_distance_columns` (CLI `--extra-distance-columns 'g:0.5,bp_rp:0.3'`) maps
 columns to nonnegative weights. The columns are z-scored over both catalogues
 and appended to the unit-sphere embedding; among candidates inside
 `radius_arcsec`, the nearest in that combined space is chosen.
@@ -851,8 +858,8 @@ and appended to the unit-sphere embedding; among candidates inside
 ```python
 spec = MatchSpec(
     radius_arcsec=2.0,
-    extra_distance_cols={"g": 0.5, "bp_rp": 0.3},
-    filter_expr="abs(g - g_2) < 0.5",
+    extra_distance_columns={"g": 0.5, "bp_rp": 0.3},
+    post_match_filter="abs(g - g_2) < 0.5",
 )
 ```
 
@@ -862,14 +869,14 @@ spec = MatchSpec(
 
 ### Join modes
 
-| Python `join_type` | CLI `--keep-rows` | Rows emitted |
-|---|---|---|
-| `"1and2"` | `matched` | Only matched pairs (default). |
-| `"all1"` | `all-from-1` | Every row from catalogue 1, with counterpart fields where available. |
-| `"all2"` | `all-from-2` | Every row from catalogue 2, with counterpart fields where available. |
-| `"1or2"` / `"all"` | `all-sources` | Matched rows and unmatched sources from both catalogues. |
-| `"1not2"` | `unmatched-1` | Rows from catalogue 1 without a retained match. |
-| `"2not1"` | `unmatched-2` | Rows from catalogue 2 without a retained match. |
+| `keep_rows` (`--keep-rows`) | Rows of the result |
+|---|---|
+| `matched` | Only matched pairs (default). |
+| `all-from-1` | Every row from catalogue 1, with counterpart fields where available. |
+| `all-from-2` | Every row from catalogue 2, with counterpart fields where available. |
+| `all-sources` | Matched rows and unmatched sources from both catalogues. |
+| `unmatched-1` | Rows from catalogue 1 without a retained match. |
+| `unmatched-2` | Rows from catalogue 2 without a retained match. |
 
 ```python
 # Anti-join: new detections with no Gaia counterpart within 2″
@@ -877,7 +884,7 @@ transients = cm.crossmatch(
     "new_detections.parquet",
     "gaia",
     radius_arcsec=2.0,
-    join_type="1not2",
+    keep_rows="unmatched-1",
 )
 ```
 
@@ -907,8 +914,8 @@ on, with one `MatchSpec` for every step. The first catalogue's coordinates are
 the positional reference throughout, and colliding column names get `_2`,
 `_3`, … suffixes. With the default inner join, a row survives only if it
 matches in every catalogue. Remote catalogues in positions 3 and later need
-an explicit `ra`, `dec` and `radius_deg`. (`matcher="lr"` with three or more
-catalogues is the N-way association of [§4 F](#f-likelihood-ratio-counterpart-identification-matcherlr)
+an explicit `ra`, `dec` and `radius_deg`. (`match_method="likelihood-ratio"` with three or more
+catalogues is the N-way association of [§4 F](#f-likelihood-ratio-counterpart-identification-match_methodlikelihood-ratio)
 instead.)
 
 ```python
@@ -916,12 +923,12 @@ instead.)
 multi_match = cm.crossmatch_multi(
     ["gaia_dr3.parquet", "allwise.parquet", "twomass.parquet", "panstarrs.parquet"],
     radius_arcsec=1.5,
-    join_type="1and2",
+    keep_rows="matched",
 )
 ```
 
-Use `find="mutual"` (or `"unique"`) when a chain bridges two catalogues
-through a third. With the default `find="best"`, each step lets several rows
+Use `matches="mutual"` (or `"unique"`) when a chain bridges two catalogues
+through a third. With the default `matches="best"`, each step lets several rows
 share one counterpart: when a survey splits a star into two objects, the
 bridged row gets both. Bridging 2MASS and Euclid through Gaia, where Euclid
 splits about 5% of the stars, `best` at both steps left about 11% of the
@@ -965,7 +972,7 @@ index, which supports every matcher. It never selects STILTS, so a request
 gives the same result on every machine. The other in-memory engines
 (`torchsky`, `astropy`, and `stilts` as an explicit reference engine) and their
 limits are listed in the [engine table](api.md#execution-engines). All engines
-produce the same schema and, for `find="best"`, the same tie rule.
+produce the same schema and, for `matches="best"`, the same tie rule.
 
 ### Pairwise spill matching on one machine
 
@@ -981,18 +988,18 @@ xmatcher match large_a.parquet large_b.parquet \
 
 The spill path supports:
 
-- `sky` and `skyerr` (from error columns or the astrometric covariance),
+- `angular-separation` and `scaled-positional-errors` (from error columns or the astrometric covariance),
   including `target_epoch` and the missing-motion prior (`pm_prior`);
-- inner (`1and2`) and full-outer (`1or2`/`all`) joins, and two-catalogue
+- inner (`matched`) and full-outer (`all-sources`) joins, and two-catalogue
   `--union` output;
 - local CSV/Parquet inputs and a `.csv`, `.parquet` or `.hats` output file
   (required; `lazy=True` is rejected). A `.hats` output is the Parquet result
   converted by the streaming HATS writer of `xmatcher convert`, with batches
-  sized from the budget and at most `hats_threshold` rows per partition;
+  sized from the budget and at most `hats_split_rows` rows per partition;
   outer-join rows found only in catalogue 2 are placed by its position
   (`_union_ra`/`_union_dec`).
 
-It rejects ID joins, `skyellipse` and the scoring matchers, `find="unique"`
+It rejects ID joins, `error-ellipse` and the scoring matchers, `matches="unique"`
 and `"mutual"`, N-way matching, post-filters, Bayesian priors and
 probabilistic scoring, extra-distance columns, per-pair epochs and
 diagnostics (an `OptionError`). Convert FITS inputs to Parquet first
@@ -1011,7 +1018,7 @@ only where the counts would not fit the budget), so a dense field shows as
 many pairs. Candidates that would not fit the free disk of the scratch or
 output directory are an error. Candidates beyond the budget, which ordering
 them into the output may hold in memory, are a warning: narrow the radius or
-match with `find="best"`. The
+match with `matches="best"`. The
 estimate is in `CrossMatch.last_spill_stats` (`estimated_candidate_rows`,
 `estimated_candidate_bytes`).
 
@@ -1045,7 +1052,7 @@ request = MatchRequest(
     cat1="survey_a.parquet",
     cat2="survey_b.parquet",
     engine="ray",
-    spec=MatchSpec(radius_arcsec=2.0, matcher="sky", find="all"),
+    spec=MatchSpec(radius_arcsec=2.0, match_method="angular-separation", matches="all"),
 )
 matches = CrossMatch().crossmatch_request(request)
 ```
@@ -1057,7 +1064,7 @@ per left partition (serially, or as Ray tasks with `engine="ray"`). A task
 reads its partition and the right rows that can match it: the right HATS
 partitions, at any order, or the shards of a local right catalogue, that a
 cap around the partition covers. The cap's radius is `radius_arcsec`, which
-also bounds every `skyerr` and `skyellipse` pair, plus, with `target_epoch`,
+also bounds every `scaled-positional-errors` and `error-ellipse` pair, plus, with `target_epoch`,
 the largest move of the partition's rows and of any right row: one streaming
 pass over each HATS tree measures these motion halos (and reports rows that
 cannot move, once); a local right catalogue is moved first and sharded by
@@ -1065,7 +1072,7 @@ its moved positions. Each task moves its rows to the target epoch and
 matches them as the in-memory engines do, so the result is the global
 match's, row for row.
 
-Every join type and `find` mode runs as partition tasks: `unique` and
+Every join type and `matches` mode runs as partition tasks: `unique` and
 `mutual` reduce the pairs of every partition on the driver, and the outer
 joins add the right rows that no task matched. Mixed partition orders are
 supported. Requests that need whole-catalogue statistics (the scoring
@@ -1079,7 +1086,7 @@ matching work per task, not the whole run.
 ### Distributed full-sky union (`ray-union`)
 
 `engine="ray-union"` mirrors its inputs to HATS and writes a full-sky full-outer
-union to a HATS directory. It supports `sky`, `skyerr`, and `skyellipse`; it
+union to a HATS directory. It supports `angular-separation`, `scaled-positional-errors`, and `error-ellipse`; it
 rejects region-limited requests and unsupported filters, ID joins, scoring
 options, and extra columns. Compressed interval planning handles mixed HATS
 orders and RING ordering, and distributed tasks apply measured per-source
@@ -1089,7 +1096,7 @@ move, which widens only that partition's reach. Rows that
 cannot move follow the alignment rules of
 [algorithms §5A](algorithms.md#a-epoch-propagation-target_epoch): they keep
 their position with a warning (an error with `require_motion`, and for
-`skyerr` unless `pm_prior` is set). A row left non-finite by propagation
+`scaled-positional-errors` unless `pm_prior` is set). A row left non-finite by propagation
 stops the run.
 Valid zero-row HATS inputs retain their advertised schema. The first nonempty
 input supplies output tiling without changing catalogue order or column suffixes;
@@ -1111,13 +1118,13 @@ the position the row was matched at, null where the catalogue has none in the
 row or holds that position itself; a union of two catalogues has one column,
 `sep_arcsec`.
 
-The rows are those of an in-memory `union_match(..., find="all")`. A source is
+The rows are those of an in-memory `union_match(..., matches="all")`. A source is
 one row, at its position in the first catalogue that holds it, with its
 counterpart in each later catalogue; a catalogue's columns are null only when
 it has no counterpart there. Where a catalogue has several sources within the
 radius, the source has one row for each of them (for each combination, with
 several such catalogues). The in-memory union keeps the best counterpart by
-default (`find="best"`), which `ray-union` does not offer: leave match
+default (`matches="best"`), which `ray-union` does not offer: leave match
 selection unset or use `--matches all`. If `--max-combinations-per-source`
 would leave an eligible detection out of every row, the run fails and reports
 the cap and the catalogue.
@@ -1131,7 +1138,7 @@ xmatcher match gaia_hats allwise_hats twomass_hats \
 
 Tasks are sized from each partition's Parquet footer row count and the column
 types (on local and `vos:` roots); an unreadable footer is an error naming the
-file. A partition too large for `--task-rows`/`--chunk-memory-gb` stops
+file. A partition too large for `--task-rows`/`--chunk-memory-gib` stops
 planning: re-tile that input with `xmatcher convert --hats-split-rows`.
 
 Inputs and the cluster are checked before anything is mirrored and before the
@@ -1141,7 +1148,7 @@ remote catalogue are checked once it is mirrored.
 
 Tuning options: `--task-rows` (target rows per Ray chunk, default 2,000,000),
 `--max-combinations-per-source` (counterpart combinations per source, default 10,000),
-`--chunk-memory-gb` (largest estimated task memory, from the column types, default 8.0),
+`--chunk-memory-gib` (largest estimated task memory, from the column types, default 8.0),
 `--retries` (driver-level reruns after a failure; finished chunks are skipped),
 and `--no-sync` (require existing mirrors instead of syncing). Each task
 reserves its estimate plus a 2 GiB worker baseline as Ray `memory`, times
@@ -1174,10 +1181,10 @@ xmatcher match gaia_hats sdss_hats ps1_hats catwise_hats \
   -o gaia_master.hats
 ```
 
-Only `matcher="sky"` and `find="best"` are supported. The engine rejects
+Only `match_method="angular-separation"` and `matches="best"` are supported. The engine rejects
 options it would otherwise ignore (ID joins, filters, probabilistic scoring,
-regions, extra-distance columns). Use `ray-union` for `skyerr` or
-`skyellipse`, or when secondary-only sources must survive.
+regions, extra-distance columns). Use `ray-union` for `scaled-positional-errors` or
+`error-ellipse`, or when secondary-only sources must survive.
 
 Narrow wide inputs first with `xmatcher project-hats <source> <out> --columns
 …`; it writes a new HATS tree with the same partition layout and only the
@@ -1192,7 +1199,7 @@ resulting tree for other tools, see
 ## 7. Friends-of-Friends output policy
 
 `fof_match` (CLI `--fof`) searches cross-catalogue edges across all input
-catalogue pairs (`find="all"`; any other `find` is an `OptionError`), then
+catalogue pairs (`matches="all"`; any other `matches` is an `OptionError`), then
 forms connected components. An A–B and B–C chain
 therefore places all three detections in one component even if A and C are
 farther apart than the link radius. Output is primary-anchored: only

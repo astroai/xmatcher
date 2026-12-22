@@ -157,8 +157,8 @@ def summarize_match(
             "WARN" if crowded > CROWDED_WARN_FRACTION else "PASS",
             f"{crowded:.1%} of pairs had several candidates"
             + (
-                "; position alone is a weak identifier here (consider matcher='lr' or "
-                "extra_distance_cols)"
+                "; position alone is a weak identifier here (consider match_method='likelihood-ratio' or "
+                "extra_distance_columns)"
                 if crowded > CROWDED_WARN_FRACTION
                 else ""
             ),

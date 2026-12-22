@@ -450,7 +450,7 @@ def run_re_qa(
             rep = qa_hats(
                 target,
                 out_dir,
-                id_cols=spec.get("id_cols"),
+                id_columns=spec.get("id_cols"),
                 epoch=spec.get("epoch"),
                 gaia_ref=g_ref,
                 sample_parts=sample_parts,

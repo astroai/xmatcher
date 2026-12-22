@@ -3,7 +3,7 @@
 Pipeline for the ``engine=ray-union`` route: every input catalogue is
 mirrored (see :mod:`xmatcher.mirror`) into the xmatcher cache as a local HATS
 catalogue; :func:`build_union_plan` builds a serialisable :class:`UnionPlan`;
-Ray worker tasks then produce the rows of ``union_match(..., find="all")``:
+Ray worker tasks then produce the rows of ``union_match(..., matches="all")``:
 
     centre row + its mate in every later catalogue (null where it has none)
 
@@ -37,7 +37,7 @@ as single-``k`` rows by a "rest" task instead of a centre chunk.
 
 Neighbourhoods are resolved with torchsky's exact sky index
 (:class:`positions._SkySearch`, one per pool and task, queried a block of
-centre rows at a time); combos per centre row are capped by ``max_tuples``.
+centre rows at a time); combos per centre row are capped by ``max_combinations_per_source``.
 
 Output: ``<out>/dataset/Norder=…/Dir=…/Npix=….parquet`` — one disjoint NESTED tiling
 based on the hub footprint, plus
@@ -203,14 +203,14 @@ class RestPlan:
 class UnionPlan:
     catalogues: list[CataloguePlan]
     sep_arcsec: float
-    max_tuples: int
+    max_combinations_per_source: int
     out_dir: str
-    chunk_memory_gb: float = 8.0
+    chunk_memory_gib: float = 8.0
     chunks: list[ChunkPlan] = field(default_factory=list)
     rest: list[RestPlan] = field(default_factory=list)
     rest_keys: set = field(default_factory=set)  # {(cat, part_idx)} of rest runs
-    matcher: str = "sky"
-    max_error: float = 1.0
+    match_method: str = "angular-separation"
+    max_normalized_offset: float = 1.0
     target_epoch: float | None = None
     pm_prior: bool = False
     require_motion: bool = False
@@ -432,11 +432,14 @@ _LISTED_COLUMNS = 30
 def union_columns(src: CatalogueSource, number: int, spec: MatchSpec) -> list[str]:
     """The columns of catalogue ``number`` a union with ``spec`` reads.
 
-    ``skyerr`` and ``skyellipse`` need positional errors of every catalogue.
+    ``scaled-positional-errors`` and ``error-ellipse`` need positional errors of every catalogue.
     """
-    if spec.matcher in ("skyerr", "skyellipse") and not matchers._has_error_info(src):
+    if spec.match_method in (
+        "scaled-positional-errors",
+        "error-ellipse",
+    ) and not matchers._has_error_info(src):
         raise OptionError(
-            f"matcher={spec.matcher!r} needs the positional errors of every catalogue; catalogue "
+            f"match_method={spec.match_method!r} needs the positional errors of every catalogue; catalogue "
             f"{number} ('{src.name}') has none. Set ra_err_column_{number}/dec_err_column_{number} "
             f"(or default_pos_error_arcsec_{number})."
         )
@@ -689,12 +692,12 @@ def build_union_plan(
     *,
     sep_arcsec: float,
     task_rows: int,
-    chunk_memory_gb: float,
-    max_tuples: int,
+    chunk_memory_gib: float,
+    max_combinations_per_source: int,
     out_dir: str,
     cache_root: str | None = None,
-    matcher: str = "sky",
-    max_error: float = 1.0,
+    match_method: str = "angular-separation",
+    max_normalized_offset: float = 1.0,
     target_epoch: float | None = None,
     pm_prior: bool = False,
     pm_prior_magnitude_column: str | None = None,
@@ -713,29 +716,32 @@ def build_union_plan(
         raise CrossMatchError("union needs at least one catalogue")
     if not math.isfinite(sep_arcsec) or sep_arcsec <= 0:
         raise CrossMatchError(f"radius_arcsec must be positive, got {sep_arcsec}")
-    if matcher not in ("sky", "skyerr", "skyellipse"):
+    if match_method not in ("angular-separation", "scaled-positional-errors", "error-ellipse"):
         raise CrossMatchError(
-            f"engine='ray-union' supports matcher in ('sky', 'skyerr', 'skyellipse'), got matcher='{matcher}'."
+            f"engine='ray-union' supports matcher in ('angular-separation', 'scaled-positional-errors', 'error-ellipse'), got match_method='{match_method}'."
         )
     for name, value in (
-        ("max_tuples", max_tuples),
+        ("max_combinations_per_source", max_combinations_per_source),
         ("task_rows", task_rows),
     ):
         if isinstance(value, bool) or not math.isfinite(value) or value <= 0 or int(value) != value:
             raise CrossMatchError(f"{name} must be a positive integer, got {value}")
-    for name, limit in (("chunk_memory_gb", chunk_memory_gb), ("max_error", max_error)):
+    for name, limit in (
+        ("chunk_memory_gib", chunk_memory_gib),
+        ("max_normalized_offset", max_normalized_offset),
+    ):
         if not math.isfinite(limit) or limit <= 0:
             raise CrossMatchError(f"{name} must be positive and finite, got {limit}")
     if target_epoch is not None and not math.isfinite(target_epoch):
         raise CrossMatchError("target_epoch must be finite")
-    max_tuples = int(max_tuples)
+    max_combinations_per_source = int(max_combinations_per_source)
     task_rows = int(task_rows)
-    chunk_memory_gb = float(chunk_memory_gb)
+    chunk_memory_gib = float(chunk_memory_gib)
 
     spec = MatchSpec(
         radius_arcsec=float(sep_arcsec),
-        matcher=matcher,
-        max_error=float(max_error),
+        match_method=match_method,
+        max_normalized_offset=float(max_normalized_offset),
         target_epoch=target_epoch,
         pm_prior=pm_prior,
     )
@@ -860,10 +866,10 @@ def build_union_plan(
         bounds_plan = UnionPlan(
             catalogues,
             sep_arcsec,
-            max_tuples,
+            max_combinations_per_source,
             out_dir,
-            matcher=matcher,
-            max_error=float(max_error),
+            match_method=match_method,
+            max_normalized_offset=float(max_normalized_offset),
             target_epoch=float(target_epoch),
             pm_prior=pm_prior,
             require_motion=require_motion,
@@ -907,11 +913,11 @@ def build_union_plan(
         return sum(_partition_rows(catalogues[j].partitions[i], storages[j]) for i in idxs)
 
     def check_memory(what: str, data: int) -> None:
-        if data > chunk_memory_gb * _GIB:
+        if data > chunk_memory_gib * _GIB:
             raise CrossMatchError(
                 f"{what} needs ~{data / _GIB:,.2f} GiB for its rows (input pools and one "
-                f"output block, from the column types), above --chunk-memory-gb="
-                f"{chunk_memory_gb:g}; raise it or re-tile the input with smaller partitions (xmatcher convert --hats-split-rows)."
+                f"output block, from the column types), above --chunk-memory-gib="
+                f"{chunk_memory_gib:g}; raise it or re-tile the input with smaller partitions (xmatcher convert --hats-split-rows)."
             )
 
     for ci, cat in enumerate(catalogues):
@@ -931,7 +937,7 @@ def build_union_plan(
                     f"— exceeds --task-rows={task_rows}; raise --task-rows or re-tile the input with smaller partitions (xmatcher convert --hats-split-rows)."
                 )
             memory = _chunk_memory_bytes(
-                catalogues, ci, rows, out_row_bytes, max_tuples, target_epoch
+                catalogues, ci, rows, out_row_bytes, max_combinations_per_source, target_epoch
             )
             check_memory(f"Catalogue '{cat.name}' partition {part.rel}", memory)
             chunks.append(
@@ -970,14 +976,14 @@ def build_union_plan(
     return UnionPlan(
         catalogues=catalogues,
         sep_arcsec=sep_arcsec,
-        max_tuples=max_tuples,
-        chunk_memory_gb=chunk_memory_gb,
+        max_combinations_per_source=max_combinations_per_source,
+        chunk_memory_gib=chunk_memory_gib,
         out_dir=out_dir,
         chunks=chunks,
         rest=rest,
         rest_keys={(r.cat, r.part_idx) for r in rest},
-        matcher=matcher,
-        max_error=float(max_error),
+        match_method=match_method,
+        max_normalized_offset=float(max_normalized_offset),
         target_epoch=float(target_epoch) if target_epoch is not None else None,
         pm_prior=bool(pm_prior),
         require_motion=require_motion,
@@ -1078,7 +1084,7 @@ def _align(frame: pl.DataFrame, cat: CataloguePlan, plan: UnionPlan) -> pl.DataF
         frame,
         _plan_source(cat),
         target_epoch,
-        matcher=plan.matcher,
+        match_method=plan.match_method,
         pm_prior=plan.pm_prior,
         magnitude_column=cat.pm_prior_magnitude_column,
         require_motion=plan.require_motion,
@@ -1150,23 +1156,23 @@ def _local_motion_bounds(plan: UnionPlan, items: Sequence[tuple[int, int]]) -> l
         return list(pool.map(lambda item: _partition_motion_deg(plan, *item), items))
 
 
-def _extract_matcher_err(frame: pl.DataFrame, cat: CataloguePlan, matcher: str) -> Any:
-    """Extract per-row positional sigma (``skyerr``) or covariance tuple (``skyellipse``)."""
-    if frame.height == 0 or matcher == "sky":
+def _extract_matcher_err(frame: pl.DataFrame, cat: CataloguePlan, match_method: str) -> Any:
+    """Extract per-row positional sigma (``scaled-positional-errors``) or covariance tuple (``error-ellipse``)."""
+    if frame.height == 0 or match_method == "angular-separation":
         return None
     src_meta = _plan_source(cat)
-    if matcher == "skyerr":
+    if match_method == "scaled-positional-errors":
         sig = positions._pos_sigma_arcsec(frame, src_meta)
         if sig is None:
             raise CrossMatchError(
-                f"matcher='skyerr' requires positional errors on catalogue '{cat.name}'"
+                f"match_method='scaled-positional-errors' requires positional errors on catalogue '{cat.name}'"
             )
         return sig
-    if matcher == "skyellipse":
+    if match_method == "error-ellipse":
         cov = positions._pos_covariance(frame, src_meta)
         if cov is None:
             raise CrossMatchError(
-                f"matcher='skyellipse' requires positional errors on catalogue '{cat.name}'"
+                f"match_method='error-ellipse' requires positional errors on catalogue '{cat.name}'"
             )
         return cov
     return None
@@ -1184,19 +1190,19 @@ def _pair_radius_arcsec(
     (``max(2, N-1) * sep``) relies on that bound to hold every chain of mates.
     """
     base = float(plan.sep_arcsec)
-    if plan.matcher == "skyerr" and centre_err is not None:
+    if plan.match_method == "scaled-positional-errors" and centre_err is not None:
         c_max = float(np.nanmax(centre_err)) if len(centre_err) else 0.0
         p_max = max(
             (float(np.nanmax(pe)) for pe in pool_errs if pe is not None and len(pe)),
             default=0.0,
         )
-        bound = float(plan.max_error) * (c_max + p_max)
+        bound = float(plan.max_normalized_offset) * (c_max + p_max)
         if np.isfinite(bound) and bound > 0.0:
             return min(base, bound)
-    elif plan.matcher == "skyellipse" and centre_err is not None:
+    elif plan.match_method == "error-ellipse" and centre_err is not None:
         chords = [
             matchers._skyellipse_search_chord_max(
-                centre_err, pe, float(plan.max_error), float(plan.sep_arcsec)
+                centre_err, pe, float(plan.max_normalized_offset), float(plan.sep_arcsec)
             )
             for pe in pool_errs
             if pe is not None and len(pe[0])
@@ -1224,20 +1230,20 @@ def _pairs_within(
     return search.within(ra, dec, radius_arcsec)
 
 
-def _err_take(err: Any, matcher: str, rows: np.ndarray) -> Any:
-    """Rows of a ``skyerr`` sigma array or ``skyellipse`` covariance tuple."""
+def _err_take(err: Any, match_method: str, rows: np.ndarray) -> Any:
+    """Rows of a ``scaled-positional-errors`` sigma array or ``error-ellipse`` covariance tuple."""
     if err is None:
         return None
-    if matcher == "skyerr":
+    if match_method == "scaled-positional-errors":
         return np.asarray(err, dtype=float)[rows]
-    if matcher == "skyellipse":
+    if match_method == "error-ellipse":
         return tuple(np.asarray(part)[rows] for part in err)
     return None
 
 
 def _pair_keep(
-    matcher: str,
-    max_error: float,
+    match_method: str,
+    max_normalized_offset: float,
     c_ra: np.ndarray,
     c_dec: np.ndarray,
     c_err: Any,
@@ -1253,23 +1259,23 @@ def _pair_keep(
     ``c_err`` (already taken per pair, see :func:`_err_take`) to pool row
     ``idx[i]`` at separation ``seps[i]``.
     """
-    if matcher == "skyerr" and c_err is not None and p_err is not None:
-        limit = float(max_error) * (c_err + np.asarray(p_err, dtype=float)[idx])
+    if match_method == "scaled-positional-errors" and c_err is not None and p_err is not None:
+        limit = float(max_normalized_offset) * (c_err + np.asarray(p_err, dtype=float)[idx])
         return np.isfinite(limit) & np.isfinite(seps) & (seps <= limit)
-    if matcher == "skyellipse" and c_err is not None and p_err is not None:
+    if match_method == "error-ellipse" and c_err is not None and p_err is not None:
         sra2_p, sde2_p, rho_p = p_err
         # Exact tangent-plane offset and rotated covariances: ΔRA·cos(mean Dec)
         # is wrong near the poles, where a close pair can differ by 180° in RA.
         d2 = matchers._skyellipse_d2(
             c_ra, c_dec, ra[idx], dec[idx], c_err, (sra2_p[idx], sde2_p[idx], rho_p[idx])
         )
-        return np.isfinite(d2) & (d2 <= float(max_error) ** 2)
+        return np.isfinite(d2) & (d2 <= float(max_normalized_offset) ** 2)
     return np.ones(idx.size, dtype=bool)
 
 
 def _kept_pairs(
-    matcher: str,
-    max_error: float,
+    match_method: str,
+    max_normalized_offset: float,
     c_ra: np.ndarray,
     c_dec: np.ndarray,
     c_err: Any,
@@ -1279,14 +1285,14 @@ def _kept_pairs(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """The ``pairs`` (centre row, pool row, sep) that pass :func:`_pair_keep`."""
     li, rj, sep = pairs
-    if not li.size or matcher == "sky":
+    if not li.size or match_method == "angular-separation":
         return pairs
     keep = _pair_keep(
-        matcher,
-        max_error,
+        match_method,
+        max_normalized_offset,
         c_ra[li],
         c_dec[li],
-        _err_take(c_err, matcher, li),
+        _err_take(c_err, match_method, li),
         pool[0],
         pool[1],
         p_err,
@@ -1334,8 +1340,8 @@ def _lower_position_rows(
             radius = _pair_radius_arcsec(plan, pool_errs[kk], [pool_errs[jj]])
             li, rj, sep = _pairs_within(search, ra, dec, radius)
             li, _, _ = _kept_pairs(
-                plan.matcher,
-                plan.max_error,
+                plan.match_method,
+                plan.max_normalized_offset,
                 ra,
                 dec,
                 pool_errs[kk],
@@ -1374,13 +1380,15 @@ def _output_row_bytes(catalogues: Sequence[CataloguePlan]) -> int:
     return _row_bytes(dtypes) + 8 * (len(catalogues) - 1) + _FIXED_OUTPUT_BYTES
 
 
-def _block_rows(centre_rows: int, max_tuples: int) -> int:
+def _block_rows(centre_rows: int, max_combinations_per_source: int) -> int:
     """Output rows one block of a task may hold before it is split.
 
     Sized for ``_BLOCK_ROWS_PER_CENTRE`` row sets per centre row, plus room
-    for one centre row's ``max_tuples`` sets so a single row always fits.
+    for one centre row's ``max_combinations_per_source`` sets so a single row always fits.
     """
-    return min(int(centre_rows), _HUB_BLOCK) * _BLOCK_ROWS_PER_CENTRE + int(max_tuples)
+    return min(int(centre_rows), _HUB_BLOCK) * _BLOCK_ROWS_PER_CENTRE + int(
+        max_combinations_per_source
+    )
 
 
 def _chunk_memory_bytes(
@@ -1388,7 +1396,7 @@ def _chunk_memory_bytes(
     centre: int,
     rows: dict[int, int],
     out_row_bytes: int,
-    max_tuples: int,
+    max_combinations_per_source: int,
     target_epoch: float | None,
 ) -> int:
     """Estimated bytes of one chunk task's data (the process baseline excluded).
@@ -1398,7 +1406,7 @@ def _chunk_memory_bytes(
     gathered and converted to Arrow (twice the output width).
     """
     pools = sum(n * _pool_row_bytes(catalogues[k], target_epoch) for k, n in rows.items())
-    return int(pools + 2 * out_row_bytes * _block_rows(rows[centre], max_tuples))
+    return int(pools + 2 * out_row_bytes * _block_rows(rows[centre], max_combinations_per_source))
 
 
 def _rest_memory_bytes(
@@ -1446,13 +1454,13 @@ def _block_combos(
     centre_row: np.ndarray,  # global centre row ids (same length)
     pools: Sequence[tuple[np.ndarray, np.ndarray]],
     radius_arcsec: float,
-    max_tuples: int,
+    max_combinations_per_source: int,
     centre_label: int,
     cat_labels: Sequence[int],
     centre_cat: int = 0,
     drop_singles: bool = False,
-    matcher: str = "sky",
-    max_error: float = 1.0,
+    match_method: str = "angular-separation",
+    max_normalized_offset: float = 1.0,
     centre_err: Any = None,
     pool_errs: Sequence[Any] | None = None,
     max_block_rows: int | None = None,
@@ -1481,7 +1489,7 @@ def _block_combos(
     without a mate: the rest task emits those instead.
 
     ``max_block_rows`` bounds the rows this block may emit (each row emits
-    at most ``min(product, max_tuples)`` sets, the closest first).  :class:`BlockOverflow` is
+    at most ``min(product, max_combinations_per_source)`` sets, the closest first).  :class:`BlockOverflow` is
     raised *before* the combinations are materialised, so the caller can
     split the block instead of exhausting the worker's memory.
 
@@ -1500,8 +1508,8 @@ def _block_combos(
     rows = np.arange(len(centre_ra) + 1)
     for k in range(n_partner):
         li, rj, pair_sep = _kept_pairs(
-            matcher,
-            max_error,
+            match_method,
+            max_normalized_offset,
             centre_ra,
             centre_dec,
             centre_err,
@@ -1551,10 +1559,10 @@ def _block_combos(
         if drop_singles and not any(idx_k.size for idx_k, _ in nbrs):
             continue  # the rest task emits this row
         total = math.prod(max(1, idx_k.size) for idx_k, _ in nbrs)
-        # Each row emits at most max_tuples sets (the cap is a best-first
+        # Each row emits at most max_combinations_per_source sets (the cap is a best-first
         # traversal below), so this is an upper bound on what the block will
         # hold in memory before it is assembled and written.
-        planned += min(total, max_tuples)
+        planned += min(total, max_combinations_per_source)
         if max_block_rows is not None and planned > max_block_rows:
             raise BlockOverflow(
                 f"{block_label or 'block'}: {len(centre_ra)} centre row(s) expand to "
@@ -1562,7 +1570,7 @@ def _block_combos(
             )
 
         ordered: list[tuple[int, ...]]
-        if total <= max_tuples:
+        if total <= max_combinations_per_source:
             ordered = list(itertools.product(*[idx_k.tolist() or [-1] for idx_k, _ in nbrs]))
         else:
             # The score is the closest mate's separation. Sorted axes (score
@@ -1586,7 +1594,7 @@ def _block_combos(
             frontier = [state(origin)]
             visited = {origin}
             ordered = []
-            while frontier and len(ordered) < max_tuples:
+            while frontier and len(ordered) < max_combinations_per_source:
                 _, combo, pos = heapq.heappop(frontier)
                 ordered.append(combo)
                 for k in range(n_partner):
@@ -1601,7 +1609,7 @@ def _block_combos(
                     retained = {combo[k] for combo in ordered if combo[k] >= 0}
                     if len(retained) != candidates.size:
                         raise CrossMatchError(
-                            f"{block_label}: --max-combinations-per-source={max_tuples} "
+                            f"{block_label}: --max-combinations-per-source={max_combinations_per_source} "
                             f"would omit {candidates.size - len(retained)} eligible source(s) "
                             f"from catalogue {cat_labels[k]}; increase the cap or "
                             "reduce the angular radius."
@@ -1693,7 +1701,7 @@ def _read_pool(
     ``columns`` limits the read to those of :func:`_alignment_columns`.
     """
     frame = _align(_read_cat(cat, idxs, columns), cat, plan)
-    errors = _extract_matcher_err(frame, cat, plan.matcher)
+    errors = _extract_matcher_err(frame, cat, plan.match_method)
     position = _matched_position(frame, cat)
     return alignment.drop_epoch_columns(frame), position, errors
 
@@ -1725,17 +1733,17 @@ def _run_chunk(plan: UnionPlan, chunk: ChunkPlan) -> dict[str, Any]:
     # centre row times thousands of mates).  The rows a block will emit are
     # counted before they are built; a block over the budget the task's
     # memory estimate allows is split in two, down to one centre row (whose
-    # max_tuples sets always fit), so the task stays within its reservation.
-    block_budget = _block_rows(n, plan.max_tuples)
+    # max_combinations_per_source sets always fit), so the task stays within its reservation.
+    block_budget = _block_rows(n, plan.max_combinations_per_source)
     ambiguous = 0
 
     def match_block(b0: int, b1: int) -> pl.DataFrame | None:
         nonlocal ambiguous
         block_centre_err: Any = None
         if centre_err is not None:
-            if plan.matcher == "skyerr":
+            if plan.match_method == "scaled-positional-errors":
                 block_centre_err = centre_err[b0:b1]
-            elif plan.matcher == "skyellipse":
+            elif plan.match_method == "error-ellipse":
                 block_centre_err = (
                     centre_err[0][b0:b1],
                     centre_err[1][b0:b1],
@@ -1747,13 +1755,13 @@ def _run_chunk(plan: UnionPlan, chunk: ChunkPlan) -> dict[str, Any]:
             np.arange(b0, b1, dtype=np.int64),
             pools,
             radius,
-            plan.max_tuples,
+            plan.max_combinations_per_source,
             centre_label=chunk.center + 1,
             cat_labels=labels,
             centre_cat=chunk.center,
             drop_singles=drop_singles,
-            matcher=plan.matcher,
-            max_error=plan.max_error,
+            match_method=plan.match_method,
+            max_normalized_offset=plan.max_normalized_offset,
             centre_err=block_centre_err,
             pool_errs=pool_errs,
             max_block_rows=block_budget,
@@ -1880,11 +1888,11 @@ def _run_rest(plan: UnionPlan, rest: RestPlan) -> dict[str, Any]:
         for b0 in range(0, m, _HUB_BLOCK):
             active = np.flatnonzero(keep[b0 : b0 + _HUB_BLOCK]) + b0
             li, _, _ = _kept_pairs(
-                plan.matcher,
-                plan.max_error,
+                plan.match_method,
+                plan.max_normalized_offset,
                 ra_full[active],
                 dec_full[active],
-                _err_take(centre_err, plan.matcher, active),
+                _err_take(centre_err, plan.match_method, active),
                 pool,
                 p_err,
                 _pairs_within(search, ra_full[active], dec_full[active], radius),
@@ -2452,12 +2460,12 @@ def ray_union_match(
     sep_arcsec: float,
     output_file: str,
     task_rows: int | None = None,
-    chunk_memory_gb: float | None = None,
-    max_tuples: int | None = None,
+    chunk_memory_gib: float | None = None,
+    max_combinations_per_source: int | None = None,
     cache_root: str | None = None,
     progress_cb: Callable[[str], None] | None = None,
-    matcher: str = "sky",
-    max_error: float = 1.0,
+    match_method: str = "angular-separation",
+    max_normalized_offset: float = 1.0,
     target_epoch: float | None = None,
     pm_prior: bool = False,
     pm_prior_magnitude_column: str | None = None,
@@ -2507,14 +2515,16 @@ def ray_union_match(
                 out,
                 sep_arcsec=float(sep_arcsec),
                 task_rows=DEFAULT_TASK_ROWS if task_rows is None else task_rows,
-                chunk_memory_gb=(
-                    DEFAULT_CHUNK_MEMORY_GB if chunk_memory_gb is None else chunk_memory_gb
+                chunk_memory_gib=(
+                    DEFAULT_CHUNK_MEMORY_GB if chunk_memory_gib is None else chunk_memory_gib
                 ),
-                max_tuples=DEFAULT_MAX_TUPLES if max_tuples is None else max_tuples,
+                max_combinations_per_source=DEFAULT_MAX_TUPLES
+                if max_combinations_per_source is None
+                else max_combinations_per_source,
                 cache_root=cache_root,
                 progress_cb=progress_cb,
-                matcher=matcher,
-                max_error=float(max_error),
+                match_method=match_method,
+                max_normalized_offset=float(max_normalized_offset),
                 target_epoch=target_epoch,
                 pm_prior=pm_prior,
                 pm_prior_magnitude_column=pm_prior_magnitude_column,
@@ -2534,12 +2544,12 @@ def _run_union(
     *,
     sep_arcsec: float,
     task_rows: int,
-    chunk_memory_gb: float,
-    max_tuples: int,
+    chunk_memory_gib: float,
+    max_combinations_per_source: int,
     cache_root: str | None,
     progress_cb: Callable[[str], None] | None,
-    matcher: str,
-    max_error: float,
+    match_method: str,
+    max_normalized_offset: float,
     target_epoch: float | None,
     pm_prior: bool,
     pm_prior_magnitude_column: str | None,
@@ -2552,12 +2562,12 @@ def _run_union(
         list(sources),
         sep_arcsec=sep_arcsec,
         task_rows=task_rows,
-        chunk_memory_gb=chunk_memory_gb,
-        max_tuples=max_tuples,
+        chunk_memory_gib=chunk_memory_gib,
+        max_combinations_per_source=max_combinations_per_source,
         out_dir=str(out),
         cache_root=cache_root,
-        matcher=matcher,
-        max_error=max_error,
+        match_method=match_method,
+        max_normalized_offset=max_normalized_offset,
         target_epoch=target_epoch,
         pm_prior=pm_prior,
         pm_prior_magnitude_column=pm_prior_magnitude_column,
@@ -2566,11 +2576,11 @@ def _run_union(
     )
     _LAST_PLAN = plan
     fingerprint: dict[str, Any] = {
-        # Only what changes the output: --task-rows and --chunk-memory-gb are
+        # Only what changes the output: --task-rows and --chunk-memory-gib are
         # sizing guards, and the planner asks the user to raise them, which
         # must not discard finished chunks.
         "sep_arcsec": sep_arcsec,
-        "max_tuples": max_tuples,
+        "max_combinations_per_source": max_combinations_per_source,
         "plan_version": 8,
         "require_motion": require_motion,
         "inputs": [
@@ -2585,9 +2595,9 @@ def _run_union(
         # nonlocal files require content hashes because their mtimes are unknown.
         "input_files": _input_fingerprint(plan.catalogues),
     }
-    if matcher != "sky":
-        fingerprint["matcher"] = matcher
-        fingerprint["max_error"] = max_error
+    if match_method != "angular-separation":
+        fingerprint["match_method"] = match_method
+        fingerprint["max_normalized_offset"] = max_normalized_offset
     if target_epoch is not None:
         fingerprint["target_epoch"] = float(target_epoch)
     if pm_prior:

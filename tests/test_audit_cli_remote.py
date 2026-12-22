@@ -64,7 +64,7 @@ def test_tap_self_join_uses_local_engine_schema(monkeypatch):
     rt.tap_self_join(
         _tap_source("c1", "s.t1"),
         _tap_source("c2", "s.t2"),
-        MatchSpec(radius_arcsec=1.0, find="all"),
+        MatchSpec(radius_arcsec=1.0, matches="all"),
     )
     query = captured["query"]
     assert 'a."source_id" AS "source_id"' in query
@@ -104,7 +104,7 @@ def test_cds_xmatch_reports_sep_arcsec(monkeypatch):
             name="viz", is_local=False, access_method="cds_xmatch", access_identifier="I/355"
         ),
         local.lazy(),
-        MatchSpec(radius_arcsec=2.0, find="all"),
+        MatchSpec(radius_arcsec=2.0, matches="all"),
     )
     assert out.columns == ["ra", "dec", "mag", "mag_2", "sep_arcsec"]
     assert out["sep_arcsec"].to_list() == [0.3]

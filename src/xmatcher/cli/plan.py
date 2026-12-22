@@ -129,7 +129,11 @@ def _route(
         and _ray_union_takes(list(catalogues), output_file, params, union_match=op == "union_match")
     ):
         return "ray-union"
-    if op == "crossmatch_multi" and req.spec.matcher == "lr" and len(catalogues) > 2:
+    if (
+        op == "crossmatch_multi"
+        and req.spec.match_method == "likelihood-ratio"
+        and len(catalogues) > 2
+    ):
         return "nway"  # likelihood ratios of three or more catalogues: one N-way association
     return {"fof_match": "fof", "nway_match": "nway"}.get(op, "sequential")
 
@@ -149,7 +153,7 @@ def build_plan(
     from ..request import MatchRequest, SideOverrides, check_match_params  # noqa: PLC0415
 
     check_match_params(
-        {k: v for k, v in params.items() if k not in ("radius_arcsec", "hats_threshold")},
+        {k: v for k, v in params.items() if k not in ("radius_arcsec", "hats_split_rows")},
         method=op,
         n_catalogues=len(catalogues),
     )

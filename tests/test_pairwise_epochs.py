@@ -174,7 +174,7 @@ def test_pairwise_epochs_recover_pairs_one_target_epoch_misses():
 
 def test_pairwise_epochs_add_parallax_only_for_earth_observers():
     gaia, twomass, fast = _survey()
-    spec = MatchSpec(radius_arcsec=5.0, find="all", pairwise_epochs=True)
+    spec = MatchSpec(radius_arcsec=5.0, matches="all", pairwise_epochs=True)
     earth = _match(gaia, twomass, spec)
     barycentric = _match(gaia, twomass, spec, observer="barycentric")
     near = pl.col("source_id").is_in(fast.tolist())
@@ -238,8 +238,8 @@ def test_pairwise_epochs_use_six_dimensional_motion_when_complete():
     assert out.height == 1 and out["sep_arcsec"].item() < 1e-6
 
 
-@pytest.mark.parametrize("find", ["best", "all", "unique", "mutual"])
-def test_pairwise_epochs_honour_find_modes(find):
+@pytest.mark.parametrize("matches", ["best", "all", "unique", "mutual"])
+def test_pairwise_epochs_honour_find_modes(matches):
     # One fast star seen twice, a year apart: each row is closest at its own date.
     when = np.array([1998.0, 1999.0])
     ra, dec = np.array([30.0]), np.array([10.0])
@@ -266,10 +266,10 @@ def test_pairwise_epochs_honour_find_modes(find):
     out = _match(
         gaia,
         twomass,
-        MatchSpec(radius_arcsec=0.5, find=find, pairwise_epochs=True),
+        MatchSpec(radius_arcsec=0.5, matches=matches, pairwise_epochs=True),
         observer="barycentric",
     )
-    if find == "all":
+    if matches == "all":
         assert out["designation"].to_list() == [0, 1]
         assert out["sep_arcsec"].to_list() == pytest.approx([0.0, 0.2], abs=1e-6)
     else:
@@ -279,7 +279,7 @@ def test_pairwise_epochs_honour_find_modes(find):
 @pytest.mark.parametrize("engine", ["astropy", "torchsky", "fast"])
 def test_pairwise_epochs_agree_across_engines(engine):
     gaia, twomass, _ = _survey(n=200, n_fast=10)
-    spec = MatchSpec(radius_arcsec=0.3, find="all", pairwise_epochs=True)
+    spec = MatchSpec(radius_arcsec=0.3, matches="all", pairwise_epochs=True)
     reference = _match(gaia, twomass, spec).select("source_id", "designation")
     other = _match(gaia, twomass, spec, engine=engine).select("source_id", "designation")
     assert reference.sort("source_id").equals(other.sort("source_id"))
@@ -293,7 +293,7 @@ def test_pairwise_epochs_keep_catalogue_positions_and_join_types():
     out = _match(
         gaia,
         pl.concat([twomass, extra]),
-        MatchSpec(radius_arcsec=0.3, pairwise_epochs=True, join_type="1or2"),
+        MatchSpec(radius_arcsec=0.3, pairwise_epochs=True, keep_rows="all-sources"),
     )
     assert out.height == gaia.height + 1
     matched = out.drop_nulls("source_id").sort("source_id")
@@ -334,10 +334,10 @@ def test_pairwise_epochs_date_undated_rows_at_the_catalogue_epoch(caplog):
 def test_pairwise_epochs_validation():
     with pytest.raises(ValueError, match="exclusive"):
         MatchSpec(pairwise_epochs=True, target_epoch=2000.0)
-    with pytest.raises(ValueError, match="matcher='sky'"):
-        MatchSpec(pairwise_epochs=True, matcher="skyerr")
-    with pytest.raises(ValueError, match="extra_distance_cols"):
-        MatchSpec(pairwise_epochs=True, extra_distance_cols={"g": 1.0})
+    with pytest.raises(ValueError, match="match_method='angular-separation'"):
+        MatchSpec(pairwise_epochs=True, match_method="scaled-positional-errors")
+    with pytest.raises(ValueError, match="extra_distance_columns"):
+        MatchSpec(pairwise_epochs=True, extra_distance_columns={"g": 1.0})
     with pytest.raises(ValueError, match="pm_prior"):
         MatchSpec(pairwise_epochs=True, pm_prior=True)
     with pytest.raises(ValueError, match="boolean"):
@@ -503,7 +503,9 @@ def test_skyerr_alignment_gives_rows_without_motion_the_drift_prior(monkeypatch)
     )
     source = _mover(ra_err_column="ra_error", dec_err_column="dec_error", parallax_column=None)
     with pytest.raises(CrossMatchError, match=r"\(1 rows have none\); set pm_prior"):
-        align_to_epoch(gaia.lazy(), source, 1916.0, matcher="skyerr").collect()
+        align_to_epoch(
+            gaia.lazy(), source, 1916.0, match_method="scaled-positional-errors"
+        ).collect()
     aligned = align_to_epoch(
         gaia.lazy().drop("parallax"),
         source,
@@ -533,14 +535,14 @@ def test_skyerr_drift_prior_matches_the_documented_radial_rms(monkeypatch):
         epoch=1900.0, parallax_column=None, ra_err_column="ra_error", dec_err_column="dec_error"
     )
     evaluated = align_to_epoch(
-        frame.lazy(), source, 2000.0, matcher="skyerr", pm_prior=True
+        frame.lazy(), source, 2000.0, match_method="scaled-positional-errors", pm_prior=True
     ).collect()
     # 5 arcsec radial RMS plus 10 mas/yr over 100 years, in quadrature.
     assert evaluated["_xmatcher_epoch_sigma"].item() == pytest.approx(np.sqrt(26))
 
 
 def test_dated_catalogue_without_motion_aligns_at_its_nominal_epoch(monkeypatch):
-    # 2MASS dates every row but is nominally J2000.0: a skyerr match at J2000.0
+    # 2MASS dates every row but is nominally J2000.0: a scaled-positional-errors match at J2000.0
     # keeps it as before; the drift prior uses each row's own date.
     from xmatcher import alignment
     from xmatcher.out_of_core import _required_columns
@@ -558,14 +560,22 @@ def test_dated_catalogue_without_motion_aligns_at_its_nominal_epoch(monkeypatch)
     )
     source = _fixed(ra_err_column="e_pos", dec_err_column="e_pos")
     sigma = "_xmatcher_epoch_sigma"
-    kept = align_to_epoch(frame.lazy(), source, 2000.0, matcher="skyerr").collect()
+    kept = align_to_epoch(
+        frame.lazy(), source, 2000.0, match_method="scaled-positional-errors"
+    ).collect()
     assert kept["RAJ2000"].to_list() == [10.0, 11.0]
     with pytest.raises(CrossMatchError, match="needs finite proper motion"):
-        align_to_epoch(frame.lazy(), source, 2016.0, matcher="skyerr").collect()
-    prior = align_to_epoch(frame.lazy(), source, 2000.0, matcher="skyerr", pm_prior=True).collect()
+        align_to_epoch(
+            frame.lazy(), source, 2016.0, match_method="scaled-positional-errors"
+        ).collect()
+    prior = align_to_epoch(
+        frame.lazy(), source, 2000.0, match_method="scaled-positional-errors", pm_prior=True
+    ).collect()
     assert prior[sigma][0] > kept[sigma][0]  # 1998: two years of drift
     assert prior[sigma][1] == pytest.approx(kept[sigma][1])  # observed at J2000.0
-    spec = MatchSpec(matcher="skyerr", radius_arcsec=1.0, target_epoch=2000.0)
+    spec = MatchSpec(
+        match_method="scaled-positional-errors", radius_arcsec=1.0, target_epoch=2000.0
+    )
     names = ["designation", "RAJ2000", "DEJ2000", "e_pos"]
     assert _required_columns(names, source, SideOverrides(), spec, side=1) == names
 
@@ -678,7 +688,10 @@ def test_julian_dates_read_as_julian_years_are_rejected():
         align_to_epoch(gaia.with_columns(twomass["jdate"]).lazy(), as_years, 2000.0)
     with pytest.raises(CrossMatchError, match='set epoch_unit="jd"'):
         align_to_epoch(
-            gaia.with_columns(twomass["jdate"]).lazy(), as_years, 2000.0, matcher="skyerr"
+            gaia.with_columns(twomass["jdate"]).lazy(),
+            as_years,
+            2000.0,
+            match_method="scaled-positional-errors",
         )
 
 

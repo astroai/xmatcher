@@ -109,7 +109,7 @@ def _get_ray_pixel_batch():
             return empty
         left_idx = indices_arr[local_l].astype(np.int64)
         right_idx = margin_global[local_r]
-        if spec.find == "best":
+        if spec.matches == "best":
             # Nearest per left row; exact ties go to the lowest global right row.
             order = np.lexsort((right_idx, seps, left_idx))
             first = np.ones(order.size, dtype=bool)
@@ -131,8 +131,8 @@ def ray_zone_match(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Ray-parallelised HEALPix pixel-batch zone match.
 
-    Supports all matchers (``sky``, ``skyerr``, ``skyellipse``, ``lr``, ``ml``,
-    ``xgb``, ``auf``, ``macauff``) and N-dimensional ``extra_distance_cols``.
+    Supports all matchers (``angular-separation``, ``scaled-positional-errors``, ``error-ellipse``, ``likelihood-ratio``, ``ml``,
+    ``xgb``, ``auf``, ``macauff``) and N-dimensional ``extra_distance_columns``.
 
     Parameters are identical to :func:`xmatcher.matchers._local_match`.
     """
@@ -178,19 +178,28 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
     # Compute chord_max and radius_deg for the match before dispatching tasks.
     cov_l = cov_r = None
     lsig = rsig = None
-    if spec.matcher in ("sky", "lr", "ml", "xgb", "auf", "macauff"):
+    if spec.match_method in (
+        "angular-separation",
+        "likelihood-ratio",
+        "ml",
+        "xgb",
+        "auf",
+        "macauff",
+    ):
         radius_deg = spec.radius_arcsec / 3600.0
         chord_max = _arcsec_to_chord(spec.radius_arcsec)
-    elif spec.matcher == "skyellipse":
+    elif spec.match_method == "error-ellipse":
         cov_l = _pos_covariance(left, left_src)
         cov_r = _pos_covariance(right, right_src)
         if cov_l is None or cov_r is None:
             logger.warning(
                 "Matcher '%s' needs positional errors; none found.",
-                spec.matcher,
+                spec.match_method,
             )
             return empty
-        chord_max = _skyellipse_search_chord_max(cov_l, cov_r, spec.max_error, spec.radius_arcsec)
+        chord_max = _skyellipse_search_chord_max(
+            cov_l, cov_r, spec.max_normalized_offset, spec.radius_arcsec
+        )
         radius_deg = math.degrees(2.0 * math.asin(chord_max * 0.5)) if chord_max < 2.0 else 180.0
     else:
         lsig = _pos_sigma_arcsec(left, left_src)
@@ -198,10 +207,12 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
         if lsig is None or rsig is None:
             logger.warning(
                 "Matcher '%s' needs positional errors; none found.",
-                spec.matcher,
+                spec.match_method,
             )
             return empty
-        search_radius = spec.max_error * (float(np.nanmax(lsig)) + float(np.nanmax(rsig)))
+        search_radius = spec.max_normalized_offset * (
+            float(np.nanmax(lsig)) + float(np.nanmax(rsig))
+        )
         if spec.radius_arcsec is not None:
             # Pre-query clamp: N-sigma may only narrow the hard radius ceiling.
             search_radius = min(search_radius, float(spec.radius_arcsec))
@@ -247,11 +258,13 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
         r_xyz_refs[pix] = ray.put(xyz)
 
     # Put immutable data in object store.  Whenever a non-sky matcher or N-d
-    # extra_distance_cols is active, workers must hand back every candidate
+    # extra_distance_columns is active, workers must hand back every candidate
     # inside the spatial bound; the driver applies per-row / population scoring
     # and the best-per-primary reduction once the batch results are gathered.
-    need_all_candidates = spec.matcher != "sky" or bool(spec.extra_distance_cols)
-    task_spec = dataclasses.replace(spec, find="all") if need_all_candidates else spec
+    need_all_candidates = spec.match_method != "angular-separation" or bool(
+        spec.extra_distance_columns
+    )
+    task_spec = dataclasses.replace(spec, matches="all") if need_all_candidates else spec
     l_xyz = _radec_to_xyz(l_ra, l_dec)
     l_xyz_ref = ray.put(l_xyz)
     spec_ref = ray_cluster.put(ray, task_spec, session=session, engine="ray", what="match spec")
@@ -359,7 +372,7 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
     right_idx = right_idx[order]
     seps = seps[order]
 
-    if spec.matcher == "skyellipse" and left_idx.size > 0:
+    if spec.match_method == "error-ellipse" and left_idx.size > 0:
         assert cov_l is not None and cov_r is not None
         left_idx, right_idx, seps = _skyellipse_pair_filter(
             left_idx,
@@ -371,12 +384,12 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
             r_dec,
             cov_l,
             cov_r,
-            spec.max_error,
-            find="all" if spec.extra_distance_cols else spec.find,
+            spec.max_normalized_offset,
+            matches="all" if spec.extra_distance_columns else spec.matches,
             radius_arcsec=spec.radius_arcsec,
         )
 
-    if spec.matcher == "skyerr" and left_idx.size > 0:
+    if spec.match_method == "scaled-positional-errors" and left_idx.size > 0:
         assert lsig is not None and rsig is not None
         left_idx, right_idx, seps = _skyerr_pair_filter(
             left_idx,
@@ -384,12 +397,12 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
             seps,
             lsig,
             rsig,
-            spec.max_error,
-            find="all" if spec.extra_distance_cols else spec.find,
+            spec.max_normalized_offset,
+            matches="all" if spec.extra_distance_columns else spec.matches,
             radius_arcsec=spec.radius_arcsec,
         )
 
-    if spec.extra_distance_cols and spec.find == "best" and left_idx.size > 0:
+    if spec.extra_distance_columns and spec.matches == "best" and left_idx.size > 0:
         left_idx, right_idx, seps = _rank_nd_candidates(
             left_idx, right_idx, seps, l_ra, l_dec, r_ra, r_dec, left, right, spec
         )

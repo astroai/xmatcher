@@ -149,9 +149,9 @@ class AnchorPlan:
     anchor_epoch: float | None = None
     #: Output names of :data:`_EPOCH_COLUMNS`; empty when the anchor does not move.
     epoch_columns: list[str] = field(default_factory=list)
-    matcher: str = "sky"
+    match_method: str = "angular-separation"
     require_motion: bool = False
-    chunk_memory_gb: float = DEFAULT_CHUNK_MEMORY_GB
+    chunk_memory_gib: float = DEFAULT_CHUNK_MEMORY_GB
     task_rows: int = DEFAULT_TASK_ROWS
     #: ``(order, pix)`` of the anchor partitions this plan is restricted to
     #: (``None``: every anchor partition).
@@ -461,10 +461,10 @@ def build_anchor_plan(
     out_dir: str,
     cache_root: str | None = None,
     task_rows: int = DEFAULT_TASK_ROWS,
-    chunk_memory_gb: float = DEFAULT_CHUNK_MEMORY_GB,
+    chunk_memory_gib: float = DEFAULT_CHUNK_MEMORY_GB,
     target_epoch: float | None = None,
     anchor_id_name: str = "source_id",
-    matcher: str = "sky",
+    match_method: str = "angular-separation",
     require_motion: bool = False,
     anchor_partitions: str | Sequence[str] | Sequence[tuple[int, int]] | None = None,
     read_threads: int = DEFAULT_READ_THREADS,
@@ -484,13 +484,13 @@ def build_anchor_plan(
         raise CrossMatchError("ray-anchor needs at least one survey after the anchor")
     if not math.isfinite(sep_arcsec) or sep_arcsec <= 0:
         raise CrossMatchError(f"radius_arcsec must be positive, got {sep_arcsec}")
-    if matcher != "sky":
+    if match_method != "angular-separation":
         raise CrossMatchError(
-            "engine='ray-anchor' currently supports matcher='sky'; "
-            f"got matcher='{matcher}'. Use ray-union for skyerr/skyellipse."
+            "engine='ray-anchor' currently supports match_method='angular-separation'; "
+            f"got match_method='{match_method}'. Use ray-union for scaled-positional-errors/error-ellipse."
         )
-    if task_rows <= 0 or chunk_memory_gb <= 0:
-        raise CrossMatchError("task_rows and chunk_memory_gb must be positive")
+    if task_rows <= 0 or chunk_memory_gib <= 0:
+        raise CrossMatchError("task_rows and chunk_memory_gib must be positive")
     if read_threads < 1:
         raise CrossMatchError(f"read_threads must be >= 1, got {read_threads}")
     if anchor_id_name.strip() == "":
@@ -595,11 +595,11 @@ def build_anchor_plan(
                 "raise --task-rows or re-tile the input with smaller partitions (xmatcher convert --hats-split-rows)"
             )
         data = memory - ray_cluster.TASK_BASE_BYTES
-        if data > chunk_memory_gb * _GIB:
+        if data > chunk_memory_gib * _GIB:
             raise CrossMatchError(
                 f"anchor partition {part.rel} needs ~{data / _GIB:,.2f} GiB for its rows "
                 f"(anchor output plus the largest survey, from the column types), above "
-                f"--chunk-memory-gb={chunk_memory_gb:g}; raise it or re-tile the input with smaller partitions (xmatcher convert --hats-split-rows)"
+                f"--chunk-memory-gib={chunk_memory_gib:g}; raise it or re-tile the input with smaller partitions (xmatcher convert --hats-split-rows)"
             )
         candidates.append(cand)
 
@@ -616,9 +616,9 @@ def build_anchor_plan(
         target_epoch=float(target_epoch) if target_epoch is not None else None,
         anchor_epoch=anchor.epoch,
         epoch_columns=epoch_columns,
-        matcher=matcher,
+        match_method=match_method,
         require_motion=require_motion,
-        chunk_memory_gb=float(chunk_memory_gb),
+        chunk_memory_gib=float(chunk_memory_gib),
         task_rows=int(task_rows),
         anchor_subset=subset,
         task_memory=task_memory,
@@ -1175,12 +1175,12 @@ def ray_anchor_match(
     sep_arcsec: float,
     output_file: str,
     task_rows: int | None = None,
-    chunk_memory_gb: float | None = None,
+    chunk_memory_gib: float | None = None,
     cache_root: str | None = None,
     progress_cb: Callable[[str], None] | None = None,
     target_epoch: float | None = None,
     anchor_id_name: str = "source_id",
-    matcher: str = "sky",
+    match_method: str = "angular-separation",
     require_motion: bool = False,
     anchor_partitions: str | Sequence[str] | Sequence[tuple[int, int]] | None = None,
     read_threads: int | None = None,
@@ -1239,10 +1239,10 @@ def ray_anchor_match(
                 sep_arcsec=float(sep_arcsec),
                 cache_root=cache_root,
                 task_rows=int(task_rows or DEFAULT_TASK_ROWS),
-                chunk_memory_gb=float(chunk_memory_gb or DEFAULT_CHUNK_MEMORY_GB),
+                chunk_memory_gib=float(chunk_memory_gib or DEFAULT_CHUNK_MEMORY_GB),
                 target_epoch=target_epoch,
                 anchor_id_name=anchor_id_name,
-                matcher=matcher,
+                match_method=match_method,
                 require_motion=require_motion,
                 anchor_partitions=anchor_partitions,
                 read_threads=int(read_threads or DEFAULT_READ_THREADS),

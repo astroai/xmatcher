@@ -29,9 +29,9 @@ NWAY_P_ANY_COLUMN = "p_any"
 
 # The N-way association enumerates hypotheses per primary; a global
 # one-to-one assignment over them is not defined.
-_NWAY_FIND_MODES = frozenset({"best", "all"})
+_NWAY_MATCHES = frozenset({"best", "all"})
 
-# chi-square (2 dof) gate of the N-way association, as for matcher="lr".
+# chi-square (2 dof) gate of the N-way association, as for match_method="likelihood-ratio".
 _NWAY_GATE_PVALUE = 1e-4
 
 
@@ -47,7 +47,7 @@ class NWayAssociation:
     counterpart" hypothesis. ``posterior`` is normalised per primary;
     ``log_lr`` is the natural log of the hypothesis' likelihood ratio against
     "no counterpart", with the completeness priors divided out (with two
-    catalogues it is the pairwise ``matcher="lr"`` likelihood ratio).
+    catalogues it is the pairwise ``match_method="likelihood-ratio"`` likelihood ratio).
     ``best`` flags each primary's MAP hypothesis. ``p_any`` and
     ``residual_mass`` (the certified posterior mass of hypotheses that were not
     enumerated) are per primary; ``completeness`` per catalogue (1 for the
@@ -178,7 +178,7 @@ def nway_associate(
     the pair colour against that primary column. Each name in
     ``same_band_columns`` adds a pair-colour term ``secondary[col] -
     primary[col]`` (the same band measured twice). ``completeness`` fixes
-    every secondary's completeness (``lr_q``); ``None`` fits it by EM.
+    every secondary's completeness (``lr_counterpart_fraction``); ``None`` fits it by EM.
     Primaries with more than ``budget`` hypotheses are enumerated best-first
     with a certified residual mass instead of being truncated.
     """
@@ -328,13 +328,13 @@ def build_nway_frame(
     frames: list[pl.DataFrame],
     assoc: NWayAssociation,
     *,
-    find: str = "all",
+    matches: str = "all",
     keep_unmatched: bool = False,
     score_column: str = PMATCH_COLUMN,
 ) -> pl.DataFrame:
     """One row per hypothesis that has at least one counterpart.
 
-    ``find="all"`` keeps every enumerated hypothesis, ``"best"`` only each
+    ``matches="all"`` keeps every enumerated hypothesis, ``"best"`` only each
     primary's MAP hypothesis. ``keep_unmatched`` adds one row (null
     secondaries and scores) for each primary without such a row. Rows are
     ordered by primary, then by decreasing posterior.
@@ -344,14 +344,14 @@ def build_nway_frame(
     ``k >= 2``, ``score_column`` (the hypothesis posterior), ``log_lr``,
     ``p_any`` (the primary has any counterpart) and ``nway_best``.
     """
-    if find not in _NWAY_FIND_MODES:
+    if matches not in _NWAY_MATCHES:
         raise CrossMatchError(
-            f"find must be one of {sorted(_NWAY_FIND_MODES)} for N-way association, got {find!r}"
+            f"matches must be one of {sorted(_NWAY_MATCHES)} for N-way association, got {matches!r}"
         )
     n_cats = len(frames)
     mem = assoc.members
     keep = (mem[:, 1:] >= 0).any(axis=1)
-    if find == "best":
+    if matches == "best":
         keep &= assoc.best
     idx = np.flatnonzero(keep)
     rows = mem[idx]

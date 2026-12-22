@@ -51,7 +51,7 @@ def test_auf_dense_field_scores_true_pairs_high():
     # 400 sources in a 0.02 deg box: the old planar-cone background and
     # log-binned histogram gave the 0.2" true pairs auf_prob ~ 1e-5.
     left, right = _field(400, 0.02, 0.2)
-    out = _match(left, right, radius_arcsec=2.0, matcher="auf", find="all")
+    out = _match(left, right, radius_arcsec=2.0, match_method="auf", matches="all")
     true = out.filter(pl.col("id") == pl.col("rid"))["auf_prob"]
     false = out.filter(pl.col("id") != pl.col("rid"))["auf_prob"]
     assert true.len() == 400
@@ -65,7 +65,7 @@ def test_auf_without_counterparts_is_low_not_a_separation_heuristic():
     rng = np.random.default_rng(3)
     left = pl.DataFrame({"ra": 10 + rng.uniform(0, 0.05, 500), "dec": rng.uniform(0, 0.05, 500)})
     right = pl.DataFrame({"ra": 10 + rng.uniform(0, 0.05, 500), "dec": rng.uniform(0, 0.05, 500)})
-    out = _match(left, right, radius_arcsec=5.0, matcher="auf", find="all")
+    out = _match(left, right, radius_arcsec=5.0, match_method="auf", matches="all")
     assert out.height > 50
     assert out["auf_prob"].median() < 0.2
     assert not np.allclose(out["auf_prob"].to_numpy(), 1.0 / (1.0 + out["sep_arcsec"].to_numpy()))
@@ -73,7 +73,9 @@ def test_auf_without_counterparts_is_low_not_a_separation_heuristic():
 
 def test_auf_probabilities_are_bounded_and_non_increasing_with_separation():
     left, right = _field(300, 0.03, 0.3, seed=5)
-    out = _match(left, right, radius_arcsec=3.0, matcher="auf", find="all").sort("sep_arcsec")
+    out = _match(left, right, radius_arcsec=3.0, match_method="auf", matches="all").sort(
+        "sep_arcsec"
+    )
     prob = out["auf_prob"].to_numpy()
     assert ((prob >= 0.0) & (prob <= 1.0)).all()
     assert (np.diff(prob) <= 1e-12).all()
@@ -99,8 +101,8 @@ def test_macauff_extreme_magnitude_mismatch_is_penalised():
         left,
         right,
         radius_arcsec=2.0,
-        matcher="macauff",
-        find="all",
+        match_method="macauff",
+        matches="all",
         macauff_magnitude_columns=["mag"],
     ).filter(pl.col("id") == -1)
     prob = dict(out.select("rid", "macauff_prob").rows())
@@ -125,9 +127,9 @@ def test_macauff_missing_magnitude_carries_no_evidence():
     left = left.with_columns(
         pl.when(pl.col("id") == 0).then(None).otherwise(pl.col("mag")).alias("mag")
     )
-    kwargs = dict(radius_arcsec=2.0, find="all")
-    auf = _match(left, right, matcher="auf", **kwargs)
-    mac = _match(left, right, matcher="macauff", macauff_magnitude_columns=["mag"], **kwargs)
+    kwargs = dict(radius_arcsec=2.0, matches="all")
+    auf = _match(left, right, match_method="auf", **kwargs)
+    mac = _match(left, right, match_method="macauff", macauff_magnitude_columns=["mag"], **kwargs)
     pair = (pl.col("id") == 0) & (pl.col("rid") == 0)
     assert mac.filter(pair)["macauff_prob"][0] == pytest.approx(auf.filter(pair)["auf_prob"][0])
 
@@ -190,7 +192,7 @@ def test_ml_features_keep_missing_photometry_missing():
     right = pl.DataFrame(
         {"ra": [10.0, 10.0], "dec": [0.0, 0.0], "g": [15.0, 16.0], "r": [14.0, 14.0]}
     )
-    spec = MatchSpec(matcher="ml", ml_color_columns=["g", "r"])
+    spec = MatchSpec(match_method="ml", ml_color_columns=["g", "r"])
     idx = np.arange(2)
     X = _ml_features(left, right, _src("l"), _src("r"), idx, idx, np.zeros(2), spec, np.zeros(2))
     names = _ml_feature_names(["g", "r"])
@@ -200,38 +202,40 @@ def test_ml_features_keep_missing_photometry_missing():
     assert X[1, g] == 1.0 and X[1, g_missing] == 0.0
 
 
-@pytest.mark.parametrize("matcher", ["ml", "xgb"])
-def test_ml_requires_colour_columns(matcher):
+@pytest.mark.parametrize("match_method", ["ml", "xgb"])
+def test_ml_requires_colour_columns(match_method):
     left, right = _field(20, 0.05, 0.2)
     with pytest.raises(CrossMatchError, match="ml_color_columns"):
-        _match(left, right, matcher=matcher)
+        _match(left, right, match_method=match_method)
 
 
-@pytest.mark.parametrize("matcher", ["ml", "xgb"])
-def test_ml_too_few_primaries_is_an_error(matcher):
+@pytest.mark.parametrize("match_method", ["ml", "xgb"])
+def test_ml_too_few_primaries_is_an_error(match_method):
     left, right = _field(3, 0.05, 0.2)
     with pytest.raises(CrossMatchError, match="cannot train"):
-        _match(left, right, radius_arcsec=2.0, matcher=matcher, ml_color_columns=["mag"])
+        _match(left, right, radius_arcsec=2.0, match_method=match_method, ml_color_columns=["mag"])
 
 
-@pytest.mark.parametrize("matcher", ["ml", "xgb"])
-def test_ml_beats_nearest_neighbour_with_colours(matcher):
+@pytest.mark.parametrize("match_method", ["ml", "xgb"])
+def test_ml_beats_nearest_neighbour_with_colours(match_method):
     # Dense field: the nearest candidate is wrong for some primaries; the
     # magnitude difference tells them apart.
     left, right = _field(400, 0.02, 0.3, seed=1)
-    best = _match(left, right, radius_arcsec=2.0, matcher=matcher, ml_color_columns=["mag"])
+    best = _match(
+        left, right, radius_arcsec=2.0, match_method=match_method, ml_color_columns=["mag"]
+    )
     nearest = _match(left, right, radius_arcsec=2.0)
     accuracy = (best["id"] == best["rid"]).mean()
     assert accuracy > (nearest["id"] == nearest["rid"]).mean()
     assert accuracy >= 0.97
 
 
-@pytest.mark.parametrize("matcher", ["ml", "xgb"])
-def test_ml_model_is_saved_atomically_with_its_schema_and_checked_on_load(tmp_path, matcher):
+@pytest.mark.parametrize("match_method", ["ml", "xgb"])
+def test_ml_model_is_saved_atomically_with_its_schema_and_checked_on_load(tmp_path, match_method):
     left, right = _field(60, 0.05, 0.2, seed=4)
     path = tmp_path / "model.joblib"
-    field = "ml_model_path" if matcher == "ml" else "xgb_model_path"
-    kwargs = dict(radius_arcsec=2.0, matcher=matcher, find="all", **{field: str(path)})
+    field = "ml_model_path" if match_method == "ml" else "xgb_model_path"
+    kwargs = dict(radius_arcsec=2.0, match_method=match_method, matches="all", **{field: str(path)})
     trained = _match(left, right, ml_color_columns=["mag"], **kwargs)
     assert path.is_file()
     assert [p.name for p in tmp_path.iterdir()] == ["model.joblib"]
@@ -239,11 +243,11 @@ def test_ml_model_is_saved_atomically_with_its_schema_and_checked_on_load(tmp_pa
 
     artifact = joblib.load(path)
     assert artifact["format"] == "xmatcher-classifier-1"
-    assert artifact["matcher"] == matcher
+    assert artifact["match_method"] == match_method
     assert artifact["features"] == _ml_feature_names(["mag"])
     loaded = _match(left, right, ml_color_columns=["mag"], **kwargs)
     assert loaded.height == trained.height
-    assert loaded[f"{matcher}_score"].is_not_null().all()
+    assert loaded[f"{match_method}_score"].is_not_null().all()
 
     left2 = left.with_columns(pl.col("mag").alias("g"))
     right2 = right.with_columns(pl.col("mag").alias("g"))
@@ -260,14 +264,14 @@ def test_ml_foreign_pickle_is_rejected(tmp_path):
             left,
             right,
             radius_arcsec=2.0,
-            matcher="ml",
+            match_method="ml",
             ml_color_columns=["mag"],
             ml_model_path=str(path),
         )
 
 
 @pytest.mark.parametrize(
-    ("matcher", "column", "extra"),
+    ("match_method", "column", "extra"),
     [
         ("auf", "auf_prob", {}),
         ("macauff", "macauff_prob", {"macauff_magnitude_columns": ["mag"]}),
@@ -275,17 +279,17 @@ def test_ml_foreign_pickle_is_rejected(tmp_path):
         ("xgb", "xgb_score", {"ml_color_columns": ["mag"]}),
     ],
 )
-def test_scoring_matcher_without_pairs_keeps_its_score_column(matcher, column, extra):
+def test_scoring_matcher_without_pairs_keeps_its_score_column(match_method, column, extra):
     # No pair within the radius: the result is empty but keeps the schema a
     # match with pairs has, so a planned schema and a chunked write agree.
     left, right = _field(5, 0.05, 30.0)
-    out = _match(left, right, radius_arcsec=1.0, matcher=matcher, **extra)
+    out = _match(left, right, radius_arcsec=1.0, match_method=match_method, **extra)
     assert out.height == 0
     assert out.schema[column] == pl.Float64
 
 
-@pytest.mark.parametrize("matcher, column", [("auf", "auf_prob"), ("macauff", "macauff_prob")])
-def test_each_step_of_a_scored_chain_keeps_its_score(tmp_path, matcher, column):
+@pytest.mark.parametrize("match_method, column", [("auf", "auf_prob"), ("macauff", "macauff_prob")])
+def test_each_step_of_a_scored_chain_keeps_its_score(tmp_path, match_method, column):
     from xmatcher import CrossMatch
 
     left, right = _field(400, 0.2, 0.3, seed=1)
@@ -294,9 +298,13 @@ def test_each_step_of_a_scored_chain_keeps_its_score(tmp_path, matcher, column):
     for name, frame in (("a", left), ("b", right), ("c", third)):
         paths.append(tmp_path / f"{name}.parquet")
         frame.write_parquet(paths[-1])
-    extra = {"macauff_magnitude_columns": ["mag"]} if matcher == "macauff" else {}
+    extra = {"macauff_magnitude_columns": ["mag"]} if match_method == "macauff" else {}
     out = CrossMatch().crossmatch_multi(
-        [str(p) for p in paths], radius_arcsec=2.0, matcher=matcher, find="best", **extra
+        [str(p) for p in paths],
+        radius_arcsec=2.0,
+        match_method=match_method,
+        matches="best",
+        **extra,
     )
     assert out is not None and out.height > 300
     for step in (2, 3):

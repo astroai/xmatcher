@@ -1,8 +1,34 @@
-"""The one table of per-catalogue options (stdlib only, so the CLI imports it cheaply)."""
+"""The names of the match options, for Python and the command line alike.
+
+Standard library only, so that the command line imports it cheaply.
+"""
 
 from __future__ import annotations
 
 from collections.abc import Callable
+
+#: ``match_method``: the criterion that accepts and ranks counterparts.
+MATCH_METHODS = (
+    "angular-separation",
+    "scaled-positional-errors",
+    "error-ellipse",
+    "likelihood-ratio",
+    "ml",
+    "xgb",
+    "auf",
+    "macauff",
+)
+#: ``matches``: the pairs kept per source.
+MATCHES = ("best", "all", "unique", "mutual")
+#: ``keep_rows``: the rows of the result.
+KEEP_ROWS = (
+    "matched",
+    "all-sources",
+    "all-from-1",
+    "all-from-2",
+    "unmatched-1",
+    "unmatched-2",
+)
 
 # The per-catalogue options that describe a catalogue's columns and astrometry,
 # with the caster the CLI's ``--<key>-<n> VALUE`` applies (``None``: not

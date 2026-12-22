@@ -51,7 +51,7 @@ def _match(left, right, **spec):
 
 def test_diagnostics_describe_every_admitted_candidate():
     left, right, ring = _scene()
-    out = _match(left, right, find="all").sort("lid", "rid")
+    out = _match(left, right, matches="all").sort("lid", "rid")
     assert out.select("lid", "rid").rows() == [(0, 0), (0, 1), (1, 0), (1, 1), (2, 2)]
     assert out["n_within"].to_list() == [2, 2, 2, 2, 1]
     assert out["shared_right_count"].to_list() == [2, 2, 2, 2, 1]
@@ -77,7 +77,7 @@ def test_an_empty_neighbourhood_leaves_a_chance_of_coincidence():
 
 def test_diagnostics_with_find_best_count_the_dropped_candidates():
     left, right, _ = _scene()
-    out = _match(left, right, find="best").sort("lid")
+    out = _match(left, right, matches="best").sort("lid")
     assert out.select("lid", "rid").rows() == [(0, 0), (1, 1), (2, 2)]
     assert out["n_within"].to_list() == [2, 2, 1]
     assert out["second_sep_arcsec"][:2].to_list() == pytest.approx([0.9, 0.9])
@@ -110,11 +110,15 @@ def _field(seed):
     return left, right
 
 
-@pytest.mark.parametrize("matcher", ["sky", "skyerr", "lr", "auf"])
-def test_diagnostics_do_not_change_the_best_pairs(matcher):
+@pytest.mark.parametrize(
+    "match_method", ["angular-separation", "scaled-positional-errors", "likelihood-ratio", "auf"]
+)
+def test_diagnostics_do_not_change_the_best_pairs(match_method):
     left, right = _field(seed=3)
     side = {"ra_err_column": "err", "dec_err_column": "err"}
-    spec = MatchSpec(radius_arcsec=2.0, matcher=matcher, find="best", lr_magnitude_column="mag")
+    spec = MatchSpec(
+        radius_arcsec=2.0, match_method=match_method, matches="best", lr_magnitude_column="mag"
+    )
     plain = sky_match(
         _src("l", **side), _src("r", **side), left.lazy(), right.lazy(), spec, engine="fast"
     ).collect()

@@ -239,11 +239,11 @@ def _record_raw(
 # Benchmarks
 # --------------------------------------------------------------------------- #
 @pytest.mark.skipif(not _HAVE_ASTROQUERY, reason="astroquery not installed")
-@pytest.mark.parametrize("radius_arcsec,find", [(0.5, "best"), (1.5, "best"), (3.0, "best")])
-def test_bench_gaia_self(radius_arcsec: float, find: str, gaia_csv, request):
+@pytest.mark.parametrize("radius_arcsec,matches", [(0.5, "best"), (1.5, "best"), (3.0, "best")])
+def test_bench_gaia_self(radius_arcsec: float, matches: str, gaia_csv, request):
     """Gaia DR3 self-match: all rows self-pair at sep≈0."""
     src = _gaia_source(gaia_csv)
-    spec = MatchSpec(radius_arcsec=radius_arcsec, find=find)
+    spec = MatchSpec(radius_arcsec=radius_arcsec, matches=matches)
 
     for engine in _resolve_engines(request):
         elapsed, result, left_n, right_n = _time_match(src, src, spec, engine)
@@ -259,7 +259,7 @@ def test_bench_gaia_x_allwise(radius_arcsec: float, gaia_csv, allwise_csv, reque
     """Gaia × AllWISE cross-catalogue: optical × mid-IR on the same sky patch."""
     left_src = _gaia_source(gaia_csv)
     right_src = _allwise_source(allwise_csv)
-    spec = MatchSpec(radius_arcsec=radius_arcsec, find="best")
+    spec = MatchSpec(radius_arcsec=radius_arcsec, matches="best")
 
     for engine in _resolve_engines(request):
         elapsed, result, left_n, right_n = _time_match(left_src, right_src, spec, engine)
@@ -284,7 +284,7 @@ def test_bench_gaia_x_usno(gaia_csv, usno_csv, request):
     """Gaia × USNO-B1.0: optical catalogues with proper-motion columns."""
     left_src = _gaia_source(gaia_csv)
     right_src = _usno_source(usno_csv)
-    spec = MatchSpec(radius_arcsec=2.0, find="best")
+    spec = MatchSpec(radius_arcsec=2.0, matches="best")
 
     for engine in _resolve_engines(request):
         elapsed, result, left_n, right_n = _time_match(left_src, right_src, spec, engine)
@@ -300,7 +300,7 @@ def test_bench_gaia_x_usno(gaia_csv, usno_csv, request):
 def test_bench_allwise_self(allwise_csv, request):
     """AllWISE self-match: mid-IR catalogue, string IDs."""
     src = _allwise_source(allwise_csv)
-    spec = MatchSpec(radius_arcsec=0.5, find="best")
+    spec = MatchSpec(radius_arcsec=0.5, matches="best")
 
     for engine in _resolve_engines(request):
         elapsed, result, left_n, right_n = _time_match(src, src, spec, engine)

@@ -51,7 +51,7 @@ CrossMatch(
 |---|---|
 | [`crossmatch_request(req)`](#crossmatch_request) | Typed pairwise entry point taking a `MatchRequest`. |
 | [`crossmatch(...)`](#crossmatch) | Pairwise match with keyword parameters. |
-| [`crossmatch_multi(...)`](#crossmatch_multi) | Chain of pairwise matches over $N \ge 2$ catalogues; with `matcher="lr"` and $N \ge 3$, one $N$-way association. |
+| [`crossmatch_multi(...)`](#crossmatch_multi) | Chain of pairwise matches over $N \ge 2$ catalogues; with `match_method="likelihood-ratio"` and $N \ge 3$, one $N$-way association. |
 | [`union_match(...)`](#union_match) | Full-outer-join union catalogue (in memory, or distributed to HATS). |
 | [`anchor_match(...)`](#anchor_match) | One row per anchor source with the best counterpart per survey (HATS output). |
 | [`nway_match(...)`](#nway_match) | Simultaneous Bayesian $N$-way association (torchsky `associate_many`). |
@@ -62,18 +62,18 @@ CrossMatch(
 `crossmatch`, `crossmatch_multi`, `union_match`, `anchor_match`, `nway_match`
 and `fof_match` take matching options as `**params`:
 
-- every `MatchSpec` field (`radius_arcsec`, `matcher`, `find`, ...);
+- every `MatchSpec` field (`radius_arcsec`, `match_method`, `matches`, ...);
 - the `MatchRequest` options `engine`, `id_join`, `ra`, `dec`, `radius_deg`,
   `memory_budget_bytes`, `scratch_dir`, `partition_order`, plus `endpoint`,
-  `columns_1`, `columns_2` and `hats_threshold`;
+  `columns_1`, `columns_2` and `hats_split_rows`;
 - per-catalogue overrides as `<key>_<n>`, where `<key>` is a column or
   astrometry field of `SideOverrides` and `n` is the 1-based catalogue
   position (`ra_column_1`, `pos_err_units_3`); `n` may not exceed the number
   of catalogues;
 - options of the distributed `ray-union` and `ray-anchor` routes
-  (`no_sync`, `force_sync`, `synclimit`, `threads`, `task_rows`,
-  `cache_root`, `max_tuples`, `chunk_memory_gb`, `anchor_id_name`, `retries`,
-  `fresh_after`, `min_free_gb`).
+  (`no_sync`, `force_sync`, `rate_limit_rps`, `threads`, `task_rows`,
+  `cache_root`, `max_combinations_per_source`, `chunk_memory_gib`, `anchor_id_name`, `retries`,
+  `fresh_after`, `min_free_gib`).
 
 Any other keyword raises `TypeError` with close-match suggestions, so a
 misspelling (`radius=5`) does not silently run with the default.
@@ -87,7 +87,7 @@ def crossmatch_request(
     self,
     req: MatchRequest,
     *,
-    hats_threshold: int = 100_000,
+    hats_split_rows: int = 100_000,
     progress_cb: Callable[[str], None] | None = None,
 ) -> pl.DataFrame | pl.LazyFrame | None
 ```
@@ -95,7 +95,7 @@ def crossmatch_request(
 - `req`: the request. Field validation happens when `MatchRequest` and
   `MatchSpec` are constructed; source metadata and engine support are checked
   at run time.
-- `hats_threshold`: maximum rows per HEALPix pixel when `req.output_file` is a
+- `hats_split_rows`: maximum rows per HEALPix pixel when `req.output_file` is a
   `.hats` tree.
 - `progress_cb`: called with progress messages.
 
@@ -108,7 +108,7 @@ from xmatcher import CrossMatch, MatchRequest, MatchSpec
 request = MatchRequest(
     cat1="cat_a.parquet",
     cat2="cat_b.parquet",
-    spec=MatchSpec(radius_arcsec=1.5, matcher="sky", find="best"),
+    spec=MatchSpec(radius_arcsec=1.5, match_method="angular-separation", matches="best"),
 )
 result = CrossMatch().crossmatch_request(request)
 ```
@@ -145,15 +145,15 @@ pass a `MatchSpec` through `crossmatch_request`.
 - `lazy`: return an uncollected `pl.LazyFrame`.
 - `**params`: see [Keyword parameters](#keyword-parameters). The main ones:
   - `radius_arcsec` (`float`): search radius in arcseconds.
-  - `matcher` (`str`): `"sky"`, `"skyerr"`, `"skyellipse"`, `"lr"`, `"ml"`,
+  - `match_method` (`str`): `"angular-separation"`, `"scaled-positional-errors"`, `"error-ellipse"`, `"likelihood-ratio"`, `"ml"`,
     `"xgb"`, `"auf"`, `"macauff"`.
   - `engine` (`str`): `"auto"`, `"stilts"`, `"astropy"`, `"fast"`,
     `"torchsky"`, `"ray"`, `"ray-union"`, `"ray-anchor"`. See
     [Execution engines](#execution-engines).
-  - `join_type` (`str`): `"1and2"` (inner), `"all1"` (left), `"all2"`
-    (right), `"1or2"` or `"all"` (full outer), `"1not2"` (left anti),
-    `"2not1"` (right anti).
-  - `find` (`str`): `"best"` (nearest or top-ranked counterpart per primary
+  - `keep_rows` (`str`): `"matched"` (inner), `"all-from-1"` (left), `"all-from-2"`
+    (right), `"all-sources"` (full outer), `"unmatched-1"` (left anti),
+    `"unmatched-2"` (right anti).
+  - `matches` (`str`): `"best"` (nearest or top-ranked counterpart per primary
     row), `"all"` (every pair within the criterion), `"unique"` (one-to-one:
     best-ranked pairs first, each row of either catalogue used at most once)
     or `"mutual"` (only pairs that are the best of both their rows, as STILTS
@@ -192,7 +192,7 @@ available later catalogue's position. Colliding column names from catalogue
 `k` get the suffix `_k` (`_2`, `_3`, ...). At least two catalogues are
 required.
 
-With `matcher="lr"` and three or more catalogues (and not via `union_match`),
+With `match_method="likelihood-ratio"` and three or more catalogues (and not via `union_match`),
 the call is one $N$-way association instead of a chain; see
 [`nway_match`](#nway_match).
 
@@ -223,7 +223,7 @@ def union_match(
 ) -> pl.DataFrame | pl.LazyFrame | None
 ```
 
-Builds a union catalogue with full outer joins (`join_type="1or2"` or
+Builds a union catalogue with full outer joins (`keep_rows="all-sources"` or
 `"all"`). Rows found in one catalogue only keep their own coordinates and
 columns; the other catalogues' columns are null. The `_src_cats` column lists
 the contributing catalogues (`"1+2+3"`).
@@ -232,14 +232,14 @@ the contributing catalogues (`"1+2+3"`).
   remote, the call routes to `engine="ray-union"` and writes a full-sky HATS
   tree. An `output_file` is then required; without one the call raises
   `CrossMatchError`.
-- `engine="ray-union"` supports `sky`, `skyerr` and `skyellipse`, full-outer
+- `engine="ray-union"` supports `angular-separation`, `scaled-positional-errors` and `error-ellipse`, full-outer
   join types only, and HATS output only. It rejects regions, filters, ID
   joins, probabilistic scores and extra distance columns. Interval planning
   handles mixed-order and RING inputs; distributed tasks widen the search by
   measured per-source uncertainty and epoch-motion halos, so planning may read
   additional partitions.
 - `engine="ray"` with a full-outer join, a `.hats` or `vos:` output, a
-  `sky`/`skyerr`/`skyellipse` matcher, and compatible inputs and options
+  `angular-separation`/`scaled-positional-errors`/`error-ellipse` matcher, and compatible inputs and options
   is also routed to `ray-union`. Otherwise `engine="ray"` distributes
   only the pairwise candidate search; inputs are materialized and the result
   is collected on the coordinator.
@@ -290,11 +290,11 @@ survey do not create rows.
 - Per survey, the output adds `<survey>_sep_arcsec`, `<survey>_sep_second`,
   `<survey>_n_within`, `<survey>_crowded`, `<survey>_pm_warn` and
   `<survey>_quality`.
-- Only `matcher="sky"` and `find="best"` are supported. ID joins, filters,
+- Only `match_method="angular-separation"` and `matches="best"` are supported. ID joins, filters,
   probabilistic scores, `prior_columns`, `pm_prior`, regions, extra distance
   columns, `columns_1`/`columns_2`, `memory_budget_bytes` and a `vos:` output
   raise `CrossMatchError`. The output is always a left join from the anchor;
-  `join_type` may be `"1and2"`, `"1or2"` or `"all"`, and other values raise.
+  `keep_rows` may be `"matched"` or `"all-sources"`, and other values raise.
 - `pm_warn` flags anchor motion over the anchor-survey epoch baseline.
 - The run is resumable per anchor partition; a changed plan fingerprint
   removes the old dataset instead of mixing plans. See
@@ -312,8 +312,8 @@ def nway_match(
     *,
     radius_arcsec: float = 1.0,
     prior_columns: list[str] | None = None,
-    max_tuples_per_source: int = 10_000,
-    hats_threshold: int = 100_000,
+    max_combinations_per_source: int = 10_000,
+    hats_split_rows: int = 100_000,
     progress_cb: Callable[[str], None] | None = None,
     **params: Any,
 ) -> pl.DataFrame | None
@@ -334,28 +334,28 @@ and correlations, propagated epoch covariances, or an explicit
 per-catalogue error floor), used in full. Candidates pass a $\chi^2_2$ gate
 ($p = 10^{-4}$) and the `radius_arcsec` ceiling.
 
-- `max_tuples_per_source`: primaries with more hypotheses are enumerated
+- `max_combinations_per_source`: primaries with more hypotheses are enumerated
   best-first, with a certified bound on the omitted posterior mass; `0`
   enumerates every hypothesis.
-- `hats_threshold`: maximum rows per HEALPix pixel for `.hats` output.
+- `hats_split_rows`: maximum rows per HEALPix pixel for `.hats` output.
 - `engine`: `"auto"` or `"fast"`; the association runs in process, and any
   other engine is an `OptionError`.
 
-Photometric terms are learnt by EM, as for `matcher="lr"`:
+Photometric terms are learnt by EM, as for `match_method="likelihood-ratio"`:
 `lr_magnitude_column` (every secondary) or `lr_magnitude_column_<n>`
-(catalogue `n`) adds a magnitude likelihood ratio; `lr_color_column` (a
+(catalogue `n`) adds a magnitude likelihood ratio; `lr_primary_magnitude_column` (a
 primary column) turns it into the colour secondary − primary; each
 `prior_columns` entry, which must exist in every catalogue, adds the colour
-`secondary[col] - primary[col]`. `lr_q` fixes every secondary's completeness
-(default: fitted). `find="all"` (the default here) returns every hypothesis
-with at least one counterpart; `find="best"` returns each primary's maximum
+`secondary[col] - primary[col]`. `lr_counterpart_fraction` fixes every secondary's completeness
+(default: fitted). `matches="all"` (the default here) returns every hypothesis
+with at least one counterpart; `matches="best"` returns each primary's maximum
 a posteriori (MAP) hypothesis. See
 [algorithms §6C](algorithms.md#6-probabilistic--bayesian-matchers).
 
-Any other keyword set to a non-default value (`matcher`, `join_type`,
-`filter_expr`, `extra_distance_cols`, `probabilistic`, `columns_<n>`, Ray
+Any other keyword set to a non-default value (`match_method`, `keep_rows`,
+`post_match_filter`, `extra_distance_columns`, `probabilistic`, `columns_<n>`, Ray
 options, ...) raises `CrossMatchError`: N-way association does not use it.
-On the CLI: `xmatcher match CAT1 CAT2 CAT3 --nway [--priors COLS]
+On the CLI: `xmatcher match CAT1 CAT2 CAT3 --nway [--prior-columns COLS]
 [--max-combinations-per-source N]`.
 
 **Output columns**, after every catalogue's columns (suffixed `_2`, `_3`, ...
@@ -365,21 +365,21 @@ on collision; null for absent members):
 |---|---|
 | `sep_arcsec_<k>` | Separation of catalogue `k`'s member from the primary, arcsec. |
 | `p_match` | Posterior probability of the hypothesis. |
-| `log_lr` | Natural log of the likelihood ratio of the hypothesis against "no counterpart", completeness priors divided out (the pairwise `matcher="lr"` value for two catalogues). |
+| `log_lr` | Natural log of the likelihood ratio of the hypothesis against "no counterpart", completeness priors divided out (the pairwise `match_method="likelihood-ratio"` value for two catalogues). |
 | `p_any` | Probability that the primary has any counterpart. |
 | `nway_best` | The hypothesis is the primary's MAP hypothesis. |
 
-**`crossmatch_multi(..., matcher="lr")` with three or more catalogues** runs
+**`crossmatch_multi(..., match_method="likelihood-ratio")` with three or more catalogues** runs
 the same association with these differences:
 
 - a magnitude column (`lr_magnitude_column` or `lr_magnitude_column_<n>`) is
   required for every secondary;
 - the posterior column is `reliability` instead of `p_match`; `sep_arcsec_<k>`,
   `log_lr`, `p_any` and `nway_best` are as above;
-- `find` defaults to `"best"`;
-- `join_type="1and2"` (default) keeps primaries with a counterpart,
-  `"all1"` adds primaries without one; other join types, `filter_expr`,
-  `extra_distance_cols`, `prior_columns` and `probabilistic` raise
+- `matches` defaults to `"best"`;
+- `keep_rows="matched"` (default) keeps primaries with a counterpart,
+  `"all-from-1"` adds primaries without one; other join types, `post_match_filter`,
+  `extra_distance_columns`, `prior_columns` and `probabilistic` raise
   `CrossMatchError`;
 - at most 4096 hypotheses per primary are enumerated before the bounded
   best-first cut.
@@ -395,14 +395,14 @@ def fof_match(
     output_file: str | Path | None = None,
     *,
     radius_arcsec: float = 1.0,
-    hats_threshold: int = 100_000,
+    hats_split_rows: int = 100_000,
     progress_cb: Callable[[str], None] | None = None,
     **params: Any,
 ) -> pl.DataFrame | None
 ```
 
 Friends-of-friends grouping: finds the cross-catalogue edges for every pair
-of catalogues (`find="all"`), then takes connected components of the edge
+of catalogues (`matches="all"`), then takes connected components of the edge
 graph (`scipy.sparse.csgraph.connected_components`). Edges come from the
 `fast` engine with the matcher's filter; `engine="ray"` distributes edge discovery, but input
 frames and components are still assembled on the coordinator.
@@ -486,7 +486,7 @@ archive sessions' pooled connections.
 | `id_join` | `bool` | `False` | Relational join on ID columns instead of a positional match. |
 | `id_column_1`, `id_column_2` | `str \| None` | `None` | ID columns for `id_join`. |
 | `side1`, `side2` | `SideOverrides` | `SideOverrides()` | Per-side column and astrometry overrides. |
-| `ra`, `dec`, `radius_deg` | `float \| None` | `None` | Cone for remote TAP/CDS downloads; give all three or none. Required when both inputs are remote (except the same-service TAP join used for `sky`, `find="all"`, `join_type="1and2"`) and for remote `skyerr`, `skyellipse` or `target_epoch` requests, whose uncertainty or motion halo cannot be inferred. |
+| `ra`, `dec`, `radius_deg` | `float \| None` | `None` | Cone for remote TAP/CDS downloads; give all three or none. Required when both inputs are remote (except the same-service TAP join used for `angular-separation`, `matches="all"`, `keep_rows="matched"`) and for remote `scaled-positional-errors`, `error-ellipse` or `target_epoch` requests, whose uncertainty or motion halo cannot be inferred. |
 | `probabilistic` | `bool` | `False` | Add positional `p_match` scoring. Both catalogues need declared positional errors or an explicit `default_pos_error_arcsec`. Not valid with `id_join`. |
 
 Invalid field values raise `ValueError` at construction.
@@ -494,37 +494,37 @@ Invalid field values raise `ValueError` at construction.
 ### `MatchSpec`
 
 `xmatcher.MatchSpec` (defined in `xmatcher.matchers`): the matching criteria.
-Invalid values (unknown `matcher`, `join_type` or `find`,
+Invalid values (unknown `match_method`, `keep_rows` or `matches`,
 non-finite or out-of-range numbers) raise `ValueError` at construction.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `radius_arcsec` | `float` | `1.0` | Search radius for `sky`, and an upper bound on the pair separation for every other matcher; in $(0, 648000]$. |
-| `matcher` | `str` | `"sky"` | `"sky"`, `"skyerr"`, `"skyellipse"`, `"lr"`, `"ml"`, `"xgb"`, `"auf"`, `"macauff"`. |
-| `max_error` | `float` | `3.0` | $N$-$\sigma$ cap for `skyerr`; cap on the Mahalanobis distance for `skyellipse` ($d_{\text{M}}^2 \le$ `max_error`²). |
-| `lr_magnitude_column` | `str \| None` | `None` | Secondary magnitude column for `matcher="lr"` (required there); `lr_magnitude_column_<n>` names catalogue `n`'s column in $N$-way matches. |
-| `lr_color_column` | `str \| None` | `None` | Primary magnitude column; the LR photometric term becomes the colour secondary magnitude − this column (e.g. W1 − G). |
-| `lr_q` | `float \| None` | `None` | Completeness $Q$ of the secondary catalogue, in $[0, 1]$; `None` fits it by EM. |
+| `radius_arcsec` | `float` | `1.0` | Search radius for `angular-separation`, and an upper bound on the pair separation for every other matcher; in $(0, 648000]$. |
+| `match_method` | `str` | `"angular-separation"` | `"angular-separation"`, `"scaled-positional-errors"`, `"error-ellipse"`, `"likelihood-ratio"`, `"ml"`, `"xgb"`, `"auf"`, `"macauff"`. |
+| `max_normalized_offset` | `float` | `3.0` | $N$-$\sigma$ cap for `scaled-positional-errors`; cap on the Mahalanobis distance for `error-ellipse` ($d_{\text{M}}^2 \le$ `max_normalized_offset`²). |
+| `lr_magnitude_column` | `str \| None` | `None` | Secondary magnitude column for `match_method="likelihood-ratio"` (required there); `lr_magnitude_column_<n>` names catalogue `n`'s column in $N$-way matches. |
+| `lr_primary_magnitude_column` | `str \| None` | `None` | Primary magnitude column; the LR photometric term becomes the colour secondary magnitude − this column (e.g. W1 − G). |
+| `lr_counterpart_fraction` | `float \| None` | `None` | Completeness $Q$ of the secondary catalogue, in $[0, 1]$; `None` fits it by EM. |
 | `ml_color_columns` | `list[str]` | `[]` | Magnitude/colour features of `ml` and `xgb`, which require them; a missing value is a missing feature, not a perfect match. |
 | `ml_model_path` | `str \| None` | `None` | Random Forest model file: loaded when it exists (it must be an xmatcher model for the same features), else written atomically after training. A pickle: load only files you trust. |
 | `xgb_model_path` | `str \| None` | `None` | As `ml_model_path`, for the XGBoost model. |
 | `macauff_magnitude_columns` | `list[str]` | `[]` | Magnitude columns of `macauff`, each holding the same band in both catalogues (`<column>_err` gives its errors). |
-| `join_type` | `str` | `"1and2"` | `"1and2"`, `"1or2"`, `"all"`, `"all1"`, `"all2"`, `"1not2"`, `"2not1"`. |
-| `find` | `str` | `"best"` | `"best"`, `"all"`, `"unique"` (one-to-one) or `"mutual"` (mutual best pairs); see [algorithms §3](algorithms.md#one-to-one-matching-findunique-findmutual). Not available for the $N$-way association, `ray-union`, `ray-anchor` or the bounded-memory path. |
+| `keep_rows` | `str` | `"matched"` | `"matched"`, `"all-sources"`, `"all-from-1"`, `"all-from-2"`, `"unmatched-1"`, `"unmatched-2"`. |
+| `matches` | `str` | `"best"` | `"best"`, `"all"`, `"unique"` (one-to-one) or `"mutual"` (mutual best pairs); see [algorithms §3](algorithms.md#one-to-one-matching-matchesunique-matchesmutual). Not available for the $N$-way association, `ray-union`, `ray-anchor` or the bounded-memory path. |
 | `prior_columns` | `list[str]` | `[]` | Nonempty: Bayesian `p_match` scoring with a magnitude-difference likelihood ratio per column. Columns must exist in both catalogues and hold the same quantity; a pair missing a value gets no evidence from it. |
 | `probabilistic` | `bool` | `False` | Positional `p_match` scoring (also settable on `MatchRequest`). |
 | `target_epoch` | `float \| None` | `None` | Julian-year epoch for proper-motion propagation. |
-| `pairwise_epochs` | `bool` | `False` | Compare each pair at the epoch of its row in the catalogue without proper motions, adding the annual parallax when that catalogue's `observer` is `"earth"`; see [algorithms §5C](algorithms.md#c-pairwise-epochs-and-annual-parallax-pairwise_epochstrue). `matcher="sky"` only; excludes `target_epoch`, `pm_prior` and `extra_distance_cols`. Two-catalogue in-memory matches only (`crossmatch`, `crossmatch_request`). |
+| `pairwise_epochs` | `bool` | `False` | Compare each pair at the epoch of its row in the catalogue without proper motions, adding the annual parallax when that catalogue's `observer` is `"earth"`; see [algorithms §5C](algorithms.md#c-pairwise-epochs-and-annual-parallax-pairwise_epochstrue). `match_method="angular-separation"` only; excludes `target_epoch`, `pm_prior` and `extra_distance_columns`. Two-catalogue in-memory matches only (`crossmatch`, `crossmatch_request`). |
 | `pm_prior` | `bool` | `False` | Assumed proper-motion drift uncertainty model inspired by Wilson (2023), for catalogues without proper-motion columns and for rows whose motion is missing. |
 | `pm_prior_magnitude_column` | `str \| None` | `None` | Magnitude column for the Wilson (2023) distance-proxy scaling. |
-| `filter_expr` | `str \| None` | `None` | Polars SQL `WHERE` clause applied after scoring and `find` selection; a rejected best match is not replaced. Uses input column names with the result suffixes. Malformed expressions and unknown columns raise `CrossMatchError`. |
-| `extra_distance_cols` | `dict[str, float]` | `{}` | Columns and nonnegative weights for $N$-dimensional `find="best"` ranking. Columns must exist on both sides with finite numeric values, or `CrossMatchError` is raised. |
+| `post_match_filter` | `str \| None` | `None` | Polars SQL `WHERE` clause applied after scoring and `matches` selection; a rejected best match is not replaced. Uses input column names with the result suffixes. Malformed expressions and unknown columns raise `CrossMatchError`. |
+| `extra_distance_columns` | `dict[str, float]` | `{}` | Columns and nonnegative weights for $N$-dimensional `matches="best"` ranking. Columns must exist on both sides with finite numeric values, or `CrossMatchError` is raised. |
 | `diagnostics` | `bool` | `False` | Add `n_within`, `second_sep_arcsec`, `shared_right_count` and `chance_match_prob` to each pair, counted over every admitted candidate ([algorithms §4](algorithms.md#4-score-columns)). Two-catalogue in-memory matches only (`crossmatch`, `crossmatch_request`). |
 | `require_motion` | `bool` | `False` | Fail when a row cannot be moved to `target_epoch` (no proper motion or no epoch), instead of matching it at its catalogue position with a warning. |
 
 Result columns: every positional match adds `sep_arcsec` (great-circle
 separation). Scoring adds `p_match` (`probabilistic` or `prior_columns`),
-`log_lr` and `reliability` (`lr`), `ml_score` (`ml`), `xgb_score` (`xgb`),
+`log_lr` and `reliability` (`likelihood-ratio`), `ml_score` (`ml`), `xgb_score` (`xgb`),
 `auf_prob` (`auf`) or `macauff_prob` (`macauff`); `diagnostics=True` adds
 `n_within`, `second_sep_arcsec`, `shared_right_count` and
 `chance_match_prob`, which `xmatcher.match_qa.summarize_match(result,
@@ -576,28 +576,28 @@ as a catalogue too. It carries `name`,
 
 ## Execution engines
 
-Matching criteria (`matcher`) and candidate search (`engine`) are separate
+Matching criteria (`match_method`) and candidate search (`engine`) are separate
 choices. Every pairwise engine returns the same schema and, with
-`find="best"`, keeps the lowest right row index among equally good
+`matches="best"`, keeps the lowest right row index among equally good
 counterparts.
 
 | Engine | Candidate search | Execution | Supported matchers and limits |
 |---|---|---|---|
 | `auto` | Same as `fast` | Same as `fast` | The default. Never selects STILTS, so results do not depend on what is installed. |
-| `fast` | torchsky `SkyIndex` (`match_within`, `match_nearest`): exact declination-zone index | In process; both sides materialized as CPU tensors; torch intra-op threads | All matchers; `extra_distance_cols` ranking. |
-| `torchsky` | `torchsky.catalogs.crossmatch_sky` | In process | `sky` and `skyerr` only; `extra_distance_cols` or another matcher raises `CrossMatchError`. |
-| `astropy` | Astropy `match_to_catalog_sky` (`sky`, `find="best"`) or `search_around_sky` | In process | `sky`, `skyerr`, `skyellipse`, and candidates for the scoring matchers; `extra_distance_cols` ranking as `fast`. |
-| `stilts` | STILTS `tmatch2` | Java subprocess; needs a working `stilts` command | Explicit reference engine. `sky` and `skyerr`. Other matchers, `pairwise_epochs` and `extra_distance_cols` raise `OptionError`; a failed STILTS run is an error. |
-| `ray` | Depth-5 HEALPix pixel batches (cdshealpix); each Ray task queries a torchsky `SkyIndex` over its pixel's neighbours | Ray tasks; inputs materialized and results collected on the coordinator | All pairwise matchers and `extra_distance_cols`. An error when Ray is missing or no cluster can be started or joined; see [Running on a Ray cluster](ray-cluster.md). |
-| `ray-union` | Mirrored HATS partitions; per-chunk neighbourhoods with torchsky's sky index | Ray tasks; HATS output | `sky`, `skyerr`, `skyellipse`; full-outer joins only; handles mixed-order and RING inputs and uncertainty/epoch halos. |
-| `ray-anchor` | Mirrored HATS partitions; per anchor partition a torchsky `SkyIndex` (`match_nearest` with `k=2`, `count_within`) | One Ray task per anchor partition; resumable; HATS output | `sky` only; best counterpart per survey plus `sep_second`, `n_within`, `crowded`, `pm_warn`, `quality`. |
+| `fast` | torchsky `SkyIndex` (`match_within`, `match_nearest`): exact declination-zone index | In process; both sides materialized as CPU tensors; torch intra-op threads | All matchers; `extra_distance_columns` ranking. |
+| `torchsky` | `torchsky.catalogs.crossmatch_sky` | In process | `angular-separation` and `scaled-positional-errors` only; `extra_distance_columns` or another matcher raises `CrossMatchError`. |
+| `astropy` | Astropy `match_to_catalog_sky` (`angular-separation`, `matches="best"`) or `search_around_sky` | In process | `angular-separation`, `scaled-positional-errors`, `error-ellipse`, and candidates for the scoring matchers; `extra_distance_columns` ranking as `fast`. |
+| `stilts` | STILTS `tmatch2` | Java subprocess; needs a working `stilts` command | Explicit reference engine. `angular-separation` and `scaled-positional-errors`. Other matchers, `pairwise_epochs` and `extra_distance_columns` raise `OptionError`; a failed STILTS run is an error. |
+| `ray` | Depth-5 HEALPix pixel batches (cdshealpix); each Ray task queries a torchsky `SkyIndex` over its pixel's neighbours | Ray tasks; inputs materialized and results collected on the coordinator | All pairwise matchers and `extra_distance_columns`. An error when Ray is missing or no cluster can be started or joined; see [Running on a Ray cluster](ray-cluster.md). |
+| `ray-union` | Mirrored HATS partitions; per-chunk neighbourhoods with torchsky's sky index | Ray tasks; HATS output | `angular-separation`, `scaled-positional-errors`, `error-ellipse`; full-outer joins only; handles mixed-order and RING inputs and uncertainty/epoch halos. |
+| `ray-anchor` | Mirrored HATS partitions; per anchor partition a torchsky `SkyIndex` (`match_nearest` with `k=2`, `count_within`) | One Ray task per anchor partition; resumable; HATS output | `angular-separation` only; best counterpart per survey plus `sep_second`, `n_within`, `crowded`, `pm_warn`, `quality`. |
 
 `engine="auto"` resolves as follows:
 
 - Pairwise matches use `fast`; `auto` never selects STILTS.
 - A local catalogue against a CDS X-Match source, or two TAP sources on the
-  same service, is matched server-side when the request is `matcher="sky"`,
-  `find="all"`, `join_type="1and2"` with no ID join, cone, epoch, scoring,
+  same service, is matched server-side when the request is `match_method="angular-separation"`,
+  `matches="all"`, `keep_rows="matched"` with no ID join, cone, epoch, scoring,
   filter, extra distance columns, diagnostics or column projection (the
   `cds-server`/`tap-server` rows of the [capability table](#engine-capabilities));
   any other request downloads the remote rows, logged at information level.
@@ -608,7 +608,7 @@ counterparts.
 
 Paths outside the `engine` switch:
 
-- `nway_match` and `crossmatch_multi(matcher="lr")` with $N \ge 3$ run
+- `nway_match` and `crossmatch_multi(match_method="likelihood-ratio")` with $N \ge 3$ run
   torchsky `associate_many` in process.
 - `ml` and `xgb` compute a local-density feature with torchsky's sky index
   on the secondary catalogue, after the engine's candidate search.
@@ -622,18 +622,18 @@ the request features it limits, each with the allowed values and the reason:
 | Path | On a gap | Limits |
 |---|---|---|
 | `fast`, `torchsky` | — | none (`torchsky` checks its matchers itself) |
-| `astropy`, `ray` | `OptionError` | no `matcher="lr"` |
-| `stilts` | `OptionError` | `sky`/`skyerr` only; no `pairwise_epochs`, `extra_distance_cols` |
-| `spill` (bounded memory) | `OptionError` | no ID join; joins `1and2`/`1or2`/`all`; `sky`/`skyerr`; `find` `best`/`all`; no `pairwise_epochs`, priors, probabilistic scoring, `extra_distance_cols`, `filter_expr`, diagnostics |
+| `astropy`, `ray` | `OptionError` | no `match_method="likelihood-ratio"` |
+| `stilts` | `OptionError` | `angular-separation`/`scaled-positional-errors` only; no `pairwise_epochs`, `extra_distance_columns` |
+| `spill` (bounded memory) | `OptionError` | no ID join; joins `matched`/`all-sources`; `angular-separation`/`scaled-positional-errors`; `matches` `best`/`all`; no `pairwise_epochs`, priors, probabilistic scoring, `extra_distance_columns`, `post_match_filter`, diagnostics |
 | `non-local` (HATS or remote inputs) | `OptionError` | no `memory_budget_bytes` |
 | `hats-input` | `OptionError` | no `columns_N` |
-| `hats-native` (pixel tasks) | reroute to one global match | `sky`/`skyerr`/`skyellipse`; no priors, probabilistic scoring, `extra_distance_cols`, diagnostics, `pairwise_epochs` |
-| `ray-union` | `OptionError` | no ID join; `sky`/`skyerr`/`skyellipse`; `find="all"`; joins `1or2`/`all`; no `pairwise_epochs`, priors, probabilistic scoring, `extra_distance_cols`, `filter_expr`, diagnostics, `columns_N`, region, `memory_budget_bytes` |
-| `ray-anchor` | `OptionError` | no ID join; `sky`; `find="best"`; join `all1`; no `pm_prior`, `pairwise_epochs`, priors, probabilistic scoring, `extra_distance_cols`, `filter_expr`, diagnostics, `columns_N`, region, `memory_budget_bytes` |
-| `sequential` (`crossmatch_multi`, `union_match`) | `OptionError` | no `pairwise_epochs`, diagnostics, target-epoch uncertainties (`skyerr`/`skyellipse` or `pm_prior` at a `target_epoch`), `memory_budget_bytes` (beyond a two-catalogue union) |
-| `lr-association` ($N \ge 3$, `matcher="lr"`) | `OptionError` | joins `1and2`/`all1`; no priors, probabilistic scoring, `extra_distance_cols`, `filter_expr` |
-| `fof`, `nway` | `OptionError` | `fof`: `find="all"`, `sky`/`skyerr`/`skyellipse`; both: no `pairwise_epochs`, diagnostics |
-| `cds-server`, `tap-server` | reroute to a download | `sky`, `find="all"`, `1and2`; no ID join, epoch options, priors, scoring, extra columns, filter, diagnostics, `columns_N`, region |
+| `hats-native` (pixel tasks) | reroute to one global match | `angular-separation`/`scaled-positional-errors`/`error-ellipse`; no priors, probabilistic scoring, `extra_distance_columns`, diagnostics, `pairwise_epochs` |
+| `ray-union` | `OptionError` | no ID join; `angular-separation`/`scaled-positional-errors`/`error-ellipse`; `matches="all"`; joins `all-sources`; no `pairwise_epochs`, priors, probabilistic scoring, `extra_distance_columns`, `post_match_filter`, diagnostics, `columns_N`, region, `memory_budget_bytes` |
+| `ray-anchor` | `OptionError` | no ID join; `angular-separation`; `matches="best"`; join `all-from-1`; no `pm_prior`, `pairwise_epochs`, priors, probabilistic scoring, `extra_distance_columns`, `post_match_filter`, diagnostics, `columns_N`, region, `memory_budget_bytes` |
+| `sequential` (`crossmatch_multi`, `union_match`) | `OptionError` | no `pairwise_epochs`, diagnostics, target-epoch uncertainties (`scaled-positional-errors`/`error-ellipse` or `pm_prior` at a `target_epoch`), `memory_budget_bytes` (beyond a two-catalogue union) |
+| `lr-association` ($N \ge 3$, `match_method="likelihood-ratio"`) | `OptionError` | joins `matched`/`all-from-1`; no priors, probabilistic scoring, `extra_distance_columns`, `post_match_filter` |
+| `fof`, `nway` | `OptionError` | `fof`: `matches="all"`, `angular-separation`/`scaled-positional-errors`/`error-ellipse`; both: no `pairwise_epochs`, diagnostics |
+| `cds-server`, `tap-server` | reroute to a download | `angular-separation`, `matches="all"`, `matched`; no ID join, epoch options, priors, scoring, extra columns, filter, diagnostics, `columns_N`, region |
 
 A **reroute** gives an internal shortcut up for a general path that honours the
 request in full; it is logged and never an error. The functions:
@@ -656,12 +656,12 @@ request in full; it is logged and never an error. The functions:
 searches. Their relative speed depends on catalogue sizes, candidate density
 and hardware; measure on representative data with
 [`scripts/bench_engines.py`](../scripts/bench_engines.py) (`pixi run bench --help`):
-identity, displaced-counterpart, crowded and `skyerr` workloads, each run
+identity, displaced-counterpart, crowded and `scaled-positional-errors` workloads, each run
 checked against the true pairs or the `fast` engine's, plus wide-table and
 CLI timings, a choice of engines (Ray starts only when chosen), and JSON
 results that a later run compares against as a baseline. CI keeps each
 `pixi run bench-smoke` result as the `bench-linux` artifact. The zone index, the
-search radius per matcher and the `extra_distance_cols` ranking are described
+search radius per matcher and the `extra_distance_columns` ranking are described
 in [algorithms §3](algorithms.md#3-candidate-search).
 
 ---
@@ -684,7 +684,7 @@ from xmatcher import (
 | `FrameLike` | type alias | `pl.DataFrame \| pl.LazyFrame`. |
 | `scan_frame` | `(path: str \| Path) -> pl.LazyFrame` | Lazy scan of `.parquet`, `.csv`, `.tsv` and `.tab`. `.fits`/`.fit`/`.fts` files are read eagerly through `xmatcher.io_utils.read_fits_batches` (torchfits; Astropy for Astropy-serialized masks or a table torchfits rejects), with NaN floats and blank strings read as nulls as Astropy does, and returned as a lazy frame; a file with several tables is refused. CSV and FITS files may be gzip-compressed (`.csv.gz`, `.fits.gz`). Other suffixes, including HATS directories, raise `InputError`; use `scan_hats` for HATS. |
 | `check_output` | `(path: str \| Path, schema: pl.Schema \| None = None) -> None` | Raises `InputError` when `write_frame` could not write `path`: an unknown or `.gz` suffix, a destination it would not replace, or (with `schema`) a column the format cannot hold. Call it before a long computation; `write_frame` calls it first. In `xmatcher.io_utils`. |
-| `write_frame` | `(frame: FrameLike, output_file: str \| Path, *, ra_column: str = "ra", dec_column: str = "dec", hats_threshold: int = 100_000, fallback_positions: Sequence[tuple[str, str]] = ()) -> None` | Format by suffix. `.parquet` and `.csv` use Polars streaming sinks; `.tsv`/`.tab` are tab-separated; `.fits`/`.fit`/`.fts` are standard binary tables streamed by the `convert` writer (`TNULL` integer nulls, NaN float nulls, blank string nulls) from a staged Parquet copy. A single-file output goes to a temporary file beside it and is renamed into place, so an interrupted write leaves the previous file. `.hats` writes a HATS tree partitioned on `ra_column`/`dec_column` with at most `hats_threshold` rows per pixel. With `fallback_positions` (other catalogues' `(ra, dec)` columns), a `.hats` output adds `_union_ra`/`_union_dec`, the first non-null position per row, and partitions on them. A `vos:` output is staged locally and uploaded. |
+| `write_frame` | `(frame: FrameLike, output_file: str \| Path, *, ra_column: str = "ra", dec_column: str = "dec", hats_split_rows: int = 100_000, fallback_positions: Sequence[tuple[str, str]] = ()) -> None` | Format by suffix. `.parquet` and `.csv` use Polars streaming sinks; `.tsv`/`.tab` are tab-separated; `.fits`/`.fit`/`.fts` are standard binary tables streamed by the `convert` writer (`TNULL` integer nulls, NaN float nulls, blank string nulls) from a staged Parquet copy. A single-file output goes to a temporary file beside it and is renamed into place, so an interrupted write leaves the previous file. `.hats` writes a HATS tree partitioned on `ra_column`/`dec_column` with at most `hats_split_rows` rows per pixel. With `fallback_positions` (other catalogues' `(ra, dec)` columns), a `.hats` output adds `_union_ra`/`_union_dec`, the first non-null position per row, and partitions on them. A `vos:` output is staged locally and uploaded. |
 | `is_hats_dir` | `(path: str \| Path) -> bool` | `True` when `path` is a directory containing a `properties` (or `hats.properties`) file. A bare `_metadata` file does not count. |
 | `astropy_table_to_polars` | `(table) -> pl.DataFrame` | Converts through Arrow/NumPy buffers. Array columns become `pl.Array` columns, byte-string columns decoded as UTF-8, masked values become nulls. |
 | `polars_to_astropy` | `(frame: FrameLike) -> astropy.table.Table` | Collects a lazy frame; nullable columns become `MaskedColumn`. |
@@ -800,7 +800,7 @@ def convert(
     hdu: int | str | None = None,
     ra_column: str | None = None,
     dec_column: str | None = None,
-    hats_max_rows: int = 1_000_000,
+    hats_split_rows: int = 1_000_000,
     hats_max_order: int = 10,
     keep_healpix29: bool = False,
     batch_rows: int = 262_144,
@@ -828,7 +828,7 @@ def convert(
   them.
 - A HATS output is written in three passes: count rows per HEALPix cell at
   `hats_max_order`, choose an adaptive tiling that splits cells holding more
-  than `hats_max_rows` rows (spilling at most `spill_rows` buffered rows), and
+  than `hats_split_rows` rows (spilling at most `spill_rows` buffered rows), and
   write each partition sorted by `_healpix_29` with spec-conformant metadata.
   `ra_column`/`dec_column` default to the source's HATS columns or one
   unambiguous common name.
@@ -869,7 +869,7 @@ def project_hats(
     columns: Sequence[str],
     *,
     cache_root: str | None = None,
-    hats_threshold: int = 100_000,
+    hats_split_rows: int = 100_000,
     sync: bool = True,
     rate_limit_rps: float = 1.0,
     resume: bool = False,
@@ -944,18 +944,18 @@ def qa_hats(
     hats_path: str | Path,
     output_dir: str | Path | None = None,
     *,
-    id_cols: Sequence[str] | None = None,
-    phot_cols: Sequence[str] | None = None,
-    err_cols: Sequence[str] | None = None,
+    id_columns: Sequence[str] | None = None,
+    phot_columns: Sequence[str] | None = None,
+    err_columns: Sequence[str] | None = None,
     epoch: float | None = None,
-    epoch_col: str | None = None,
+    epoch_column: str | None = None,
     epoch_format: str | None = None,  # "jyear", "mjd", "jd" or None to detect
     gaia_ref: str | Path | None = None,
     sample_parts: int | None = None,
     expect_acl: str | None = None,  # "public", "private" or None
     ps1_ndet_audit: bool = False,
-    ra_col: str | None = None,
-    dec_col: str | None = None,
+    ra_column: str | None = None,
+    dec_column: str | None = None,
     column_kinds: Mapping[str, str] | None = None,
     gaia_checks: GaiaChecks | None = None,
 ) -> dict[str, Any]
@@ -967,13 +967,13 @@ the command prints. A column name that is not in the files raises `OptionError`,
 and a path that is not a HATS catalogue `InputError`; damage inside the tree
 is a finding of the report, never an exception.
 
-- `err_cols` are photometric error or inverse-variance columns (layer 5).
+- `err_columns` are photometric error or inverse-variance columns (layer 5).
   Positional errors (layer 4) are the first known RA/Dec error pair
   (`ra_error`/`dec_error`, `raMeanErr`/`decMeanErr`, ...) or the columns
   `column_kinds` gives a positional kind. `e_RA_ICRS`/`e_DE_ICRS`, in mas or
   arcsec depending on the VizieR catalogue, are summarised as stored.
 - `column_kinds` maps a column to what it is, overriding name detection,
-  `phot_cols` and `err_cols` for that column: `mag` or `flux` (photometry;
+  `phot_columns` and `err_columns` for that column: `mag` or `flux` (photometry;
   a `mag` column is also in the Gaia colour locus), `phot_error` (must be
   positive), `phot_ivar` (0 is no measurement), `pos_error_mas`,
   `pos_error_arcsec`, `pos_error_deg`, `pos_ivar_deg2`, or `ignore`

@@ -114,14 +114,14 @@ def test_project_hats_rejects_a_plain_file(tmp_path, capsys):
 @pytest.mark.parametrize(
     "argv",
     [
-        ["sync", "gaia", "--rate-limit", "-1"],
-        ["sync", "gaia", "--rate-limit", "nan"],
+        ["sync", "gaia", "--rate-limit-rps", "-1"],
+        ["sync", "gaia", "--rate-limit-rps", "nan"],
         ["sync", "gaia", "--workers", "0"],
         ["sync", "gaia", "--hats-split-rows", "0"],
         ["sync", "gaia", "--fresh-after", "-1"],
         ["sync", "gaia", "--min-free-gib", "-1"],
         ["project-hats", "src", "out", "--columns", "ra", "--hats-split-rows", "0"],
-        ["project-hats", "src", "out", "--columns", "ra", "--rate-limit", "-0.5"],
+        ["project-hats", "src", "out", "--columns", "ra", "--rate-limit-rps", "-0.5"],
         ["convert", "in.fits", "out.hats", "--batch-rows", "0"],
         ["convert", "in.fits", "out.hats", "--hats-split-rows", "-3"],
         ["convert", "in.fits", "out.hats", "--hats-max-order", "30"],
@@ -154,11 +154,11 @@ def _remote_hats_source() -> CatalogueSource:
         ({"workers": 0}, "workers"),
         ({"workers": 1.5}, "workers"),
         ({"page_size": 0}, "page_size"),
-        ({"hats_threshold": -1}, "hats_threshold"),
+        ({"hats_split_rows": -1}, "hats_split_rows"),
         ({"rate_limit_rps": -1.0}, "rate_limit_rps"),
         ({"rate_limit_rps": math.nan}, "rate_limit_rps"),
         ({"fresh_after": -0.1}, "fresh_after"),
-        ({"min_free_gb": math.inf}, "min_free_gb"),
+        ({"min_free_gib": math.inf}, "min_free_gib"),
     ],
 )
 def test_sync_catalogue_validates_options_before_io(tmp_path, kwargs, message):
@@ -210,7 +210,7 @@ def test_sync_catalogue_output_dir_headroom_names_the_output_directory(tmp_path,
 
     labels = []
 
-    def fake_headroom(path, min_free_gb, label):
+    def fake_headroom(path, min_free_gib, label):
         labels.append(label)
         raise RuntimeError("stop")
 

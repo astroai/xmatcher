@@ -1,4 +1,4 @@
-"""``find="best"`` resolves exact-duplicate counterparts identically on every engine."""
+"""``matches="best"`` resolves exact-duplicate counterparts identically on every engine."""
 
 import numpy as np
 import polars as pl
@@ -49,16 +49,20 @@ def _frames():
     return left.with_row_index("lid"), right, expected
 
 
-@pytest.mark.parametrize("matcher", ["sky", "skyerr", "skyellipse"])
+@pytest.mark.parametrize(
+    "match_method", ["angular-separation", "scaled-positional-errors", "error-ellipse"]
+)
 @pytest.mark.parametrize("engine", _ENGINES)
-def test_best_ties_go_to_lowest_right_index(engine, matcher):
+def test_best_ties_go_to_lowest_right_index(engine, match_method):
     if engine == "torchsky":
         if not _torchsky.installed():
             pytest.skip("torchsky not installed")
-        if matcher == "skyellipse":
-            pytest.skip("torchsky has no skyellipse")
+        if match_method == "error-ellipse":
+            pytest.skip("torchsky has no error-ellipse")
     left, right, expected = _frames()
-    spec = MatchSpec(radius_arcsec=2.0, matcher=matcher, find="best", max_error=5.0)
+    spec = MatchSpec(
+        radius_arcsec=2.0, match_method=match_method, matches="best", max_normalized_offset=5.0
+    )
     result = (
         sky_match(_src("L"), _src("R"), left.lazy(), right.lazy(), spec, engine=engine)
         .collect()

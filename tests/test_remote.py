@@ -82,9 +82,9 @@ def test_target_epoch_forces_remote_space_motion_columns(cm, monkeypatch):
         "gaia_esa",
         "gaia_esa",
         spec=MatchSpec(target_epoch=2025.0),
-        ra=10.0,
-        dec=5.0,
-        radius_deg=0.01,
+        cone_ra_deg=10.0,
+        cone_dec_deg=5.0,
+        cone_radius_deg=0.01,
     )
 
     cm._download_remote(src, req, side=1, columns=["source_id"])
@@ -115,10 +115,10 @@ def test_target_epoch_skyellipse_forces_remote_astrometric_covariance(cm, monkey
     req = MatchRequest(
         "gaia_esa",
         "gaia_esa",
-        spec=MatchSpec(target_epoch=2025.0, matcher="skyellipse"),
-        ra=10.0,
-        dec=5.0,
-        radius_deg=0.01,
+        spec=MatchSpec(target_epoch=2025.0, match_method="error-ellipse"),
+        cone_ra_deg=10.0,
+        cone_dec_deg=5.0,
+        cone_radius_deg=0.01,
     )
 
     cm._download_remote(src, req, side=1, columns=["source_id"])
@@ -150,9 +150,9 @@ def test_target_epoch_bypasses_unpropagated_tap_self_join(cm, monkeypatch):
         "gaia_esa",
         "gaia_esa",
         spec=MatchSpec(target_epoch=2025.0),
-        ra=10.0,
-        dec=5.0,
-        radius_deg=0.01,
+        cone_ra_deg=10.0,
+        cone_dec_deg=5.0,
+        cone_radius_deg=0.01,
     )
     downloads = []
 
@@ -181,9 +181,9 @@ def test_target_epoch_bypasses_unpropagated_cds_xmatch(cm, monkeypatch):
         pl.DataFrame({"ra": [10.0], "dec": [5.0]}),
         "gaia_cds",
         spec=MatchSpec(target_epoch=2025.0),
-        ra=10.0,
-        dec=5.0,
-        radius_deg=0.01,
+        cone_ra_deg=10.0,
+        cone_dec_deg=5.0,
+        cone_radius_deg=0.01,
     )
     downloads = []
 
@@ -373,7 +373,7 @@ def test_tap_self_join_builds_query_and_parses(monkeypatch):
         access_identifier="t2",
         default_columns=["ra", "dec"],
     )
-    out = rt.tap_self_join(s1, s2, MatchSpec(radius_arcsec=1.0, find="all"))
+    out = rt.tap_self_join(s1, s2, MatchSpec(radius_arcsec=1.0, matches="all"))
     assert "CONTAINS" in captured["query"]
     assert 'AS "sep_arcsec"' in captured["query"]
     assert out.height == 1
@@ -410,7 +410,7 @@ def test_cds_xmatch_local_remote_rejoins_on_surrogate_id(monkeypatch):
     local = pl.DataFrame({"ra": [10.0, 80.0], "dec": [5.0, 5.0], "my_id": [101, 102]})
 
     out = rc.cds_xmatch_local_remote(
-        local_src, remote_src, local.lazy(), MatchSpec(radius_arcsec=2.0, find="all")
+        local_src, remote_src, local.lazy(), MatchSpec(radius_arcsec=2.0, matches="all")
     )
     assert out.height == 1
     assert out["my_id"][0] == 101  # original local column preserved
@@ -453,7 +453,7 @@ def test_cds_xmatch_local_remote_avoids_local_surrogate_column_collision(monkeyp
     )
 
     out = rc.cds_xmatch_local_remote(
-        local_src, remote_src, local.lazy(), MatchSpec(radius_arcsec=2.0, find="all")
+        local_src, remote_src, local.lazy(), MatchSpec(radius_arcsec=2.0, matches="all")
     )
 
     assert out.height == 1
@@ -465,10 +465,10 @@ def test_cds_xmatch_local_remote_avoids_local_surrogate_column_collision(monkeyp
     "spec",
     [
         MatchSpec(radius_arcsec=1.0),
-        MatchSpec(radius_arcsec=1.0, find="all", matcher="skyerr"),
-        MatchSpec(radius_arcsec=1.0, find="all", join_type="1or2"),
-        MatchSpec(radius_arcsec=1.0, find="all", prior_columns=["mag"]),
-        MatchSpec(radius_arcsec=1.0, find="all", probabilistic=True),
+        MatchSpec(radius_arcsec=1.0, matches="all", match_method="scaled-positional-errors"),
+        MatchSpec(radius_arcsec=1.0, matches="all", keep_rows="all-sources"),
+        MatchSpec(radius_arcsec=1.0, matches="all", prior_columns=["mag"]),
+        MatchSpec(radius_arcsec=1.0, matches="all", probabilistic=True),
     ],
 )
 def test_tap_self_join_rejects_unsupported_semantics_before_network(monkeypatch, spec):
@@ -624,7 +624,7 @@ def test_tap_self_join_without_default_columns_keeps_every_column(monkeypatch):
         )
         for name in ("t1", "t2")
     ]
-    rt.tap_self_join(*sources, MatchSpec(radius_arcsec=1.0, find="all"))
+    rt.tap_self_join(*sources, MatchSpec(radius_arcsec=1.0, matches="all"))
     query = captured["query"]
     for fragment in ('a."g" AS "g"', 'b."w1" AS "w1"', 'b."id" AS "id_2"', 'b."ra" AS "ra_2"'):
         assert fragment in query
@@ -687,13 +687,13 @@ def _vizier(monkeypatch, answer):
 
 
 @pytest.mark.parametrize("columns", [None, ["Source"]])
-@pytest.mark.parametrize("join_type, rows", [("1and2", 0), ("all1", 2)])
+@pytest.mark.parametrize("keep_rows, rows", [("matched", 0), ("all-from-1", 2)])
 def test_a_vizier_region_without_rows_is_an_empty_catalogue(
-    cm, monkeypatch, columns, join_type, rows
+    cm, monkeypatch, columns, keep_rows, rows
 ):
     src = _vizier(monkeypatch, lambda center: [])
     local = pl.DataFrame({"id": [1, 2], "ra": [10.0, 200.0], "dec": [5.0, 5.0]})
-    out = cm.crossmatch(local, src, join_type=join_type, engine="fast", columns_2=columns)
+    out = cm.crossmatch(local, src, keep_rows=keep_rows, engine="fast", columns_2=columns)
     assert out.height == rows
     assert {"RA_ICRS", "DE_ICRS", "sep_arcsec", *(columns or [])} <= set(out.columns)
 
@@ -808,9 +808,11 @@ def _cone_radii(cm, monkeypatch, spec, rows, **remote_overrides):
 _GAIA_ROWS = pl.DataFrame({"ra": [42.0], "dec": [5.0], "ref_epoch": [2016.0]})
 
 
-@pytest.mark.parametrize("matcher", ["skyerr", "skyellipse"])
-def test_remote_uncertainty_match_downloads_within_the_radius_ceiling(cm, monkeypatch, matcher):
-    spec = MatchSpec(matcher=matcher, radius_arcsec=2.0)
+@pytest.mark.parametrize("match_method", ["scaled-positional-errors", "error-ellipse"])
+def test_remote_uncertainty_match_downloads_within_the_radius_ceiling(
+    cm, monkeypatch, match_method
+):
+    spec = MatchSpec(match_method=match_method, radius_arcsec=2.0)
     assert _cone_radii(cm, monkeypatch, spec, _GAIA_ROWS) == [pytest.approx(2.0, abs=0.1)]
 
 
@@ -867,14 +869,14 @@ def _route_cases(tmp_path):
         ("spill", left, left, {"memory_budget_bytes": 1024}),
         ("hats-native", frame, str(tree), {}),
         ("local", frame, str(tree), {"id_join": True, "id_column_1": "id", "id_column_2": "id"}),
-        ("cds-xmatch", frame, "xmatch", {"find": "all"}),
-        ("download", frame, "xmatch", {"find": "all", "diagnostics": True}),
-        ("download", frame, "xmatch", {"find": "all", "columns_1": "ra,dec"}),
-        ("download", frame, "xmatch", {}),  # find="best" is not a service-side match
-        ("download", frame, "gaia_cds", {"find": "all"}),
-        ("tap-self-join", "gaia_esa", "gaia_esa", {"find": "all"}),
-        ("download", "gaia_esa", "gaia_esa", {"find": "unique"}),
-        ("download", "gaia_esa", "gaia_cds", {"find": "all"}),
+        ("cds-xmatch", frame, "xmatch", {"matches": "all"}),
+        ("download", frame, "xmatch", {"matches": "all", "diagnostics": True}),
+        ("download", frame, "xmatch", {"matches": "all", "columns_1": "ra,dec"}),
+        ("download", frame, "xmatch", {}),  # matches="best" is not a service-side match
+        ("download", frame, "gaia_cds", {"matches": "all"}),
+        ("tap-self-join", "gaia_esa", "gaia_esa", {"matches": "all"}),
+        ("download", "gaia_esa", "gaia_esa", {"matches": "unique"}),
+        ("download", "gaia_esa", "gaia_cds", {"matches": "all"}),
     ]
 
 

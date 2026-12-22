@@ -152,7 +152,7 @@ def match_to_output(
     *,
     right_suffix: str = "_2",
     source_tags: bool = False,
-    hats_threshold: int = 100_000,
+    hats_split_rows: int = 100_000,
     progress_cb: Callable[[str], None] | None = None,
     resumable: bool = True,
 ) -> dict[str, int]:
@@ -167,7 +167,7 @@ def match_to_output(
 
     A ``.hats`` output is the Parquet result converted by the streaming HATS
     writer of :func:`xmatcher.convert.convert`, with batches sized from the
-    budget and partitions of at most ``hats_threshold`` rows.  Rows of an
+    budget and partitions of at most ``hats_split_rows`` rows.  Rows of an
     outer join without a catalogue-1 position are placed by catalogue 2's
     (``_union_ra``/``_union_dec``, as the in-memory writer does).
     """
@@ -254,7 +254,7 @@ def match_to_output(
         left_count = left_lf.select(pl.len()).collect(engine="streaming").item()
         right_count = right_lf.select(pl.len()).collect(engine="streaming").item()
         report("Bounded-memory match: partitioning the inputs")
-        outer = req.spec.join_type in {"1or2", "all"}
+        outer = req.spec.keep_rows == "all-sources"
         for count, other, lf, target, src, row in (
             (left_count, right_count, left_lf, left_dir, src1, _LEFT_ROW),
             (right_count, left_count, right_lf, right_dir, src2, _RIGHT_ROW),
@@ -335,7 +335,7 @@ def match_to_output(
 
         report("Bounded-memory match: writing the output")
         canonical = _canonical_pairs(pl.scan_parquet(fragments), effective_spec)
-        if effective_spec.join_type in {"1or2", "all"}:
+        if effective_spec.keep_rows == "all-sources":
             canonical_path = root / "canonical.parquet"
             canonical.sink_parquet(canonical_path, engine="streaming")
             result_lf = _outer_result(
@@ -361,7 +361,7 @@ def match_to_output(
                 catalogue2,
                 req,
                 right_suffix,
-                hats_threshold,
+                hats_split_rows,
             )
         else:
             io_utils.write_frame(result_lf, temp_out)
@@ -421,7 +421,7 @@ def _required_columns(
 ) -> list[str]:
     requested = list(overrides.columns) if overrides.columns else list(schema_names)
     required = match_columns(src, spec, side=side)
-    if spec.target_epoch is not None and spec.matcher == "skyerr":
+    if spec.target_epoch is not None and spec.match_method == "scaled-positional-errors":
         # The epoch-propagated covariance reads the five-parameter terms.
         required.update(dict.fromkeys((src.astrometric_covariance_columns or {}).values(), ""))
     if spec.pm_prior and spec.pm_prior_magnitude_column in schema_names:
@@ -459,14 +459,14 @@ def _prepare_inputs(
                 lf,
                 src,
                 spec.target_epoch,
-                matcher=spec.matcher,
+                match_method=spec.match_method,
                 pm_prior=spec.pm_prior,
                 magnitude_column=spec.pm_prior_magnitude_column,
                 require_motion=spec.require_motion,
             )
             for lf, src in ((lf1, src1), (lf2, src2))
         )
-    if spec.matcher == "sky":
+    if spec.match_method == "angular-separation":
         return spec, lf1, lf2, float(spec.radius_arcsec)
 
     lf1 = _with_sigma(lf1, src1, _LEFT_SIGMA, aligned=spec.target_epoch is not None)
@@ -475,8 +475,8 @@ def _prepare_inputs(
     _validate_sigma(lf2, _RIGHT_SIGMA, src2)
     max_left = lf1.select(pl.col(_LEFT_SIGMA).max()).collect(engine="streaming").item()
     max_right = lf2.select(pl.col(_RIGHT_SIGMA).max()).collect(engine="streaming").item()
-    max_halo = spec.max_error * (float(max_left or 0.0) + float(max_right or 0.0))
-    # Hard ceiling: skyerr may only narrow the requested radius (matches fast/torchsky/zone).
+    max_halo = spec.max_normalized_offset * (float(max_left or 0.0) + float(max_right or 0.0))
+    # Hard ceiling: scaled-positional-errors may only narrow the requested radius (matches fast/torchsky/zone).
     if spec.radius_arcsec is not None:
         max_halo = min(max_halo, float(spec.radius_arcsec))
     return spec, lf1, lf2, max_halo
@@ -638,7 +638,11 @@ def _pair_slices(counts: np.ndarray, max_pairs: int) -> Iterable[tuple[int, int,
 
 def _candidate_find(spec: MatchSpec) -> str:
     """The candidates a zone pair keeps: every pair, or each batch's best."""
-    return "all" if spec.find == "all" or spec.matcher == "skyerr" else "best"
+    return (
+        "all"
+        if spec.matches == "all" or spec.match_method == "scaled-positional-errors"
+        else "best"
+    )
 
 
 def _estimate_candidates(
@@ -729,7 +733,7 @@ def _check_candidate_room(
     Ordering them holds them in memory: beyond ``limit`` (the memory budget,
     or one pair's bytes when a pair alone exceeds it) that is a warning.
     """
-    copies = 2 if spec.join_type in {"1or2", "all"} else 1
+    copies = 2 if spec.keep_rows == "all-sources" else 1
     needs = {root: size * copies, out.parent: size * (2 if hats else 1)}
     devices: dict[int, tuple[Path, int]] = {}
     for path, need in needs.items():
@@ -786,14 +790,14 @@ def _match_partition_pair(
     pair_bpr = left_bpr + right_bpr + 24
 
     # Up to a quarter of the budget holds each side's rows, the rest their pairs.
-    find = _candidate_find(spec)
+    matches = _candidate_find(spec)
     share = budget // 4
     left_batch_rows = max(1, min(share, budget - right_bpr - pair_bpr) // left_bpr)
     left_bytes = left_batch_rows * left_bpr
     right_batch_rows = max(1, min(share, budget - left_bytes - pair_bpr) // right_bpr)
     max_pairs = max(1, (budget - left_bytes - right_batch_rows * right_bpr) // pair_bpr)
     # A single left row can pair with every right row of a batch.
-    if find == "all":
+    if matches == "all":
         right_batch_rows = min(right_batch_rows, max_pairs)
     else:
         left_batch_rows = min(left_batch_rows, max_pairs)
@@ -803,10 +807,10 @@ def _match_partition_pair(
 
     candidate_spec = dataclasses.replace(
         spec,
-        matcher="sky",
+        match_method="angular-separation",
         radius_arcsec=max_halo_arcsec,
-        find=find,
-        join_type="1and2",
+        matches=matches,
+        keep_rows="matched",
         prior_columns=[],
         # Positions (and the drift prior) were aligned before spatial staging.
         target_epoch=None,
@@ -823,7 +827,7 @@ def _match_partition_pair(
                 .collect(engine="streaming")
             )
             parts: Iterable[tuple[int, int, int]] = [(0, left_len, left_len)]
-            if find == "all":
+            if matches == "all":
                 counts = _pair_counts(left, right, src1, src2, max_halo_arcsec)
                 parts = _pair_slices(counts, max_pairs)
             for start, length, pairs in parts:
@@ -843,8 +847,10 @@ def _match_partition_pair(
                     engine=engine,
                     right_suffix=right_suffix,
                 ).collect()
-                if spec.matcher == "skyerr":
-                    limit = spec.max_error * (pl.col(_LEFT_SIGMA) + pl.col(_RIGHT_SIGMA))
+                if spec.match_method == "scaled-positional-errors":
+                    limit = spec.max_normalized_offset * (
+                        pl.col(_LEFT_SIGMA) + pl.col(_RIGHT_SIGMA)
+                    )
                     if spec.radius_arcsec is not None:
                         # Rank like the in-memory engines: θ / min(N·σ_pair, R).
                         limit = pl.min_horizontal(limit, pl.lit(float(spec.radius_arcsec)))
@@ -898,7 +904,11 @@ def _write_empty_candidate(
         .head(0)
     )
     empty_spec = dataclasses.replace(
-        spec, matcher="sky", radius_arcsec=max_halo_arcsec, find="all", join_type="1and2"
+        spec,
+        match_method="angular-separation",
+        radius_arcsec=max_halo_arcsec,
+        matches="all",
+        keep_rows="matched",
     )
     empty = sky_match(
         src1,
@@ -933,14 +943,14 @@ def _write_hats(
     src2: CatalogueSource,
     req: MatchRequest,
     right_suffix: str,
-    hats_threshold: int,
+    hats_split_rows: int,
 ) -> None:
     """Write the result as a HATS tree: staged as Parquet, then converted in batches."""
     from .convert import convert  # noqa: PLC0415 - convert imports the matchers
 
     assert src1.ra_column and src1.dec_column and src2.ra_column and src2.dec_column
     ra, dec = src1.ra_column, src1.dec_column
-    if req.spec.join_type in {"1or2", "all"}:
+    if req.spec.keep_rows == "all-sources":
         _, rename = _result_names(left_lf, right_lf, right_suffix)
         fallback = [
             (
@@ -959,7 +969,7 @@ def _write_hats(
         out,
         ra_column=ra,
         dec_column=dec,
-        hats_max_rows=hats_threshold,
+        hats_split_rows=hats_split_rows,
         batch_rows=batch_rows,
         spill_rows=max(batch_rows, budget // (2 * row)),
         overwrite=True,
@@ -971,7 +981,7 @@ def _write_hats(
 def _canonical_pairs(lf: pl.LazyFrame, spec: MatchSpec) -> pl.LazyFrame:
     pair_order = [_LEFT_ROW, _RIGHT_ROW, _RANK, "sep_arcsec"]
     lf = lf.sort(pair_order).unique(subset=[_LEFT_ROW, _RIGHT_ROW], keep="first")
-    if spec.find == "best":
+    if spec.matches == "best":
         lf = lf.sort([_LEFT_ROW, _RANK, "sep_arcsec", _RIGHT_ROW]).unique(
             subset=[_LEFT_ROW], keep="first"
         )

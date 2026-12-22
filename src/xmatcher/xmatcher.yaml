@@ -1404,7 +1404,7 @@ catalogues:
     id_column: "coadd_object_id"
     default_columns: ["coadd_object_id", "ra", "dec", "mag_auto_g", "mag_auto_r", "mag_auto_i", "mag_auto_z", "magerr_auto_g", "magerr_auto_r", "magerr_auto_i", "magerr_auto_z"]
     # DES DR2 publishes no single position-error column; the 0.1" floor below
-    # is the declared input model for skyerr.
+    # is the declared input model for scaled-positional-errors.
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.1
 

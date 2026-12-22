@@ -14,9 +14,9 @@ tables are Polars and Arrow throughout.
 - **Inputs.** Parquet, CSV/TSV, FITS and HATS trees on disk; named catalogues
   served by TAP and VizieR (`gaia`, `ps1`, `allwise`, ...); HATS trees over
   HTTPS, S3 and Hugging Face, mirrored into a local cache.
-- **Matchers.** Fixed radius (`sky`), per-source errors (`skyerr`), error
-  ellipses (`skyellipse`), Sutherland & Saunders likelihood ratios with
-  magnitude or colour terms (`lr`), N-way Bayesian association, machine-learned
+- **Matchers.** Fixed radius (`angular-separation`), per-source errors (`scaled-positional-errors`), error
+  ellipses (`error-ellipse`), Sutherland & Saunders likelihood ratios with
+  magnitude or colour terms (`likelihood-ratio`), N-way Bayesian association, machine-learned
   scores (`ml`, `xgb`), and Friends-of-Friends grouping.
 - **Selection.** The best counterpart of each source, every counterpart, a
   one-to-one assignment (`unique`), or only mutual best pairs (`mutual`, as
@@ -53,7 +53,7 @@ extras, the Pixi developer environment and platform notes.
 Match two local catalogues within 1.5″, keeping the best counterpart:
 
 ```bash
-xmatcher match optical.parquet infrared.csv --match-radius-arcsec 1.5 -o matched.parquet
+xmatcher match optical.parquet infrared.csv --radius-arcsec 1.5 -o matched.parquet
 ```
 
 Each output row holds both sources' columns (clashing names from the second
@@ -64,7 +64,7 @@ the Gaia rows around your targets over TAP, in a few cones when the targets
 are spread over the sky.
 
 ```bash
-xmatcher match targets.csv gaia --match-radius-arcsec 1.0 \
+xmatcher match targets.csv gaia --radius-arcsec 1.0 \
   --keep-rows all-from-1 -o targets_gaia.parquet
 ```
 
@@ -88,8 +88,8 @@ matches = cm.crossmatch("optical.parquet", "infrared.csv", radius_arcsec=1.5)
 print(matches.select("id", "wid", "sep_arcsec"))
 ```
 
-`crossmatch` returns a Polars DataFrame. The same call takes `matcher=`,
-`engine=`, `join_type=`, `target_epoch=` and the other options of the command
+`crossmatch` returns a Polars DataFrame. The same call takes `match_method=`,
+`engine=`, `keep_rows=`, `target_epoch=` and the other options of the command
 line; see the [API reference](https://github.com/astroai/xmatcher/blob/main/docs/api.md).
 
 ## Engines
@@ -98,7 +98,7 @@ line; see the [API reference](https://github.com/astroai/xmatcher/blob/main/docs
 |---|---|---|
 | `auto` (default) | One machine | `fast` |
 | `fast` | In memory, one machine | Most pairwise matches |
-| `torchsky` | In memory, one machine | torchsky's `crossmatch_sky` directly (`sky` and `skyerr` only) |
+| `torchsky` | In memory, one machine | torchsky's `crossmatch_sky` directly (`angular-separation` and `scaled-positional-errors` only) |
 | `astropy`, `stilts` | One machine | Astropy's or STILTS's own matching, as reference engines |
 | `ray` | Ray cluster | Pairwise matches spread over a cluster's CPUs (both inputs must fit in the driver's memory) |
 | `ray-union` | Ray cluster, HATS inputs | Full outer join of many surveys |

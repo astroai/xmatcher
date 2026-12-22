@@ -23,10 +23,10 @@ def test_every_limit_names_a_known_feature_with_a_reason():
 
 
 def test_first_gap_names_the_feature_value_and_reason():
-    gap = capabilities.first_gap("spill", capabilities.spec_features(MatchSpec(find="unique")))
-    assert gap is not None and (gap.feature, gap.value) == ("find", "unique")
+    gap = capabilities.first_gap("spill", capabilities.spec_features(MatchSpec(matches="unique")))
+    assert gap is not None and (gap.feature, gap.value) == ("matches", "unique")
     assert gap.message() == (
-        "bounded-memory matching cannot honor find='unique': unique and mutual are "
+        "bounded-memory matching cannot honor matches='unique': unique and mutual are "
         "one-to-one over the whole candidate set"
     )
     assert capabilities.first_gap("spill", capabilities.spec_features(MatchSpec())) is None
@@ -36,21 +36,23 @@ def test_first_gap_names_the_feature_value_and_reason():
 
 @pytest.mark.parametrize("path", ["stilts", "astropy", "ray"])
 def test_an_engine_is_never_substituted_for_the_one_asked_for(path):
-    with pytest.raises(OptionError, match=f"engine='{path}' cannot honor matcher='lr'"):
-        capabilities.require(path, {"matcher": "lr"})
+    with pytest.raises(
+        OptionError, match=f"engine='{path}' cannot honor match_method='likelihood-ratio'"
+    ):
+        capabilities.require(path, {"match_method": "likelihood-ratio"})
 
 
 def test_hard_gaps_raise_and_reroutes_are_logged(caplog):
-    with pytest.raises(OptionError, match="cannot honor find='unique'"):
-        capabilities.reroutes("spill", {"find": "unique"})
+    with pytest.raises(OptionError, match="cannot honor matches='unique'"):
+        capabilities.reroutes("spill", {"matches": "unique"})
     with caplog.at_level(logging.INFO, logger="xmatcher.capabilities"):
         assert capabilities.reroutes("cds-server", capabilities.spec_features(MatchSpec()))
-    assert "CDS XMatch cannot honor find='best'" in caplog.text
-    assert not capabilities.reroutes("cds-server", {"find": "all"})
+    assert "CDS XMatch cannot honor matches='best'" in caplog.text
+    assert not capabilities.reroutes("cds-server", {"matches": "all"})
 
 
 def test_server_side_refusal_names_the_requested_find_mode():
-    """The CDS and TAP guards said find='best' whatever the mode asked for."""
+    """The CDS and TAP guards said matches='best' whatever the mode asked for."""
     import polars as pl
 
     import xmatcher.remote_cds as rc
@@ -58,12 +60,12 @@ def test_server_side_refusal_names_the_requested_find_mode():
 
     local = CatalogueSource(name="local", is_local=True, ra_column="ra", dec_column="dec")
     remote = CatalogueSource(name="viz", is_local=False, access_identifier="I/355/gaiadr3")
-    with pytest.raises(CrossMatchError, match="CDS XMatch cannot honor find='unique'"):
+    with pytest.raises(CrossMatchError, match="CDS XMatch cannot honor matches='unique'"):
         rc.cds_xmatch_local_remote(
             local,
             remote,
             pl.DataFrame({"ra": [1.0], "dec": [0.0]}).lazy(),
-            MatchSpec(radius_arcsec=1.0, find="unique"),
+            MatchSpec(radius_arcsec=1.0, matches="unique"),
         )
 
 
@@ -84,7 +86,7 @@ def test_method_path(method, engine, path):
 
 
 def test_ray_anchor_writes_a_left_join(tmp_path, monkeypatch):
-    """ray-anchor takes join_type='all1' (refused before, although it writes
+    """ray-anchor takes keep_rows='all-from-1' (refused before, although it writes
     a left join) and refuses inner and full-outer joins (accepted before and
     written as a left join)."""
     pytest.importorskip("ray")
@@ -98,21 +100,21 @@ def test_ray_anchor_writes_a_left_join(tmp_path, monkeypatch):
     for path in cats:
         pl.DataFrame({"id": [1], "ra": [10.0], "dec": [0.0]}).write_parquet(path)
     out = tmp_path / "out.hats"
-    for params in ({}, {"join_type": "all1"}):
+    for params in ({}, {"keep_rows": "all-from-1"}):
         with pytest.raises(CrossMatchError, match="validated"):
             CrossMatch().anchor_match(cats, output_file=out, **params)
-    for join in ("1and2", "1or2", "all"):
-        with pytest.raises(CrossMatchError, match=f"cannot honor join_type='{join}'"):
-            CrossMatch().anchor_match(cats, output_file=out, join_type=join)
+    for join in ("matched", "all-sources"):
+        with pytest.raises(CrossMatchError, match=f"cannot honor keep_rows='{join}'"):
+            CrossMatch().anchor_match(cats, output_file=out, keep_rows=join)
     with pytest.raises(CrossMatchError, match="keeps the best counterpart per survey"):
-        CrossMatch().anchor_match(cats, output_file=out, find="all")
+        CrossMatch().anchor_match(cats, output_file=out, matches="all")
 
 
 @pytest.mark.parametrize(
     "params",
     [
         {"columns_1": ["ra", "dec"]},
-        {"ra": 10.0, "dec": 0.0, "radius_deg": 0.1},
+        {"cone_ra_deg": 10.0, "cone_dec_deg": 0.0, "cone_radius_deg": 0.1},
         {"memory_budget_bytes": 4096},
     ],
 )
@@ -136,20 +138,22 @@ def _option_error_cases(tmp_path):
     cm = CrossMatch()
     hats = str(tmp_path / "out.hats")
     return {
-        "capability gate": lambda: capabilities.require("spill", {"find": "unique"}),
+        "capability gate": lambda: capabilities.require("spill", {"matches": "unique"}),
         "engine without the matcher": lambda: capabilities.require(
-            "stilts", {"matcher": "skyellipse"}
+            "stilts", {"match_method": "error-ellipse"}
         ),
         "check_match_params": lambda: cm.crossmatch_multi(["a.csv", "b.csv"], pairwise_epochs=True),
-        "union join_type": lambda: cm.union_match(["a.csv", "b.csv"], join_type="1and2"),
-        "nway filter_expr": lambda: cm.nway_match(["a.csv", "b.csv"], filter_expr="sep_arcsec < 1"),
+        "union keep_rows": lambda: cm.union_match(["a.csv", "b.csv"], keep_rows="matched"),
+        "nway post_match_filter": lambda: cm.nway_match(
+            ["a.csv", "b.csv"], post_match_filter="sep_arcsec < 1"
+        ),
         "ray-anchor output": lambda: cm.anchor_match(["a.csv", "b.csv"]),
         "ray-anchor lazy": lambda: cm.anchor_match(["a.csv", "b.csv"], hats, lazy=True),
         "ray-anchor vos output": lambda: cm.anchor_match(["a.csv", "b.csv"], "vos:x/out.hats"),
         "anchor_partitions": lambda: cm.union_match(["a.csv", "b.csv"], anchor_partitions=[1]),
         "ray-union output": lambda: cm.union_match(["a.csv", "b.csv"], engine="ray-union"),
         "ray-union find": lambda: cm.union_match(
-            ["a.csv", "b.csv"], hats, engine="ray-union", find="best"
+            ["a.csv", "b.csv"], hats, engine="ray-union", matches="best"
         ),
     }
 
@@ -160,8 +164,8 @@ def _option_error_cases(tmp_path):
         "capability gate",
         "engine without the matcher",
         "check_match_params",
-        "union join_type",
-        "nway filter_expr",
+        "union keep_rows",
+        "nway post_match_filter",
         "ray-anchor output",
         "ray-anchor lazy",
         "ray-anchor vos output",
@@ -192,7 +196,7 @@ def test_union_auto_route_is_one_decision(monkeypatch):
     assert not capabilities.remote_union([remote, local], {})
     assert not capabilities.remote_union([remote, remote], {"engine": "fast"})
     assert not capabilities.remote_union(
-        [remote, remote], {"ra": 1.0, "dec": 0.0, "radius_deg": 0.1}
+        [remote, remote], {"cone_ra_deg": 1.0, "cone_dec_deg": 0.0, "cone_radius_deg": 0.1}
     )
 
     monkeypatch.setattr(capabilities, "remote_union", lambda sources, params: True)

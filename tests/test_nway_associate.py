@@ -1,4 +1,4 @@
-"""N-way association through torchsky ``associate_many`` (nway_match, matcher='lr')."""
+"""N-way association through torchsky ``associate_many`` (nway_match, match_method='likelihood-ratio')."""
 
 from __future__ import annotations
 
@@ -70,9 +70,9 @@ def test_photometric_terms_raise_nway_map_accuracy():
     for name, extra in (
         ("plain", {}),
         ("mag", {"lr_magnitude_column": "mag"}),
-        ("colour", {"lr_magnitude_column": "mag", "lr_color_column": "mag"}),
+        ("colour", {"lr_magnitude_column": "mag", "lr_primary_magnitude_column": "mag"}),
     ):
-        result = cm.nway_match(frames, radius_arcsec=30.0, find="best", **_ERRORS, **extra)
+        result = cm.nway_match(frames, radius_arcsec=30.0, matches="best", **_ERRORS, **extra)
         assert result is not None
         acc[name] = _map_accuracy(result, truth)
     # Same direction as torchsky's injected scene: photometry fixes MAP triples
@@ -88,14 +88,14 @@ def test_lr_with_three_catalogues_is_one_nway_association():
     result = cm.crossmatch_multi(
         frames,
         radius_arcsec=30.0,
-        matcher="lr",
+        match_method="likelihood-ratio",
         lr_magnitude_column="mag",
-        lr_q=0.7,
+        lr_counterpart_fraction=0.7,
         engine="fast",
         **_ERRORS,
     )
     assert result is not None
-    # find="best" (the default): one MAP row per primary with a counterpart.
+    # matches="best" (the default): one MAP row per primary with a counterpart.
     assert result["id"].is_unique().all()
     assert result["nway_best"].all()
     reliability = result["reliability"].to_numpy()
@@ -106,10 +106,10 @@ def test_lr_with_three_catalogues_is_one_nway_association():
     every = cm.crossmatch_multi(
         frames,
         radius_arcsec=30.0,
-        matcher="lr",
+        match_method="likelihood-ratio",
         lr_magnitude_column="mag",
-        lr_q=0.7,
-        find="all",
+        lr_counterpart_fraction=0.7,
+        matches="all",
         **_ERRORS,
     )
     assert every is not None
@@ -121,10 +121,10 @@ def test_lr_with_three_catalogues_is_one_nway_association():
     with_unmatched = cm.crossmatch_multi(
         frames,
         radius_arcsec=30.0,
-        matcher="lr",
+        match_method="likelihood-ratio",
         lr_magnitude_column="mag",
-        lr_q=0.7,
-        join_type="all1",
+        lr_counterpart_fraction=0.7,
+        keep_rows="all-from-1",
         **_ERRORS,
     )
     assert with_unmatched is not None
@@ -137,20 +137,26 @@ def test_lr_with_three_catalogues_is_one_nway_association():
 def test_lr_with_three_catalogues_fails_closed():
     frames, _ = _scene(seed=4, n=40, n_bg=100)
     cm = CrossMatch()
-    with pytest.raises(CrossMatchError, match="join_type"):
-        cm.crossmatch_multi(
-            frames, matcher="lr", lr_magnitude_column="mag", join_type="1or2", **_ERRORS
-        )
-    with pytest.raises(CrossMatchError, match="every secondary"):
-        cm.crossmatch_multi(frames, matcher="lr", lr_magnitude_column_2="mag", **_ERRORS)
-    with pytest.raises(CrossMatchError, match="positional errors"):
-        cm.crossmatch_multi(frames, matcher="lr", lr_magnitude_column="mag")
-    with pytest.raises(CrossMatchError, match="lr_color_column"):
+    with pytest.raises(CrossMatchError, match="keep_rows"):
         cm.crossmatch_multi(
             frames,
-            matcher="lr",
+            match_method="likelihood-ratio",
             lr_magnitude_column="mag",
-            lr_color_column="nope",
+            keep_rows="all-sources",
+            **_ERRORS,
+        )
+    with pytest.raises(CrossMatchError, match="every secondary"):
+        cm.crossmatch_multi(
+            frames, match_method="likelihood-ratio", lr_magnitude_column_2="mag", **_ERRORS
+        )
+    with pytest.raises(CrossMatchError, match="positional errors"):
+        cm.crossmatch_multi(frames, match_method="likelihood-ratio", lr_magnitude_column="mag")
+    with pytest.raises(CrossMatchError, match="lr_primary_magnitude_column"):
+        cm.crossmatch_multi(
+            frames,
+            match_method="likelihood-ratio",
+            lr_magnitude_column="mag",
+            lr_primary_magnitude_column="nope",
             **_ERRORS,
         )
 
@@ -158,10 +164,16 @@ def test_lr_with_three_catalogues_fails_closed():
 def test_nway_with_two_catalogues_equals_pairwise_lr():
     frames, _ = _scene(seed=5, n=300, n_bg=2400, keep=(0.7,))
     cm = CrossMatch()
-    common = dict(radius_arcsec=30.0, lr_magnitude_column="mag", lr_q=0.7)
+    common = dict(radius_arcsec=30.0, lr_magnitude_column="mag", lr_counterpart_fraction=0.7)
     errors = {k: v for k, v in _ERRORS.items() if not k.endswith("_3")}
     pair = cm.crossmatch(
-        frames[0], frames[1], matcher="lr", find="all", engine="fast", **common, **errors
+        frames[0],
+        frames[1],
+        match_method="likelihood-ratio",
+        matches="all",
+        engine="fast",
+        **common,
+        **errors,
     )
     many = cm.nway_match(frames, **common, **errors)
     assert pair is not None and many is not None
@@ -255,14 +267,14 @@ def test_nway_cli_runs_the_full_association_with_priors_and_budget(tmp_path):
         frame.write_parquet(path)
         paths.append(str(path))
     out = tmp_path / "nway.parquet"
-    argv = ["match", *paths, "-r", "30", "--nway", "--priors", "mag"]
+    argv = ["match", *paths, "-r", "30", "--nway", "--prior-columns", "mag"]
     argv += ["--max-combinations-per-source", "50"]
     for i in (1, 2, 3):
         argv += [f"--ra-err-column-{i}", "err", f"--dec-err-column-{i}", "err"]
     assert main([*argv, "-o", str(out)]) == 0
     result = pl.read_parquet(out)
     assert {"p_match", "log_lr", "p_any", "nway_best"} <= set(result.columns)
-    # find="all" (the default) keeps several hypotheses per primary.
+    # matches="all" (the default) keeps several hypotheses per primary.
     assert result.height > result["nway_best"].sum()
 
 
@@ -276,7 +288,7 @@ def test_nway_rejects_options_it_does_not_use(tmp_path, capsys):
         frame.write_parquet(path)
         paths.append(str(path))
     assert main(["match", *paths, "--nway", "--post-match-filter", "sep_arcsec < 1"]) == 2
-    assert "nway_match does not use filter_expr" in capsys.readouterr().err
+    assert "nway_match does not use post_match_filter" in capsys.readouterr().err
     with pytest.raises(SystemExit) as exc:
         main(["match", *paths, "--nway", "--fof"])
     assert exc.value.code == 2
@@ -292,11 +304,13 @@ def test_nway_cli_defaults_are_not_requests():
 
 
 def test_lr_with_three_catalogues_aligns_at_a_target_epoch():
-    """crossmatch_multi(matcher='lr') at a target_epoch is the N-way association
+    """crossmatch_multi(match_method='likelihood-ratio') at a target_epoch is the N-way association
     aligned at that epoch (the sequential-chain epoch rule used to refuse it)."""
     frames, _ = _scene(seed=6, n=60, n_bg=300)
     cm = CrossMatch()
-    common = dict(radius_arcsec=30.0, matcher="lr", lr_magnitude_column="mag", **_ERRORS)
+    common = dict(
+        radius_arcsec=30.0, match_method="likelihood-ratio", lr_magnitude_column="mag", **_ERRORS
+    )
     plain = cm.crossmatch_multi(frames, **common)
     # No catalogue declares motion: every one stays at its position.
     aligned = cm.crossmatch_multi(frames, target_epoch=2016.0, **common)

@@ -107,10 +107,10 @@ def test_skyerr_epoch_spill_inflates_uncertainty_and_halo(tmp_path, monkeypatch)
         left_path,
         right_path,
         spec=MatchSpec(
-            matcher="skyerr",
+            match_method="scaled-positional-errors",
             target_epoch=2010.0,
-            max_error=1.0,
-            find="all",
+            max_normalized_offset=1.0,
+            matches="all",
         ),
         side1=SideOverrides(columns=("id", "ra", "dec")),
         side2=SideOverrides(columns=("id", "ra", "dec")),
@@ -132,11 +132,16 @@ def test_epoch_covariance_alignment_rejects_missing_or_invalid_covariance():
         frame, ra_err_column="ra_error", dec_err_column="dec_error", pos_err_units="mas"
     )
     with pytest.raises(CrossMatchError, match="covariance"):
-        align_to_epoch(frame.lazy(), no_mapping, 2010.0, matcher="skyerr").collect()
+        align_to_epoch(
+            frame.lazy(), no_mapping, 2010.0, match_method="scaled-positional-errors"
+        ).collect()
     invalid = frame.with_columns(pl.lit(None, dtype=pl.Float64).alias("pmra_error"))
     with pytest.raises(CrossMatchError, match="covariance"):
         align_to_epoch(
-            invalid.lazy(), _covariance_source(invalid), 2010.0, matcher="skyerr"
+            invalid.lazy(),
+            _covariance_source(invalid),
+            2010.0,
+            match_method="scaled-positional-errors",
         ).collect()
 
 
@@ -156,7 +161,9 @@ def test_epoch_covariance_alignment_keeps_static_rows_without_motion_or_covarian
         dec_err_column="dec_error",
         pos_err_units="mas",
     )
-    result = align_to_epoch(frame.lazy(), source, 2010.0, matcher="skyerr").collect()
+    result = align_to_epoch(
+        frame.lazy(), source, 2010.0, match_method="scaled-positional-errors"
+    ).collect()
     assert result["ra"].to_list() == [10.0]
 
 
@@ -166,7 +173,9 @@ def test_epoch_covariance_alignment_refuses_undeclared_rv_uncertainty():
     )
     source = _covariance_source(frame, parallax_column="parallax", radial_velocity_column="rv")
     with pytest.raises(CrossMatchError, match="radial.velocity.*deterministic"):
-        align_to_epoch(frame.lazy(), source, 2010.0, matcher="skyerr").collect()
+        align_to_epoch(
+            frame.lazy(), source, 2010.0, match_method="scaled-positional-errors"
+        ).collect()
 
 
 def test_epoch_covariance_mixed_rows_preserve_static_uncertainty_and_identity(monkeypatch):
@@ -180,7 +189,9 @@ def test_epoch_covariance_mixed_rows_preserve_static_uncertainty_and_identity(mo
     )
     frame = pl.concat([static, moving])
     source = _covariance_source(frame, epoch_column="epoch")
-    result = align_to_epoch(frame.lazy(), source, 2010.0, matcher="skyerr").collect()
+    result = align_to_epoch(
+        frame.lazy(), source, 2010.0, match_method="scaled-positional-errors"
+    ).collect()
     assert result["id"].to_list() == [2**60 + 1, 1]
     assert result["_xmatcher_epoch_sigma"].to_list() == pytest.approx(
         [
@@ -209,7 +220,9 @@ def test_epoch_covariance_physical_path_accepts_explicit_deterministic_rv(monkey
         radial_velocity_column="rv",
         release_metadata={"radial_velocity_uncertainty": "deterministic"},
     )
-    result = align_to_epoch(frame.lazy(), source, 2010.0, matcher="skyerr").collect()
+    result = align_to_epoch(
+        frame.lazy(), source, 2010.0, match_method="scaled-positional-errors"
+    ).collect()
     assert result["_xmatcher_epoch_sigma"].item() == pytest.approx(np.sqrt(500002) / 1000)
 
 
@@ -217,7 +230,7 @@ def test_epoch_covariance_matches_real_torchsky_zero_motion_jacobian():
     pytest.importorskip("torchsky.wcs")
     frame = _covariance_frame()
     result = align_to_epoch(
-        frame.lazy(), _covariance_source(frame), 2010.0, matcher="skyerr"
+        frame.lazy(), _covariance_source(frame), 2010.0, match_method="scaled-positional-errors"
     ).collect()
     sigma = result["_xmatcher_epoch_sigma"].item()
     assert sigma == pytest.approx(np.sqrt(2 * (1 + 10**2 * 50**2)) / 1000, rel=1e-10)
@@ -232,14 +245,14 @@ def test_epoch_covariance_scalar_epoch_broadcasts_over_multiple_rows(monkeypatch
         ]
     )
     result = align_to_epoch(
-        frame.lazy(), _covariance_source(frame), 2010.0, matcher="skyerr"
+        frame.lazy(), _covariance_source(frame), 2010.0, match_method="scaled-positional-errors"
     ).collect()
     assert result["id"].to_list() == [1, 2]
     assert result["_xmatcher_epoch_sigma"].to_list() == pytest.approx([np.sqrt(500002) / 1000] * 2)
 
 
-@pytest.mark.parametrize("find", ["best", "all"])
-def test_target_epoch_skyerr_matches_with_and_without_spill(tmp_path, monkeypatch, find):
+@pytest.mark.parametrize("matches", ["best", "all"])
+def test_target_epoch_skyerr_matches_with_and_without_spill(tmp_path, monkeypatch, matches):
     from xmatcher.matchers import sky_match
 
     monkeypatch.setattr(astro_utils, "propagate_proper_motion_with_jacobian", _zero_motion_jacobian)
@@ -270,7 +283,12 @@ def test_target_epoch_skyerr_matches_with_and_without_spill(tmp_path, monkeypatc
         dec_err_column="dec_error",
         pos_err_units="mas",
     )
-    spec = MatchSpec(matcher="skyerr", target_epoch=2010.0, max_error=1.0, find=find)
+    spec = MatchSpec(
+        match_method="scaled-positional-errors",
+        target_epoch=2010.0,
+        max_normalized_offset=1.0,
+        matches=matches,
+    )
     eager = sky_match(
         source_left, source_right, left.lazy(), right.lazy(), spec, engine="fast"
     ).collect()
@@ -285,7 +303,7 @@ def test_target_epoch_skyerr_matches_with_and_without_spill(tmp_path, monkeypatc
     )
     match_to_output(request, source_left, source_right)
     spill = pl.read_parquet(request.output_file)
-    expected = [2] if find == "best" else [2, 3]
+    expected = [2] if matches == "best" else [2, 3]
     assert eager["id_2"].sort().to_list() == spill["id_2"].sort().to_list() == expected
     assert (
         eager.select("id", "id_2", "sep_arcsec")
@@ -309,7 +327,9 @@ def test_eager_target_epoch_skyerr_fails_on_missing_covariance(pm_prior):
             source,
             frame.lazy(),
             frame.lazy(),
-            MatchSpec(matcher="skyerr", target_epoch=2010.0, pm_prior=pm_prior),
+            MatchSpec(
+                match_method="scaled-positional-errors", target_epoch=2010.0, pm_prior=pm_prior
+            ),
             engine="fast",
         )
 
@@ -339,7 +359,9 @@ def test_eager_epoch_skyerr_outer_rows_do_not_leak_evaluated_uncertainty(monkeyp
         source_right,
         left.lazy(),
         right.lazy(),
-        MatchSpec(matcher="skyerr", target_epoch=2010.0, join_type="1or2"),
+        MatchSpec(
+            match_method="scaled-positional-errors", target_epoch=2010.0, keep_rows="all-sources"
+        ),
         engine="fast",
     ).collect()
     assert result.height == 2
@@ -364,7 +386,7 @@ def test_epoch_uncertainty_prior_uses_existing_radial_rms_convention(monkeypatch
         dec_err_column="dec_error",
     )
     evaluated = align_to_epoch(
-        frame.lazy(), source, 2000.0, matcher="skyerr", pm_prior=True
+        frame.lazy(), source, 2000.0, match_method="scaled-positional-errors", pm_prior=True
     ).collect()
     # Reference radial RMS is 5 arcsec; the declared model adds 10 mas/yr
     # * 100 years = 1 arcsec radial RMS, once: sqrt(5**2 + 1**2).
@@ -390,7 +412,7 @@ def test_eager_epoch_skyerr_refuses_unknown_science(kind):
             source,
             frame.lazy(),
             frame.lazy(),
-            MatchSpec(matcher="skyerr", target_epoch=2010.0),
+            MatchSpec(match_method="scaled-positional-errors", target_epoch=2010.0),
             engine="fast",
         )
 
@@ -420,7 +442,9 @@ def test_epoch_alignment_preserves_empty_catalogue_without_imputing_motion():
         ra_err_column="ra_error",
         dec_err_column="dec_error",
     )
-    result = align_to_epoch(frame.lazy(), source, 2010.0, matcher="skyerr").collect()
+    result = align_to_epoch(
+        frame.lazy(), source, 2010.0, match_method="scaled-positional-errors"
+    ).collect()
     assert result.is_empty()
 
 
@@ -436,7 +460,9 @@ def test_epoch_skyerr_refuses_physically_inconsistent_velocity(monkeypatch):
         release_metadata={"radial_velocity_uncertainty": "deterministic"},
     )
     with pytest.raises(CrossMatchError, match="physically"):
-        align_to_epoch(frame.lazy(), source, 2010.0, matcher="skyerr").collect()
+        align_to_epoch(
+            frame.lazy(), source, 2010.0, match_method="scaled-positional-errors"
+        ).collect()
 
 
 @pytest.mark.parametrize("target_epoch", [None, 2000.0])
@@ -623,7 +649,11 @@ def test_spill_pm_prior_widens_the_same_rows_as_in_memory(tmp_path, monkeypatch)
     # No motion columns, observed at J2000: ten years of drift prior by 2010.
     right, source_right = _right_offsets(tmp_path, epoch=2000.0)
     spec = MatchSpec(
-        matcher="skyerr", target_epoch=2010.0, max_error=1.0, find="all", pm_prior=True
+        match_method="scaled-positional-errors",
+        target_epoch=2010.0,
+        max_normalized_offset=1.0,
+        matches="all",
+        pm_prior=True,
     )
     eager, spill = _spill_and_eager(tmp_path, left, source_left, right, source_right, spec)
     # The left sigma is ~0.71 arcsec after ten years of 50 mas/yr errors.
@@ -637,7 +667,7 @@ def test_spill_pm_prior_widens_the_same_rows_as_in_memory(tmp_path, monkeypatch)
 
 def test_spill_skyerr_reads_astrometric_covariance_errors(tmp_path):
     """A catalogue whose errors are its five-parameter covariance has errors
-    for skyerr on every path (the spill used to fall back to sky)."""
+    for scaled-positional-errors on every path (the spill used to fall back to sky)."""
     left = _covariance_frame().with_columns(
         pl.lit(300.0).alias("ra_error"), pl.lit(300.0).alias("dec_error")
     )
@@ -653,7 +683,9 @@ def test_spill_skyerr_reads_astrometric_covariance_errors(tmp_path):
         astrometric_covariance_columns={key: key for key in ASTROMETRIC_COVARIANCE_KEYS},
     )
     right, source_right = _right_offsets(tmp_path)
-    spec = MatchSpec(matcher="skyerr", max_error=1.0, find="all")
+    spec = MatchSpec(
+        match_method="scaled-positional-errors", max_normalized_offset=1.0, matches="all"
+    )
     eager, spill = _spill_and_eager(tmp_path, left, source_left, right, source_right, spec)
     # sigma = hypot(0.3, 0.3) arcsec: only the 0.4 arcsec neighbour is in reach.
     assert eager["id_2"].to_list() == spill["id_2"].to_list() == [2]

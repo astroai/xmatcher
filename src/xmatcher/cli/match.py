@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..exceptions import InputError
-from ..side_options import SIDE_SOURCE_OPTIONS
+from ..options import KEEP_ROWS, MATCH_METHODS, MATCHES, SIDE_SOURCE_OPTIONS
 from .common import (
     EXIT_FAILURE,
     EXIT_OK,
@@ -60,24 +60,6 @@ _PAIR_ONLY_OPTIONS = frozenset({"columns"})
 
 _CATALOGUE_FLAG_RE = re.compile(r"^--(?P<key>[a-z][a-z0-9-]*?)-(?P<n>[1-9][0-9]*)$")
 
-MATCH_METHODS = {
-    "angular-separation": "sky",
-    "scaled-positional-errors": "skyerr",
-    "error-ellipse": "skyellipse",
-    "likelihood-ratio": "lr",
-    "ml": "ml",
-    "xgb": "xgb",
-    "auf": "auf",
-    "macauff": "macauff",
-}
-KEEP_ROWS = {
-    "matched": "1and2",
-    "all-sources": "1or2",
-    "all-from-1": "all1",
-    "all-from-2": "all2",
-    "unmatched-1": "1not2",
-    "unmatched-2": "2not1",
-}
 
 _DESCRIPTION = """\
 Cross-match two or more catalogues.
@@ -102,7 +84,7 @@ Examples:
   xmatcher match a.parquet b.csv
 
   # Keep every target and attach its best Gaia counterpart, if available
-  xmatcher match targets.fits gaia --match-radius-arcsec 1.0 \\
+  xmatcher match targets.fits gaia --radius-arcsec 1.0 \\
       --matches best --keep-rows all-from-1 -o targets_with_gaia.parquet
 
   # Match using each source's positional uncertainties
@@ -111,7 +93,7 @@ Examples:
       --ra-err-column-2 e_RAJ2000 --dec-err-column-2 e_DEJ2000 --pos-err-units-2 arcsec
 
   # Add Bayesian match probabilities using shared photometry and positional uncertainties
-  xmatcher match a.parquet b.csv --probabilistic --priors g,r -o m.parquet
+  xmatcher match a.parquet b.csv --probabilistic --prior-columns g,r -o m.parquet
 
   # Match by source identifier
   xmatcher match a.csv b.csv --id-join --id-column-1 source_id --id-column-2 source_id
@@ -203,19 +185,8 @@ def split_catalogue_options(
     return rest, options
 
 
-def _named_choice(names: dict[str, str]) -> Callable[[str], str]:
-    """Argparse type: a readable CLI name, returned as the library's value."""
-
-    def parse(raw: str) -> str:
-        if raw in names:
-            return names[raw]
-        raise argparse.ArgumentTypeError(f"{raw!r} is invalid; choose from {', '.join(names)}")
-
-    return parse
-
-
 def _extra_distance_cols(raw: str) -> dict[str, float]:
-    """Argparse type for ``--extra-distance-cols``: ``COLUMN[:WEIGHT],...``."""
+    """Argparse type for ``--extra-distance-columns``: ``COLUMN[:WEIGHT],...``."""
     result: dict[str, float] = {}
     for pair in raw.split(","):
         pair = pair.strip()
@@ -290,8 +261,7 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
 
     g_match.add_argument(
         "-r",
-        "--match-radius-arcsec",
-        dest="radius_arcsec",
+        "--radius-arcsec",
         metavar="ARCSEC",
         type=bounded_float(0.0, 648_000.0, low_open=True),
         default=1.0,
@@ -299,8 +269,7 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_match.add_argument(
         "--match-method",
-        dest="matcher",
-        type=_named_choice(MATCH_METHODS),
+        choices=MATCH_METHODS,
         default="angular-separation",
         metavar="METHOD",
         help=brief(
@@ -313,8 +282,7 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_match.add_argument(
         "--matches",
-        dest="find",
-        choices=["best", "all", "unique", "mutual"],
+        choices=MATCHES,
         help=brief(
             "Pairs kept per source: best (default), all, unique (one-to-one) or mutual.",
             "Keep the best-ranked eligible match per source of catalogue 1 (best), all "
@@ -326,13 +294,11 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_match.add_argument(
         "--id-join",
-        dest="id_join",
         action="store_true",
         help="Match rows with equal identifiers (--id-column-1, --id-column-2).",
     )
     g_match.add_argument(
         "--max-normalized-offset",
-        dest="max_error",
         type=bounded_float(0.0, math.inf, low_open=True),
         default=3.0,
         metavar="N",
@@ -344,7 +310,6 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_match.add_argument(
         "--post-match-filter",
-        dest="filter_expr",
         metavar="SQL",
         help=more(
             "Apply a SQL condition to selected matches. A rejected best match leaves the "
@@ -352,8 +317,7 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
         ),
     )
     g_match.add_argument(
-        "--extra-distance-cols",
-        dest="extra_distance_cols",
+        "--extra-distance-columns",
         type=_extra_distance_cols,
         default={},
         metavar="COLUMN:WEIGHT,...",
@@ -376,8 +340,7 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_out.add_argument(
         "--keep-rows",
-        dest="join_type",
-        type=_named_choice(KEEP_ROWS),
+        choices=KEEP_ROWS,
         metavar="ROWS",
         help=brief(
             "matched (default), all-sources, all-from-1, all-from-2, unmatched-1 or unmatched-2.",
@@ -416,7 +379,6 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_out.add_argument(
         "--diagnostics",
-        dest="diagnostics",
         action="store_true",
         help=more(
             "Add each pair's ambiguity columns over every admitted candidate: n_within, "
@@ -427,21 +389,18 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
 
     g_reg.add_argument(
         "--cone-ra-deg",
-        dest="ra",
         type=bounded_float(-math.inf, math.inf),
         metavar="DEG",
         help="Right ascension of the remote search centre, in degrees.",
     )
     g_reg.add_argument(
         "--cone-dec-deg",
-        dest="dec",
         type=bounded_float(-90.0, 90.0),
         metavar="DEG",
         help="Declination of the remote search centre, in degrees.",
     )
     g_reg.add_argument(
         "--cone-radius-deg",
-        dest="radius_deg",
         type=bounded_float(0.0, 180.0, low_open=True),
         metavar="DEG",
         help=brief(
@@ -460,7 +419,6 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
 
     g_pm.add_argument(
         "--target-epoch",
-        dest="target_epoch",
         type=bounded_float(-math.inf, math.inf),
         metavar="JYEAR",
         help=brief(
@@ -471,7 +429,6 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_pm.add_argument(
         "--require-motion",
-        dest="require_motion",
         action="store_true",
         help=more(
             "Fail when a row cannot be moved to --target-epoch (no proper motion or no "
@@ -480,7 +437,6 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_pm.add_argument(
         "--pairwise-epochs",
-        dest="pairwise_epochs",
         action="store_true",
         help=more(
             "Match each pair at the epoch of its row in the catalogue without proper "
@@ -490,7 +446,6 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_pm.add_argument(
         "--pm-prior",
-        dest="pm_prior",
         action="store_true",
         help=more(
             "Inflate errors for sources lacking proper motions (Wilson 2023). "
@@ -498,24 +453,22 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
         ),
     )
     g_pm.add_argument(
-        "--pm-prior-mag-col",
-        dest="pm_prior_mag_col",
+        "--pm-prior-magnitude-column",
         help=more("Magnitude column for refining the PM drift dispersion estimate."),
     )
 
     g_prob.add_argument(
         "--probabilistic",
-        dest="probabilistic",
         action="store_true",
         help=more(
             "Add a Bayesian match probability (p_match) to the selected pairs. "
-            "Both catalogues need positional uncertainties. Add --priors for photometry."
+            "Both catalogues need positional uncertainties. Add --prior-columns for photometry."
         ),
     )
     g_prob.add_argument(
-        "--priors",
-        dest="priors",
-        default="",
+        "--prior-columns",
+        type=split_csv,
+        default=[],
         help=more(
             "Shared photometry columns used to estimate the Bayesian match probability (e.g. g,r)."
         ),
@@ -523,7 +476,6 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
 
     g_msm.add_argument(
         "--lr-magnitude-column",
-        dest="lr_magnitude_column",
         metavar="COLUMN",
         help=more(
             "Magnitude column of every secondary catalogue for likelihood-ratio matching "
@@ -532,7 +484,6 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_msm.add_argument(
         "--lr-primary-magnitude-column",
-        dest="lr_color_column",
         metavar="COLUMN",
         help=more(
             "Use comparison magnitude minus primary magnitude as the likelihood-ratio "
@@ -541,7 +492,6 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_msm.add_argument(
         "--lr-counterpart-fraction",
-        dest="lr_q",
         type=bounded_float(0.0, 1.0),
         default=None,
         metavar="FRACTION",
@@ -551,23 +501,23 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
         ),
     )
     g_msm.add_argument(
-        "--ml-color-cols",
-        dest="ml_color_cols",
+        "--ml-color-columns",
+        type=split_csv,
+        default=[],
         help=more("Comma-separated photometric features for ml/xgb (required by both)."),
     )
     g_msm.add_argument(
         "--ml-model-path",
-        dest="ml_model_path",
         help=more("Path to save/load a pre-trained Random Forest model (joblib)."),
     )
     g_msm.add_argument(
         "--xgb-model-path",
-        dest="xgb_model_path",
         help=more("Path to save/load a pre-trained XGBoost model (joblib)."),
     )
     g_msm.add_argument(
         "--macauff-magnitude-columns",
-        dest="macauff_magnitude_columns",
+        type=split_csv,
+        default=[],
         metavar="COLUMNS",
         help=more(
             "Shared magnitude columns for macauff photometric likelihoods (comma-separated). "
@@ -592,7 +542,6 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_storage.add_argument(
         "--hats-split-rows",
-        dest="hats_threshold",
         metavar="ROWS",
         type=int,
         default=100_000,
@@ -618,19 +567,16 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
 
     g_ray.add_argument(
         "--no-sync",
-        dest="no_sync",
         action="store_true",
         help=more("Skip auto-mirroring of remote inputs; require cached HATS copies."),
     )
     g_ray.add_argument(
-        "--synclimit",
-        dest="synclimit",
+        "--rate-limit-rps",
         type=float,
         help=more("Requests/sec rate limit for mirroring remote catalogues (default 1.0)."),
     )
     g_ray.add_argument(
         "--cache-root",
-        dest="cache_root",
         help=more(
             "Writable cache for mirrored HATS catalogues. Default: $XMATCHER_CACHE_ROOT, "
             "then cache.root in the configuration, then ~/.cache/xmatcher."
@@ -638,13 +584,11 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_ray.add_argument(
         "--task-rows",
-        dest="task_rows",
         type=int,
         help=more("Target rows per Ray chunk task (default 2,000,000)."),
     )
     g_ray.add_argument(
         "--max-combinations-per-source",
-        dest="max_tuples",
         metavar="COUNT",
         type=int,
         help=more(
@@ -653,8 +597,7 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
         ),
     )
     g_ray.add_argument(
-        "--chunk-memory-gb",
-        dest="chunk_memory_gb",
+        "--chunk-memory-gib",
         type=float,
         help=more(
             "Largest estimated task memory in GiB: input pools and one output block, "
@@ -663,7 +606,6 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_ray.add_argument(
         "--anchor-id-name",
-        dest="anchor_id_name",
         default="source_id",
         help=more(
             "Output name for the anchor catalogue's ID column. "
@@ -672,7 +614,6 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_ray.add_argument(
         "--anchor-partitions",
-        dest="anchor_partitions",
         metavar="ORDER/PIX[,ORDER/PIX...]",
         help=more(
             "With ray-anchor, process only these HEALPix partitions of the first catalogue "
@@ -681,13 +622,11 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_ray.add_argument(
         "--read-threads",
-        dest="read_threads",
         type=int,
         help=more("engine=ray-anchor: partition files read concurrently per task (default 8)."),
     )
     g_ray.add_argument(
         "--task-memory-scale",
-        dest="task_memory_scale",
         type=float,
         help=more(
             "engine=ray-union and ray-anchor: reserve this multiple of each task's estimated peak "
@@ -696,7 +635,6 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_ray.add_argument(
         "--retries",
-        dest="retries",
         type=int,
         default=0,
         help=more(
@@ -707,7 +645,6 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_ray.add_argument(
         "--fresh-after",
-        dest="fresh_after",
         type=float,
         help=more(
             "Skip the mirror change-probe for copies fully synced within this many "
@@ -716,12 +653,11 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_ray.add_argument(
         "--min-free-gib",
-        dest="min_free_gb",
         metavar="GIB",
         type=float,
         help=more(
             "Fail fast when the cache root or output filesystem has less free space "
-            "than this many GiB (default 10.0; env XMATCHER_MIN_FREE_GB overrides)."
+            "than this many GiB (default 10.0; env XMATCHER_MIN_FREE_GIB overrides)."
         ),
     )
 
@@ -736,7 +672,6 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_run.add_argument(
         "--summary-json",
-        dest="summary_json",
         metavar="FILE",
         help=brief(
             "Write a JSON summary of the run (or of the --plan) to FILE ('-': stdout).",
@@ -752,7 +687,6 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_run.add_argument(
         "--no-clobber",
-        dest="no_clobber",
         action="store_true",
         help="Refuse to replace an existing output (exit 1).",
     )
@@ -794,63 +728,34 @@ def operation(args: argparse.Namespace) -> str:
     return "crossmatch" if len(args.catalogues) == 2 else "crossmatch_multi"
 
 
+#: What ``match`` itself reads; every other option is a keyword of the match method.
+_COMMAND_OPTIONS = frozenset(
+    {
+        "catalogues",
+        "config_file",
+        "fof_match",
+        "no_clobber",
+        "no_color",
+        "nway_match",
+        "output_file",
+        "plan",
+        "quiet",
+        "summary_json",
+        "union_match",
+        "verbose",
+    }
+)
+
+
 def build_params(
     args: argparse.Namespace, catalogue_options: dict[tuple[str, int], object]
 ) -> dict[str, Any]:
-    """The keyword parameters of the match method for ``args``."""
-    params: dict[str, Any] = dict(
-        radius_arcsec=args.radius_arcsec,
-        matcher=args.matcher,
-        max_error=args.max_error,
-        engine=args.engine,
-        id_join=args.id_join,
-        prior_columns=split_csv(args.priors),
-        target_epoch=args.target_epoch,
-        pairwise_epochs=args.pairwise_epochs,
-        diagnostics=args.diagnostics,
-        filter_expr=args.filter_expr,
-        extra_distance_cols=args.extra_distance_cols,
-        memory_budget_bytes=args.memory_budget_bytes,
-        scratch_dir=args.scratch_dir,
-        partition_order=args.partition_order,
-        lr_magnitude_column=args.lr_magnitude_column,
-        lr_color_column=args.lr_color_column,
-        ml_color_columns=split_csv(args.ml_color_cols),
-        ml_model_path=args.ml_model_path,
-        xgb_model_path=args.xgb_model_path,
-        macauff_magnitude_columns=split_csv(args.macauff_magnitude_columns),
-        pm_prior=args.pm_prior,
-        pm_prior_magnitude_column=args.pm_prior_mag_col,
-        ra=args.ra,
-        dec=args.dec,
-        radius_deg=args.radius_deg,
-        probabilistic=args.probabilistic,
-        hats_threshold=args.hats_threshold,
-        endpoint=args.endpoint,
-        no_sync=args.no_sync,
-        synclimit=args.synclimit,
-        task_rows=args.task_rows,
-        cache_root=args.cache_root,
-        max_tuples=args.max_tuples,
-        chunk_memory_gb=args.chunk_memory_gb,
-        anchor_id_name=args.anchor_id_name,
-        anchor_partitions=args.anchor_partitions,
-        read_threads=args.read_threads,
-        task_memory_scale=args.task_memory_scale,
-        retries=args.retries,
-        fresh_after=args.fresh_after,
-        min_free_gb=args.min_free_gb,
-        require_motion=args.require_motion,
-    )
-    if args.find is not None:
-        params["find"] = args.find
-    # Without an explicit row selection each operation keeps its own default
-    # (inner for pairwise/multi matches, full outer for --union).
-    if args.join_type is not None:
-        params["join_type"] = args.join_type
-    # nway_match fits each catalogue's completeness unless it is given.
-    if args.lr_q is not None:
-        params["lr_q"] = args.lr_q
+    """The keyword arguments of the match method: the options given or with a default."""
+    params = {
+        name: value
+        for name, value in vars(args).items()
+        if name not in _COMMAND_OPTIONS and value is not None
+    }
     params.update({f"{key}_{n}": value for (key, n), value in catalogue_options.items()})
     return params
 
@@ -865,32 +770,8 @@ def run_match(
     progress_cb: Callable[[str], None] | None = None,
 ) -> pl.DataFrame | pl.LazyFrame | None:
     """Run the ``op`` match method of ``cm`` on ``catalogues`` with ``params``."""
-    params = dict(params)
-    common: dict[str, Any] = {"output_file": output_file, "progress_cb": progress_cb}
-    if op == "fof_match":
-        return cm.fof_match(
-            list(catalogues),
-            radius_arcsec=params.pop("radius_arcsec", 1.0),
-            hats_threshold=params.pop("hats_threshold", 100_000),
-            **common,
-            **params,
-        )
-    if op == "nway_match":
-        max_tuples = params.pop("max_tuples", None)
-        return cm.nway_match(
-            list(catalogues),
-            radius_arcsec=params.pop("radius_arcsec", 1.0),
-            prior_columns=params.pop("prior_columns", None),
-            max_tuples_per_source=10_000 if max_tuples is None else max_tuples,
-            hats_threshold=params.pop("hats_threshold", 100_000),
-            **common,
-            **params,
-        )
-    if op == "crossmatch":
-        return cm.crossmatch(catalogues[0], catalogues[1], **common, **params)
-    if op == "union_match":
-        return cm.union_match(list(catalogues), **common, **params)
-    return cm.crossmatch_multi(list(catalogues), **common, **params)
+    inputs = list(catalogues) if op == "crossmatch" else [list(catalogues)]
+    return getattr(cm, op)(*inputs, output_file=output_file, progress_cb=progress_cb, **params)
 
 
 class _WarningLog(logging.Handler):
@@ -1051,7 +932,7 @@ def parse_args(
     parser = build_parser()
     rest, catalogue_options = split_catalogue_options(argv, parser)
     args = parser.parse_args(rest)
-    region = (args.ra, args.dec, args.radius_deg)
+    region = (args.cone_ra_deg, args.cone_dec_deg, args.cone_radius_deg)
     if any(value is not None for value in region) and None in region:
         parser.error("--cone-ra-deg, --cone-dec-deg and --cone-radius-deg must be given together")
     if len(args.catalogues) < 2:

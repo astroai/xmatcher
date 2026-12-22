@@ -39,8 +39,8 @@ def _region(rng, n, region):
 # ----------------------------------------------------------------- sky engines
 @pytest.mark.parametrize("region", ["plain", "wrap", "north_pole", "south_pole"])
 @pytest.mark.parametrize("engine", ["fast", "astropy"])
-@pytest.mark.parametrize("find", ["all", "best"])
-def test_sky_match_agrees_with_astropy_search_around_sky(region, engine, find):
+@pytest.mark.parametrize("matches", ["all", "best"])
+def test_sky_match_agrees_with_astropy_search_around_sky(region, engine, matches):
     rng = np.random.default_rng(20261117)
     ra1, dec1 = _region(rng, 300, region)
     ra2, dec2 = _region(rng, 400, region)
@@ -50,7 +50,7 @@ def test_sky_match_agrees_with_astropy_search_around_sky(region, engine, find):
     c1 = SkyCoord(ra1 * u.deg, dec1 * u.deg)
     c2 = SkyCoord(ra2 * u.deg, dec2 * u.deg)
     i1, i2, sep, _ = search_around_sky(c1, c2, radius * u.arcsec)
-    if find == "all":
+    if matches == "all":
         expected = set(zip(i1.tolist(), i2.tolist(), strict=True))
     else:
         nearest: dict[int, tuple[float, int]] = {}
@@ -63,7 +63,7 @@ def test_sky_match_agrees_with_astropy_search_around_sky(region, engine, find):
         _src("b"),
         left.lazy(),
         right.lazy(),
-        MatchSpec(radius_arcsec=radius, find=find, join_type="all1"),
+        MatchSpec(radius_arcsec=radius, matches=matches, keep_rows="all-from-1"),
         engine=engine,
     ).collect()
 
@@ -77,7 +77,7 @@ def test_sky_match_agrees_with_astropy_search_around_sky(region, engine, find):
     np.testing.assert_allclose(matched["sep_arcsec"].to_numpy(), reference, rtol=0, atol=1e-9)
 
 
-# ------------------------------------------------------------------ skyellipse
+# ------------------------------------------------------------------ error-ellipse
 def _reference_d2(ra1, dec1, ra2, dec2, cov1, cov2):
     """d² on the second source's tangent plane, from astropy offsets and PAs."""
     c1 = SkyCoord(ra1 * u.deg, dec1 * u.deg)
@@ -160,15 +160,15 @@ def test_skyellipse_accepts_close_pair_straddling_the_pole(engine):
         _src("b", **ERRORS),
         left.lazy(),
         right.lazy(),
-        MatchSpec(radius_arcsec=5.0, matcher="skyellipse", max_error=1.5),
+        MatchSpec(radius_arcsec=5.0, match_method="error-ellipse", max_normalized_offset=1.5),
         engine=engine,
     ).collect()
     assert out["sep_arcsec"].to_list() == pytest.approx([0.72])
 
 
 @pytest.mark.parametrize("engine", ["fast", "astropy", "ray"])
-@pytest.mark.parametrize("matcher", ["skyerr", "skyellipse"])
-def test_error_matchers_never_exceed_radius_ceiling(engine, matcher):
+@pytest.mark.parametrize("match_method", ["scaled-positional-errors", "error-ellipse"])
+def test_error_matchers_never_exceed_radius_ceiling(engine, match_method):
     left = pl.DataFrame({"ra": [10.0], "dec": [0.0], "e_ra": [10.0], "e_dec": [10.0], "rho": [0.0]})
     right = left.with_columns((pl.col("ra") + 5.0 / 3600.0).alias("ra"))
     out = sky_match(
@@ -176,7 +176,7 @@ def test_error_matchers_never_exceed_radius_ceiling(engine, matcher):
         _src("b", **ERRORS),
         left.lazy(),
         right.lazy(),
-        MatchSpec(radius_arcsec=1.0, matcher=matcher, max_error=3.0),
+        MatchSpec(radius_arcsec=1.0, match_method=match_method, max_normalized_offset=3.0),
         engine=engine,
     ).collect()
     assert out.height == 0
@@ -187,7 +187,7 @@ def test_skyellipse_pair_set_matches_reference_d2(engine):
     rng = np.random.default_rng(11)
     n = 400
     ra1, dec1, ra2, dec2, cov1, cov2 = _random_pairs(rng, n, 30.0, 30.5)
-    max_error = 2.0
+    max_normalized_offset = 2.0
     left = pl.DataFrame(
         {
             "ra": ra1,
@@ -219,14 +219,19 @@ def test_skyellipse_pair_set_matches_reference_d2(engine):
         tuple(values[i2] for values in cov2),
     )
     # Ignore pairs within float noise of the threshold.
-    assert not np.any(np.abs(d2 - max_error**2) < 1e-6)
-    expected = {(a, b) for a, b, d in zip(i1, i2, d2, strict=True) if d <= max_error**2}
+    assert not np.any(np.abs(d2 - max_normalized_offset**2) < 1e-6)
+    expected = {(a, b) for a, b, d in zip(i1, i2, d2, strict=True) if d <= max_normalized_offset**2}
     out = sky_match(
         _src("a", **ERRORS),
         _src("b", **ERRORS),
         left.with_row_index("i").lazy(),
         right.with_row_index("j").lazy(),
-        MatchSpec(radius_arcsec=radius, matcher="skyellipse", max_error=max_error, find="all"),
+        MatchSpec(
+            radius_arcsec=radius,
+            match_method="error-ellipse",
+            max_normalized_offset=max_normalized_offset,
+            matches="all",
+        ),
         engine=engine,
     ).collect()
     got = set(zip(out["i"].to_list(), out["j"].to_list(), strict=True))
@@ -251,7 +256,12 @@ def test_likelihood_ratio_prefers_coincident_counterpart():
         _src("b", default_pos_error_arcsec=0.3),
         left.lazy(),
         right.lazy(),
-        MatchSpec(radius_arcsec=3.0, matcher="lr", lr_magnitude_column="mag", find="all"),
+        MatchSpec(
+            radius_arcsec=3.0,
+            match_method="likelihood-ratio",
+            lr_magnitude_column="mag",
+            matches="all",
+        ),
         engine="fast",
     ).collect()
     by_sep = dict(zip(out["sep_arcsec"].round(6).to_list(), out["log_lr"].to_list(), strict=True))
@@ -265,7 +275,7 @@ def test_likelihood_ratio_prefers_coincident_counterpart():
         _src("b", default_pos_error_arcsec=0.3),
         left.lazy(),
         right.lazy(),
-        MatchSpec(radius_arcsec=3.0, matcher="lr", lr_magnitude_column="mag"),
+        MatchSpec(radius_arcsec=3.0, match_method="likelihood-ratio", lr_magnitude_column="mag"),
         engine="fast",
     ).collect()
     assert best["sep_arcsec"].to_list() == pytest.approx([0.02])

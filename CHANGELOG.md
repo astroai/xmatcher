@@ -41,17 +41,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   closed form is `xmatcher.epoch_window.closest_approach`.
 - `diagnostics=True` (CLI `--diagnostics`) adds `n_within`,
   `second_sep_arcsec`, `shared_right_count` and `chance_match_prob` to each
-  pair, counted over every admitted candidate before `find` keeps the best or
+  pair, counted over every admitted candidate before `matches` keeps the best or
   one-to-one pairs. Two-catalogue in-memory matches only.
 - `xmatcher qa-match FILE` (`xmatcher.match_qa.summarize_match`) summarises a
   match result (`.parquet`, `.csv`, `.fits` or `.hats`: pairs, the fraction
   of the kept sources with a counterpart, separation median/p95/max, and the
   crowded, shared-counterpart and likely-chance fractions with diagnostics)
-  and checks it: separations finite and within `-r`/`--match-radius-arcsec`,
+  and checks it: separations finite and within `-r`/`--radius-arcsec`,
   diagnostics in range (FAIL), no pair at all or crowding above 10% of pairs
   (WARN). `--json`; exit 1 on FAIL.
 - `xmatcher match --nway` runs the full Bayesian $N$-way association
-  (`nway_match`) with `--priors`, the `lr` options and
+  (`nway_match`) with `--prior-columns`, the `likelihood-ratio` options and
   `--max-combinations-per-source`; other match options are an error.
 - `columns_1`/`columns_2` (`--columns-1`/`--columns-2`) project local inputs
   too, keeping the columns the match reads; an unknown name is an error.
@@ -60,7 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   cones around groups of its sources when they cover less than half of one
   enclosing cone, each remote row kept once: a sparse all-sky target list no
   longer downloads the whole sky.
-- Remote `skyerr`, `skyellipse`, `target_epoch` and `pairwise_epochs` matches
+- Remote `scaled-positional-errors`, `error-ellipse`, `target_epoch` and `pairwise_epochs` matches
   derive their download region: `radius_arcsec` caps every matcher, and epoch
   matches widen it by 10.4″/yr (the largest known proper motion) over the
   epochs compared, plus 0.8″ of parallax with `pairwise_epochs`. A remote that
@@ -79,7 +79,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - The Pixi environment includes scikit-learn and CPU XGBoost, so CI runs the
   `ml` and `xgb` matchers on their real classifiers.
 - `scripts/bench_engines.py` (`pixi run bench`) times identity,
-  displaced-counterpart, crowded and `skyerr` workloads on the chosen engines,
+  displaced-counterpart, crowded and `scaled-positional-errors` workloads on the chosen engines,
   checking every run against the true pairs or `fast`'s, plus wide tables and
   the CLI end to end; it writes JSON and compares against a baseline. CI keeps
   each `pixi run bench-smoke` result.
@@ -109,8 +109,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `fallback_policy`, or reroutes to a general path (logged), as the path
   declares. `docs/api.md` lists the table.
 - HATS-native matching runs as pixel tasks for mixed-order trees,
-  `skyerr`/`skyellipse`, every join type (right-only rows added from row
-  identities), `find="unique"`/`"mutual"` with outer joins, and target
+  `scaled-positional-errors`/`error-ellipse`, every join type (right-only rows added from row
+  identities), `matches="unique"`/`"mutual"` with outer joins, and target
   epochs (each pixel's margin grows by the measured motion halos). Results
   equal the global match's; rows come per pixel, then right-only rows.
 - Bounded-memory matches write `.hats` outputs through the streaming
@@ -138,9 +138,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   then reported `flipped_pm_sign_detected`; `--sample-parts` no longer reports
   the duplicate check as exact; placeholders are recognised before the unit
   is converted; one null `_healpix_29` counts as one mismatch.
-- **Breaking:** a column name that is not in the files (`--phot-cols`,
-  `--err-cols`, `--column-kind`, `--id-cols`, `--epoch-col`, `--ra-col`,
-  `--dec-col`) and a `--gaia-ref` that is not a complete HATS catalogue are
+- **Breaking:** a column name that is not in the files (`--phot-columns`,
+  `--err-columns`, `--column-kind`, `--id-columns`, `--epoch-column`, `--ra-column`,
+  `--dec-column`) and a `--gaia-ref` that is not a complete HATS catalogue are
   usage errors of `qa-hats` (exit 2); most were ignored.
 - A local HATS tree with missing partitions or files is an error naming them
   (match, `scan_hats`, `export-hats`, `convert`, `epoch_candidates`); they
@@ -227,25 +227,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   invalid. Each error/ivar column reports `zero_count`; errors must still be
   positive.
 - Scoring matchers:
-  - `matcher="auf"` estimates the background from the secondary's density in
+  - `match_method="auf"` estimates the background from the secondary's density in
     an annulus around every primary and fits the counterpart fraction per
     separation bin as non-increasing: a dense field scored its true pairs
     ~1e-5, and a field without counterparts now scores near 0 instead of
     `1/(1+sep)`.
-  - `matcher="macauff"` and `prior_columns` add magnitude-difference log
+  - `match_method="macauff"` and `prior_columns` add magnitude-difference log
     likelihood ratios in log space: a 15-mag mismatch kept a probability ≈ 1
     (both likelihoods were floored to 1e-300), and the `prior_columns` KDE
     ignored the difference and raised on a null magnitude. A missing value
     gives no evidence.
-  - `matcher="ml"`/`"xgb"`: a missing photometric value is a missing feature
+  - `match_method="ml"`/`"xgb"`: a missing photometric value is a missing feature
     with an indicator, not a perfect match; scores are out-of-fold (5 folds of
     primaries), never from a model that saw the pair's own label; features are
     no longer rescaled per run.
-  - `matcher="lr"` runs no engine search, whose pairs it discarded.
-- STILTS `skyerr` with `find="best"` reduces STILTS's admitted pairs locally
+  - `match_method="likelihood-ratio"` runs no engine search, whose pairs it discarded.
+- STILTS `scaled-positional-errors` with `matches="best"` reduces STILTS's admitted pairs locally
   and no longer loses an in-radius match to an out-of-radius one.
 - Every column a match reads (errors, covariances, epochs, proper motions,
-  `prior_columns`, `extra_distance_cols`, the scoring matchers' columns) must
+  `prior_columns`, `extra_distance_columns`, the scoring matchers' columns) must
   exist: a missing one is an `InputError` naming it, under either fallback
   policy, instead of no matches or a silently degraded score.
 - Pairwise epochs: a moving-catalogue row with a null epoch takes the
@@ -258,7 +258,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   requires `pm_prior`; both used to be ignored.
 - An explicit `endpoint` wins over the one guessed from a source name; `~`
   expands in local paths; `tap:<endpoint>/<table>` resolves configured
-  archives and their credentials; `fof_match` rejects `find` other than
+  archives and their credentials; `fof_match` rejects `matches` other than
   `"all"`; `--fof` with `--union` is a usage error.
 - TAP and VizieR requests time out (30 s connect, 300 s read), retry on 429,
   502, 503, 504 and dropped connections with `Retry-After` or exponential
@@ -309,7 +309,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   discards malformed snapshots.
 - `from xmatcher import qa_hats` always returns the function.
 - `ray-union` no longer reads every partition on the driver for
-  `skyerr`/`skyellipse` (the radius caps every pair). With `target_epoch`
+  `scaled-positional-errors`/`error-ellipse` (the radius caps every pair). With `target_epoch`
   it measures each partition's largest move as Ray tasks and widens only that
   partition's candidate cone, so one fast or corrupt row cannot widen every
   chunk.
@@ -323,7 +323,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   largest task no worker or canfar-lab pool can hold stops before any task is
   submitted. A dense `ray-union` output block is split instead of failing.
 - `ray-anchor` counts the anchor rows plus the largest survey against
-  `--task-rows`, and its `--chunk-memory-gb` guard uses the column types.
+  `--task-rows`, and its `--chunk-memory-gib` guard uses the column types.
 - `ray-union` and `ray-anchor` check coordinates after epoch propagation: a
   non-finite anchor position stops the run; a survey row is dropped and
   counted.
@@ -414,7 +414,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ray-union` and `ray-anchor` accept relative input and output paths on a
   cluster whose workers run in another directory: the driver resolves them.
 - `ray-union` and `ray-anchor` report a missing coordinate, error or motion
-  column, or `skyerr`/`skyellipse` without positional errors, before mirroring
+  column, or `scaled-positional-errors`/`error-ellipse` without positional errors, before mirroring
   any input and without creating the output directory, naming the catalogue and
   the option. It was a traceback from the conversion or from a worker.
 - `ray-union` with `pm_prior_magnitude_column` ignored the magnitude of every
@@ -448,7 +448,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - `xmatcher.matchers` (2,290 lines, was 4,460) keeps `MatchSpec`, the
   pairwise engines and their filters. The epoch alignment (`align_to_epoch`
-  and the columns it adds) is `xmatcher.alignment`; the `lr`, `ml`/`xgb`,
+  and the columns it adds) is `xmatcher.alignment`; the `likelihood-ratio`, `ml`/`xgb`,
   `auf` and `macauff` scorers and the `prior_columns` Bayesian qualification
   are `xmatcher.scoring`; unit vectors, the exact cone search and per-row
   positional uncertainties are `xmatcher.positions`; the N-way association
@@ -509,18 +509,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (`local4-`), so trees from earlier releases are converted again.
 - **Breaking:** `engine="auto"` is the in-memory `fast` engine on every
   machine; STILTS runs only when asked for (`engine="stilts"`).
-- **Breaking:** `matcher="lr"` and $N$-way association write `log_lr`
-  (natural log of the likelihood ratio) instead of `lr`, which overflowed to
-  `inf`; `lr` needs positional errors or `default_pos_error_arcsec` on both
+- **Breaking:** `match_method="likelihood-ratio"` and $N$-way association write `log_lr`
+  (natural log of the likelihood ratio) instead of `likelihood-ratio`, which overflowed to
+  `inf`; `likelihood-ratio` needs positional errors or `default_pos_error_arcsec` on both
   catalogues (it assumed 0.5″).
-- **Breaking:** `matcher="ml"` needs scikit-learn ≥ 1.4 and `"xgb"` XGBoost
+- **Breaking:** `match_method="ml"` needs scikit-learn ≥ 1.4 and `"xgb"` XGBoost
   ≥ 2, with no substitute model, and both require `ml_color_columns`; with
   fewer than 10 primaries the score is null (an error under
   `fallback_policy="error"`). Model files are versioned (matcher, features,
   radius, xmatcher version), written atomically, and refused for another
   matcher or feature list.
-- **Breaking:** `extra_distance_cols` is rejected with the scoring matchers
-  (`lr`, `ml`, `xgb`, `auf`, `macauff`), which rank by their score.
+- **Breaking:** `extra_distance_columns` is rejected with the scoring matchers
+  (`likelihood-ratio`, `ml`, `xgb`, `auf`, `macauff`), which rank by their score.
 - **Breaking:** `MatchRequest.from_params` rejects unknown keywords
   (`UnknownOptionError`, also a `TypeError`); invalid option values raise
   `OptionError` (also a `ValueError`). Both are `CrossMatchError`s.
@@ -536,7 +536,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   run's summary (rows by `_src_cats`, matched rows, ambiguous centre rows) is
   under `qa`. Older union runs restart instead of resuming.
 - **Breaking:** `ray-union` writes one row per source and combination of its
-  counterparts, the rows of `union_match(..., find="all")`. It also wrote
+  counterparts, the rows of `union_match(..., matches="all")`. It also wrote
   every partial combination: a source seen once in each of 6 surveys took 31
   rows (`1+2`, `1+3`, `1+2+3`, …), now 1.
 - **Breaking:** `ray-union` of three or more catalogues writes one separation
@@ -548,7 +548,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Union, anchor and HATS-native Ray tasks limit PyTorch to one thread, and
   the `ray` engine splits pixels with more than 200k left rows into several
   tasks.
-- **Breaking:** `qa_hats(err_cols=...)` (`--err-cols`) names photometric
+- **Breaking:** `qa_hats(err_cols=...)` (`--err-columns`) names photometric
   error columns only; positional errors come from the RA/Dec error pairs or a
   positional `column_kinds` entry.
 - **Breaking:** the staged repairs (`repair_string_photometry_tree`,
@@ -569,25 +569,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   uses.
 - **Breaking:** option combinations no path runs raise `OptionError` (CLI
   exit 2) instead of `CrossMatchError` (exit 1): capability gaps, `nway` with
-  `filter_expr`, the `ray-anchor`/`ray-union` output checks,
+  `post_match_filter`, the `ray-anchor`/`ray-union` output checks,
   `anchor_partitions` without `ray-anchor`, a `union_match` join other than a
   full outer join, and `columns_N` on HATS inputs.
 - **Breaking:** one epoch alignment (`xmatcher.alignment.align_to_epoch`) for every
   path, so every engine moves the same rows the same way. A dated catalogue
   without motion away from the target epoch keeps its positions with a
-  warning (an error under `fallback_policy="error"`, or for `skyerr`); rows
+  warning (an error under `fallback_policy="error"`, or for `scaled-positional-errors`); rows
   without their own epoch take the catalogue's; a catalogue that declares
   neither an epoch nor motion is taken to be at the target epoch.
 - **Breaking:** `union_match` no longer runs `ray-anchor`; use
   `anchor_match`.
 - **Breaking:** `ray_union_match`, `ray_anchor_match`, `build_union_plan`
-  and `build_anchor_plan` take no `hats_threshold`: partition sizes come from
+  and `build_anchor_plan` take no `hats_split_rows`: partition sizes come from
   the input trees, and row counts from their footers. The Ray sizing errors
   name re-tiling the input (`convert --hats-split-rows`) instead of a match
   option that had no effect on them.
 - The bounded-memory path accepts `pm_prior` and astrometric-covariance
-  `skyerr`; a memory budget on HATS or remote inputs follows
-  `fallback_policy`; `lr` with three or more catalogues at a `target_epoch`
+  `scaled-positional-errors`; a memory budget on HATS or remote inputs follows
+  `fallback_policy`; `likelihood-ratio` with three or more catalogues at a `target_epoch`
   runs the aligned N-way association; `match --plan` reports the same
   `ray-union` and N-way routes the match takes.
 - `qa-hats` moves Gaia positions and converts epochs with the matcher's
@@ -625,8 +625,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `matchers._apply_proper_motion`, `_apply_pm_drift_prior`,
   `_missing_motion` and `_stilts_unsupported`, `out_of_core._align_epoch` and
   `_has_errors`: `align_to_epoch` and the capability table replace them.
-- **Breaking:** the other CLI spellings: `--radius`, `--matcher`,
-  `--max-error`, `--join` (and its values, including `all`), `--find`,
+- **Breaking:** the other CLI spellings: `--radius`, `--match_method`,
+  `--max-error`, `--join` (and its values, including `all`), `--matches`,
   `--filter-expr`, `--ra1`/`--dec1`/`--ra2`/`--dec2`/`--id1`/`--id2`,
   `--side N`, `--side1`/`--side2`, `--catalogue-option N KEY=VALUE`,
   `--ra`/`--dec`/`--radius-deg`, `--lr-color-column`, `--lr-q`,

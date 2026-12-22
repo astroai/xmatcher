@@ -443,23 +443,23 @@ class QAConfig:
     """The arguments of one :func:`qa_hats` run."""
 
     hats_path: Path
-    id_cols: list[str] = field(default_factory=list)
-    phot_cols: list[str] = field(default_factory=list)
+    id_columns: list[str] = field(default_factory=list)
+    phot_columns: list[str] = field(default_factory=list)
     #: Photometric error and inverse-variance columns (layer 5).
-    err_cols: list[str] = field(default_factory=list)
+    err_columns: list[str] = field(default_factory=list)
     #: Column name -> a :data:`COLUMN_KINDS` key; overrides name detection,
-    #: ``phot_cols`` and ``err_cols`` for that column.
+    #: ``phot_columns`` and ``err_columns`` for that column.
     column_kinds: dict[str, str] = field(default_factory=dict)
     gaia_checks: GaiaChecks = field(default_factory=GaiaChecks)
     epoch: float | None = None
-    epoch_col: str | None = None
+    epoch_column: str | None = None
     epoch_format: str | None = None  # "jyear" | "mjd" | "jd" | None (auto)
     gaia_ref: Path | None = None
     sample_parts: int | None = None
     expect_acl: str | None = None  # "public" | "private" | None
     ps1_ndet_audit: bool = False
-    ra_col: str | None = None
-    dec_col: str | None = None
+    ra_column: str | None = None
+    dec_column: str | None = None
 
 
 class _UnreadableReference(InputError):
@@ -512,8 +512,8 @@ class _Tree:
     schema: pa.Schema | None
     #: Every column name of any file.
     names: set[str]
-    ra_col: str
-    dec_col: str
+    ra_column: str
+    dec_column: str
     reader: _Reader
 
     @property
@@ -528,7 +528,7 @@ class _Tree:
 
     @property
     def has_positions(self) -> bool:
-        return {self.ra_col, self.dec_col} <= self.numeric
+        return {self.ra_column, self.dec_column} <= self.numeric
 
 
 def _select_sample_partitions(
@@ -865,8 +865,8 @@ def _run_layer1(cfg: QAConfig) -> tuple[dict[str, Any], _Tree]:
     if ordering != "NESTED":
         issues.append(f"hats_ordering={ordering!r} (expected 'NESTED')")
 
-    ra_col = cfg.ra_col or props.get("hats_col_ra") or "ra"
-    dec_col = cfg.dec_col or props.get("hats_col_dec") or "dec"
+    ra_column = cfg.ra_column or props.get("hats_col_ra") or "ra"
+    dec_column = cfg.dec_column or props.get("hats_col_dec") or "dec"
 
     info_rel, info, info_problems = _read_partition_info(root)
     issues.extend(info_problems)
@@ -989,7 +989,7 @@ def _run_layer1(cfg: QAConfig) -> tuple[dict[str, Any], _Tree]:
     # String-typed photometric column check (explicitly catches J-PLUS / J-PAS style bugs).
     string_phot_cols: list[dict[str, str]] = []
     if ref_schema is not None:
-        explicit_phot = set(cfg.phot_cols)
+        explicit_phot = set(cfg.phot_columns)
         for fld in ref_schema:
             if not _is_arrow_string_or_binary(fld.type):
                 continue
@@ -1024,7 +1024,7 @@ def _run_layer1(cfg: QAConfig) -> tuple[dict[str, Any], _Tree]:
 
     # The position columns must be there, and be numbers.
     if ref_schema is not None:
-        for what, col in (("RA", ra_col), ("Dec", dec_col)):
+        for what, col in (("RA", ra_column), ("Dec", dec_column)):
             if col not in ref_schema.names:
                 issues.append(f"{what} column {col!r} not found in Parquet schema")
             elif not _is_arrow_numeric(ref_schema.field(col).type):
@@ -1147,8 +1147,8 @@ def _run_layer1(cfg: QAConfig) -> tuple[dict[str, Any], _Tree]:
         "hats_version": props.get("hats_version"),
         "obs_collection": props.get("obs_collection"),
         "hats_ordering": ordering,
-        "ra_column": ra_col,
-        "dec_column": dec_col,
+        "ra_column": ra_column,
+        "dec_column": dec_column,
         "partition_info_file": info_rel,
         "declared_partitions": len(declared_cells),
         "disk_partitions": len(disk_parts),
@@ -1174,7 +1174,7 @@ def _run_layer1(cfg: QAConfig) -> tuple[dict[str, Any], _Tree]:
         "issues": issues,
         "warnings": warnings,
     }
-    tree = _Tree(props, disk_parts, ref_schema, column_names, ra_col, dec_col, reader)
+    tree = _Tree(props, disk_parts, ref_schema, column_names, ra_column, dec_column, reader)
     return result, tree
 
 
@@ -1218,12 +1218,12 @@ def _diff_arrow_schemas(ref: pa.Schema, other: pa.Schema) -> list[str]:
 def _run_layer2(tree: _Tree, sample_parts: list[tuple[int, int, Path]]) -> dict[str, Any]:
     issues: list[str] = []
     warnings: list[str] = []
-    props, schema, ra_col, dec_col = tree.props, tree.schema, tree.ra_col, tree.dec_col
+    props, schema, ra_column, dec_column = tree.props, tree.schema, tree.ra_column, tree.dec_column
 
     if schema is None or not tree.has_positions:
         return {
             "verdict": "FAIL",
-            "issues": [f"No numeric coordinate columns ({ra_col!r}, {dec_col!r}) to check"],
+            "issues": [f"No numeric coordinate columns ({ra_column!r}, {dec_column!r}) to check"],
             "warnings": [],
         }
 
@@ -1237,7 +1237,7 @@ def _run_layer2(tree: _Tree, sample_parts: list[tuple[int, int, Path]]) -> dict[
         issues.append(f"{hp_col} is stored as {schema.field(hp_col).type}, not as an integer")
     has_hp_col = hp_col in schema.names and not issues
 
-    cols = [ra_col, dec_col] + ([hp_col] if has_hp_col else [])
+    cols = [ra_column, dec_column] + ([hp_col] if has_hp_col else [])
 
     rows_checked = 0
     nan_ra = 0
@@ -1262,8 +1262,8 @@ def _run_layer2(tree: _Tree, sample_parts: list[tuple[int, int, Path]]) -> dict[
     for order, pix, ppath in sample_parts:
         for df in tree.reader.partition(ppath, cols):
             rows_checked += df.height
-            ra = df[ra_col].cast(pl.Float64).to_numpy()
-            dec = df[dec_col].cast(pl.Float64).to_numpy()
+            ra = df[ra_column].cast(pl.Float64).to_numpy()
+            dec = df[dec_column].cast(pl.Float64).to_numpy()
 
             is_nan_ra = np.isnan(ra)
             is_inf_ra = np.isinf(ra)
@@ -1396,8 +1396,8 @@ def _run_layer2(tree: _Tree, sample_parts: list[tuple[int, int, Path]]) -> dict[
 # --------------------------------------------------------------------------- #
 def _resolve_id_cols(cfg: QAConfig, tree: _Tree) -> tuple[list[str], str]:
     """The identifier columns, and where they come from: ``given``, ``declared`` or ``guessed``."""
-    if cfg.id_cols:
-        return list(cfg.id_cols), "given"
+    if cfg.id_columns:
+        return list(cfg.id_columns), "given"
     columns = set(tree.schema.names) if tree.schema is not None else set()
     declared = tree.props.get("hats_cols_survey_id", "").replace(",", " ").split()
     if declared and set(declared) <= columns:
@@ -1417,17 +1417,17 @@ def _run_layer3(
 
     if schema is None:
         return {"verdict": "FAIL", "issues": ["No readable Parquet schema"], "warnings": []}
-    id_cols, id_source = _resolve_id_cols(cfg, tree)
+    id_columns, id_source = _resolve_id_cols(cfg, tree)
     declared = tree.props.get("hats_cols_survey_id", "").strip()
     if declared and id_source == "guessed":
         warnings.append(f"hats_cols_survey_id={declared} names columns that the files lack")
-    if not id_cols:
+    if not id_columns:
         warnings.append("No native ID column specified or auto-detected; skipping uniqueness check")
         return {"verdict": "WARN", "id_columns": [], "issues": [], "warnings": warnings}
-    if missing := [c for c in id_cols if c not in schema.names]:
+    if missing := [c for c in id_columns if c not in schema.names]:
         return {
             "verdict": "FAIL",
-            "id_columns": id_cols,
+            "id_columns": id_columns,
             "issues": [f"ID column(s) not in Parquet schema: {missing}"],
             "warnings": warnings,
         }
@@ -1460,13 +1460,13 @@ def _run_layer3(
     within_partition_dups = 0
     cross_partition_dups = 0
     seen_cross: set[int] = set()
-    str_id_cols = [c for c in id_cols if _is_arrow_string_or_binary(schema.field(c).type)]
+    str_id_cols = [c for c in id_columns if _is_arrow_string_or_binary(schema.field(c).type)]
 
     for _, _, ppath in sample_parts:
         part_hashes: set[int] = set()
-        for df in reader.partition(ppath, id_cols):
+        for df in reader.partition(ppath, id_columns):
             rows_checked += df.height
-            null_expr = pl.any_horizontal([pl.col(c).is_null() for c in id_cols])
+            null_expr = pl.any_horizontal([pl.col(c).is_null() for c in id_columns])
             null_mask = df.select(null_expr.alias("_n"))["_n"].to_numpy()
             null_rows += int(np.sum(null_mask))
 
@@ -1521,8 +1521,8 @@ def _run_layer3(
     if found and id_source == "guessed":
         # A column that only looks like an identifier may well repeat.
         warnings.append(
-            f"The guessed ID column {id_cols[0]!r} is not a unique key ({'; '.join(found)}); "
-            "name the key with --id-cols"
+            f"The guessed ID column {id_columns[0]!r} is not a unique key ({'; '.join(found)}); "
+            "name the key with --id-columns"
         )
     else:
         issues.extend(found)
@@ -1535,7 +1535,7 @@ def _run_layer3(
     verdict = "FAIL" if issues else ("WARN" if warnings else "PASS")
     return {
         "verdict": verdict,
-        "id_columns": id_cols,
+        "id_columns": id_columns,
         "id_columns_from": id_source,
         "partitions_checked": len(sample_parts),
         "rows_checked": rows_checked,
@@ -1619,7 +1619,7 @@ def _run_gaia_pm_check(
     checks: GaiaChecks,
 ) -> dict[str, Any]:
     """Verify proper-motion propagation sign on high-PM Gaia stars (``checks.pm_min_mas_yr``)."""
-    target_ra_col, target_dec_col = tree.ra_col, tree.dec_col
+    target_ra_col, target_dec_col = tree.ra_column, tree.dec_column
     gaia_reader = _Reader(strict=True)
     gaia_props = read_properties(gaia_root) or {}
     gaia_ra_col = gaia_props.get("hats_col_ra") or "ra"
@@ -1815,7 +1815,7 @@ def _run_gaia_pm_check(
             "status": "warn",
             "diagnosis": "unknown_epoch",
             "reason": (
-                "no --epoch, --epoch-col, or hats_coordinate_epoch provided; "
+                "no --epoch, --epoch-column, or hats_coordinate_epoch provided; "
                 "skipped PM propagation sign check"
             ),
             "n_high_pm_matches": n_u,
@@ -1894,16 +1894,16 @@ def _run_layer4(
     # A column that only looks like an epoch is audited, but it dates the
     # positions only when nothing else does: it may be when a row was observed
     # while its position is given at the catalogue's epoch.
-    epoch_col = cfg.epoch_col
-    guessed = epoch_col is None
-    if epoch_col is None:
-        epoch_col = next((c for c in _DEFAULT_EPOCH_CANDIDATES if c in col_set), None)
-    elif epoch_col not in col_set:
-        issues.append(f"The epoch column {epoch_col!r} is not in the files, or is not a number")
-        epoch_col = None
-    position_col = None if guessed and static_epoch is not None else epoch_col
+    epoch_column = cfg.epoch_column
+    guessed = epoch_column is None
+    if epoch_column is None:
+        epoch_column = next((c for c in _DEFAULT_EPOCH_CANDIDATES if c in col_set), None)
+    elif epoch_column not in col_set:
+        issues.append(f"The epoch column {epoch_column!r} is not in the files, or is not a number")
+        epoch_column = None
+    position_col = None if guessed and static_epoch is not None else epoch_column
     if position_col is not None:
-        epoch_source: str | None = "guessed epoch column" if guessed else "epoch_col"
+        epoch_source: str | None = "guessed epoch column" if guessed else "epoch_column"
     else:
         epoch_source = static_source if static_epoch is not None else None
 
@@ -1917,8 +1917,8 @@ def _run_layer4(
     )
 
     need_cols: list[str] = []
-    if epoch_col:
-        need_cols.append(epoch_col)
+    if epoch_column:
+        need_cols.append(epoch_column)
     for c, _ in err_specs:
         if c not in need_cols:
             need_cols.append(c)
@@ -1950,8 +1950,8 @@ def _run_layer4(
     if need_cols:
         for _, _, ppath in sample_parts:
             for df in tree.reader.partition(ppath, need_cols):
-                if epoch_col:
-                    raw_ep = df[epoch_col].cast(pl.Float64).fill_null(np.nan).to_numpy()
+                if epoch_column:
+                    raw_ep = df[epoch_column].cast(pl.Float64).fill_null(np.nan).to_numpy()
                     sent_mask = np.zeros(raw_ep.size, dtype=bool)
                     for s in _EPOCH_SENTINELS:
                         hit = np.isfinite(raw_ep) & np.isclose(raw_ep, s, rtol=0.0, atol=1e-6)
@@ -1965,7 +1965,7 @@ def _run_layer4(
                     ep_jy, batch_fmt = _epoch_to_jyear(
                         np.where(sent_mask, np.nan, raw_ep),
                         epoch_format=detected_epoch_fmt,
-                        col_name=epoch_col,
+                        col_name=epoch_column,
                     )
                     if batch_fmt is not None:
                         detected_epoch_fmt = batch_fmt
@@ -2019,12 +2019,12 @@ def _run_layer4(
     # Evaluate epoch diagnostics.
     epoch_report: dict[str, Any] = {
         "static_epoch_jyear": static_epoch,
-        "epoch_column": epoch_col,
+        "epoch_column": epoch_column,
         "epoch_format": detected_epoch_fmt,
         "positions_dated_by": epoch_source,
         "position_epoch_column": position_col,
     }
-    if epoch_col:
+    if epoch_column:
         es = epoch_stats.summary()
         es["raw_sentinels"] = dict(sorted(epoch_raw_sentinels.items()))
         es["out_of_1900_2100"] = epoch_out_of_range
@@ -2032,12 +2032,12 @@ def _run_layer4(
         if epoch_out_of_range > 0:
             frac_oor = epoch_out_of_range / max(1, epoch_stats.finite)
             msg = (
-                f"Epoch column {epoch_col!r} has {epoch_out_of_range} value(s) "
+                f"Epoch column {epoch_column!r} has {epoch_out_of_range} value(s) "
                 f"({frac_oor:.2%}) outside [1900, 2100]"
             )
             (issues if frac_oor > 0.05 and not guessed else warnings).append(msg)
         if epoch_raw_sentinels:
-            warnings.append(f"Epoch sentinels detected in {epoch_col!r}: {epoch_raw_sentinels}")
+            warnings.append(f"Epoch sentinels detected in {epoch_column!r}: {epoch_raw_sentinels}")
 
     # Evaluate positional errors.
     err_report: dict[str, Any] = {}
@@ -2107,7 +2107,7 @@ def _run_layer4(
             if position_col is not None and guessed:
                 warnings.append(
                     f"{msg}; the epochs are those of the guessed column {position_col!r}: "
-                    "name the right ones with --epoch or --epoch-col"
+                    "name the right ones with --epoch or --epoch-column"
                 )
             else:
                 issues.append(msg)
@@ -2136,17 +2136,17 @@ def _select_phot_and_err_cols(
 ) -> tuple[list[str], list[str], list[str]]:
     """Return ``(numeric_phot_cols, numeric_err_cols, string_phot_cols)``."""
     col_set = set(schema.names)
-    phot_cols: list[str] = []
-    err_cols: list[str] = []
+    phot_columns: list[str] = []
+    err_columns: list[str] = []
     str_phot: list[str] = []
 
-    if cfg.phot_cols:
-        for c in cfg.phot_cols:
+    if cfg.phot_columns:
+        for c in cfg.phot_columns:
             if c not in col_set:
                 continue
             dt = schema.field(c).type
             if _is_arrow_numeric(dt):
-                phot_cols.append(c)
+                phot_columns.append(c)
             elif _is_arrow_string_or_binary(dt):
                 str_phot.append(c)
     else:
@@ -2154,14 +2154,14 @@ def _select_phot_and_err_cols(
             name = fld.name
             if _PHOT_NAME_RE.search(name) and not _PHOT_EXCLUDE_RE.search(name):
                 if _is_arrow_numeric(fld.type):
-                    phot_cols.append(name)
+                    phot_columns.append(name)
                 elif _is_arrow_string_or_binary(fld.type):
                     str_phot.append(name)
 
-    if cfg.err_cols:
-        for c in cfg.err_cols:
+    if cfg.err_columns:
+        for c in cfg.err_columns:
             if c in col_set and _is_arrow_numeric(schema.field(c).type):
-                err_cols.append(c)
+                err_columns.append(c)
     else:
         for fld in schema:
             name = fld.name
@@ -2174,23 +2174,25 @@ def _select_phot_and_err_cols(
                     for tok in ("mag", "flux", "mpro", "psf", "kron", "aper", "cmodel", "ivar")
                 )
             ):
-                err_cols.append(name)
+                err_columns.append(name)
 
     # A column given a kind goes only to that kind's checks.
     kinds = cfg.column_kinds
-    phot_cols = [c for c in phot_cols if kinds.get(c, "mag") in _PHOT_KINDS]
+    phot_columns = [c for c in phot_columns if kinds.get(c, "mag") in _PHOT_KINDS]
     str_phot = [c for c in str_phot if kinds.get(c, "mag") in _PHOT_KINDS]
-    err_cols = [c for c in err_cols if kinds.get(c, "phot_error") in _PHOT_ERR_KINDS]
+    err_columns = [c for c in err_columns if kinds.get(c, "phot_error") in _PHOT_ERR_KINDS]
     for fld in schema:
         kind = kinds.get(fld.name)
-        if kind in _PHOT_KINDS and fld.name not in phot_cols and fld.name not in str_phot:
+        if kind in _PHOT_KINDS and fld.name not in phot_columns and fld.name not in str_phot:
             if _is_arrow_numeric(fld.type):
-                phot_cols.append(fld.name)
+                phot_columns.append(fld.name)
             elif _is_arrow_string_or_binary(fld.type):
                 str_phot.append(fld.name)
-        elif kind in _PHOT_ERR_KINDS and fld.name not in err_cols and _is_arrow_numeric(fld.type):
-            err_cols.append(fld.name)
-    return phot_cols, err_cols, str_phot
+        elif (
+            kind in _PHOT_ERR_KINDS and fld.name not in err_columns and _is_arrow_numeric(fld.type)
+        ):
+            err_columns.append(fld.name)
+    return phot_columns, err_columns, str_phot
 
 
 def _is_ivar_col(cfg: QAConfig, name: str) -> bool:
@@ -2218,15 +2220,15 @@ _NDET_LABELS = ("null_or_neg", "eq_0", "eq_1", "eq_2", "ge_3")
 
 
 def _gaia_epochs(
-    gdf: pl.DataFrame, epoch_col: str | None, declared: float | None
+    gdf: pl.DataFrame, epoch_column: str | None, declared: float | None
 ) -> np.ndarray | None:
     """Each Gaia row's epoch: its ``ref_epoch`` column, else the declared one.
 
     ``None`` when neither is known; a row with neither is NaN.
     """
-    if epoch_col is None:
+    if epoch_column is None:
         return None if declared is None else np.full(gdf.height, declared, dtype=np.float64)
-    ep = gdf[epoch_col].cast(pl.Float64).fill_null(np.nan).to_numpy()
+    ep = gdf[epoch_column].cast(pl.Float64).fill_null(np.nan).to_numpy()
     good = _plausible_epoch(ep)
     return np.where(good, ep, np.nan if declared is None else declared)
 
@@ -2237,7 +2239,7 @@ def _run_gaia_colour_locus(
     target_static_epoch: float | None,
     target_epoch_col: str | None,
     target_epoch_format: str | None,
-    phot_cols: list[str],
+    phot_columns: list[str],
     gaia_root: Path,
     checks: GaiaChecks,
 ) -> dict[str, Any]:
@@ -2250,10 +2252,10 @@ def _run_gaia_colour_locus(
     component missing) stays where it is. With an epoch unknown, positions
     are compared as they are, and the report says so.
     """
-    if not phot_cols:
+    if not phot_columns:
         return {"status": "skipped", "reason": "no numeric photometric columns"}
 
-    target_ra_col, target_dec_col = tree.ra_col, tree.dec_col
+    target_ra_col, target_dec_col = tree.ra_column, tree.dec_column
     gaia_reader = _Reader(strict=True)
     gaia_props = read_properties(gaia_root) or {}
     g_ra_col = gaia_props.get("hats_col_ra") or "ra"
@@ -2279,7 +2281,7 @@ def _run_gaia_colour_locus(
     if g_epoch_col:
         g_cols.append(g_epoch_col)
 
-    bands = list(phot_cols)
+    bands = list(phot_columns)
     t_cols = [target_ra_col, target_dec_col, *bands]
     if target_epoch_col:
         t_cols.append(target_epoch_col)
@@ -2456,7 +2458,7 @@ def _run_layer5(
     if schema is None:
         return {"verdict": "FAIL", "issues": ["No readable Parquet schema"], "warnings": []}
 
-    phot_cols, err_cols, str_phot_cols = _select_phot_and_err_cols(cfg, schema)
+    phot_columns, err_columns, str_phot_cols = _select_phot_and_err_cols(cfg, schema)
     if str_phot_cols:
         issues.append(
             f"String-typed photometric column(s) cannot be audited numerically: {str_phot_cols}"
@@ -2470,8 +2472,8 @@ def _run_layer5(
     # (never count/std/min/max helper columns like *MeanPSFMagNpt).
     ps1_mag_cols: list[str] = []
     if cfg.ps1_ndet_audit:
-        if cfg.phot_cols or cfg.column_kinds:
-            ps1_mag_cols = [c for c in phot_cols if _is_mag_col(cfg, c)] or list(phot_cols)
+        if cfg.phot_columns or cfg.column_kinds:
+            ps1_mag_cols = [c for c in phot_columns if _is_mag_col(cfg, c)] or list(phot_columns)
         else:
             ps1_mag_cols = [
                 c
@@ -2479,19 +2481,19 @@ def _run_layer5(
                 if _PS1_MAG_COL_RE.match(c) and _is_arrow_numeric(schema.field(c).type)
             ]
             if not ps1_mag_cols:
-                ps1_mag_cols = [c for c in phot_cols if _is_mag_col(cfg, c)]
+                ps1_mag_cols = [c for c in phot_columns if _is_mag_col(cfg, c)]
             for c in ps1_mag_cols:
-                if c not in phot_cols:
-                    phot_cols.append(c)
+                if c not in phot_columns:
+                    phot_columns.append(c)
     ps1_mag_set = set(ps1_mag_cols)
 
     need_cols: list[str] = []
-    for c in [*phot_cols, *err_cols, *morph_cols, *(ndet_cols if cfg.ps1_ndet_audit else [])]:
+    for c in [*phot_columns, *err_columns, *morph_cols, *(ndet_cols if cfg.ps1_ndet_audit else [])]:
         if c not in need_cols:
             need_cols.append(c)
 
-    phot_stats = {c: _ReservoirStats(seed=500 + i) for i, c in enumerate(phot_cols)}
-    err_stats = {c: _ReservoirStats(seed=600 + i) for i, c in enumerate(err_cols)}
+    phot_stats = {c: _ReservoirStats(seed=500 + i) for i, c in enumerate(phot_columns)}
+    err_stats = {c: _ReservoirStats(seed=600 + i) for i, c in enumerate(err_columns)}
     morph_num_stats: dict[str, _ReservoirStats] = {}
     morph_str_counts: dict[str, dict[str, int]] = {}
     for i, c in enumerate(morph_cols):
@@ -2510,7 +2512,7 @@ def _run_layer5(
         for _, _, ppath in sample_parts:
             for df in tree.reader.partition(ppath, need_cols):
                 any_fin_phot = np.zeros(df.height, dtype=bool)
-                for c in phot_cols:
+                for c in phot_columns:
                     arr = df[c].cast(pl.Float64).to_numpy()
                     phot_stats[c].update(arr, sentinels=_SENTINEL_VALUES)
                     if cfg.ps1_ndet_audit and c in ps1_mag_set:
@@ -2520,7 +2522,7 @@ def _run_layer5(
                             & (~np.isclose(arr, -99.0, atol=1e-4))
                         )
                         any_fin_phot |= fin_real
-                for c in err_cols:
+                for c in err_columns:
                     arr = df[c].cast(pl.Float64).to_numpy()
                     err_stats[c].update(arr, sentinels=_SENTINEL_VALUES, count_le_zero=True)
                 for c, st in morph_num_stats.items():
@@ -2543,7 +2545,7 @@ def _run_layer5(
 
     phot_report: dict[str, Any] = {}
     mag_like_cols: list[str] = []
-    for c in phot_cols:
+    for c in phot_columns:
         s = phot_stats[c].summary()
         phot_report[c] = s
         if s["finite"] == 0 and s["total"] > 0:
@@ -2563,7 +2565,7 @@ def _run_layer5(
             mag_like_cols.append(c)
 
     err_report: dict[str, Any] = {}
-    for c in err_cols:
+    for c in err_columns:
         st = err_stats[c]
         s = st.summary()
         s["le_zero_count"] = st.le_zero
@@ -2613,7 +2615,7 @@ def _run_layer5(
             target_static_epoch=epochs.get("static_epoch_jyear"),
             target_epoch_col=epochs.get("position_epoch_column"),
             target_epoch_format=epochs.get("epoch_format"),
-            phot_cols=mag_like_cols,
+            phot_columns=mag_like_cols,
             gaia_root=cfg.gaia_ref,
             checks=cfg.gaia_checks,
         )
@@ -2710,9 +2712,9 @@ def _first_valid_position(
     """The first finite, in-range position of ``parts``."""
     for _, _, ppath in parts:
         for f in tree.reader.files(ppath):
-            for df in tree.reader.frames(f, [tree.ra_col, tree.dec_col], batch_size=1024):
-                r = df[tree.ra_col].cast(pl.Float64).fill_null(np.nan).to_numpy()
-                d = df[tree.dec_col].cast(pl.Float64).fill_null(np.nan).to_numpy()
+            for df in tree.reader.frames(f, [tree.ra_column, tree.dec_column], batch_size=1024):
+                r = df[tree.ra_column].cast(pl.Float64).fill_null(np.nan).to_numpy()
+                d = df[tree.dec_column].cast(pl.Float64).fill_null(np.nan).to_numpy()
                 ok = np.flatnonzero(_valid_radec(r, d))
                 if ok.size:
                     return float(r[ok[0]]), float(d[ok[0]])
@@ -2750,9 +2752,9 @@ def _cone_query(tree: _Tree, center: tuple[float, float], radius_arcsec: float) 
     n_hits = 0
     max_sep = 0.0
     for _, _, ppath in queried:
-        for df in tree.reader.partition(ppath, [tree.ra_col, tree.dec_col]):
-            r = df[tree.ra_col].cast(pl.Float64).fill_null(np.nan).to_numpy()
-            d = df[tree.dec_col].cast(pl.Float64).fill_null(np.nan).to_numpy()
+        for df in tree.reader.partition(ppath, [tree.ra_column, tree.dec_column]):
+            r = df[tree.ra_column].cast(pl.Float64).fill_null(np.nan).to_numpy()
+            d = df[tree.dec_column].cast(pl.Float64).fill_null(np.nan).to_numpy()
             ok = _valid_radec(r, d)
             if not np.any(ok):
                 continue
@@ -2807,7 +2809,7 @@ def _run_layer6(
     schema = tree.schema
     sample_file = next((f for _, _, p in sample_parts for f in tree.reader.files(p)), None)
     if schema is not None and tree.has_positions and sample_file is not None:
-        proj_cols = [tree.ra_col, tree.dec_col]
+        proj_cols = [tree.ra_column, tree.dec_column]
         for extra in schema.names:
             if extra not in proj_cols:
                 proj_cols.append(extra)
@@ -3014,12 +3016,12 @@ def _check_column_names(cfg: QAConfig, tree: _Tree) -> None:
     number, text = ("number",), ("number", "text")  # text photometry is a finding of layer 1
     kinds = cfg.column_kinds
     for option, wanted, classes in (
-        ("ra_col", [cfg.ra_col], None),  # layer 1 reports positions that are not numbers
-        ("dec_col", [cfg.dec_col], None),
-        ("id_cols", cfg.id_cols, None),
-        ("epoch_col", [cfg.epoch_col], number),
-        ("phot_cols", cfg.phot_cols, text),
-        ("err_cols", cfg.err_cols, number),
+        ("ra_column", [cfg.ra_column], None),  # layer 1 reports positions that are not numbers
+        ("dec_column", [cfg.dec_column], None),
+        ("id_columns", cfg.id_columns, None),
+        ("epoch_column", [cfg.epoch_column], number),
+        ("phot_columns", cfg.phot_columns, text),
+        ("err_columns", cfg.err_columns, number),
         ("column_kinds", [c for c, k in kinds.items() if k == "ignore"], None),
         ("column_kinds", [c for c, k in kinds.items() if k in _PHOT_KINDS], text),
         (
@@ -3080,18 +3082,18 @@ def qa_hats(
     hats_path: str | Path,
     output_dir: str | Path | None = None,
     *,
-    id_cols: Sequence[str] | None = None,
-    phot_cols: Sequence[str] | None = None,
-    err_cols: Sequence[str] | None = None,
+    id_columns: Sequence[str] | None = None,
+    phot_columns: Sequence[str] | None = None,
+    err_columns: Sequence[str] | None = None,
     epoch: float | None = None,
-    epoch_col: str | None = None,
+    epoch_column: str | None = None,
     epoch_format: str | None = None,
     gaia_ref: str | Path | None = None,
     sample_parts: int | None = None,
     expect_acl: str | None = None,
     ps1_ndet_audit: bool = False,
-    ra_col: str | None = None,
-    dec_col: str | None = None,
+    ra_column: str | None = None,
+    dec_column: str | None = None,
     column_kinds: Mapping[str, str] | None = None,
     gaia_checks: GaiaChecks | None = None,
 ) -> dict[str, Any]:
@@ -3099,7 +3101,7 @@ def qa_hats(
 
     ``hats_path`` is a catalogue, or a collection, whose primary catalogue is
     checked. ``output_dir``, when given, receives ``qa_report.json`` and
-    ``QA_REPORT.md``. ``err_cols`` are photometric error or inverse-variance
+    ``QA_REPORT.md``. ``err_columns`` are photometric error or inverse-variance
     columns. ``column_kinds`` maps a column to a :data:`COLUMN_KINDS` key,
     which decides the checks that read it (positional error columns and their
     unit are given this way); ``gaia_checks`` holds the thresholds of the
@@ -3141,20 +3143,20 @@ def qa_hats(
 
     cfg = QAConfig(
         hats_path=root,
-        id_cols=[c.strip() for c in (id_cols or []) if c.strip()],
-        phot_cols=[c.strip() for c in (phot_cols or []) if c.strip()],
-        err_cols=[c.strip() for c in (err_cols or []) if c.strip()],
+        id_columns=[c.strip() for c in (id_columns or []) if c.strip()],
+        phot_columns=[c.strip() for c in (phot_columns or []) if c.strip()],
+        err_columns=[c.strip() for c in (err_columns or []) if c.strip()],
         column_kinds=kinds,
         gaia_checks=gaia_checks or GaiaChecks(),
         epoch=epoch,
-        epoch_col=epoch_col,
+        epoch_column=epoch_column,
         epoch_format=epoch_format,
         gaia_ref=gaia_path,
         sample_parts=sample_parts,
         expect_acl=expect_acl,
         ps1_ndet_audit=ps1_ndet_audit,
-        ra_col=ra_col,
-        dec_col=dec_col,
+        ra_column=ra_column,
+        dec_column=dec_column,
     )
 
     t0 = time.perf_counter()

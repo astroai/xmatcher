@@ -112,7 +112,7 @@ xmatcher match CATALOGUE1 CATALOGUE2 [CATALOGUE ...] [options]
 
 | Option | Default | Description |
 |---|---|---|
-| `-r ARCSEC`, `--match-radius-arcsec ARCSEC` | `1.0` | Maximum angular separation between counterparts, in (0, 648000] arcseconds. |
+| `-r ARCSEC`, `--radius-arcsec ARCSEC` | `1.0` | Maximum angular separation between counterparts, in (0, 648000] arcseconds. |
 
 The coordinate columns of each catalogue are inferred, or named with
 `--ra-column-N` and `--dec-column-N` (see [catalogue options](#catalogue-options)).
@@ -130,22 +130,22 @@ The coordinate columns of each catalogue are inferred, or named with
 |---|---|---|
 | `--matches best\|all\|unique\|mutual` | `best` for pairwise matching, `all` for `ray-union` | Keep the best-ranked eligible match per source of catalogue 1, all eligible matches, a one-to-one assignment (`unique`) in which each source of either catalogue appears at most once, or only the pairs that are the best match of both their sources (`mutual`, as STILTS `find=best`). The method determines the ranking. |
 | `--post-match-filter SQL` | none | SQL condition applied to selected matches. A rejected best match leaves the primary source without a retained counterpart. |
-| `--extra-distance-cols COLUMN:WEIGHT,...` | none | Rank eligible pairs using sky position and weighted column differences (e.g. `g:0.5,bp_rp:0.3`). |
+| `--extra-distance-columns COLUMN:WEIGHT,...` | none | Rank eligible pairs using sky position and weighted column differences (e.g. `g:0.5,bp_rp:0.3`). |
 | `--keep-rows ROWS` | `matched` (`all-sources` with `--union`) | Select output rows after match selection. See the table below. |
 | `--union` | off | Include unmatched sources from all inputs. Use `--keep-rows all-sources` if you set row selection explicitly. |
 | `--fof` | off | Group sources linked by chains of matches (Friends-of-Friends). Retain groups containing a source from catalogue 1. Only `--matches all`. `--fof`, `--union` and `--nway` exclude each other (a usage error). |
-| `--nway` | off | Bayesian N-way association (`nway_match`): one row per counterpart hypothesis of each catalogue-1 source with `p_match`, `log_lr`, `p_any` and `nway_best` (`--matches best` keeps each source's best). Reads `--priors`, `--lr-magnitude-column` (or `--lr-magnitude-column-N`), `--lr-primary-magnitude-column`, `--lr-counterpart-fraction` and `--max-combinations-per-source`; other match options are an error. |
+| `--nway` | off | Bayesian N-way association (`nway_match`): one row per counterpart hypothesis of each catalogue-1 source with `p_match`, `log_lr`, `p_any` and `nway_best` (`--matches best` keeps each source's best). Reads `--prior-columns`, `--lr-magnitude-column` (or `--lr-magnitude-column-N`), `--lr-primary-magnitude-column`, `--lr-counterpart-fraction` and `--max-combinations-per-source`; other match options are an error. |
 | `--diagnostics` | off | Add each pair's ambiguity columns, counted over every admitted candidate: `n_within`, `second_sep_arcsec`, `shared_right_count` and `chance_match_prob` (see [algorithms §4](algorithms.md#4-score-columns)). Two catalogues, in-memory engines. |
 | `-o FILE`, `--output FILE` | CSV on stdout | Output path (`.parquet`, `.csv`, `.fits`, `.hats`). An existing file is overwritten unless `--no-clobber` is given. |
 
-| `--keep-rows` | Python `join_type` | Rows retained |
+| `--keep-rows` | Python `keep_rows` | Rows retained |
 |---|---|---|
-| `matched` | `1and2` | Matched rows only. |
-| `all-sources` | `1or2` | Matched rows and unmatched sources from both catalogues. |
-| `all-from-1` | `all1` | Every row from catalogue 1, with counterpart fields where available. |
-| `all-from-2` | `all2` | Every row from catalogue 2, with counterpart fields where available. |
-| `unmatched-1` | `1not2` | Rows from catalogue 1 without a retained match. |
-| `unmatched-2` | `2not1` | Rows from catalogue 2 without a retained match. |
+| `matched` | `matched` | Matched rows only. |
+| `all-sources` | `all-sources` | Matched rows and unmatched sources from both catalogues. |
+| `all-from-1` | `all-from-1` | Every row from catalogue 1, with counterpart fields where available. |
+| `all-from-2` | `all-from-2` | Every row from catalogue 2, with counterpart fields where available. |
+| `unmatched-1` | `unmatched-1` | Rows from catalogue 1 without a retained match. |
+| `unmatched-2` | `unmatched-2` | Rows from catalogue 2 without a retained match. |
 
 `ray-anchor` uses its fixed output layout of one row per source in the
 first catalogue. See its [engine limits](ray-anchor.md#limits).
@@ -155,9 +155,9 @@ first catalogue. See its [engine limits](ray-anchor.md#limits).
 | Option | Default | Description |
 |---|---|---|
 | `--target-epoch JYEAR` | none | Propagate positions with available motion measurements to this Julian-year epoch, for example `2016.0`. |
-| `--pairwise-epochs` | off | Instead of one target epoch, compare each pair at the epoch of its row in the catalogue without proper motions (for example 2MASS `jdate`), adding the annual parallax when that catalogue was observed from the Earth (`observer=earth`). Matcher `sky`, two catalogues. |
+| `--pairwise-epochs` | off | Instead of one target epoch, compare each pair at the epoch of its row in the catalogue without proper motions (for example 2MASS `jdate`), adding the annual parallax when that catalogue was observed from the Earth (`observer=earth`). Matcher `angular-separation`, two catalogues. |
 | `--pm-prior` | off | Add estimated drift uncertainty for sources lacking measured proper motions (Wilson 2023), including rows of a catalogue with proper motions whose motion is missing. Requires `--target-epoch`. |
-| `--pm-prior-mag-col COL` | none | Magnitude column used to refine the proper-motion drift dispersion. Requires `--pm-prior`. |
+| `--pm-prior-magnitude-column COL` | none | Magnitude column used to refine the proper-motion drift dispersion. Requires `--pm-prior`. |
 
 ### Match by source identifier
 
@@ -211,7 +211,7 @@ xmatcher match xray.fits optical.parquet --match-method scaled-positional-errors
 | Option | Default | Description |
 |---|---|---|
 | `--probabilistic` | off | Add a Bayesian match probability (`p_match`) to selected pairs. Both catalogues need positional uncertainties. |
-| `--priors COLS` | empty | Shared magnitude columns whose differences enter `p_match`, for example `g,r`. |
+| `--prior-columns COLS` | empty | Shared magnitude columns whose differences enter `p_match`, for example `g,r`. |
 
 ### Photometry and likelihood ratios
 
@@ -220,7 +220,7 @@ xmatcher match xray.fits optical.parquet --match-method scaled-positional-errors
 | `--lr-magnitude-column COL` | none | Magnitude column of every comparison catalogue for likelihood-ratio matching; `--lr-magnitude-column-N COL` names catalogue `N`'s. With `--match-method likelihood-ratio` and three or more inputs this runs one [N-way association](api.md#nway_match). Likelihood ratios need positional errors (or `--default-pos-error-arcsec-N`) on every catalogue. |
 | `--lr-primary-magnitude-column COL` | none | Use comparison magnitude minus primary magnitude as the likelihood-ratio photometric term (e.g. supply `G` for W1 − G). |
 | `--lr-counterpart-fraction FRACTION` | `0.8`; fitted with `--nway` | Prior fraction of primary sources expected to have a counterpart in a comparison catalogue (0–1). With `--nway` each catalogue's fraction is fitted by EM unless this is given. |
-| `--ml-color-cols COLS` | none | Photometry columns for `ml` or `xgb` (required by both). |
+| `--ml-color-columns COLS` | none | Photometry columns for `ml` or `xgb` (required by both). |
 | `--ml-model-path PATH` | none | Random Forest model file: loaded when it exists, else written after training. An existing file must be an xmatcher model for the same matcher and feature list, or the match fails; a new one is written atomically with its matcher, features, radius and version. A pickle: use only files you trust. |
 | `--xgb-model-path PATH` | none | As `--ml-model-path`, for the XGBoost model. |
 | `--macauff-magnitude-columns COLS` | none | Shared magnitude columns for `macauff` photometric likelihoods. The default scatter is 0.1 mag when magnitude errors are unavailable. |
@@ -248,18 +248,18 @@ where the table says otherwise.
 | Option | Default | Description |
 |---|---|---|
 | `--no-sync` | off | Do not mirror remote inputs; require existing cached HATS copies. |
-| `--synclimit FLOAT` | `cache.rate_limit_rps`, else `1.0` | Requests/sec rate limit when mirroring remote catalogues. |
+| `--rate-limit-rps FLOAT` | `cache.rate_limit_rps`, else `1.0` | Requests/sec rate limit when mirroring remote catalogues. |
 | `--cache-root PATH` | `XMATCHER_CACHE_ROOT`, then `cache.root`, then `~/.cache/xmatcher` | Durable cache root for mirrored HATS catalogues. |
 | `--task-rows INT` | `2000000` | Target rows per Ray chunk task. |
 | `--max-combinations-per-source INT` | `10000` | Maximum counterpart combinations per source with `ray-union` or `--nway` (`0`: no limit with `--nway`). |
-| `--chunk-memory-gb FLOAT` | `8.0` | Largest estimated task memory in GiB (input pools and one output block, from the column types). |
+| `--chunk-memory-gib FLOAT` | `8.0` | Largest estimated task memory in GiB (input pools and one output block, from the column types). |
 | `--anchor-id-name COL` | `source_id` | Output name of the anchor catalogue's ID column (`ray-anchor` only). |
 | `--anchor-partitions ORDER/PIX,…` | all | Process only these anchor HATS partitions, e.g. a pilot (`ray-anchor` only); `hats.properties` names the subset as `xmatcher_anchor_partitions`. |
 | `--read-threads INT` | `8` | Partition files read concurrently within one task (`ray-anchor` only). |
 | `--task-memory-scale FLOAT` | `1.0` | Reserve this multiple of each task's estimated peak memory as Ray `memory` (`ray-union` and `ray-anchor`); a run whose largest reservation no worker can hold stops before any task starts; `0` schedules by CPU only. |
 | `--retries INT` | `0` | Driver-level retries after a backoff; mirror gaps refill incrementally and finished chunks are skipped (`ray-union` only). |
 | `--fresh-after DAYS` | always probe | Skip the mirror change-probe for copies fully synced within this many days. |
-| `--min-free-gib FLOAT` | `10.0` | Fail fast when the cache root or output filesystem has less free space than this many GiB. `XMATCHER_MIN_FREE_GB` overrides the default. |
+| `--min-free-gib FLOAT` | `10.0` | Fail fast when the cache root or output filesystem has less free space than this many GiB. `XMATCHER_MIN_FREE_GIB` overrides the default. |
 
 ### Run control
 
@@ -455,7 +455,7 @@ replica root inside a read-only root is refused.
 
 | Option | Default | Description |
 |---|---|---|
-| `--rate-limit FLOAT` | catalogue `sync.rate_limit_rps`, else `cache.rate_limit_rps`, else `1.0` | Requests/sec per remote host; `0` disables throttling. |
+| `--rate-limit-rps FLOAT` | catalogue `sync.rate_limit_rps`, else `cache.rate_limit_rps`, else `1.0` | Requests/sec per remote host; `0` disables throttling. |
 | `--force` | off | Refetch every file or page, ignoring the incremental manifest. |
 | `--cache-root PATH` | as for `match` | Durable cache root for mirrored HATS catalogues. |
 | `-o DIR`, `--output-dir DIR` | none | Mirror one remote HATS catalogue straight into `DIR` as a flat HATS tree, downloading to `.part` files and resuming cleanly. The cache, replica and community roots are not used, and the free-space check applies to `DIR`. `DIR` may not hold another catalogue's or release's mirror unless `--force` is given, and readers refuse it until a sync has finished (`sync.json` records `fetched_at`). |
@@ -463,7 +463,7 @@ replica root inside a read-only root is refused.
 | `--hats-split-rows INT` | `100000` | Subdivide a HEALPix cell above this row count when a TAP table is converted to HATS. |
 | `--max-rows N` | `1000000` | Refuse a TAP table with more rows than this, before downloading any. A larger limit is remembered for later syncs of the same table. |
 | `--fresh-after DAYS` | always probe | Skip the change-probe for copies fully synced within this many days. |
-| `--min-free-gib FLOAT` | `10.0` | Fail fast when the cache root (or `--output-dir`) has less free space than this many GiB. `XMATCHER_MIN_FREE_GB` overrides the default. |
+| `--min-free-gib FLOAT` | `10.0` | Fail fast when the cache root (or `--output-dir`) has less free space than this many GiB. `XMATCHER_MIN_FREE_GIB` overrides the default. |
 
 ---
 
@@ -491,7 +491,7 @@ CSV) is refused: convert it with
 | `--resume` | off | Resume an interrupted projection; requires a matching `project.state`. |
 | `--cache-root PATH` | as for `match` | Durable cache root for mirrored HATS catalogues. |
 | `--hats-split-rows INT` | `100000` | Subdivide a HEALPix cell above this row count when a TAP source is mirrored to HATS. |
-| `--rate-limit FLOAT` | `1.0` | Requests/sec when projecting an HTTPS HATS tree directly; `0` disables throttling. |
+| `--rate-limit-rps FLOAT` | `1.0` | Requests/sec when projecting an HTTPS HATS tree directly; `0` disables throttling. |
 
 ---
 
@@ -561,7 +561,7 @@ or FAIL, with every finding. `--output-dir` also writes the full report, as
 2. Coordinates and HEALPix: finite RA/Dec in range, `_healpix_29` against
    `cdshealpix`, rows outside their partition (allowed in a margin cache),
    and the footprint.
-3. Identifiers: the key (`--id-cols`, else `hats_cols_survey_id`) is non-null
+3. Identifiers: the key (`--id-columns`, else `hats_cols_survey_id`) is non-null
    and unique within and across partitions. A column that only looks like an
    identifier (`object_id`, ...) is a warning when it repeats. Above 4 million
    rows the check across partitions samples the identifiers, and
@@ -570,7 +570,7 @@ or FAIL, with every finding. `--output-dir` also writes the full report, as
    positional error quantiles (from RA/Dec error column pairs, or the columns
    given a positional `--column-kind`), positive-definite covariances and,
    with `--gaia-ref`, the sign of high proper motions. The positions are dated
-   by `--epoch-col`, else `--epoch`, else `hats_coordinate_epoch`, else a
+   by `--epoch-column`, else `--epoch`, else `hats_coordinate_epoch`, else a
    column named like an epoch (`mjd`, `ref_epoch`, ...), whose failure is only
    a warning. The format of the epoch column is detected from the first real
    values, never from placeholders.
@@ -598,7 +598,7 @@ xmatcher qa-hats <hats_dir> [options]
 xmatcher qa-hats ./survey.hats
 xmatcher qa-hats /arc/projects/hats/gaia/dr4 --output-dir ./qa/gaia_dr4 --expect-acl public
 xmatcher qa-hats /arc/projects/hats/ps1/otmo --output-dir ./qa/ps1 \
-    --id-cols objID --epoch-col epochMean --epoch-format mjd \
+    --id-columns objID --epoch-column epochMean --epoch-format mjd \
     --gaia-ref /arc/projects/hats/gaia/dr4 --sample-parts 64 --ps1-ndet-audit
 ```
 
@@ -608,18 +608,18 @@ xmatcher qa-hats /arc/projects/hats/ps1/otmo --output-dir ./qa/ps1 \
 |---|---|---|
 | `-o DIR`, `--output-dir DIR` | none | Also write `qa_report.json` and `QA_REPORT.md` to this directory. |
 | `--json` | off | Print the full report as JSON on stdout. |
-| `--id-cols COLS` | `hats_cols_survey_id` | Comma-separated identifier column(s) for the layer 3 uniqueness check. |
-| `--phot-cols COLS` | by name | Comma-separated photometric columns for the layer 1 type and layer 5 checks. |
-| `--err-cols COLS` | by name | Comma-separated photometric error or inverse-variance columns for layer 5. Positional errors come from RA/Dec error column pairs or a positional `--column-kind`. |
-| `--column-kind COL=KIND` | by name | What column `COL` holds, overriding its name, `--phot-cols` and `--err-cols`; repeatable. `KIND` is `mag` or `flux` (photometry), `phot_error` or `phot_ivar` (photometric error or inverse variance), `pos_error_mas`, `pos_error_arcsec`, `pos_error_deg` or `pos_ivar_deg2` (positional error in that unit, or inverse variance in 1/deg²), or `ignore` (no photometric or positional check). |
+| `--id-columns COLS` | `hats_cols_survey_id` | Comma-separated identifier column(s) for the layer 3 uniqueness check. |
+| `--phot-columns COLS` | by name | Comma-separated photometric columns for the layer 1 type and layer 5 checks. |
+| `--err-columns COLS` | by name | Comma-separated photometric error or inverse-variance columns for layer 5. Positional errors come from RA/Dec error column pairs or a positional `--column-kind`. |
+| `--column-kind COL=KIND` | by name | What column `COL` holds, overriding its name, `--phot-columns` and `--err-columns`; repeatable. `KIND` is `mag` or `flux` (photometry), `phot_error` or `phot_ivar` (photometric error or inverse variance), `pos_error_mas`, `pos_error_arcsec`, `pos_error_deg` or `pos_ivar_deg2` (positional error in that unit, or inverse variance in 1/deg²), or `ignore` (no photometric or positional check). |
 | `--epoch JYEAR` | `hats_coordinate_epoch` | The catalogue's coordinate epoch in Julian years. |
-| `--epoch-col COL` | none | Column with the epoch of each row's position. |
-| `--epoch-format jyear\|mjd\|jd` | detected | What `--epoch-col` holds. |
+| `--epoch-column COL` | none | Column with the epoch of each row's position. |
+| `--epoch-format jyear\|mjd\|jd` | detected | What `--epoch-column` holds. |
 | `--gaia-ref GAIA_HATS` | none | A local Gaia HATS catalogue for the proper-motion sign and colour checks. |
 | `--sample-parts N` | all | Check N partitions, chosen deterministically, in layers 2 to 6. |
 | `--expect-acl public\|private` | none | Require world read access (`public`: `o+rX`) or none (`private`: `o-rwx`). |
 | `--ps1-ndet-audit` | off | Tabulate Pan-STARRS `nDetections`/`nStackDetections` against finite photometry. |
-| `--ra-col COL`, `--dec-col COL` | `hats_col_ra`, `hats_col_dec` | Coordinate columns. |
+| `--ra-column COL`, `--dec-column COL` | `hats_col_ra`, `hats_col_dec` | Coordinate columns. |
 
 ### Gaia reference checks
 
@@ -664,14 +664,14 @@ a result with matched pairs only cannot tell, and has none. For a match run with
 | `separations` | FAIL: a separation is negative or not finite. |
 | `radius` (with `-r`) | FAIL: a separation exceeds the radius. |
 | `diagnostics` | FAIL: a pair lacks its diagnostics or has one out of range. |
-| `crowding` | WARN: more than 10% of pairs had several candidates; position alone identifies counterparts poorly there (use `--match-method likelihood-ratio` or `--extra-distance-cols`). |
+| `crowding` | WARN: more than 10% of pairs had several candidates; position alone identifies counterparts poorly there (use `--match-method likelihood-ratio` or `--extra-distance-columns`). |
 
 The exit status is 0 for PASS or WARN, 1 for FAIL, and 2 when the check
 cannot run (an unreadable file, or a result without `sep_arcsec`).
 
 | Option | Default | Description |
 |---|---|---|
-| `-r ARCSEC`, `--match-radius-arcsec ARCSEC` | none | Check every separation against the match radius. |
+| `-r ARCSEC`, `--radius-arcsec ARCSEC` | none | Check every separation against the match radius. |
 | `--json` | off | Print the summary as JSON on stdout. |
 
 ---
@@ -698,7 +698,7 @@ xmatcher convert <source> <output> [options]
 ```bash
 xmatcher convert gaia_field.fits gaia_field.hats
 xmatcher convert gaia_field.hats gaia_field.parquet --columns source_id,ra,dec
-xmatcher convert survey.parquet survey.hats --ra-col RA_ICRS --dec-col DE_ICRS
+xmatcher convert survey.parquet survey.hats --ra-column RA_ICRS --dec-column DE_ICRS
 xmatcher convert survey.hats survey.fits --overwrite
 ```
 
@@ -708,7 +708,7 @@ xmatcher convert survey.hats survey.fits --overwrite
 |---|---|---|
 | `--columns COLS` | all | Comma-separated columns to keep, in this order. |
 | `--hdu HDU` | the only table | FITS table HDU (number or EXTNAME), needed when the file holds several tables. |
-| `--ra-col COL`, `--dec-col COL` | auto | Position columns of a HATS output. Defaults to the source's HATS position columns, else the single matching common name (`ra`, `RA_ICRS`, ...); an ambiguous or missing match is an error. |
+| `--ra-column COL`, `--dec-column COL` | auto | Position columns of a HATS output. Defaults to the source's HATS position columns, else the single matching common name (`ra`, `RA_ICRS`, ...); an ambiguous or missing match is an error. |
 | `--hats-split-rows INT` | `1000000` | Subdivide a HEALPix cell above this row count, up to `--hats-max-order`. |
 | `--hats-max-order INT` | `10` | Deepest HEALPix order of a HATS output (0 to 29). |
 | `--keep-healpix29` | off | Keep a HATS input's `_healpix_29` column. |
@@ -844,7 +844,7 @@ queried for the local sources' sky area only; the full table is not
 downloaded:
 
 ```bash
-xmatcher match my_targets.csv gaia --match-radius-arcsec 1.0 \
+xmatcher match my_targets.csv gaia --radius-arcsec 1.0 \
     --matches best --keep-rows all-from-1 -o targets_gaia.parquet
 ```
 

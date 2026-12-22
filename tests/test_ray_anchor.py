@@ -328,13 +328,13 @@ def test_allwise_motion_fit_is_not_used_to_move_positions() -> None:
 def test_anchor_rejects_unsupported_matcher(survey_tree: Path) -> None:
     anchor = _source("anchor", survey_tree / "anchor")
     survey = _source("a", survey_tree / "a", id_column="sid")
-    with pytest.raises(CrossMatchError, match="matcher='sky'"):
+    with pytest.raises(CrossMatchError, match="match_method='angular-separation'"):
         build_anchor_plan(
             anchor,
             [survey],
             sep_arcsec=1.5,
             out_dir=str(survey_tree / "out"),
-            matcher="skyerr",
+            match_method="scaled-positional-errors",
         )
 
 
@@ -802,14 +802,14 @@ def test_anchor_memory_guard_reads_the_column_types(tmp_path: Path) -> None:
     data = plan.task_memory[0] - TASK_BASE_BYTES
     assert data > 2 * 96 * 50  # far above 96 B/row for the rows held
     build_anchor_plan(
-        *args, sep_arcsec=1.0, out_dir=str(tmp_path / "out"), chunk_memory_gb=data / 1024**3
+        *args, sep_arcsec=1.0, out_dir=str(tmp_path / "out"), chunk_memory_gib=data / 1024**3
     )
     with pytest.raises(CrossMatchError, match="from the column types"):
         build_anchor_plan(
             *args,
             sep_arcsec=1.0,
             out_dir=str(tmp_path / "out"),
-            chunk_memory_gb=0.999 * data / 1024**3,
+            chunk_memory_gib=0.999 * data / 1024**3,
         )
 
 

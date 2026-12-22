@@ -758,8 +758,8 @@ def all_cache_roots(cache_cfg: dict | None = None) -> list[str]:
     return roots
 
 
-def assert_headroom(path: str | Path, min_free_gb: float, label: str) -> None:
-    """Fail fast when ``path``'s filesystem has less than ``min_free_gb`` GiB free.
+def assert_headroom(path: str | Path, min_free_gib: float, label: str) -> None:
+    """Fail fast when ``path``'s filesystem has less than ``min_free_gib`` GiB free.
 
     Runs before any day-scale mirror/union starts so a multi-day run cannot
     die at 95% into a full disk. ``label`` names the mount in the error.
@@ -776,8 +776,8 @@ def assert_headroom(path: str | Path, min_free_gb: float, label: str) -> None:
         return
     os.makedirs(str(path), exist_ok=True)
     free_gib = shutil.disk_usage(str(path)).free / 1024**3
-    if free_gib < min_free_gb:
+    if free_gib < min_free_gib:
         raise CrossMatchError(
             f"{label} has only {free_gib:.1f} GiB free, below the --min-free-gib floor "
-            f"of {min_free_gb:g} GiB; refusing to start a sync/union it cannot fit."
+            f"of {min_free_gib:g} GiB; refusing to start a sync/union it cannot fit."
         )

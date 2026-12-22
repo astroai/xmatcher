@@ -178,7 +178,7 @@ existing mirror, move the directory before the first sync
 2. Include `release`, `access_identifier`, `ra_column`, `dec_column`, and
    either measured error columns or an explicit `default_pos_error_arcsec`;
    TAP entries also need `table_name`. Do not leave an entry that cannot run
-   `skyerr`.
+   `scaled-positional-errors`.
 3. Use `vizier:` / `tap:` in examples and tickets when the exact table
    matters; use the bare name in tutorials and exploratory work.
 4. A HATS copy of an existing table with the same columns is a `fallback:`

@@ -168,7 +168,7 @@ def _pos_covariance(
     df: pl.DataFrame,
     src: CatalogueSource,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    """Per-row positional covariance parameters for skyellipse.
+    """Per-row positional covariance parameters for error-ellipse.
 
     Returns ``(sigma_sq_ra, sigma_sq_dec, rho)`` arrays:
 

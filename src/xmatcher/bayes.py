@@ -7,7 +7,7 @@ evidence enters as a log likelihood ratio per pair (see
 ``xmatcher.scoring._bayesian_qualify``). ``p_match`` uses equal prior odds
 and is not calibrated for population prevalence or local source density.
 Positional covariance is reduced to an isotropic per-axis sigma, so use
-``skyellipse`` when covariance orientation matters. N-way association is
+``error-ellipse`` when covariance orientation matters. N-way association is
 :func:`xmatcher.nway.nway_associate` (torchsky).
 """
 

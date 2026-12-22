@@ -202,7 +202,7 @@ def write_candidate_release(
                 right.path,
                 spec=MatchSpec(
                     radius_arcsec=radius_arcsec,
-                    find="all",
+                    matches="all",
                     target_epoch=target_epoch,
                     require_motion=True,
                 ),

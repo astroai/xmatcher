@@ -26,7 +26,9 @@ def test_every_sky_workload_runs_and_is_checked(bench, tmp_path):
     assert bench.main([*argv, "--engines", "fast,astropy"]) == 0
     results = json.loads(out.read_text())["results"]
     assert {(r["workload"], r["engine"]) for r in results} == {
-        (w, e) for w in ("identity", "offset", "crowded", "skyerr") for e in ("fast", "astropy")
+        (w, e)
+        for w in ("identity", "offset", "crowded", "scaled-positional-errors")
+        for e in ("fast", "astropy")
     }
     assert all(r["recall"] > 0.9 for r in results if "recall" in r)
 

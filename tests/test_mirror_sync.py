@@ -1084,16 +1084,16 @@ def test_ensure_mirrored_local_conversion(tmp_path: Path) -> None:
         default_columns=["id", "ra", "dec"],
     )
     cache = str(tmp_path / "cache")
-    mirrored = mirror.ensure_mirrored(src, cache_root=cache, hats_threshold=10)
+    mirrored = mirror.ensure_mirrored(src, cache_root=cache, hats_split_rows=10)
     assert mirrored.access_method == "hats"
     assert mirrored.hats_cache_rel
     rows = mirror_rows(cache, mirrored)
     assert rows.height == 37
     root, rel = mirror.locate_mirrored(mirrored, cache_root=cache)
     n_parts_first = len(hats_native.list_hats_pixels(Path(root) / rel))
-    # second call reuses the conversion: with hats_threshold=1 a rebuild would
+    # second call reuses the conversion: with hats_split_rows=1 a rebuild would
     # produce far more (smaller) HEALPix partitions — pin the partition count.
-    again = mirror.ensure_mirrored(src, cache_root=cache, hats_threshold=1)
+    again = mirror.ensure_mirrored(src, cache_root=cache, hats_split_rows=1)
     assert again.hats_cache_rel == mirrored.hats_cache_rel
     root2, rel2 = mirror.locate_mirrored(again, cache_root=cache)
     assert len(hats_native.list_hats_pixels(Path(root2) / rel2)) == n_parts_first
@@ -1199,7 +1199,7 @@ def test_headroom_gate_blocks_sync_when_disk_full(tmp_path: Path, tap_server, mo
         lambda p: DU(1000, 900, 5.0),  # 5 bytes free
     )
     with pytest.raises(mirror.CrossMatchError, match=r"min-free-gib"):
-        _sync(src, cache, min_free_gb=10)
+        _sync(src, cache, min_free_gib=10)
 
 
 def test_sync_falls_back_to_alternate_endpoint(tmp_path: Path, monkeypatch) -> None:
@@ -1267,7 +1267,7 @@ def test_sync_hats_partial_transfer_fails_over(tmp_path: Path, monkeypatch) -> N
     """
     calls: list = []
 
-    def flaky(src, cache, *, bucket, force, workers, progress_cb, stats, min_free_gb, endpoint):
+    def flaky(src, cache, *, bucket, force, workers, progress_cb, stats, min_free_gib, endpoint):
         calls.append(endpoint.access_identifier)
         if len(calls) == 1:
             stats.files_downloaded += 3

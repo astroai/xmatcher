@@ -318,7 +318,7 @@ def build_sync_parser():
         epilog=(
             "Examples:\n"
             "  xmatcher sync gaia_hats allwise_hats twomass_hats\n"
-            "  xmatcher sync my_tap_table --rate-limit 2 --workers 4 --cache-root /data/xmatcher-cache\n"
+            "  xmatcher sync my_tap_table --rate-limit-rps 2 --workers 4 --cache-root /data/xmatcher-cache\n"
             "  xmatcher sync vizier:VII/118/ngc2000 # a TAP table, up to --max-rows rows\n"
             "  xmatcher sync --force allwise_hats   # refetch everything\n"
         ),
@@ -331,7 +331,7 @@ def build_sync_parser():
         "(https://…, vos:…, s3://…, hf://datasets/…).",
     )
     parser.add_argument(
-        "--rate-limit",
+        "--rate-limit-rps",
         dest="rate_limit_rps",
         type=non_negative_float,
         help="Requests/sec per remote host (default 1.0; 0 disables throttling).",
@@ -366,7 +366,7 @@ def build_sync_parser():
     )
     parser.add_argument(
         "--hats-split-rows",
-        dest="hats_threshold",
+        dest="hats_split_rows",
         metavar="ROWS",
         type=positive_int,
         default=100_000,
@@ -392,11 +392,11 @@ def build_sync_parser():
     )
     parser.add_argument(
         "--min-free-gib",
-        dest="min_free_gb",
+        dest="min_free_gib",
         metavar="GIB",
         type=non_negative_float,
         help="Fail fast when the cache root has less free space than this many GiB "
-        "(default 10.0; env XMATCHER_MIN_FREE_GB overrides).",
+        "(default 10.0; env XMATCHER_MIN_FREE_GIB overrides).",
     )
     add_global_options(parser)
     return parser
@@ -1109,10 +1109,10 @@ def run_sync(argv: Sequence[str]) -> int:
                     force=bool(args.force_sync),
                     progress_cb=progress.update,
                     auth_session=resolver.auth_config.get_auth_session(src.archive or ""),
-                    hats_threshold=int(args.hats_threshold),
+                    hats_split_rows=int(args.hats_split_rows),
                     max_rows=int(args.max_rows),
                     fresh_after=args.fresh_after,
-                    min_free_gb=args.min_free_gb,
+                    min_free_gib=args.min_free_gib,
                     read_roots=[],  # checked above
                 )
             total.merge(stats)

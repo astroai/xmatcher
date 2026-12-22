@@ -264,7 +264,7 @@ def test_hats_native_matches_brute_force_across_boundaries(
     left, right = _boundary_pairs(6000, radius, seed=3)
     lroot = _reference_tree(tmp_path / "left", left, left_orders)
     rroot = _reference_tree(tmp_path / "right", right, right_orders)
-    spec = MatchSpec(radius_arcsec=radius, join_type="1and2", find="all")
+    spec = MatchSpec(radius_arcsec=radius, keep_rows="matched", matches="all")
 
     got = _pairs(
         hats_native.hats_native_crossmatch(_hats_source("L", lroot), _hats_source("R", rroot), spec)
@@ -279,7 +279,7 @@ def test_hats_native_left_mixed_orders_against_local_right(tmp_path: Path) -> No
     left, right = _boundary_pairs(6000, radius, seed=4)
     lroot = _reference_tree(tmp_path / "left", left, {b: 3 + b % 3 for b in range(12)})
     rsrc = CatalogueSource(name="R", is_local=True, ra_column="ra", dec_column="dec")
-    spec = MatchSpec(radius_arcsec=radius, join_type="1and2", find="all")
+    spec = MatchSpec(radius_arcsec=radius, keep_rows="matched", matches="all")
 
     got = _pairs(
         hats_native.hats_native_crossmatch(
@@ -291,22 +291,22 @@ def test_hats_native_left_mixed_orders_against_local_right(tmp_path: Path) -> No
     assert set(got) == _brute_pairs(left, right, radius)
 
 
-@pytest.mark.parametrize("join_type", ["all1", "1not2"])
+@pytest.mark.parametrize("keep_rows", ["all-from-1", "unmatched-1"])
 def test_hats_native_left_join_keeps_rows_far_from_a_local_right(
-    tmp_path: Path, join_type: str
+    tmp_path: Path, keep_rows: str
 ) -> None:
     left = _sky(2000, 5)
     lroot = _reference_tree(tmp_path / "left", left, 3)
     # One right source: most left pixels are nowhere near it.
     right = pl.DataFrame({"id": [9_999_999], "ra": [left["ra"][0]], "dec": [left["dec"][0]]})
     rsrc = CatalogueSource(name="R", is_local=True, ra_column="ra", dec_column="dec")
-    spec = MatchSpec(radius_arcsec=1.0, join_type=join_type)
+    spec = MatchSpec(radius_arcsec=1.0, keep_rows=keep_rows)
 
     out = hats_native.hats_native_crossmatch(
         _hats_source("L", lroot), rsrc, spec, local_lf2=right.lazy()
     )
 
-    expected = left.height if join_type == "all1" else left.height - 1
+    expected = left.height if keep_rows == "all-from-1" else left.height - 1
     assert out["id"].n_unique() == expected
 
 

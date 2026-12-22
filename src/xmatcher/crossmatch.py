@@ -50,6 +50,7 @@ from .matchers import (
     require_columns,
     sky_match,
 )
+from .options import SIDE_SOURCE_OPTIONS
 from .request import MatchRequest, MatchSpec, _parse_columns, check_match_params
 from .resolver import CatalogueResolver, FrameInput
 from .results import (
@@ -59,7 +60,6 @@ from .results import (
     pair_columns,
     result_names,
 )
-from .side_options import SIDE_SOURCE_OPTIONS
 from .sources import CatalogueSource, is_remote_hats_uri
 
 logger = logging.getLogger(__name__)
@@ -92,11 +92,11 @@ def _side_overrides(params: dict[str, Any], side: int) -> dict[str, Any]:
 
 
 def _multi_features(
-    catalogues: list[Any], params: dict[str, Any], *, find: str, join_type: str
+    catalogues: list[Any], params: dict[str, Any], *, matches: str, keep_rows: str
 ) -> dict[str, Any]:
     """The capability features of a multi-catalogue request.
 
-    ``find`` and ``join_type`` are the path's defaults when they are unset.
+    ``matches`` and ``keep_rows`` are the path's defaults when they are unset.
     Building the request also validates every match option.
     """
     req = MatchRequest._from_checked_params(
@@ -104,8 +104,8 @@ def _multi_features(
         catalogues[1],
         **{
             **params,
-            "find": params.get("find") or find,
-            "join_type": params.get("join_type") or join_type,
+            "matches": params.get("matches") or matches,
+            "keep_rows": params.get("keep_rows") or keep_rows,
         },
     )
     columns = any(params.get(f"columns_{side}") for side in range(1, len(catalogues) + 1))
@@ -126,12 +126,12 @@ def _ray_union_takes(
     sequential path runs, with the in-memory Ray engine for each step.
     """
     return (
-        (union_match or (params.get("join_type") or "1and2") in capabilities.FULL_OUTER_JOINS)
+        (union_match or params.get("keep_rows") == "all-sources")
         and output_file is not None
         and (str(output_file).endswith(".hats") or str(output_file).startswith("vos:"))
         and not any(isinstance(c, (pl.DataFrame, pl.LazyFrame)) for c in catalogues)
         and capabilities.first_gap(
-            "ray-union", _multi_features(catalogues, params, find="all", join_type="1or2")
+            "ray-union", _multi_features(catalogues, params, matches="all", keep_rows="all-sources")
         )
         is None
     )
@@ -189,47 +189,47 @@ _NWAY_PARAMS = frozenset(
     {
         "radius_arcsec",
         "prior_columns",
-        "find",
+        "matches",
         "lr_magnitude_column",
-        "lr_color_column",
-        "lr_q",
+        "lr_primary_magnitude_column",
+        "lr_counterpart_fraction",
         "engine",
         "require_motion",
         "target_epoch",
         "pm_prior",
         "pm_prior_magnitude_column",
-        "ra",
-        "dec",
-        "radius_deg",
+        "cone_ra_deg",
+        "cone_dec_deg",
+        "cone_radius_deg",
         "endpoint",
-        "hats_threshold",
+        "hats_split_rows",
     }
 )
 # Keywords friends-of-friends matching reads besides the per-catalogue ones.
 _FOF_PARAMS = frozenset(
     {
         "radius_arcsec",
-        "matcher",
-        "max_error",
+        "match_method",
+        "max_normalized_offset",
         "engine",
-        "find",
+        "matches",
         "require_motion",
         "target_epoch",
         "pm_prior",
         "pm_prior_magnitude_column",
-        "ra",
-        "dec",
-        "radius_deg",
+        "cone_ra_deg",
+        "cone_dec_deg",
+        "cone_radius_deg",
         "endpoint",
-        "hats_threshold",
+        "hats_split_rows",
         # Refused with their reason by the capability table.
         "pairwise_epochs",
         "diagnostics",
     }
 )
 _PARAM_DEFAULTS: dict[str, Any] = {
-    "matcher": "sky",
-    "max_error": 3.0,
+    "match_method": "angular-separation",
+    "max_normalized_offset": 3.0,
     "anchor_id_name": "source_id",
     "partition_order": "auto",
     "retries": 0,
@@ -300,7 +300,7 @@ def _motion_halo_arcsec(
             raise CrossMatchError(
                 f"Remote catalogue '{src.name}' dates each row ({src.epoch_column}), so the "
                 "span of epochs to match over is unknown before the download: give an "
-                f"explicit region (ra, dec, radius_deg), or store a local copy first "
+                f"explicit region (cone_ra_deg, cone_dec_deg, cone_radius_deg), or store a local copy first "
                 f"(xmatcher sync {src.name})."
             )
         elif src.epoch is not None:
@@ -308,7 +308,7 @@ def _motion_halo_arcsec(
         elif src.pm_ra_column and src.pm_dec_column:
             raise CrossMatchError(
                 f"Catalogue '{src.name}' has proper motions but no epoch: set its epoch, "
-                "or give an explicit region (ra, dec, radius_deg)."
+                "or give an explicit region (cone_ra_deg, cone_dec_deg, cone_radius_deg)."
             )
     span_yr = max(epochs) - min(epochs) if epochs else 0.0
     parallax = _MAX_PARALLAX_ARCSEC if spec.pairwise_epochs else 0.0
@@ -333,7 +333,7 @@ def _check_remote_epochs(df: pl.DataFrame, src: CatalogueSource) -> None:
             f"Remote catalogue '{src.name}' dates its rows {lo:.3f} to {hi:.3f} "
             f"({src.epoch_column}), not at its declared epoch {src.epoch}: the region "
             "derived around the local sources may miss rows that move into the match. "
-            "Give an explicit region (ra, dec, radius_deg) wide enough for the motion, "
+            "Give an explicit region (cone_ra_deg, cone_dec_deg, cone_radius_deg) wide enough for the motion, "
             f"or store a local copy first (xmatcher sync {src.name})."
         )
 
@@ -345,7 +345,7 @@ def _cap_area(radius_deg: float) -> float:
 def _remote_regions(
     ra: np.ndarray, dec: np.ndarray, radius_arcsec: float
 ) -> list[tuple[float, float, float]]:
-    """Cones ``(ra, dec, radius_deg)`` covering every local source plus the match radius.
+    """Cones ``(cone_ra_deg, cone_dec_deg, cone_radius_deg)`` covering every local source plus the match radius.
 
     One bounding cone, or up to :data:`_MAX_REMOTE_CONES` cones around
     groups of sources: the cells of a 3-D grid on the unit sphere, refined
@@ -418,7 +418,7 @@ def _merge_cones(
 
 # Joins that keep rows without a catalogue-1 match, whose catalogue-1
 # position is therefore null.
-_JOINS_WITH_RIGHT_ONLY_ROWS = capabilities.FULL_OUTER_JOINS | {"all2", "2not1"}
+_JOINS_WITH_RIGHT_ONLY_ROWS = frozenset({"all-sources", "all-from-2", "unmatched-2"})
 
 
 def _project(
@@ -510,8 +510,8 @@ def _regions_around(
         placed = np.isfinite(ra) & np.isfinite(dec)
         if not placed.any():
             continue
-        # radius_arcsec caps every matcher's pair separation (skyerr and
-        # skyellipse included); epoch matching adds how far rows can move.
+        # radius_arcsec caps every matcher's pair separation (scaled-positional-errors and
+        # error-ellipse included); epoch matching adds how far rows can move.
         halo = spec.radius_arcsec
         if spec.target_epoch is not None or spec.pairwise_epochs:
             halo += _motion_halo_arcsec(src, local, rows, spec)
@@ -522,7 +522,7 @@ def _regions_around(
             + (
                 f"'{', '.join(names)}' has no rows with a position."
                 if names
-                else "give ra, dec and radius_deg."
+                else "give cone_ra_deg, cone_dec_deg and cone_radius_deg."
             )
         )
     return regions
@@ -761,8 +761,10 @@ class CrossMatch:
             lazy=lazy,
             **params,
         )
-        hats_threshold = params.pop("hats_threshold", 100_000)
-        return self.crossmatch_request(req, hats_threshold=hats_threshold, progress_cb=progress_cb)
+        hats_split_rows = params.pop("hats_split_rows", 100_000)
+        return self.crossmatch_request(
+            req, hats_split_rows=hats_split_rows, progress_cb=progress_cb
+        )
 
     def crossmatch_multi(
         self,
@@ -784,8 +786,8 @@ class CrossMatch:
         side are disambiguated with ``_2``, ``_3``, … suffixes, and
         ``sep_arcsec_<k>`` is the separation of catalogue ``k``'s member.
 
-        A remote first catalogue is downloaded over ``ra``, ``dec`` and
-        ``radius_deg`` from ``params``; later remote catalogues are downloaded
+        A remote first catalogue is downloaded over ``cone_ra_deg``, ``cone_dec_deg``
+        and ``cone_radius_deg`` from ``params``; later remote catalogues are downloaded
         around the first catalogue's sources, or over that region when given.
         """
         check_match_params(params, method="crossmatch_multi", n_catalogues=len(catalogues))
@@ -810,7 +812,7 @@ class CrossMatch:
         catalogue of all measurements of all sources on the sky."
 
         Unlike :meth:`crossmatch_multi` (which defaults to inner joins and
-        progressively filters), this method uses ``join_type="1or2"`` (full
+        progressively filters), this method uses ``keep_rows="all-sources"`` (full
         outer) at every step, so rows from *every* catalogue survive even if
         they have no positional counterpart in any other catalogue.
 
@@ -829,8 +831,8 @@ class CrossMatch:
         lazy : bool
             Return a ``LazyFrame`` instead of collecting.
         **params
-            Same as :meth:`crossmatch` (``radius_arcsec``, ``matcher``,
-            ``engine``, ``ra``/``dec``/``radius_deg``, …).
+            Same as :meth:`crossmatch` (``radius_arcsec``, ``match_method``,
+            ``engine``, ``cone_ra_deg``/``cone_dec_deg``/``cone_radius_deg``, …).
 
         Returns
         -------
@@ -843,7 +845,7 @@ class CrossMatch:
         >>> cm = CrossMatch()
         >>> master = cm.union_match(
         ...     ["gaia", "allwise_dl", "twomass.csv"],
-        ...     ra=180, dec=-30, radius_deg=0.01, radius_arcsec=1.5,
+        ...     cone_ra_deg=180, cone_dec_deg=-30, cone_radius_deg=0.01, radius_arcsec=1.5,
         ... )
         >>> # Every row has: cat-1 cols (Gaia), cat-2 cols (_2 suffix),
         >>> # cat-3 cols (_3 suffix), _src_cats, sep_arcsec_2, sep_arcsec_3
@@ -851,8 +853,8 @@ class CrossMatch:
 
         Notes
         -----
-        When every catalogue is a remote survey and no ``ra``/``dec``/
-        ``radius_deg`` is given, :meth:`union_match` auto-routes to
+        When every catalogue is a remote survey and no ``cone_ra_deg``/``cone_dec_deg``/
+        ``cone_radius_deg`` is given, :meth:`union_match` auto-routes to
         ``engine='ray-union'``: the full tables are mirrored and joined
         sky-wide (an ``output_file`` is required). A region or an explicit
         ``engine`` keeps the sequential in-process path.
@@ -861,10 +863,12 @@ class CrossMatch:
         if output_file is not None:
             io_utils.check_output(output_file)
         union_params = dict(params)
-        join_type = params.get("join_type")
-        if join_type is not None and join_type not in capabilities.FULL_OUTER_JOINS:
-            raise OptionError("union_match supports full-outer join types '1or2'/'all' only.")
-        union_params["join_type"] = join_type or "1or2"
+        keep_rows = params.get("keep_rows")
+        if keep_rows is not None and keep_rows != "all-sources":
+            raise OptionError(
+                "union_match keeps every source: keep_rows can only be 'all-sources'."
+            )
+        union_params["keep_rows"] = keep_rows or "all-sources"
 
         # Full-sky unions of N remote surveys: with no region the sequential
         # path has no local footprint to download around, so route all-remote
@@ -941,7 +945,7 @@ class CrossMatch:
         output_file: str | Path | None = None,
         *,
         radius_arcsec: float = 1.0,
-        hats_threshold: int = 100_000,
+        hats_split_rows: int = 100_000,
         progress_cb: Callable[[str], None] | None = None,
         **params: Any,
     ) -> pl.DataFrame | None:
@@ -967,11 +971,11 @@ class CrossMatch:
             Write result to file.
         radius_arcsec : float
             Search radius for pairwise spatial matching.
-        hats_threshold : int
+        hats_split_rows : int
             Max rows per HEALPix pixel for .hats output.
         **params
             Passed through to :meth:`CatalogueResolver.resolve_source` and
-            per-pair matching (``engine``, ``ra``, ``dec``, ``radius_deg``, …).
+            per-pair matching (``engine``, ``cone_ra_deg``, …).
 
         Returns
         -------
@@ -992,7 +996,10 @@ class CrossMatch:
         engine_choice = (params.get("engine") or "auto").lower()
         capabilities.require(
             "fof",
-            {"find": params.get("find") or "all", "matcher": params.get("matcher") or "sky"},
+            {
+                "matches": params.get("matches") or "all",
+                "match_method": params.get("match_method") or "angular-separation",
+            },
         )
         unused = _unhonoured_params(params, _FOF_PARAMS)
         if unused or engine_choice not in ("auto", "fast", "ray"):
@@ -1016,8 +1023,8 @@ class CrossMatch:
             output_file=None,
             lazy=True,
             radius_arcsec=radius_arcsec,
-            find="all",  # FoF needs ALL candidates
-            **{k: v for k, v in params.items() if k != "find"},
+            matches="all",  # FoF needs ALL candidates
+            **{k: v for k, v in params.items() if k != "matches"},
         )
 
         sources: list[CatalogueSource] = []
@@ -1194,7 +1201,7 @@ class CrossMatch:
                 output_file,
                 ra_column=p_ra_col,
                 dec_column=p_dec_col,
-                hats_threshold=hats_threshold,
+                hats_split_rows=hats_split_rows,
                 epoch=sources[0].epoch,
             )
             return None
@@ -1222,9 +1229,9 @@ class CrossMatch:
         if output_file is None:
             raise OptionError("engine='ray-union' requires an output file (-o/--output .hats).")
         _check_ray_output(output_file, "ray-union")
-        features = _multi_features(catalogues, params, find="all", join_type="1or2")
+        features = _multi_features(catalogues, params, matches="all", keep_rows="all-sources")
         capabilities.require("ray-union", features)
-        matcher = features["matcher"]
+        match_method = features["match_method"]
 
         from . import ray_cluster, ray_union
         from .mirror import ensure_mirrored, locate_mirrored
@@ -1249,7 +1256,7 @@ class CrossMatch:
                 "proper-motion metadata (or pm_prior with epoch)."
             )
         spec = MatchSpec(
-            matcher=matcher,
+            match_method=match_method,
             target_epoch=params.get("target_epoch"),
             pm_prior=bool(params.get("pm_prior")),
         )
@@ -1267,18 +1274,18 @@ class CrossMatch:
             # replicas still ride along as fallback copies.
             roots = [params["cache_root"], *(r for r in roots if r != params["cache_root"])]
         cache_root = roots[0]
-        synclimit = params.get("synclimit")
+        rate_limit_rps = params.get("rate_limit_rps")
         rate_limit = float(
-            synclimit
-            if synclimit is not None
+            rate_limit_rps
+            if rate_limit_rps is not None
             else (cache_cfg.get("rate_limit_rps") or DEFAULT_SYNC_RATE_LIMIT)
         )
         threads = params.get("threads")
         workers = int(threads if threads is not None else DEFAULT_SYNC_WORKERS)
         min_free = float(
-            params.get("min_free_gb")
-            or os.environ.get("XMATCHER_MIN_FREE_GB")
-            or cache_cfg.get("min_free_gb")
+            params.get("min_free_gib")
+            or os.environ.get("XMATCHER_MIN_FREE_GIB")
+            or cache_cfg.get("min_free_gib")
             or DEFAULT_MIN_FREE_GB
         )
         # Fail-fast headroom: a multi-day run must not die at 95% into a full disk.
@@ -1371,11 +1378,11 @@ class CrossMatch:
                             workers=workers,
                             force=bool(params.get("force_sync")),
                             progress_cb=progress,
-                            hats_threshold=int(
-                                params.get("hats_threshold", DEFAULT_HATS_THRESHOLD)
+                            hats_split_rows=int(
+                                params.get("hats_split_rows", DEFAULT_HATS_THRESHOLD)
                             ),
                             fresh_after=fresh_after,
-                            min_free_gb=min_free,
+                            min_free_gib=min_free,
                             read_roots=read_roots,
                             auth_session=self._auth_session(src),
                         )
@@ -1406,12 +1413,14 @@ class CrossMatch:
                     sep_arcsec=radius,
                     output_file=engine_output,
                     task_rows=params.get("task_rows"),
-                    chunk_memory_gb=params.get("chunk_memory_gb"),
-                    max_tuples=params.get("max_tuples"),
+                    chunk_memory_gib=params.get("chunk_memory_gib"),
+                    max_combinations_per_source=params.get("max_combinations_per_source"),
                     cache_root=cache_root,
                     progress_cb=progress,
-                    matcher=matcher,
-                    max_error=float(params.get("max_error", MatchSpec.max_error)),
+                    match_method=match_method,
+                    max_normalized_offset=float(
+                        params.get("max_normalized_offset", MatchSpec.max_normalized_offset)
+                    ),
                     target_epoch=params.get("target_epoch"),
                     pm_prior=bool(params.get("pm_prior", False)),
                     pm_prior_magnitude_column=params.get("pm_prior_magnitude_column"),
@@ -1458,9 +1467,9 @@ class CrossMatch:
         if len(catalogues) < 2:
             raise OptionError("engine='ray-anchor' needs an anchor and at least one survey.")
         _check_ray_output(output_file, "ray-anchor")
-        features = _multi_features(catalogues, params, find="best", join_type="all1")
+        features = _multi_features(catalogues, params, matches="best", keep_rows="all-from-1")
         capabilities.require("ray-anchor", features)
-        matcher = features["matcher"]
+        match_method = features["match_method"]
         if str(output_file).startswith("vos:"):
             raise OptionError(
                 "engine='ray-anchor' currently writes a local HATS directory; "
@@ -1494,18 +1503,18 @@ class CrossMatch:
         if params.get("cache_root"):
             roots = [params["cache_root"], *(r for r in roots if r != params["cache_root"])]
         cache_root = roots[0]
-        synclimit = params.get("synclimit")
+        rate_limit_rps = params.get("rate_limit_rps")
         rate_limit = float(
-            synclimit
-            if synclimit is not None
+            rate_limit_rps
+            if rate_limit_rps is not None
             else (cache_cfg.get("rate_limit_rps") or DEFAULT_SYNC_RATE_LIMIT)
         )
         threads = params.get("threads")
         workers = int(threads if threads is not None else DEFAULT_SYNC_WORKERS)
         min_free = float(
-            params.get("min_free_gb")
-            or os.environ.get("XMATCHER_MIN_FREE_GB")
-            or cache_cfg.get("min_free_gb")
+            params.get("min_free_gib")
+            or os.environ.get("XMATCHER_MIN_FREE_GIB")
+            or cache_cfg.get("min_free_gib")
             or DEFAULT_MIN_FREE_GB
         )
         assert_headroom(cache_root, min_free, f"cache root '{cache_root}'")
@@ -1528,13 +1537,13 @@ class CrossMatch:
                     workers=workers,
                     force=bool(params.get("force_sync")),
                     progress_cb=progress,
-                    hats_threshold=int(params.get("hats_threshold", DEFAULT_HATS_THRESHOLD)),
+                    hats_split_rows=int(params.get("hats_split_rows", DEFAULT_HATS_THRESHOLD)),
                     fresh_after=(
                         float(params["fresh_after"])
                         if params.get("fresh_after") is not None
                         else None
                     ),
-                    min_free_gb=min_free,
+                    min_free_gib=min_free,
                     read_roots=read_roots,
                     auth_session=self._auth_session(src),
                 )
@@ -1556,12 +1565,12 @@ class CrossMatch:
             sep_arcsec=radius,
             output_file=str(out_dir),
             task_rows=params.get("task_rows"),
-            chunk_memory_gb=params.get("chunk_memory_gb"),
+            chunk_memory_gib=params.get("chunk_memory_gib"),
             cache_root=cache_root,
             progress_cb=progress,
             target_epoch=params.get("target_epoch"),
             anchor_id_name=str(params.get("anchor_id_name") or "source_id"),
-            matcher=matcher,
+            match_method=match_method,
             require_motion=bool(params.get("require_motion")),
             anchor_partitions=params.get("anchor_partitions"),
             read_threads=params.get("read_threads"),
@@ -1597,7 +1606,7 @@ class CrossMatch:
             capabilities.require_read("ray-union", params)
             # the distributed N-way join *is* the union engine: route
             # unconditionally (README's `--engine ray-union` examples never
-            # pass --union), regardless of the default join_type.
+            # pass --union), regardless of the default keep_rows.
             self._ray_union_multi(
                 catalogues,
                 output_file,
@@ -1630,7 +1639,7 @@ class CrossMatch:
         if len(catalogues) == 2 and not union_match:
             return self.crossmatch_request(
                 replace(req, output_file=output_file, lazy=lazy),
-                hats_threshold=params.get("hats_threshold", 100_000),
+                hats_split_rows=params.get("hats_split_rows", 100_000),
                 progress_cb=progress_cb,
             )
         if req.memory_budget_bytes is not None:
@@ -1651,14 +1660,14 @@ class CrossMatch:
                         left,
                         right,
                         source_tags=True,
-                        hats_threshold=int(params.get("hats_threshold", DEFAULT_HATS_THRESHOLD)),
+                        hats_split_rows=int(params.get("hats_split_rows", DEFAULT_HATS_THRESHOLD)),
                         progress_cb=progress_cb,
                     )
                     return None
             else:
                 capabilities.require("sequential", {"memory_budget": True})
 
-        if req.spec.matcher == "lr" and len(catalogues) > 2 and not union_match:
+        if req.spec.match_method == "likelihood-ratio" and len(catalogues) > 2 and not union_match:
             # Likelihood ratios of three or more catalogues are one N-way
             # association (torchsky associate_many), not a chain of pairwise
             # matches against an accumulated position.
@@ -1669,12 +1678,12 @@ class CrossMatch:
                 radius_arcsec=req.spec.radius_arcsec,
                 same_band_columns=[],
                 budget=4096,
-                find=req.spec.find,
-                keep_unmatched=req.spec.join_type == "all1",
+                matches=req.spec.matches,
+                keep_unmatched=req.spec.keep_rows == "all-from-1",
                 score_column="reliability",
-                completeness=req.spec.lr_q,
+                completeness=req.spec.lr_counterpart_fraction,
                 require_magnitudes=True,
-                hats_threshold=params.get("hats_threshold", 100_000),
+                hats_split_rows=params.get("hats_split_rows", 100_000),
                 progress_cb=progress_cb,
                 params=params,
             )
@@ -1702,7 +1711,7 @@ class CrossMatch:
             _parse_columns(params.get(f"columns_{i}"), f"columns_{i}")
             for i in range(1, len(sources) + 1)
         ]
-        keep_all = union_match or req.spec.join_type in capabilities.FULL_OUTER_JOINS
+        keep_all = union_match or req.spec.keep_rows == "all-sources"
         sources = self._local_sources(
             sources, req, columns=columns, around_all=keep_all, progress_cb=progress_cb
         )
@@ -1713,7 +1722,7 @@ class CrossMatch:
                 output_file,
                 ra_column=_position_columns(sources[0])[0],
                 dec_column=_position_columns(sources[0])[1],
-                hats_threshold=params.get("hats_threshold", 100_000),
+                hats_split_rows=params.get("hats_split_rows", 100_000),
                 epoch=None if keep_all else sources[0].epoch,
                 fallback_positions=positions if keep_all else (),
             )
@@ -1731,19 +1740,19 @@ class CrossMatch:
         """Match catalogue 1 against each later one in turn (:mod:`xmatcher.chain`).
 
         Returns the rows, and the coordinate columns of the later catalogues.
-        With three or more catalogues ``filter_expr`` selects rows of the
+        With three or more catalogues ``post_match_filter`` selects rows of the
         final result, whose columns it can all name.
         """
         from .chain import AccumulatedRows  # noqa: PLC0415
 
-        filter_expr = req.spec.filter_expr if len(sources) > 2 else None
-        spec = replace(req.spec, filter_expr=None) if filter_expr else req.spec
+        post_match_filter = req.spec.post_match_filter if len(sources) > 2 else None
+        spec = replace(req.spec, post_match_filter=None) if post_match_filter else req.spec
         first = _with_position_columns(sources[0])
         start = 2
         id_column = (req.id_column_1 or first.id_column) if req.id_join else None
         if first.is_local:
             rows = AccumulatedRows(first.lazy().collect(), first, spec, id_column=id_column)
-        elif spec.join_type == "1and2" and not req.id_join:
+        elif spec.keep_rows == "matched" and not req.id_join:
             # Only the matched rows of a HATS catalogue 1 go on, so match it
             # pixel by pixel instead of reading it whole.
             second = _with_position_columns(sources[1])
@@ -1778,8 +1787,8 @@ class CrossMatch:
             result = self._match(rows.source, right, step, right_suffix=f"_{k}").collect()
             rows.join(result, src, _source_columns(src), last=k == len(sources))
         result = rows.finished(members_column="_src_cats" if members else None)
-        if filter_expr:
-            result = result[filter_pairs(result, filter_expr)]
+        if post_match_filter:
+            result = result[filter_pairs(result, post_match_filter)]
         return result, rows.coordinates
 
     def nway_match(
@@ -1789,8 +1798,8 @@ class CrossMatch:
         *,
         radius_arcsec: float = 1.0,
         prior_columns: list[str] | None = None,
-        max_tuples_per_source: int = 10_000,
-        hats_threshold: int = 100_000,
+        max_combinations_per_source: int = 10_000,
+        hats_split_rows: int = 100_000,
         progress_cb: Callable[[str], None] | None = None,
         **params: Any,
     ) -> pl.DataFrame | None:
@@ -1823,22 +1832,22 @@ class CrossMatch:
             Bands measured in every catalogue. Each adds, per secondary, a
             pair-colour likelihood ratio ``secondary[col] - primary[col]`` learnt
             by EM (:class:`torchsky.catalogs.HistogramRatio`).
-        max_tuples_per_source : int
+        max_combinations_per_source : int
             Primaries with more hypotheses are enumerated best-first, with a
             certified bound on the posterior mass left out (no silent cut);
             0 enumerates every hypothesis.
-        hats_threshold : int
+        hats_split_rows : int
             Max rows per HEALPix pixel for .hats output (default 100 000).
         **params
             ``lr_magnitude_column`` (every secondary) or
             ``lr_magnitude_column_<n>`` (catalogue ``n``): magnitude
-            likelihood-ratio terms, as for ``matcher="lr"``;
-            ``lr_color_column`` turns them into colours against that primary
-            column. ``lr_q`` fixes every secondary's completeness (default:
-            fitted by EM). ``find="best"`` keeps only each primary's MAP
+            likelihood-ratio terms, as for ``match_method="likelihood-ratio"``;
+            ``lr_primary_magnitude_column`` turns them into colours against that primary
+            column. ``lr_counterpart_fraction`` fixes every secondary's completeness (default:
+            fitted by EM). ``matches="best"`` keeps only each primary's MAP
             hypothesis (default ``"all"``). The rest go to
-            :meth:`CatalogueResolver.resolve_source` (``ra``, ``dec``,
-            ``radius_deg``, per-catalogue columns and errors).
+            :meth:`CatalogueResolver.resolve_source` (``cone_ra_deg``, ``cone_dec_deg``,
+            ``cone_radius_deg``, per-catalogue columns and errors).
 
         Returns
         -------
@@ -1861,24 +1870,26 @@ class CrossMatch:
             raise CrossMatchError(
                 "nway_match requires at least 2 catalogues, got %d" % len(catalogues)
             )
-        value = max_tuples_per_source
+        value = max_combinations_per_source
         if isinstance(value, bool) or not np.isfinite(value) or int(value) != value or value < 0:
-            raise CrossMatchError("max_tuples_per_source must be an integer >= 0")
-        lr_q = params.get("lr_q")
-        if lr_q is not None and not 0.0 <= float(lr_q) <= 1.0:
-            raise OptionError("lr_q must be finite and in [0, 1]")
+            raise CrossMatchError("max_combinations_per_source must be an integer >= 0")
+        lr_counterpart_fraction = params.get("lr_counterpart_fraction")
+        if lr_counterpart_fraction is not None and not 0.0 <= float(lr_counterpart_fraction) <= 1.0:
+            raise OptionError("lr_counterpart_fraction must be finite and in [0, 1]")
         return self._nway_impl(
             catalogues,
             output_file,
             radius_arcsec=radius_arcsec,
             same_band_columns=list(prior_columns or []),
-            budget=int(max_tuples_per_source) or 2**62,
-            find=params.get("find") or "all",
+            budget=int(max_combinations_per_source) or 2**62,
+            matches=params.get("matches") or "all",
             keep_unmatched=False,
             score_column=PMATCH_COLUMN,
-            completeness=None if lr_q is None else float(lr_q),
+            completeness=None
+            if lr_counterpart_fraction is None
+            else float(lr_counterpart_fraction),
             require_magnitudes=False,
-            hats_threshold=hats_threshold,
+            hats_split_rows=hats_split_rows,
             progress_cb=progress_cb,
             params=params,
         )
@@ -1891,12 +1902,12 @@ class CrossMatch:
         radius_arcsec: float,
         same_band_columns: list[str],
         budget: int,
-        find: str,
+        matches: str,
         keep_unmatched: bool,
         score_column: str,
         completeness: float | None,
         require_magnitudes: bool,
-        hats_threshold: int,
+        hats_split_rows: int,
         progress_cb: Callable[[str], None] | None,
         params: dict[str, Any],
     ) -> pl.DataFrame | None:
@@ -1906,11 +1917,11 @@ class CrossMatch:
         radius_arcsec = number(radius_arcsec, "radius_arcsec", "arcsec")
         if radius_arcsec <= 0:
             raise OptionError("radius_arcsec must be positive")
-        if find not in _nway._NWAY_FIND_MODES:
+        if matches not in _nway._NWAY_MATCHES:
             # Checked before the association, which build_nway_frame also checks.
             raise CrossMatchError(
-                f"find must be one of {sorted(_nway._NWAY_FIND_MODES)} for N-way "
-                f"association, got {find!r}"
+                f"matches must be one of {sorted(_nway._NWAY_MATCHES)} for N-way "
+                f"association, got {matches!r}"
             )
         n_cats = len(catalogues)
         magnitude_columns = [
@@ -1919,12 +1930,12 @@ class CrossMatch:
         ]
         if require_magnitudes and not all(magnitude_columns):
             raise CrossMatchError(
-                "matcher='lr' requires lr_magnitude_column (or lr_magnitude_column_<n>) "
+                "match_method='likelihood-ratio' requires lr_magnitude_column (or lr_magnitude_column_<n>) "
                 "for every secondary catalogue"
             )
-        color_column = params.get("lr_color_column")
+        color_column = params.get("lr_primary_magnitude_column")
         if color_column and not any(magnitude_columns):
-            raise CrossMatchError("lr_color_column needs lr_magnitude_column")
+            raise CrossMatchError("lr_primary_magnitude_column needs lr_magnitude_column")
         if output_file:
             io_utils.check_output(output_file)
         engine_choice = (params.get("engine") or "auto").lower()
@@ -1940,10 +1951,10 @@ class CrossMatch:
             for i, cat_input in enumerate(catalogues, start=1)
         ]
         # Hypotheses are scored with full covariances, which the alignment for
-        # "skyellipse" transports to the target epoch.
+        # "error-ellipse" transports to the target epoch.
         spec = MatchSpec(
             radius_arcsec=radius_arcsec,
-            matcher="skyellipse",
+            match_method="error-ellipse",
             prior_columns=same_band_columns,
             target_epoch=params.get("target_epoch"),
             pm_prior=bool(params.get("pm_prior")),
@@ -1955,9 +1966,9 @@ class CrossMatch:
             catalogues[0],
             catalogues[1],
             spec,
-            ra=params.get("ra"),
-            dec=params.get("dec"),
-            radius_deg=params.get("radius_deg"),
+            cone_ra_deg=params.get("cone_ra_deg"),
+            cone_dec_deg=params.get("cone_dec_deg"),
+            cone_radius_deg=params.get("cone_radius_deg"),
         )
         sources = self._local_sources(
             sources, req, load_hats=True, progress_cb=progress_cb, purpose="N-way association"
@@ -1974,7 +1985,9 @@ class CrossMatch:
             for source, frame, name in zip(sources[1:], frames[1:], magnitude_columns, strict=True)
         )
         if color_column:
-            require_columns([(sources[0], frames[0].columns, {color_column: "lr_color_column"})])
+            require_columns(
+                [(sources[0], frames[0].columns, {color_column: "lr_primary_magnitude_column"})]
+            )
         placed = [
             _positioned(frame, source, spec) for frame, source in zip(frames, sources, strict=True)
         ]
@@ -1994,7 +2007,7 @@ class CrossMatch:
         result = _nway.build_nway_frame(
             frames,
             _nway.with_row_numbers(assoc, [rows for _, rows, _ in placed], frames[0].height),
-            find=find,
+            matches=matches,
             keep_unmatched=keep_unmatched,
             score_column=score_column,
         )
@@ -2013,7 +2026,7 @@ class CrossMatch:
                 output_file,
                 ra_column=positions[0],
                 dec_column=positions[1],
-                hats_threshold=hats_threshold,
+                hats_split_rows=hats_split_rows,
                 epoch=catalogue_epoch,
             )
             return None
@@ -2023,7 +2036,7 @@ class CrossMatch:
         self,
         req: MatchRequest,
         *,
-        hats_threshold: int = 100_000,
+        hats_split_rows: int = 100_000,
         progress_cb: Callable[[str], None] | None = None,
     ) -> pl.DataFrame | pl.LazyFrame | None:
         """Run a crossmatch from a typed :class:`~xmatcher.request.MatchRequest`.
@@ -2055,7 +2068,7 @@ class CrossMatch:
 
             if spill_required(req, src1, src2):
                 self.last_spill_stats = match_to_output(
-                    req, src1, src2, hats_threshold=hats_threshold, progress_cb=progress_cb
+                    req, src1, src2, hats_split_rows=hats_split_rows, progress_cb=progress_cb
                 )
                 return None
         elif req.memory_budget_bytes is not None:
@@ -2074,7 +2087,7 @@ class CrossMatch:
             if (
                 req.output_file
                 and _is_hats_output(req.output_file)
-                and req.spec.join_type in _JOINS_WITH_RIGHT_ONLY_ROWS
+                and req.spec.keep_rows in _JOINS_WITH_RIGHT_ONLY_ROWS
             ):
                 # Rows found only in catalogue 2 are placed by its position.
                 _, names = result_names(
@@ -2083,14 +2096,14 @@ class CrossMatch:
                 ra2, dec2 = (names.get(name, name) for name in _position_columns(src2))
                 fallback.append((ra2, dec2))
         if req.output_file:
-            ra1, dec1 = _position_columns(src2 if req.spec.join_type == "2not1" else src1)
+            ra1, dec1 = _position_columns(src2 if req.spec.keep_rows == "unmatched-2" else src1)
             io_utils.write_frame(
                 result_lf,
                 req.output_file,
                 ra_column=ra1,
                 dec_column=dec1,
-                hats_threshold=hats_threshold,
-                fallback_positions=() if req.spec.join_type == "2not1" else fallback,
+                hats_split_rows=hats_split_rows,
+                fallback_positions=() if req.spec.keep_rows == "unmatched-2" else fallback,
                 epoch=None if fallback else src1.epoch,
             )
             return None
@@ -2140,7 +2153,7 @@ class CrossMatch:
     ) -> list[CatalogueSource]:
         """``sources`` as local frames (with only ``columns``) or local HATS trees.
 
-        A remote table is downloaded over ``req.ra``/``dec``/``radius_deg``,
+        A remote table is downloaded over ``req.cone_ra_deg``/``cone_dec_deg``/``cone_radius_deg``,
         or around the local catalogues: catalogue 1 when it is local, and
         every local one with ``around_all`` (a union keeps the sources near
         any of them). HATS trees stay trees, matched pixel by pixel, unless
@@ -2247,9 +2260,9 @@ class CrossMatch:
                 src2.lazy(),
                 id1,
                 id2,
-                req.spec.join_type,
+                req.spec.keep_rows,
                 right_suffix,
-                filter_expr=req.spec.filter_expr,
+                post_match_filter=req.spec.post_match_filter,
                 names=(src1.name, src2.name),
             )
         if "hats" in (src1.access_method, src2.access_method):
@@ -2289,20 +2302,21 @@ class CrossMatch:
     ) -> pl.DataFrame:
         """Download what a match against ``src``, catalogue ``side``, needs.
 
-        The region is ``req.ra``/``dec``/``radius_deg``, or cones around the
+        The region is ``req.cone_ra_deg``/``cone_dec_deg``/``cone_radius_deg``, or cones around the
         local catalogues ``around`` plus the match radius
         (:func:`_remote_regions`), each row kept once.
         """
-        explicit = (req.ra, req.dec, req.radius_deg)
+        explicit = (req.cone_ra_deg, req.cone_dec_deg, req.cone_radius_deg)
         regions: list[tuple[float, float, float]]
         if None not in explicit:
-            regions = [(float(req.ra), float(req.dec), float(req.radius_deg))]  # type: ignore[arg-type]
+            ra, dec, radius = (float(value) for value in explicit if value is not None)
+            regions = [(ra, dec, radius)]
         else:
             regions = _regions_around(src, req.spec, around)
         for ra, dec, radius_deg in regions:
             require_finite_coordinates([ra], [dec], label="remote region")
             if not np.isfinite(radius_deg) or not 0.0 < radius_deg <= 180.0:
-                raise CrossMatchError("remote region radius_deg must be finite and in (0, 180]")
+                raise CrossMatchError("cone_radius_deg must be finite and in (0, 180]")
         if src.access_method not in ("tap", "cds_xmatch", "hats"):
             raise CrossMatchError(f"Cannot download from access method '{src.access_method}'.")
 
@@ -2314,7 +2328,8 @@ class CrossMatch:
             if req.id_join and src.id_column:
                 required.append(src.id_column)
             if src.astrometric_covariance_columns and (
-                req.spec.matcher in {"skyerr", "skyellipse"} or req.probabilistic
+                req.spec.match_method in {"scaled-positional-errors", "error-ellipse"}
+                or req.probabilistic
             ):
                 required.extend(src.astrometric_covariance_columns.values())
             columns = list(dict.fromkeys([*projection, *required]))

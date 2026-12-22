@@ -39,9 +39,9 @@ def test_ray_engine_fails_when_ray_is_unavailable(monkeypatch: pytest.MonkeyPatc
         ).collect()
 
 
-@pytest.mark.parametrize("matcher", ["skyerr", "skyellipse"])
-def test_error_matchers_never_run_without_errors(matcher) -> None:
-    """They used to run a plain ``sky`` match with a warning."""
+@pytest.mark.parametrize("match_method", ["scaled-positional-errors", "error-ellipse"])
+def test_error_matchers_never_run_without_errors(match_method) -> None:
+    """They used to run a plain ``angular-separation`` match with a warning."""
     frame = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
     with pytest.raises(
         OptionError, match=r"catalogue 2 \('right'\) has none.*default_pos_error_arcsec_2"
@@ -51,7 +51,7 @@ def test_error_matchers_never_run_without_errors(matcher) -> None:
             _source("right"),
             frame.lazy(),
             frame.lazy(),
-            MatchSpec(matcher=matcher),
+            MatchSpec(match_method=match_method),
         )
 
 
@@ -114,7 +114,7 @@ def test_auto_never_runs_stilts(
         source_right,
         left.lazy(),
         right.lazy(),
-        MatchSpec(matcher="skyellipse"),
+        MatchSpec(match_method="error-ellipse"),
         engine="auto",
     ).collect()
 
@@ -132,13 +132,13 @@ def test_stilts_rejects_unsupported_match_semantics(
     source_left = _source("left", ra_err_column="rae", dec_err_column="dee")
     source_right = _source("right", ra_err_column="rae", dec_err_column="dee")
 
-    with pytest.raises(CrossMatchError, match="cannot honor matcher='skyellipse'"):
+    with pytest.raises(CrossMatchError, match="cannot honor match_method='error-ellipse'"):
         sky_match(
             source_left,
             source_right,
             left.lazy(),
             right.lazy(),
-            MatchSpec(matcher="skyellipse"),
+            MatchSpec(match_method="error-ellipse"),
             engine="stilts",
         )
 
@@ -203,15 +203,15 @@ def test_torchsky_skyerr_nan_sigma_is_not_accepted(
             right,
             _source("left", ra_err_column="rae", dec_err_column="dee"),
             _source("right", ra_err_column="rae", dec_err_column="dee"),
-            MatchSpec(matcher="skyerr", max_error=3.0),
+            MatchSpec(match_method="scaled-positional-errors", max_normalized_offset=3.0),
         )
 
 
 @pytest.mark.parametrize(
     "spec",
     [
-        MatchSpec(extra_distance_cols={"mag": 1.0}),
-        MatchSpec(matcher="skyellipse"),
+        MatchSpec(extra_distance_columns={"mag": 1.0}),
+        MatchSpec(match_method="error-ellipse"),
     ],
 )
 def test_torchsky_rejects_unsupported_semantics(spec: MatchSpec) -> None:

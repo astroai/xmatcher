@@ -11,7 +11,7 @@ import pytest
 
 from xmatcher import CatalogueResolver, CrossMatch, MatchRequest, SideOverrides
 from xmatcher.exceptions import InputError
-from xmatcher.side_options import SIDE_SOURCE_OPTIONS
+from xmatcher.options import SIDE_SOURCE_OPTIONS
 
 
 def test_side_overrides_follow_the_side_option_table():
@@ -69,7 +69,7 @@ def test_columns_keep_what_the_matcher_reads(wide_pair):
         str(a),
         str(b),
         radius_arcsec=1.0,
-        matcher="skyerr",
+        match_method="scaled-positional-errors",
         ra_err_column_1="e_ra",
         dec_err_column_1="e_dec",
         ra_err_column_2="e_ra",
@@ -96,7 +96,7 @@ def test_declared_error_columns_absent_from_the_data_are_an_error(wide_pair):
             str(a),
             str(b),
             radius_arcsec=1.0,
-            matcher="skyerr",
+            match_method="scaled-positional-errors",
             engine="fast",
             ra_err_column_1="e_ra_typo",
             dec_err_column_1="e_dec",
@@ -131,8 +131,8 @@ def test_fof_rejects_a_find_mode(wide_pair):
     from xmatcher.exceptions import CrossMatchError
 
     a, b = wide_pair
-    with pytest.raises(CrossMatchError, match="fof_match cannot honor find='best'"):
-        CrossMatch().fof_match([str(a), str(b)], radius_arcsec=1.0, find="best")
+    with pytest.raises(CrossMatchError, match="fof_match cannot honor matches='best'"):
+        CrossMatch().fof_match([str(a), str(b)], radius_arcsec=1.0, matches="best")
 
 
 def test_cli_rejects_fof_with_union(wide_pair, capsys):

@@ -23,12 +23,12 @@ flowchart TD
     IN["Catalogues<br/>RA, Dec, errors, motion, photometry"] --> EP["Optional epoch alignment<br/>(target_epoch, torchsky)"]
     EP --> CS["Candidate search<br/>torchsky declination-zone index (exact)"]
     CS --> M{"Matcher"}
-    M -->|"sky"| S1["θ ≤ R"]
-    M -->|"skyerr"| S2["θ ≤ min(R, N·(σ₁+σ₂))"]
-    M -->|"skyellipse"| S3["Mahalanobis d² ≤ N²"]
-    M -->|"lr"| S4["Sutherland & Saunders LR<br/>(torchsky associate / associate_many)"]
+    M -->|"angular-separation"| S1["θ ≤ R"]
+    M -->|"scaled-positional-errors"| S2["θ ≤ min(R, N·(σ₁+σ₂))"]
+    M -->|"error-ellipse"| S3["Mahalanobis d² ≤ N²"]
+    M -->|"likelihood-ratio"| S4["Sutherland & Saunders LR<br/>(torchsky associate / associate_many)"]
     M -->|"ml / xgb / auf / macauff"| S5["Score candidates"]
-    S1 --> OUT["find = best | all, join_type<br/>optional p_match, filter_expr"]
+    S1 --> OUT["find = best | all, keep_rows<br/>optional p_match, post_match_filter"]
     S2 --> OUT
     S3 --> OUT
     S4 --> OUT
@@ -43,42 +43,42 @@ Publishing evaluated pairs as content-addressed records is a separate step ([sec
 
 | Matcher | Required inputs | Criterion or score | Output columns | Typical use |
 |---|---|---|---|---|
-| `matcher="sky"` | RA, Dec | Great-circle separation $\theta \le R$ | `sep_arcsec` | Uniform search radius. |
-| `matcher="skyerr"` | RA/Dec errors or `default_pos_error_arcsec` | $\theta \le \min(R, N_\sigma(\sigma_1+\sigma_2))$ | `sep_arcsec` | Positional errors that vary row to row. |
-| `matcher="skyellipse"` | Errors plus correlation, or 5-parameter covariance | Mahalanobis $d_{\text{M}}^2 \le N_\sigma^2$ | `sep_arcsec` | Anisotropic or correlated errors. |
-| `matcher="lr"`, two catalogues | `lr_magnitude_column`; errors (or `default_pos_error_arcsec`) on both sides | Likelihood ratio and reliability | `log_lr`, `reliability` | Low-resolution (radio, X-ray) against dense optical/IR catalogues. |
-| `matcher="lr"` with $\ge 3$ catalogues, `nway_match()` | Errors in every catalogue; magnitudes (required for `matcher="lr"`) | $N$-way hypothesis posterior | `reliability` or `p_match`, `log_lr`, `p_any`, `nway_best`, `sep_arcsec_<k>` | Simultaneous multi-survey association. |
+| `match_method="angular-separation"` | RA, Dec | Great-circle separation $\theta \le R$ | `sep_arcsec` | Uniform search radius. |
+| `match_method="scaled-positional-errors"` | RA/Dec errors or `default_pos_error_arcsec` | $\theta \le \min(R, N_\sigma(\sigma_1+\sigma_2))$ | `sep_arcsec` | Positional errors that vary row to row. |
+| `match_method="error-ellipse"` | Errors plus correlation, or 5-parameter covariance | Mahalanobis $d_{\text{M}}^2 \le N_\sigma^2$ | `sep_arcsec` | Anisotropic or correlated errors. |
+| `match_method="likelihood-ratio"`, two catalogues | `lr_magnitude_column`; errors (or `default_pos_error_arcsec`) on both sides | Likelihood ratio and reliability | `log_lr`, `reliability` | Low-resolution (radio, X-ray) against dense optical/IR catalogues. |
+| `match_method="likelihood-ratio"` with $\ge 3$ catalogues, `nway_match()` | Errors in every catalogue; magnitudes (required for `match_method="likelihood-ratio"`) | $N$-way hypothesis posterior | `reliability` or `p_match`, `log_lr`, `p_any`, `nway_best`, `sep_arcsec_<k>` | Simultaneous multi-survey association. |
 | `probabilistic=True` or `prior_columns` | Errors on both sides | Pairwise Bayesian posterior | `p_match` | Extra score on the final pairs of any pairwise matcher. |
-| `matcher="ml"` | `ml_color_columns` | Random-forest score | `ml_score` | Ranking with colour features. |
-| `matcher="xgb"` | `ml_color_columns` | Gradient-boosted-tree score | `xgb_score` | As `ml`, with boosted trees. |
-| `matcher="auf"` | RA, Dec | Background-subtracted separation histogram | `auf_prob` | Empirical radial offset model. |
-| `matcher="macauff"` | RA, Dec; optional `macauff_magnitude_columns` | `auf` log-odds plus magnitude-difference log likelihood ratios | `macauff_prob` | `auf` with photometric re-weighting. |
+| `match_method="ml"` | `ml_color_columns` | Random-forest score | `ml_score` | Ranking with colour features. |
+| `match_method="xgb"` | `ml_color_columns` | Gradient-boosted-tree score | `xgb_score` | As `ml`, with boosted trees. |
+| `match_method="auf"` | RA, Dec | Background-subtracted separation histogram | `auf_prob` | Empirical radial offset model. |
+| `match_method="macauff"` | RA, Dec; optional `macauff_magnitude_columns` | `auf` log-odds plus magnitude-difference log likelihood ratios | `macauff_prob` | `auf` with photometric re-weighting. |
 | `epoch_candidates()` | RA, Dec and an epoch or epoch window per row (Julian years, JD or MJD: `epoch_unit`); a HATS reference with proper motions; rows without a finite position get no candidates | Closest approach over the window $\le R$ | `sep_arcsec`, `sep_max_arcsec`, `epoch_closest`, `rank` | Survey or literature rows against Gaia, each at its own epoch. |
 | `fof_match()` | RA, Dec, $\ge 2$ catalogues | Connected components of the match graph | `bundle_id`, `n_cats`, `_src_cats` | Grouping blends or multi-catalogue bundles. |
 
-$R$ is `radius_arcsec` and $N_\sigma$ is `max_error` (default 3). `matcher="lr"` (two catalogues) requires `lr_magnitude_column`; `skyerr` and `skyellipse` need error metadata, or `default_pos_error_arcsec`, on both sides.
+$R$ is `radius_arcsec` and $N_\sigma$ is `max_normalized_offset` (default 3). `match_method="likelihood-ratio"` (two catalogues) requires `lr_magnitude_column`; `scaled-positional-errors` and `error-ellipse` need error metadata, or `default_pos_error_arcsec`, on both sides.
 
 ---
 
 ## 3. Candidate search
 
-The engines and their limits are listed in the [API reference](api.md#execution-engines). The `fast` engine, the Ray tasks of `engine="ray"`, `ray-union` and `ray-anchor` all use torchsky's declination-zone index (`SkyIndex`); `astropy` uses `match_to_catalog_sky` for `sky` with `find="best"` and `search_around_sky` otherwise.
+The engines and their limits are listed in the [API reference](api.md#execution-engines). The `fast` engine, the Ray tasks of `engine="ray"`, `ray-union` and `ray-anchor` all use torchsky's declination-zone index (`SkyIndex`); `astropy` uses `match_to_catalog_sky` for `angular-separation` with `matches="best"` and `search_around_sky` otherwise.
 
 ### Declination-zone index
 
 `SkyIndex.build` sorts the right catalogue once by (zone, right ascension), where zones are declination bands of height $h$. A left row with window radius $W$ scans the zones that meet $[\delta - W, \delta + W]$ and, in each, one right-ascension interval of half-width $\arcsin(\sin W / \cos\delta)$; a window that reaches a pole scans the full circle, and an interval crossing RA 0/360 is split. The candidate set is always a superset of the true pairs, whatever $h$ is; $h$ changes only the cost, $O((N + M)\log M + K)$ for $K$ candidates, which are processed in bounded batches.
 
-Each candidate passes a padded chord prefilter, $\|\mathbf{r}_1 - \mathbf{r}_2\|^2 \le 4\sin^2(W/2)$ (see the chord relation below), and is accepted on its exact great-circle separation (atan2 form, float64). torchsky returns these exact separations; `xmatcher` reports them in arcseconds as `sep_arcsec`. Every engine applies the same matcher filters and tie-breaks, so `find="best"` keeps the lowest right-row index among equally good counterparts.
+Each candidate passes a padded chord prefilter, $\|\mathbf{r}_1 - \mathbf{r}_2\|^2 \le 4\sin^2(W/2)$ (see the chord relation below), and is accepted on its exact great-circle separation (atan2 form, float64). torchsky returns these exact separations; `xmatcher` reports them in arcseconds as `sep_arcsec`. Every engine applies the same matcher filters and tie-breaks, so `matches="best"` keeps the lowest right-row index among equally good counterparts.
 
 ### Search radius per matcher
 
 The radius passed to the search depends on the matcher:
 
-- `sky`, `lr`, `ml`, `xgb`, `auf`, `macauff`: $R$.
-- `skyerr`: $\min\left(R,\; N_\sigma(\max_i \sigma_{1,i} + \max_j \sigma_{2,j})\right)$, followed by the per-pair test in [section 4B](#b-sigma-adaptive-matching-matcherskyerr).
-- `skyellipse`: the covariance bound of [section 4C](#c-sky-ellipse--mahalanobis-distance-matcherskyellipse), capped at $R$.
+- `angular-separation`, `likelihood-ratio`, `ml`, `xgb`, `auf`, `macauff`: $R$.
+- `scaled-positional-errors`: $\min\left(R,\; N_\sigma(\max_i \sigma_{1,i} + \max_j \sigma_{2,j})\right)$, followed by the per-pair test in [section 4B](#b-sigma-adaptive-matching-match_methodscaled-positional-errors).
+- `error-ellipse`: the covariance bound of [section 4C](#c-sky-ellipse--mahalanobis-distance-match_methoderror-ellipse), capped at $R$.
 
-For `matcher="lr"` torchsky's `associate` runs its own gated search and no engine search runs; `engine="astropy"`, `"ray"` or `"stilts"` is an error.
+For `match_method="likelihood-ratio"` torchsky's `associate` runs its own gated search and no engine search runs; `engine="astropy"`, `"ray"` or `"stilts"` is an error.
 
 ### Unit-vector chord search
 
@@ -96,36 +96,36 @@ $$
 
 The search chord is $2\sin(\theta_{\text{radius}}/2)$, with $\theta_{\text{radius}}$ capped at $180^\circ$, so the chord ball contains exactly the points within the angular radius.
 
-### Multi-dimensional ranking (`extra_distance_cols`)
+### Multi-dimensional ranking (`extra_distance_columns`)
 
-With `find="best"` and `extra_distance_cols={"phot_g_mean_mag": 0.5}`, the `fast` and `ray` engines collect every candidate that passes the matcher's spatial test and keep, per primary row, the one with the smallest
+With `matches="best"` and `extra_distance_columns={"phot_g_mean_mag": 0.5}`, the `fast` and `ray` engines collect every candidate that passes the matcher's spatial test and keep, per primary row, the one with the smallest
 
 $$
 D^2 = \|\mathbf{r}_1 - \mathbf{r}_2\|^2 + \sum_k \left(w_k\,\frac{c_{1,k} - c_{2,k}}{s_k}\right)^2
 $$
 
-where $w_k$ is the column weight and $s_k$ the population standard deviation of column $k$ over both catalogues combined (1 when it is zero). The spatial term is the squared chord in radians, which is negligible next to any non-zero photometric term at arcsecond scales: within the radius, the choice is effectively photometric. `extra_distance_cols` applies to the geometric matchers (`sky`, `skyerr`, `skyellipse`); the scoring matchers rank by their own score and reject it.
+where $w_k$ is the column weight and $s_k$ the population standard deviation of column $k$ over both catalogues combined (1 when it is zero). The spatial term is the squared chord in radians, which is negligible next to any non-zero photometric term at arcsecond scales: within the radius, the choice is effectively photometric. `extra_distance_columns` applies to the geometric matchers (`angular-separation`, `scaled-positional-errors`, `error-ellipse`); the scoring matchers rank by their own score and reject it.
 
-### One-to-one matching (`find="unique"`, `find="mutual"`)
+### One-to-one matching (`matches="unique"`, `matches="mutual"`)
 
-`find="best"` reduces each primary row independently, so one secondary source
-can be the best counterpart of several primaries. `find="unique"` instead
+`matches="best"` reduces each primary row independently, so one secondary source
+can be the best counterpart of several primaries. `matches="unique"` instead
 assigns the admitted pairs one-to-one. Every engine and scoring matcher runs
-as for `find="all"`; the pairs are then taken in order of the rank `find="best"`
-uses (separation for `sky`, $\theta/\min(R, N_\sigma(\sigma_1+\sigma_2))$ for
-`skyerr`, $d_{\text{M}}^2$ for `skyellipse`, $D$ for `extra_distance_cols`, the
-score, descending, for `lr`, `ml`, `xgb`, `auf` and `macauff`), with ties
+as for `matches="all"`; the pairs are then taken in order of the rank `matches="best"`
+uses (separation for `angular-separation`, $\theta/\min(R, N_\sigma(\sigma_1+\sigma_2))$ for
+`scaled-positional-errors`, $d_{\text{M}}^2$ for `error-ellipse`, $D$ for `extra_distance_columns`, the
+score, descending, for `likelihood-ratio`, `ml`, `xgb`, `auf` and `macauff`), with ties
 broken by separation, then the lower secondary row, then the lower primary
 row. A pair is kept when neither of its rows is already taken, so a primary
 whose best counterpart went to a better pair takes its best free one; the
 result does not depend on the engine (with `engine="stilts"`, STILTS supplies
 the admitted pairs and xmatcher assigns them).
 
-`find="mutual"` keeps only the pairs that are the best of both their rows,
+`matches="mutual"` keeps only the pairs that are the best of both their rows,
 under the same ranks and tie-breaks: the first round below. This is STILTS
 `tmatch2 find=best` (TOPCAT's symmetric best match). A row whose best
-counterpart prefers another row stays unmatched, so `find="mutual"` is a subset
-of `find="unique"`, equal to it when no row has to fall back to a second-best
+counterpart prefers another row stays unmatched, so `matches="mutual"` is a subset
+of `matches="unique"`, equal to it when no row has to fall back to a second-best
 counterpart.
 
 The greedy pass is computed in rounds: every pair that is the best remaining
@@ -134,7 +134,7 @@ are removed. Under a strict order this gives exactly the greedy result, so the
 rounds can be vectorised. The partitioned native HATS path (serial or on Ray)
 gathers every pixel's admitted pairs and reduces them once, over all pixels, so
 a counterpart near a pixel boundary is never given to primaries in two pixels.
-`filter_expr` applies after the selection, and a rejected pair is not
+`post_match_filter` applies after the selection, and a rejected pair is not
 replaced. Neither mode is available for the $N$-way association, `ray-union`,
 `ray-anchor` or the bounded-memory path; both are rejected there.
 
@@ -142,15 +142,15 @@ replaced. Neither mode is available for the $N$-way association, `ray-union`,
 
 ## 4. Astrometric & distance matchers
 
-### A. Simple positional matching (`matcher="sky"`)
+### A. Simple positional matching (`match_method="angular-separation"`)
 
-A pair $(i, j)$ is a candidate when $\theta(i, j) \le R$. `find="best"` keeps $j^* = \arg\min_j \theta(i, j)$; `find="all"` keeps every candidate.
+A pair $(i, j)$ is a candidate when $\theta(i, j) \le R$. `matches="best"` keeps $j^* = \arg\min_j \theta(i, j)$; `matches="all"` keeps every candidate.
 
 Worked examples for every matcher in this section, with the per-side error columns they need, are in the [user guide cookbook](usage.md#4-crossmatch-algorithm-cookbook).
 
 ---
 
-### B. Sigma-adaptive matching (`matcher="skyerr"`)
+### B. Sigma-adaptive matching (`match_method="scaled-positional-errors"`)
 
 The admission radius scales with the positional errors of each pair. Each row's radial error is
 
@@ -171,7 +171,7 @@ $$
 \theta \le \min\left(R,\; N_\sigma(\sigma_1 + \sigma_2)\right)
 $$
 
-The two errors add linearly, not in quadrature. Rows with a non-finite limit are rejected. For `find="best"` candidates are ranked by
+The two errors add linearly, not in quadrature. Rows with a non-finite limit are rejected. For `matches="best"` candidates are ranked by
 
 $$
 \text{rank} = \frac{\theta}{\min\left(R,\; N_\sigma(\sigma_1 + \sigma_2)\right)}
@@ -184,7 +184,7 @@ which is $\theta / (N_\sigma(\sigma_1+\sigma_2))$ whenever the radius cap is ina
 
 ---
 
-### C. Sky ellipse & Mahalanobis distance (`matcher="skyellipse"`)
+### C. Sky ellipse & Mahalanobis distance (`match_method="error-ellipse"`)
 
 The full $2\times 2$ positional covariance of each row is used.
 
@@ -218,7 +218,7 @@ $$
 d_{\text{M}}^2 = \Delta\mathbf{r}^T\mathbf{C}^{-1}\Delta\mathbf{r} = \frac{C_{22}\Delta x^2 - 2C_{12}\Delta x\Delta y + C_{11}\Delta y^2}{C_{11}C_{22} - C_{12}^2}
 $$
 
-A pair is admitted when $d_{\text{M}}^2 \le N_\sigma^2$ and $\theta \le R$. Pairs with a singular joint covariance (determinant $\le 10^{-30}$ arcsec⁴) are rejected. `find="best"` keeps the smallest $d_{\text{M}}^2$.
+A pair is admitted when $d_{\text{M}}^2 \le N_\sigma^2$ and $\theta \le R$. Pairs with a singular joint covariance (determinant $\le 10^{-30}$ arcsec⁴) are rejected. `matches="best"` keeps the smallest $d_{\text{M}}^2$.
 
 #### Search radius
 
@@ -240,21 +240,21 @@ All epoch propagation calls torchsky (`torchsky.wcs`); coordinates must be ICRS.
 
 - **Angular motion** (`propagate_proper_motion`): proper motions $(\mu_{\alpha*}, \mu_\delta)$ in mas/yr, with $\mu_{\alpha*}$ already including $\cos\delta$, are applied by unit-distance Cartesian propagation, as astropy's `SkyCoord.apply_space_motion` does without distance and radial velocity. To first order in $\Delta t = t - t_0$ (years), $\Delta\alpha\cos\delta \approx \mu_{\alpha*}\Delta t$ and $\Delta\delta \approx \mu_\delta\Delta t$; the propagation itself stays exact at the poles.
 - **Space motion** (`propagate_space_motion`): used for rows with finite parallax $> 0$ and radial velocity when the catalogue declares both columns and the implied speed is below $c/2$; other rows take the angular path.
-- **Covariance** (`skyellipse` and `skyerr`): the five-parameter covariance $\mathbf{C}_5$ of $(\alpha*, \delta, \mu_{\alpha*}, \mu_\delta, \varpi)$ is transported with the Jacobian $\mathbf{J}$ of the propagated position,
+- **Covariance** (`error-ellipse` and `scaled-positional-errors`): the five-parameter covariance $\mathbf{C}_5$ of $(\alpha*, \delta, \mu_{\alpha*}, \mu_\delta, \varpi)$ is transported with the Jacobian $\mathbf{J}$ of the propagated position,
 
 $$
 \mathbf{C}_{\text{pos}}(t) = \mathbf{J}\,\mathbf{C}_5\,\mathbf{J}^T
 $$
 
-  using the first four parameters on the angular path. Target-epoch `skyerr` requires this covariance and, for the space-motion path, `release_metadata["radial_velocity_uncertainty"] = "deterministic"`; missing motion on rows away from the target epoch is an error.
+  using the first four parameters on the angular path. Target-epoch `scaled-positional-errors` requires this covariance and, for the space-motion path, `release_metadata["radial_velocity_uncertainty"] = "deterministic"`; missing motion on rows away from the target epoch is an error.
 
 Epochs are Julian years $J$; an `epoch_column` in Julian Dates or Modified Julian Dates (`epoch_unit="jd"` or `"mjd"`) is converted with $J = 2000 + (\mathrm{JD} - 2451545)/365.25$ and $\mathrm{JD} = \mathrm{MJD} + 2400000.5$.
 
 Every path moves positions with one function, `xmatcher.alignment.align_to_epoch`: the in-memory engines, the bounded-memory path, HATS-native pixel tasks, `fof_match`, the $N$-way association, `ray-union` and `ray-anchor`, so they agree row for row. Its rules:
 
 - A row moves when it has a finite proper motion and an epoch: its own (`epoch_column`) or, when that is null, the catalogue `epoch` (an information line counts these rows).
-- A catalogue that declares neither an epoch nor proper motions is taken to be at the target epoch (except for `skyerr`, whose uncertainty needs a date).
-- Any other row away from the target epoch that cannot move (no finite motion, a dated catalogue without motion columns, or no epoch at all) keeps its catalogue position: a warning that counts the rows, or an error with `require_motion` and for target-epoch `skyerr`. `pm_prior` instead gives the dated ones the drift prior of §B (logged at information level).
+- A catalogue that declares neither an epoch nor proper motions is taken to be at the target epoch (except for `scaled-positional-errors`, whose uncertainty needs a date).
+- Any other row away from the target epoch that cannot move (no finite motion, a dated catalogue without motion columns, or no epoch at all) keeps its catalogue position: a warning that counts the rows, or an error with `require_motion` and for target-epoch `scaled-positional-errors`. `pm_prior` instead gives the dated ones the drift prior of §B (logged at information level).
 - A catalogue without proper-motion columns is at the target epoch when its nominal `epoch` is, even if an `epoch_column` dates each row (2MASS from the registry, at J2000.0); `pm_prior` measures each row's drift from its own date.
 - Epochs that are not plausible Julian years (1000–3000) are an error.
 
@@ -284,7 +284,7 @@ $$
 \sigma_{\text{drift}} = \sigma_\mu(b)\,S(m)\,\frac{|\Delta t|}{1000} \quad [\text{arcsec}]
 $$
 
-It is added in quadrature to the radial error used by `skyerr`, `lr`, `ml`, `xgb`, `auf` and `p_match`, and as $\sigma_{\text{drift}}^2/2$ to each tangent-plane variance for `skyellipse` and the $N$-way association. A catalogue whose baselines are all below 0.01 yr is left unchanged. The bounded-memory (spill) path and HATS-native pixel tasks apply the prior as the in-memory engines do (the drift widens errors; positions do not move).
+It is added in quadrature to the radial error used by `scaled-positional-errors`, `likelihood-ratio`, `ml`, `xgb`, `auf` and `p_match`, and as $\sigma_{\text{drift}}^2/2$ to each tangent-plane variance for `error-ellipse` and the $N$-way association. A catalogue whose baselines are all below 0.01 yr is left unchanged. The bounded-memory (spill) path and HATS-native pixel tasks apply the prior as the in-memory engines do (the drift widens errors; positions do not move).
 
 ---
 
@@ -313,7 +313,7 @@ $$
 s_i = 1.01\,\max\bigl(\theta(\hat{\mathbf u}_i(t_0), \hat{\mathbf u}_i(t_a)),\ \theta(\hat{\mathbf u}_i(t_0), \hat{\mathbf u}_i(t_b))\bigr) + 1.05\,\varpi_i + 0.1\ \text{mas}
 $$
 
-(the parallax term only for an Earth observer; the factors cover perspective curvature and the Earth's distance from the barycentre, at most 1.03 au). Rows are grouped by $s_i$ in powers of two from $\max(R/4, 1\ \text{mas})$, and each group is searched once with radius $R + s$ for its largest $s$, so slow rows keep a tight search. Every candidate is then tested exactly at its fixed row's epoch. `find="best"` keeps the smallest $\theta_{ij}$ per left row (ties: smaller right index); `"unique"` and `"mutual"` reduce the admitted pairs as in [section 3](#one-to-one-matching-findunique-findmutual).
+(the parallax term only for an Earth observer; the factors cover perspective curvature and the Earth's distance from the barycentre, at most 1.03 au). Rows are grouped by $s_i$ in powers of two from $\max(R/4, 1\ \text{mas})$, and each group is searched once with radius $R + s$ for its largest $s$, so slow rows keep a tight search. Every candidate is then tested exactly at its fixed row's epoch. `matches="best"` keeps the smallest $\theta_{ij}$ per left row (ties: smaller right index); `"unique"` and `"mutual"` reduce the admitted pairs as in [section 3](#one-to-one-matching-matchesunique-matchesmutual).
 
 ---
 
@@ -350,7 +350,7 @@ The result has one row per candidate, ranked by `sep_arcsec` within each measure
 
 ## 6. Probabilistic & Bayesian matchers
 
-### A. Sutherland & Saunders (1992) likelihood ratio (`matcher="lr"`)
+### A. Sutherland & Saunders (1992) likelihood ratio (`match_method="likelihood-ratio"`)
 
 The two-catalogue LR matcher calls torchsky's `associate` with the primary as the left catalogue. It suits cross-identification of a low-resolution catalogue against a dense optical/IR one, where a candidate's magnitude carries information beyond its offset.
 
@@ -377,11 +377,11 @@ $$
 f(\Delta) = \frac{1}{2\pi\sigma^2}\exp\left(-\frac{\Delta^2}{2\sigma^2}\right), \qquad \sigma^2 = \frac{\sigma_1^2 + \sigma_2^2}{2}
 $$
 
-where $\sigma_1, \sigma_2$ are the radial errors of [section 4B](#b-sigma-adaptive-matching-matcherskyerr) (both catalogues need errors or `default_pos_error_arcsec`), so $\sigma^2$ is the combined per-axis variance. $f$ peaks at zero offset. The Rayleigh density $2\pi\Delta f(\Delta)$ is the density of the offset length, not a surface density, and would make $LR$ vanish for a coincident counterpart.
+where $\sigma_1, \sigma_2$ are the radial errors of [section 4B](#b-sigma-adaptive-matching-match_methodscaled-positional-errors) (both catalogues need errors or `default_pos_error_arcsec`), so $\sigma^2$ is the combined per-axis variance. $f$ peaks at zero offset. The Rayleigh density $2\pi\Delta f(\Delta)$ is the density of the offset length, not a surface density, and would make $LR$ vanish for a coincident counterpart.
 
-**Background $n(m)$**: the surface density $\nu$ of the secondary sources that are nobody's counterpart, times the magnitude distribution of all the secondary's sources, $n(m) = \nu\,b(m)$. $\nu$ is one number for the catalogue, fitted with the match by maximum likelihood, over a footprint built from the secondary's positions (a HEALPix order-10 coverage map). A catalogue cut out around the primaries therefore looks denser than the sky is: give `lr` the whole field.
+**Background $n(m)$**: the surface density $\nu$ of the secondary sources that are nobody's counterpart, times the magnitude distribution of all the secondary's sources, $n(m) = \nu\,b(m)$. $\nu$ is one number for the catalogue, fitted with the match by maximum likelihood, over a footprint built from the secondary's positions (a HEALPix order-10 coverage map). A catalogue cut out around the primaries therefore looks denser than the sky is: give `likelihood-ratio` the whole field.
 
-**Counterpart distribution $q(m)$**: learnt by EM from the match posteriors. $b$ and $q$ are histograms of the secondary's `lr_magnitude_column` with $\min(50, \lfloor\sqrt{n}\rfloor)$ bins spanning its finite values. With fewer than 10 finite magnitudes the LR is positional only (a warning is logged). With `lr_color_column`, the feature is the colour $m_2 - m_1$ (secondary magnitude minus that primary column), and both distributions are learnt from the candidate pairs.
+**Counterpart distribution $q(m)$**: learnt by EM from the match posteriors. $b$ and $q$ are histograms of the secondary's `lr_magnitude_column` with $\min(50, \lfloor\sqrt{n}\rfloor)$ bins spanning its finite values. With fewer than 10 finite magnitudes the LR is positional only (a warning is logged). With `lr_primary_magnitude_column`, the feature is the colour $m_2 - m_1$ (secondary magnitude minus that primary column), and both distributions are learnt from the candidate pairs.
 
 #### Gate and reliability
 
@@ -391,17 +391,17 @@ $$
 R_{ij} = \frac{\pi\,LR_{ij}}{(1 - \pi) + \pi\sum_k LR_{ik}}, \qquad \pi = Q\,(1 - 10^{-4})
 $$
 
-where $Q$ is the prior probability that a primary has a counterpart in the secondary catalogue: `lr_q`, or fitted by EM when that is not given. torchsky's default exclusive model also discounts $LR_{ij}$ by the probability that no other primary takes $j$ (belief propagation); this changes the result only where primaries share candidates. `find="best"` keeps each primary's highest-reliability candidate.
+where $Q$ is the prior probability that a primary has a counterpart in the secondary catalogue: `lr_counterpart_fraction`, or fitted by EM when that is not given. torchsky's default exclusive model also discounts $LR_{ij}$ by the probability that no other primary takes $j$ (belief propagation); this changes the result only where primaries share candidates. `matches="best"` keeps each primary's highest-reliability candidate.
 
 ---
 
 ### B. Bayesian pairwise probabilistic qualifier (`probabilistic=True`)
 
-`p_match` compares the hypothesis that a pair is one source, $H_{\text{match}}$, with chance alignment inside the search disc, $H_{\text{bg}}$. It is computed on the final pairs of the pairwise matcher (after `find` and `filter_expr`), each pair on its own: it is not normalised over competing candidates. Both catalogues need positional errors or `default_pos_error_arcsec`. `prior_columns` alone also requests it.
+`p_match` compares the hypothesis that a pair is one source, $H_{\text{match}}$, with chance alignment inside the search disc, $H_{\text{bg}}$. It is computed on the final pairs of the pairwise matcher (after `matches` and `post_match_filter`), each pair on its own: it is not normalised over competing candidates. Both catalogues need positional errors or `default_pos_error_arcsec`. `prior_columns` alone also requests it.
 
 #### 1. Positional likelihoods
 
-With the radial errors $\sigma_1, \sigma_2$ of [section 4B](#b-sigma-adaptive-matching-matcherskyerr), the per-axis variance is $\sigma_{\text{eff}}^2 = (\sigma_1^2 + \sigma_2^2)/2$ and
+With the radial errors $\sigma_1, \sigma_2$ of [section 4B](#b-sigma-adaptive-matching-match_methodscaled-positional-errors), the per-axis variance is $\sigma_{\text{eff}}^2 = (\sigma_1^2 + \sigma_2^2)/2$ and
 
 $$
 p(\theta \mid H_{\text{match}}) = \frac{1}{2\pi\sigma_{\text{eff}}^2}\exp\left(-\frac{\theta^2}{2\sigma_{\text{eff}}^2}\right), \qquad p(\theta \mid H_{\text{bg}}) = \frac{1}{\pi R^2}
@@ -409,7 +409,7 @@ $$
 
 #### 2. Photometric terms
 
-Each `prior_columns` entry adds the magnitude-difference log likelihood ratio that `macauff` uses ([section 11](#11-empirical-separation-model-matcherauf-matchermacauff)): with $\Delta m = m_1 - m_2$,
+Each `prior_columns` entry adds the magnitude-difference log likelihood ratio that `macauff` uses ([section 11](#11-empirical-separation-model-match_methodauf-match_methodmacauff)): with $\Delta m = m_1 - m_2$,
 
 $$
 \ln\Lambda_k = \ln \mathcal{N}(\Delta m_k;\, 0,\, \sigma_{m,k}) - \ln b_k(\Delta m_k)
@@ -427,7 +427,7 @@ $$
 
 ---
 
-### C. Simultaneous $N$-way association (`nway_match`, `matcher="lr"` with $N \ge 3$)
+### C. Simultaneous $N$-way association (`nway_match`, `match_method="likelihood-ratio"` with $N \ge 3$)
 
 Chaining pairwise matches ($A \times B \times C$) accumulates false associations and depends on catalogue order. The $N$-way association (nway-style, computed by torchsky's `associate_many`) scores, for each primary source (catalogue 1), every combination of one gated counterpart **or none** per other catalogue. A source missing from one survey is a hypothesis, not a lost match.
 
@@ -440,26 +440,26 @@ w_h = \prod_{c \in S}\frac{\pi_c\,\rho_c}{\nu_c}\prod_{c \notin S}(1 - \pi_c)\; 
 $$
 
 - $M_S$ is the exact Gaussian marginal likelihood that all present positions (the primary's included) come from one true position with a flat prior, using each row's full $2\times 2$ covariance (Budavári & Szalay 2008, eq. 18, generalised from isotropic errors). Every catalogue needs positional errors or `default_pos_error_arcsec`.
-- $\pi_c$ is catalogue $c$'s completeness times the gate acceptance $1 - 10^{-4}$. The completeness is fitted by EM unless `lr_q` gives it.
+- $\pi_c$ is catalogue $c$'s completeness times the gate acceptance $1 - 10^{-4}$. The completeness is fitted by EM unless `lr_counterpart_fraction` gives it.
 - $\nu_c$ is catalogue $c$'s background surface density over its footprint.
-- $\rho_c = q_c/b_c$ is the photometric ratio of the member (1 without terms): the secondary's magnitude (`lr_magnitude_column`, or `lr_magnitude_column_<n>` for catalogue $n$), the colour against `lr_color_column`, and, for `nway_match`, one colour term secondary − primary per `prior_columns` entry. Each is a histogram ratio learnt by EM, as in [section 6A](#a-sutherland--saunders-1992-likelihood-ratio-matcherlr).
+- $\rho_c = q_c/b_c$ is the photometric ratio of the member (1 without terms): the secondary's magnitude (`lr_magnitude_column`, or `lr_magnitude_column_<n>` for catalogue $n$), the colour against `lr_primary_magnitude_column`, and, for `nway_match`, one colour term secondary − primary per `prior_columns` entry. Each is a histogram ratio learnt by EM, as in [section 6A](#a-sutherland--saunders-1992-likelihood-ratio-match_methodlikelihood-ratio).
 
-Candidates pass the same $\chi^2_2$ gate ($p = 10^{-4}$) and the `radius_arcsec` ceiling. A secondary catalogue with no gated pair is left out (completeness 0). Each secondary source is the counterpart of at most one primary (Bethe posteriors of that constraint). Primaries with more hypotheses than the budget (4096 for `matcher="lr"`; `max_tuples_per_source`, CLI `--max-combinations-per-source`, default 10,000, for `nway_match`, where 0 means no limit) are enumerated best-first, and the posterior mass left out is bounded rather than silently dropped.
+Candidates pass the same $\chi^2_2$ gate ($p = 10^{-4}$) and the `radius_arcsec` ceiling. A secondary catalogue with no gated pair is left out (completeness 0). Each secondary source is the counterpart of at most one primary (Bethe posteriors of that constraint). Primaries with more hypotheses than the budget (4096 for `match_method="likelihood-ratio"`; `max_combinations_per_source`, CLI `--max-combinations-per-source`, default 10,000, for `nway_match`, where 0 means no limit) are enumerated best-first, and the posterior mass left out is bounded rather than silently dropped.
 
-`matcher="lr"` with three or more catalogues accepts `join_type="1and2"` or `"all1"` (which adds a null-score row for each primary without a counterpart) and rejects `filter_expr`, `extra_distance_cols`, `prior_columns` and `probabilistic`.
+`match_method="likelihood-ratio"` with three or more catalogues accepts `keep_rows="matched"` or `"all-from-1"` (which adds a null-score row for each primary without a counterpart) and rejects `post_match_filter`, `extra_distance_columns`, `prior_columns` and `probabilistic`.
 
 #### Outputs
 
-One row per hypothesis with at least one counterpart (`find="best"`: the primary's MAP hypothesis only), ordered by primary and decreasing posterior:
+One row per hypothesis with at least one counterpart (`matches="best"`: the primary's MAP hypothesis only), ordered by primary and decreasing posterior:
 
-- `p_match` (`nway_match`) or `reliability` (`matcher="lr"`): the hypothesis posterior, normalised over all of the primary's hypotheses including "no counterpart".
-- `log_lr`: $\ln(w_h / w_\emptyset)$ with the completeness priors divided out, $\prod_{c\in S}\rho_c\, M_S / \prod_{c\in S}\nu_c$. With two catalogues this is the pairwise `matcher="lr"` likelihood ratio, and the posterior equals its reliability.
+- `p_match` (`nway_match`) or `reliability` (`match_method="likelihood-ratio"`): the hypothesis posterior, normalised over all of the primary's hypotheses including "no counterpart".
+- `log_lr`: $\ln(w_h / w_\emptyset)$ with the completeness priors divided out, $\prod_{c\in S}\rho_c\, M_S / \prod_{c\in S}\nu_c$. With two catalogues this is the pairwise `match_method="likelihood-ratio"` likelihood ratio, and the posterior equals its reliability.
 - `p_any`: probability that the primary has at least one counterpart; `nway_best`: the hypothesis is the primary's MAP one.
 - `sep_arcsec_<k>`: separation of catalogue $k$'s member from the primary ($k \ge 2$; null when absent).
 
 ---
 
-## 7. Machine learning matchers (`matcher="ml"`, `matcher="xgb"`)
+## 7. Machine learning matchers (`match_method="ml"`, `match_method="xgb"`)
 
 The classifiers are trained on the fly from pseudo-labels derived from the candidates themselves, or loaded from a saved model. Their scores rank candidates; they are not calibrated probabilities. `ml` needs scikit-learn ≥ 1.4 and `xgb` needs XGBoost ≥ 2 (`pip install 'xmatcher[ml]'`); both require `ml_color_columns`.
 
@@ -479,7 +479,7 @@ flowchart TD
 
 For each candidate pair:
 
-1. **Normalised separation**: $\theta / \sqrt{\sigma_1^2 + \sigma_2^2}$, with the radial errors of [section 4B](#b-sigma-adaptive-matching-matcherskyerr) (0.5″ when a catalogue has none).
+1. **Normalised separation**: $\theta / \sqrt{\sigma_1^2 + \sigma_2^2}$, with the radial errors of [section 4B](#b-sigma-adaptive-matching-match_methodscaled-positional-errors) (0.5″ when a catalogue has none).
 2. **Local density**: the number of secondary sources within $2R$ of the primary, divided by $\pi(2R)^2$ (arcsec⁻²), entered as $\ln(1 + \rho)$.
 3. **Photometric differences**: for each `ml_color_columns` entry, $|m_{1,k} - m_{2,k}|$ in the column's units, and a 0/1 flag set when either value is missing. A missing difference stays missing (both classifiers handle it natively); it is never a perfect match.
 
@@ -489,7 +489,7 @@ No feature is rescaled per run, so a saved model applies to other data.
 
 - **Pseudo-labels**: per primary, the candidate with the smallest normalised separation is positive; every other candidate is negative. Up to 1000 random primary/secondary pairings separated by more than $10R$ (fixed seed) are added as further negatives.
 - **Out-of-fold scores**: the primaries are split into 5 folds (fixed seed), and each pair is scored by a model trained on the other four, never by one that saw its own label.
-- **Models**: `matcher="ml"` is scikit-learn's `RandomForestClassifier` (100 trees, depth 6, balanced class weights); `matcher="xgb"` is XGBoost's `XGBClassifier` (100 trees, depth 4).
+- **Models**: `match_method="ml"` is scikit-learn's `RandomForestClassifier` (100 trees, depth 6, balanced class weights); `match_method="xgb"` is XGBoost's `XGBClassifier` (100 trees, depth 4).
 - **Too little to learn from**: fewer than 10 primaries with candidates, or no negatives, is an error: match more sources, or load a trained model.
 - **Model files**: `ml_model_path` / `xgb_model_path` (CLI `--ml-model-path` / `--xgb-model-path`). An existing file is loaded and scores every pair; it must be an xmatcher model for the same matcher and feature list, or the match fails. Otherwise a model trained on all pairs is written there atomically, with its matcher, feature list, radius and xmatcher version. Model files are pickles: load only files you trust.
 
@@ -514,7 +514,7 @@ graph TD
 
 ### Procedure
 
-1. **Edges**: for every pair of catalogues, all matches with `find="all"` (any other `find` is rejected): the `fast` engine with the matcher's filter, or the `ray` engine with `engine="ray"`. Edges join sources of different catalogues only.
+1. **Edges**: for every pair of catalogues, all matches with `matches="all"` (any other `matches` is rejected): the `fast` engine with the matcher's filter, or the `ray` engine with `engine="ray"`. Edges join sources of different catalogues only.
 2. **Components**: `scipy.sparse.csgraph.connected_components`, $O(|V| + |E|)$. Components are numbered in order of their lowest node, so a bundle's id is fixed by its first primary row.
 3. **Bundles**: components with at least one primary source are kept, one row each. The first primary row's columns are kept unchanged. For each other catalogue, float columns are NaN-ignoring means, RA/Dec are averaged as unit vectors, and every other column takes the first member's value with its dtype (so int64 IDs are never cast to float).
 
@@ -553,9 +553,9 @@ where $I$ holds `schema_version`, `evidence_id`, `source_id`, `candidate_id`, `m
 
 ### 1. Non-Gaussian error tails
 
-Gaussian matchers (`skyerr`, `skyellipse`, `lr`, `p_match`) underweight outliers produced by turbulence, blends, diffraction spikes and unmodelled jitter.
+Gaussian matchers (`scaled-positional-errors`, `error-ellipse`, `likelihood-ratio`, `p_match`) underweight outliers produced by turbulence, blends, diffraction spikes and unmodelled jitter.
 > [!TIP]
-> For ground-based surveys, combine `skyerr` with a conservative `radius_arcsec` so that rows with underestimated errors are still bounded.
+> For ground-based surveys, combine `scaled-positional-errors` with a conservative `radius_arcsec` so that rows with underestimated errors are still bounded.
 
 ### 2. Differential chromatic refraction (DCR)
 
@@ -573,7 +573,7 @@ $$
 
 When $\pi R^2\rho \approx 1$, position alone does not identify counterparts.
 > [!IMPORTANT]
-> In crowded fields, do not rely on `find="best"` by distance alone. Use `extra_distance_cols`, `matcher="lr"`, or `matcher="xgb"` to add photometric information.
+> In crowded fields, do not rely on `matches="best"` by distance alone. Use `extra_distance_columns`, `match_method="likelihood-ratio"`, or `match_method="xgb"` to add photometric information.
 
 ### 4. Score columns
 
@@ -582,18 +582,18 @@ When $\pi R^2\rho \approx 1$, position alone does not identify counterparts.
 | `sep_arcsec` | $[0, 648000]$ | Great-circle separation in arcsec after any epoch propagation. |
 | `sep_arcsec_<k>` | $[0, 648000]$ | $N$-way: separation of catalogue $k$'s member from the primary. |
 | `log_lr` | $(-\infty, \infty)$ | Natural log of the likelihood ratio of the counterpart (or $N$-way hypothesis) against "no counterpart"; higher favours a match. |
-| `reliability` | $[0, 1]$ | `matcher="lr"` posterior under the stated completeness prior and background model. |
+| `reliability` | $[0, 1]$ | `match_method="likelihood-ratio"` posterior under the stated completeness prior and background model. |
 | `p_match` | $[0, 1]$ | Pairwise: posterior under equal prior odds and a uniform background in the search disc, not normalised over competing candidates. `nway_match`: posterior of the $N$-way hypothesis. |
 | `p_any` | $[0, 1]$ | $N$-way: probability that the primary has at least one counterpart. |
 | `nway_best` | boolean | $N$-way: the row is the primary's MAP hypothesis. |
-| `ml_score` / `xgb_score` | $[0, 1]$ or null | Out-of-fold classifier score from pseudo-labels; useful for ordering, not a calibrated probability. Null when the classifier could not be trained ([section 7](#7-machine-learning-matchers-matcherml-matcherxgb)). |
-| `auf_prob` | $[0, 1]$ | `matcher="auf"` empirical score ([section 11](#11-empirical-separation-model-matcherauf-matchermacauff)). |
-| `macauff_prob` | $[0, 1]$ | `matcher="macauff"` score combining `auf_prob` odds with magnitude-difference likelihood ratios. |
+| `ml_score` / `xgb_score` | $[0, 1]$ or null | Out-of-fold classifier score from pseudo-labels; useful for ordering, not a calibrated probability. Null when the classifier could not be trained ([section 7](#7-machine-learning-matchers-match_methodml-match_methodxgb)). |
+| `auf_prob` | $[0, 1]$ | `match_method="auf"` empirical score ([section 11](#11-empirical-separation-model-match_methodauf-match_methodmacauff)). |
+| `macauff_prob` | $[0, 1]$ | `match_method="macauff"` score combining `auf_prob` odds with magnitude-difference likelihood ratios. |
 
-`skyerr` and `skyellipse` rank internally by normalised separation and $d_{\text{M}}^2$ but write only `sep_arcsec`.
+`scaled-positional-errors` and `error-ellipse` rank internally by normalised separation and $d_{\text{M}}^2$ but write only `sep_arcsec`.
 
 With `diagnostics=True` (CLI `--diagnostics`), each pair also gets four
-ambiguity columns, counted over every admitted candidate before `find`
+ambiguity columns, counted over every admitted candidate before `matches`
 keeps the best or one-to-one pairs:
 
 | Column | Range | Meaning |
@@ -610,7 +610,7 @@ a HATS input is matched globally.
 
 ---
 
-## 11. Empirical separation model (`matcher="auf"`, `matcher="macauff"`)
+## 11. Empirical separation model (`match_method="auf"`, `match_method="macauff"`)
 
 These matchers are named after the astrometric uncertainty function (AUF) of Wilson & Naylor (2017) and the macauff package, but they implement a simpler empirical model, described here. They do not perturb sources or model blends.
 

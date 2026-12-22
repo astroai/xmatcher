@@ -348,12 +348,12 @@ def test_write_frame_hats_suffix_routes_to_write_hats(tmp_path):
 
 
 def test_write_frame_hats_respects_threshold(tmp_path):
-    """write_frame passes hats_threshold through to write_hats."""
+    """write_frame passes hats_split_rows through to write_hats."""
     sample = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
     hats_dir = tmp_path / "big.hats"
 
     with mock.patch("xmatcher.io_utils.write_hats") as mock_write_hats:
-        io_utils.write_frame(sample, hats_dir, hats_threshold=42_000)
+        io_utils.write_frame(sample, hats_dir, hats_split_rows=42_000)
         _, kwargs = mock_write_hats.call_args
         assert kwargs["threshold"] == 42_000
 

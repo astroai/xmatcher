@@ -105,7 +105,7 @@ def test_hats_round_trip_is_valid_and_lossless(tmp_path: Path, src_fmt: str) -> 
     if src_fmt == "fits":
         convert(src, tmp_path / "a.fits")
         src = tmp_path / "a.fits"
-    report = convert(src, tmp_path / "a.hats", hats_max_rows=400, batch_rows=900, spill_rows=2000)
+    report = convert(src, tmp_path / "a.hats", hats_split_rows=400, batch_rows=900, spill_rows=2000)
     assert report.rows == t.num_rows and report.partitions > 12
     hats = pytest.importorskip("hats")
     from hats.io.validation import is_valid_catalog
@@ -128,7 +128,7 @@ def test_hats_partitions_are_sorted_and_indexed(tmp_path: Path) -> None:
 
     t = _catalogue(3000)
     pq.write_table(t, tmp_path / "a.parquet")
-    convert(tmp_path / "a.parquet", tmp_path / "a.hats", hats_max_rows=300)
+    convert(tmp_path / "a.parquet", tmp_path / "a.hats", hats_split_rows=300)
     for f in sorted((tmp_path / "a.hats" / "dataset").glob("Norder=*/Dir=*/Npix=*.parquet")):
         part = pq.read_table(f)
         h = part.column(HEALPIX29).to_numpy()
@@ -144,11 +144,11 @@ def test_hats_partitions_are_sorted_and_indexed(tmp_path: Path) -> None:
 def test_hats_layout_does_not_depend_on_batching(tmp_path: Path) -> None:
     t = _catalogue(4000)
     pq.write_table(t, tmp_path / "a.parquet")
-    convert(tmp_path / "a.parquet", tmp_path / "big.hats", hats_max_rows=500)
+    convert(tmp_path / "a.parquet", tmp_path / "big.hats", hats_split_rows=500)
     convert(
         tmp_path / "a.parquet",
         tmp_path / "small.hats",
-        hats_max_rows=500,
+        hats_split_rows=500,
         batch_rows=97,
         spill_rows=300,
     )
@@ -179,7 +179,7 @@ def test_hats_input_options(tmp_path: Path) -> None:
     few = pacsv.read_csv(tmp_path / "few.csv")
     assert few.column_names == ["id", "ra", "dec"] and few.num_rows == 1000
     # A HATS tree re-partitioned from a HATS tree keeps one index column.
-    convert(tmp_path / "a.hats", tmp_path / "b.hats", keep_healpix29=True, hats_max_rows=200)
+    convert(tmp_path / "a.hats", tmp_path / "b.hats", keep_healpix29=True, hats_split_rows=200)
     assert (
         pq.read_schema(next((tmp_path / "b.hats").rglob("Npix=*.parquet"))).names.count(HEALPIX29)
         == 1
@@ -407,7 +407,7 @@ def _directory_partitions(tree: Path) -> None:
 def test_hats_input_with_directory_partitions(tmp_path: Path) -> None:
     t = _catalogue(2000)
     pq.write_table(t, tmp_path / "a.parquet")
-    convert(tmp_path / "a.parquet", tmp_path / "a.hats", hats_max_rows=150)
+    convert(tmp_path / "a.parquet", tmp_path / "a.hats", hats_split_rows=150)
     _directory_partitions(tmp_path / "a.hats")
     report = convert(tmp_path / "a.hats", tmp_path / "back.parquet")
     assert report.rows == t.num_rows
@@ -470,7 +470,7 @@ def test_fits_input_falls_back_to_astropy(tmp_path: Path, monkeypatch) -> None:
 @pytest.mark.parametrize(
     "option",
     [
-        {"hats_max_rows": 0},
+        {"hats_split_rows": 0},
         {"hats_max_order": -1},
         {"hats_max_order": 30},
         {"batch_rows": 0},

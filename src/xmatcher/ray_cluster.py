@@ -1183,7 +1183,7 @@ def diagnose_stall(
         else "no worker is running"
     )
     remedy = (
-        "Lower the per-task memory (--chunk-memory-gb, --task-memory-scale) or give the "
+        "Lower the per-task memory (--chunk-memory-gib, --task-memory-scale) or give the "
         "cluster bigger workers."
     )
     pools = _canfar_pools(target.cluster if target else None)

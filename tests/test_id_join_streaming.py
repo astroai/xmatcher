@@ -82,7 +82,7 @@ def test_id_join_lazy_streams_to_parquet(parquet_catalogues, tmp_path):
         id_join=True,
         id_column_1="oid",
         id_column_2="oid",
-        join_type="1and2",
+        keep_rows="matched",
         lazy=True,
     )
     assert isinstance(result_lf, pl.LazyFrame)
@@ -114,7 +114,7 @@ def test_id_join_lazy_streams_to_parquet(parquet_catalogues, tmp_path):
 def test_id_join_lazy_outer_join_streams_to_parquet(parquet_catalogues, tmp_path):
     """Outer id-join streamed via the same polars streaming engine.
 
-    Exercises the streaming writer against a non-inner join (``all1`` keeps
+    Exercises the streaming writer against a non-inner join (``all-from-1`` keeps
     every left row, paired with right data when an ``oid`` matches). Catches
     regressions where streaming fails specifically on ``how="left"`` or full
     outer joins — the diagonal_relaxed style used in spatial matches is not
@@ -129,7 +129,7 @@ def test_id_join_lazy_outer_join_streams_to_parquet(parquet_catalogues, tmp_path
         id_join=True,
         id_column_1="oid",
         id_column_2="oid",
-        join_type="all1",
+        keep_rows="all-from-1",
         lazy=True,
     )
     assert result_lf.explain(engine="streaming").strip()
@@ -138,7 +138,7 @@ def test_id_join_lazy_outer_join_streams_to_parquet(parquet_catalogues, tmp_path
     result_lf.sink_parquet(out, engine="streaming")
 
     result = pl.read_parquet(out)
-    # ``all1`` must surface every left id (matched or unmatched). Use the
+    # ``all-from-1`` must surface every left id (matched or unmatched). Use the
     # non-key right column ``ra_2`` as the match indicator (null iff unmapped
     # left row).
     assert result["oid"].n_unique() == _N_BASE

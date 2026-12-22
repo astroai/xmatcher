@@ -161,7 +161,7 @@ def test_converted_tree_records_the_epoch_given_or_its_sources(tmp_path: Path) -
     from xmatcher.hats_qa import qa_hats
 
     _frame().write_parquet(tmp_path / "in.parquet")
-    convert(tmp_path / "in.parquet", tmp_path / "cat.hats", hats_max_rows=10, epoch=2016.0)
+    convert(tmp_path / "in.parquet", tmp_path / "cat.hats", hats_split_rows=10, epoch=2016.0)
     props = read_properties(tmp_path / "cat.hats")
     assert props is not None and props["hats_coordinate_epoch"] == "J2016.0"
     assert properties_epoch(props) == 2016.0
@@ -226,7 +226,7 @@ def test_writer_refuses_a_twice_listed_or_missing_partition(tmp_path: Path) -> N
 
 def test_converted_tree_names_its_index_and_no_epoch(tmp_path: Path) -> None:
     _frame().write_parquet(tmp_path / "in.parquet")
-    convert(tmp_path / "in.parquet", tmp_path / "cat.hats", hats_max_rows=10)
+    convert(tmp_path / "in.parquet", tmp_path / "cat.hats", hats_split_rows=10)
     props = read_properties(tmp_path / "cat.hats")
     assert props is not None
     assert props["obs_collection"] == "cat"

@@ -41,15 +41,27 @@ def field():
 @pytest.mark.parametrize(
     ("options", "message"),
     [
-        ({"max_error": 5.0}, "max_error has no effect with matcher='sky'"),
-        ({"lr_magnitude_column": "mag"}, "lr_magnitude_column has no effect.*matcher='lr'"),
-        ({"lr_q": 0.5}, "lr_q has no effect"),
-        ({"ml_color_columns": ["mag"]}, "ml_color_columns.*matcher='ml' and matcher='xgb'"),
-        ({"macauff_magnitude_columns": ["mag"], "matcher": "auf"}, "macauff_magnitude_columns"),
-        ({"extra_distance_cols": {"mag": 1.0}, "find": "all"}, "ranks the candidates"),
+        (
+            {"max_normalized_offset": 5.0},
+            "max_normalized_offset has no effect with match_method='angular-separation'",
+        ),
+        (
+            {"lr_magnitude_column": "mag"},
+            "lr_magnitude_column has no effect.*match_method='likelihood-ratio'",
+        ),
+        ({"lr_counterpart_fraction": 0.5}, "lr_counterpart_fraction has no effect"),
+        (
+            {"ml_color_columns": ["mag"]},
+            "ml_color_columns.*match_method='ml' and match_method='xgb'",
+        ),
+        (
+            {"macauff_magnitude_columns": ["mag"], "match_method": "auf"},
+            "macauff_magnitude_columns",
+        ),
+        ({"extra_distance_columns": {"mag": 1.0}, "matches": "all"}, "ranks the candidates"),
         ({"pm_prior": True, "target_epoch": 2020.0}, "pm_prior widens positional errors"),
         ({"id_join": True, "radius_arcsec": 2.0}, "id_join.*does not use radius_arcsec"),
-        ({"id_join": True, "find": "all", "target_epoch": 2016.0}, "find, target_epoch"),
+        ({"id_join": True, "matches": "all", "target_epoch": 2016.0}, "matches, target_epoch"),
     ],
 )
 def test_an_option_the_match_would_ignore_is_an_error(field, options, message):
@@ -60,7 +72,9 @@ def test_an_option_the_match_would_ignore_is_an_error(field, options, message):
 def test_a_misspelt_column_is_named_with_its_likely_spelling(field):
     left, right = field
     with pytest.raises(InputError, match=r"'catalogue \d' has no column 'MAG'.*did you mean mag\?"):
-        CrossMatch().crossmatch(left, right, matcher="lr", lr_magnitude_column="MAG", **ERRORS)
+        CrossMatch().crossmatch(
+            left, right, match_method="likelihood-ratio", lr_magnitude_column="MAG", **ERRORS
+        )
 
 
 @pytest.mark.parametrize("given", ["ra_err_column_1", "dec_err_column_1"])
@@ -69,18 +83,22 @@ def test_one_error_column_is_not_enough(field, given):
     left = left.with_columns(e=pl.lit(0.2))
     with pytest.raises(OptionError, match=f"has {given[:-2]}='e' but no .*name it for both"):
         CrossMatch().crossmatch(
-            left, right, matcher="skyerr", default_pos_error_arcsec_2=0.2, **{given: "e"}
+            left,
+            right,
+            match_method="scaled-positional-errors",
+            default_pos_error_arcsec_2=0.2,
+            **{given: "e"},
         )
 
 
-@pytest.mark.parametrize("matcher", ["skyerr", "skyellipse"])
+@pytest.mark.parametrize("match_method", ["scaled-positional-errors", "error-ellipse"])
 @pytest.mark.parametrize("missing", [None, float("nan"), -1.0])
-def test_a_missing_error_is_the_default_error(field, matcher, missing):
+def test_a_missing_error_is_the_default_error(field, match_method, missing):
     left, right = field
     known = left.with_columns(e=pl.lit(0.2))
     holes = left.with_columns(e=pl.when(pl.col("id") % 5 == 0).then(missing).otherwise(0.2))
     options = {
-        "matcher": matcher,
+        "match_method": match_method,
         "ra_err_column_1": "e",
         "dec_err_column_1": "e",
         "default_pos_error_arcsec_2": 0.3,
@@ -93,12 +111,12 @@ def test_a_missing_error_is_the_default_error(field, matcher, missing):
 
 
 @pytest.mark.parametrize("code", [99.0, -999.0, -999999500.0])
-@pytest.mark.parametrize("matcher", ["lr", "macauff"])
-def test_a_missing_magnitude_code_does_not_spoil_the_scores(field, matcher, code, caplog):
+@pytest.mark.parametrize("match_method", ["likelihood-ratio", "macauff"])
+def test_a_missing_magnitude_code_does_not_spoil_the_scores(field, match_method, code, caplog):
     left, right = field
     option = (
         {"lr_magnitude_column": "mag", **ERRORS}
-        if matcher == "lr"
+        if match_method == "likelihood-ratio"
         else {"macauff_magnitude_columns": ["mag"]}
     )
     coded = right.with_columns(
@@ -107,14 +125,14 @@ def test_a_missing_magnitude_code_does_not_spoil_the_scores(field, matcher, code
     blank = right.with_columns(
         mag=pl.when(pl.int_range(pl.len()) == 5).then(None).otherwise(pl.col("mag"))
     )
-    match = {"radius_arcsec": 2.0, "matcher": matcher, **option}
+    match = {"radius_arcsec": 2.0, "match_method": match_method, **option}
     cm = CrossMatch()
     with caplog.at_level(logging.WARNING, logger="xmatcher"):
         got = cm.crossmatch(left, coded, **match)
     assert "1 of" in caplog.text and "count as missing" in caplog.text
-    score = "reliability" if matcher == "lr" else "macauff_prob"
+    score = "reliability" if match_method == "likelihood-ratio" else "macauff_prob"
     assert got[score].to_list() == cm.crossmatch(left, blank, **match)[score].to_list()
-    assert (got["id"] == got["true"]).mean() > (0.97 if matcher == "lr" else 0.8)
+    assert (got["id"] == got["true"]).mean() > (0.97 if match_method == "likelihood-ratio" else 0.8)
 
 
 def test_fluxes_are_not_magnitudes(field):
@@ -125,21 +143,26 @@ def test_fluxes_are_not_magnitudes(field):
             left.with_columns(mag=flux),
             right.with_columns(mag=flux),
             radius_arcsec=2.0,
-            matcher="macauff",
+            match_method="macauff",
             macauff_magnitude_columns=["mag"],
         )
 
 
 def test_the_counterpart_fraction_is_fitted(field, caplog):
     left, right = field
-    match = {"radius_arcsec": 2.0, "matcher": "lr", "lr_magnitude_column": "mag", **ERRORS}
+    match = {
+        "radius_arcsec": 2.0,
+        "match_method": "likelihood-ratio",
+        "lr_magnitude_column": "mag",
+        **ERRORS,
+    }
     cm = CrossMatch()
     with caplog.at_level(logging.INFO, logger="xmatcher.scoring"):
         fitted = cm.crossmatch(left, right, **match)
         cm.crossmatch(left.head(_FEW_SOURCES - 1), right, **match)
     assert "counterpart fraction 0.7" in caplog.text
-    assert "set lr_q when it is known" in caplog.text
-    given = cm.crossmatch(left, right, **match, lr_q=0.7)
+    assert "set lr_counterpart_fraction when it is known" in caplog.text
+    given = cm.crossmatch(left, right, **match, lr_counterpart_fraction=0.7)
     np.testing.assert_allclose(fitted["reliability"], given["reliability"], atol=0.02)
 
 
@@ -153,22 +176,26 @@ def test_true_fraction_balances_neighbouring_bins():
     np.testing.assert_allclose(fitted, [0.9, 0.8, 1 - 20 / 21, 1 - 20 / 21])
 
 
-@pytest.mark.parametrize("matcher", ["auf", "macauff"])
-def test_unrelated_catalogues_have_no_counterparts(matcher):
+@pytest.mark.parametrize("match_method", ["auf", "macauff"])
+def test_unrelated_catalogues_have_no_counterparts(match_method):
     rng = np.random.default_rng(8)
     left, right = (
         pl.DataFrame({"ra": 10 + rng.uniform(0, 0.5, n), "dec": rng.uniform(0, 0.5, n)})
         for n in (2000, 8000)
     )
-    out = CrossMatch().crossmatch(left, right, radius_arcsec=3.0, matcher=matcher, find="all")
-    assert out[f"{matcher}_prob"].mean() < 0.05
+    out = CrossMatch().crossmatch(
+        left, right, radius_arcsec=3.0, match_method=match_method, matches="all"
+    )
+    assert out[f"{match_method}_prob"].mean() < 0.05
 
 
 def test_float32_coordinates_agree_between_engines(field):
     left, right = (frame.with_columns(pl.col("ra", "dec").cast(pl.Float32)) for frame in field)
     cm = CrossMatch()
     results = [
-        cm.crossmatch(left, right, radius_arcsec=2.0, engine=engine, find="all").sort("id", "true")
+        cm.crossmatch(left, right, radius_arcsec=2.0, engine=engine, matches="all").sort(
+            "id", "true"
+        )
         for engine in ("fast", "astropy", "torchsky")
     ]
     for other in results[1:]:
@@ -202,7 +229,12 @@ def test_nway_leaves_a_source_without_a_position_unmatched(field):
     left, right = field
     left = left.head(200)
     holes = left.with_columns(ra=pl.when(pl.col("id") == 3).then(None).otherwise(pl.col("ra")))
-    match = {"radius_arcsec": 2.0, "find": "best", "matcher": "lr", "join_type": "all1"}
+    match = {
+        "radius_arcsec": 2.0,
+        "matches": "best",
+        "match_method": "likelihood-ratio",
+        "keep_rows": "all-from-1",
+    }
     match |= {"lr_magnitude_column": "mag", "default_pos_error_arcsec_3": 0.3, **ERRORS}
     out = CrossMatch().crossmatch_multi([holes, right, right], **match)
     assert out["id"].to_list() == left["id"].to_list()
@@ -240,10 +272,14 @@ def test_fof_keeps_a_source_without_a_position_and_the_input_columns():
 @pytest.mark.parametrize(
     ("method", "options", "message"),
     [
-        ("fof_match", {"join_type": "all1"}, "fof_match does not use join_type"),
-        ("fof_match", {"filter_expr": "mag < 20"}, "fof_match does not use filter_expr"),
+        ("fof_match", {"keep_rows": "all-from-1"}, "fof_match does not use keep_rows"),
+        (
+            "fof_match",
+            {"post_match_filter": "mag < 20"},
+            "fof_match does not use post_match_filter",
+        ),
         ("fof_match", {"columns_1": ["id"]}, "fof_match does not use columns_1"),
-        ("fof_match", {"matcher": "auf"}, "whatever its score"),
+        ("fof_match", {"match_method": "auf"}, "whatever its score"),
         ("fof_match", {"engine": "stilts"}, "does not use engine='stilts'"),
         ("nway_match", {"engine": "astropy"}, "cannot run an N-way association"),
         ("crossmatch_multi", {"threads": 4}, "threads has no effect here.*'ray-union'"),

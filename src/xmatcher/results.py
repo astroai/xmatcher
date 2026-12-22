@@ -31,14 +31,14 @@ logger = logging.getLogger(__name__)
 
 SEP_COLUMN = "sep_arcsec"
 PMATCH_COLUMN = "p_match"
-# Natural log of the likelihood ratio (matcher="lr" and N-way association).
+# Natural log of the likelihood ratio (match_method="likelihood-ratio" and N-way association).
 LOG_LR_COLUMN = "log_lr"
 LEFT_SUFFIX = "_1"
 RIGHT_SUFFIX = "_2"
 
 # The score columns of each scoring matcher; the first one ranks its pairs.
 SCORE_COLUMNS: Mapping[str, tuple[str, ...]] = {
-    "lr": ("reliability", LOG_LR_COLUMN),
+    "likelihood-ratio": ("reliability", LOG_LR_COLUMN),
     "ml": ("ml_score",),
     "xgb": ("xgb_score",),
     "auf": ("auf_prob",),
@@ -52,7 +52,7 @@ def pair_columns(spec: MatchSpec) -> tuple[str, ...]:
     return (
         SEP_COLUMN,
         *((PMATCH_COLUMN,) if spec.probabilistic or spec.prior_columns else ()),
-        *SCORE_COLUMNS.get(spec.matcher, ()),
+        *SCORE_COLUMNS.get(spec.match_method, ()),
         *(DIAGNOSTIC_COLUMNS if spec.diagnostics else ()),
     )
 
@@ -92,8 +92,8 @@ def result_names(
     return left_names, right_names
 
 
-def filter_pairs(pairs: pl.DataFrame, filter_expr: str) -> np.ndarray:
-    """Row numbers of ``pairs`` that satisfy ``filter_expr``, a SQL ``WHERE`` condition.
+def filter_pairs(pairs: pl.DataFrame, post_match_filter: str) -> np.ndarray:
+    """Row numbers of ``pairs`` that satisfy ``post_match_filter``, a SQL ``WHERE`` condition.
 
     ``pairs`` has the result's columns, the pair columns included.
     """
@@ -101,16 +101,16 @@ def filter_pairs(pairs: pl.DataFrame, filter_expr: str) -> np.ndarray:
     try:
         kept = (
             pl.SQLContext(pairs=pairs.with_row_index(row))
-            .execute(f"SELECT {row} FROM pairs WHERE {filter_expr}")
+            .execute(f"SELECT {row} FROM pairs WHERE {post_match_filter}")
             .collect()[row]
             .to_numpy()
         )
     except (pl.exceptions.PolarsError, TypeError, ValueError) as exc:
         raise OptionError(
-            f"filter_expr {filter_expr!r} cannot be applied: {str(exc).splitlines()[0]}. "
+            f"post_match_filter {post_match_filter!r} cannot be applied: {str(exc).splitlines()[0]}. "
             f"The columns are: {', '.join(pairs.columns)}"
         ) from exc
-    logger.info("filter_expr kept %d of %d matched pairs.", kept.size, pairs.height)
+    logger.info("post_match_filter kept %d of %d matched pairs.", kept.size, pairs.height)
     return np.sort(kept)
 
 
@@ -138,12 +138,12 @@ def build_result(
 ) -> pl.DataFrame:
     """The result of the pairs ``(left_index, right_index)``: filtered, then joined.
 
-    ``pair`` holds the pair columns. ``spec.filter_expr`` keeps the pairs that
-    satisfy it, and ``spec.join_type`` decides which rows without a pair are
-    added. ``1not2`` and ``2not1`` return one catalogue's rows, unrenamed.
+    ``pair`` holds the pair columns. ``spec.post_match_filter`` keeps the pairs that
+    satisfy it, and ``spec.keep_rows`` decides which rows without a pair are
+    added. ``unmatched-1`` and ``unmatched-2`` return one catalogue's rows, unrenamed.
     """
     left, right = drop_epoch_columns(left), drop_epoch_columns(right)
-    join = spec.join_type
+    join = spec.keep_rows
     left_names, right_names = result_names(left.columns, right.columns, pair, right_suffix)
 
     def matched() -> pl.DataFrame:
@@ -158,20 +158,20 @@ def build_result(
             .hstack(columns)
         )
 
-    one_sided = join in ("1not2", "2not1")
-    pairs = None if one_sided and not spec.filter_expr else matched()
-    if spec.filter_expr and pairs is not None and pairs.height:
-        kept = filter_pairs(pairs, spec.filter_expr)
+    one_sided = join in ("unmatched-1", "unmatched-2")
+    pairs = None if one_sided and not spec.post_match_filter else matched()
+    if spec.post_match_filter and pairs is not None and pairs.height:
+        kept = filter_pairs(pairs, spec.post_match_filter)
         pairs = pairs[kept]
         left_index, right_index = left_index[kept], right_index[kept]
-    if join == "1not2":
+    if join == "unmatched-1":
         return _others(left, left_index)
-    if join == "2not1":
+    if join == "unmatched-2":
         return _others(right, right_index)
     assert pairs is not None
     parts = [pairs]
-    if join in ("all1", "1or2", "all"):
+    if join in ("all-from-1", "all-sources"):
         parts.append(_others(left, left_index).rename(left_names))
-    if join in ("all2", "1or2", "all"):
+    if join in ("all-from-2", "all-sources"):
         parts.append(_others(right, right_index).rename(right_names))
     return parts[0] if len(parts) == 1 else pl.concat(parts, how="diagonal_relaxed")

@@ -1,6 +1,6 @@
 """Scoring matchers: each admitted candidate pair gets a match score.
 
-* ``lr``: the likelihood ratio of a counterpart against chance, from the
+* ``likelihood-ratio``: the likelihood ratio of a counterpart against chance, from the
   positional kernel and, with ``prior_columns``, magnitude histograms
   (torchsky's ``HistogramRatio``), with its reliability.
 * ``ml`` / ``xgb``: a classifier trained out of fold on the candidates'
@@ -64,12 +64,12 @@ def _likelihood_ratio_scoring(
     magnitude bin over its footprint and ``q(m)`` the counterparts' magnitude
     distribution. torchsky learns ``q`` by EM from the posteriors, and the
     reliability is the posterior ``Q LR / ((1 - Q) + Q sum LR)`` with
-    ``Q = lr_q`` as the prior completeness. Candidates pass a chi-square gate
+    ``Q = lr_counterpart_fraction`` as the prior completeness. Candidates pass a chi-square gate
     (p = 1e-4) and the ``radius_arcsec`` ceiling. A right row is the
     counterpart of at most one left row (exclusive posteriors), which matters
-    in crowded fields only. Without ``lr_q``, ``Q`` is fitted by maximum
-    marginal likelihood. With ``lr_color_column`` the photometric feature
-    is the colour ``right magnitude - left[lr_color_column]``
+    in crowded fields only. Without ``lr_counterpart_fraction``, ``Q`` is fitted by maximum
+    marginal likelihood. With ``lr_primary_magnitude_column`` the photometric feature
+    is the colour ``right magnitude - left[lr_primary_magnitude_column]``
     (:func:`_lr_photometric_term`). torchsky searches with each pair's own
     gate, so no engine search precedes it. Both catalogues need positional
     errors (or ``default_pos_error_arcsec``).
@@ -83,13 +83,13 @@ def _likelihood_ratio_scoring(
     )
     if left.height == 0 or right.height == 0:
         return empty
-    catalogs = _torchsky.require("catalogs", "matcher='lr'")
+    catalogs = _torchsky.require("catalogs", "match_method='likelihood-ratio'")
     term = _lr_photometric_term(
         catalogs,
         right,
         spec.lr_magnitude_column,
         left=left,
-        color_column=spec.lr_color_column,
+        color_column=spec.lr_primary_magnitude_column,
         label=right_src.name,
         left_label=left_src.name,
     )
@@ -99,7 +99,7 @@ def _likelihood_ratio_scoring(
         sig = _pos_sigma_arcsec(df, src)
         if sig is None:
             raise CrossMatchError(
-                f"matcher='lr' needs positional errors or default_pos_error_arcsec for "
+                f"match_method='likelihood-ratio' needs positional errors or default_pos_error_arcsec for "
                 f"catalogue '{src.name}'"
             )
         # `_pos_sigma_arcsec` is a radial RMS; per axis it is RMS / sqrt(2), in mas.
@@ -111,10 +111,14 @@ def _likelihood_ratio_scoring(
             astrometry=catalogs.Astrometry.from_errors(axis, axis),
         )
 
-    q = "em" if spec.lr_q is None else min(max(spec.lr_q, 1e-9), 1.0 - 1e-9)
-    if spec.lr_q is None and left.height < _FEW_SOURCES:
+    q = (
+        "em"
+        if spec.lr_counterpart_fraction is None
+        else min(max(spec.lr_counterpart_fraction, 1e-9), 1.0 - 1e-9)
+    )
+    if spec.lr_counterpart_fraction is None and left.height < _FEW_SOURCES:
         logger.warning(
-            "'%s' has only %d sources to fit the counterpart fraction from; set lr_q when it "
+            "'%s' has only %d sources to fit the counterpart fraction from; set lr_counterpart_fraction when it "
             "is known.",
             left_src.name,
             left.height,
@@ -144,7 +148,7 @@ def _likelihood_ratio_scoring(
         float(res.completeness),
         float(np.median(reliability)),
     )
-    if spec.find == "best":
+    if spec.matches == "best":
         # Highest reliability per primary; ties to the smaller LR, then the
         # smaller separation, then the lowest right index.
         order = np.lexsort((rj, sep, log_lr, -reliability, li))
@@ -253,7 +257,7 @@ def _lr_photometric_term(
     finite_left = left_values[np.isfinite(left_values)]
     if finite_left.size < _LR_MIN_VALUES:
         logger.warning(
-            "lr_color_column='%s' has fewer than %d finite values; the likelihood ratio "
+            "lr_primary_magnitude_column='%s' has fewer than %d finite values; the likelihood ratio "
             "of '%s' uses positions only.",
             color_column,
             _LR_MIN_VALUES,
@@ -272,7 +276,7 @@ def _lr_photometric_term(
 
 
 # --------------------------------------------------------------------------- #
-# matcher="ml" / "xgb": classifiers trained on the candidates' pseudo-labels
+# match_method="ml" / "xgb": classifiers trained on the candidates' pseudo-labels
 # --------------------------------------------------------------------------- #
 # Scores are out-of-fold: the primaries are split into _ML_FOLDS folds and a
 # pair is scored by the model trained on the other folds.
@@ -339,14 +343,14 @@ def _ml_features(
     return X
 
 
-def _ml_classifier(matcher: str):
-    """A fresh classifier for ``matcher``; both handle NaN features natively."""
-    if matcher == "ml":
+def _ml_classifier(match_method: str):
+    """A fresh classifier for ``match_method``; both handle NaN features natively."""
+    if match_method == "ml":
         try:
             from sklearn.ensemble import RandomForestClassifier
         except ImportError as exc:
             raise CrossMatchError(
-                "matcher='ml' needs scikit-learn>=1.4: pip install 'xmatcher[ml]'"
+                "match_method='ml' needs scikit-learn>=1.4: pip install 'xmatcher[ml]'"
             ) from exc
         return RandomForestClassifier(
             n_estimators=100, max_depth=6, class_weight="balanced", random_state=42, n_jobs=1
@@ -354,12 +358,14 @@ def _ml_classifier(matcher: str):
     try:
         from xgboost import XGBClassifier
     except ImportError as exc:
-        raise CrossMatchError("matcher='xgb' needs xgboost>=2: pip install 'xmatcher[ml]'") from exc
+        raise CrossMatchError(
+            "match_method='xgb' needs xgboost>=2: pip install 'xmatcher[ml]'"
+        ) from exc
     return XGBClassifier(n_estimators=100, max_depth=4, random_state=42, verbosity=0, n_jobs=1)
 
 
-def _load_ml_model(path, matcher: str, features: list[str]):
-    """The classifier saved at ``path`` for ``matcher`` with these features.
+def _load_ml_model(path, match_method: str, features: list[str]):
+    """The classifier saved at ``path`` for ``match_method`` with these features.
 
     A file that cannot be read, or was saved for another matcher or feature
     list, is an error.  The file is a pickle: load only files you trust.
@@ -369,22 +375,22 @@ def _load_ml_model(path, matcher: str, features: list[str]):
 
         artifact = joblib.load(str(path))
     except Exception as exc:
-        raise CrossMatchError(f"Cannot use the {matcher} model at '{path}': {exc}") from exc
+        raise CrossMatchError(f"Cannot use the {match_method} model at '{path}': {exc}") from exc
     if not isinstance(artifact, dict) or artifact.get("format") != _ML_MODEL_FORMAT:
         raise CrossMatchError(
-            f"Cannot use the {matcher} model at '{path}': not an xmatcher model "
+            f"Cannot use the {match_method} model at '{path}': not an xmatcher model "
             f"({_ML_MODEL_FORMAT}); delete it to train a new one."
         )
-    if artifact.get("matcher") != matcher or artifact.get("features") != features:
+    if artifact.get("match_method") != match_method or artifact.get("features") != features:
         raise CrossMatchError(
-            f"The model at '{path}' was trained for matcher={artifact.get('matcher')!r} on "
-            f"features {artifact.get('features')}; this match uses matcher={matcher!r} on "
+            f"The model at '{path}' was trained for match_method={artifact.get('match_method')!r} on "
+            f"features {artifact.get('features')}; this match uses match_method={match_method!r} on "
             f"{features}."
         )
     return artifact["model"]
 
 
-def _save_ml_model(path, model, matcher: str, features: list[str], spec: MatchSpec) -> None:
+def _save_ml_model(path, model, match_method: str, features: list[str], spec: MatchSpec) -> None:
     """Write the classifier and what it was trained on, atomically."""
     import os
     from pathlib import Path
@@ -397,7 +403,7 @@ def _save_ml_model(path, model, matcher: str, features: list[str], spec: MatchSp
     tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     artifact = {
         "format": _ML_MODEL_FORMAT,
-        "matcher": matcher,
+        "match_method": match_method,
         "features": features,
         "radius_arcsec": spec.radius_arcsec,
         "xmatcher_version": __version__,
@@ -408,8 +414,8 @@ def _save_ml_model(path, model, matcher: str, features: list[str], spec: MatchSp
         os.replace(tmp, target)
     except Exception as exc:
         tmp.unlink(missing_ok=True)
-        raise CrossMatchError(f"Cannot save the {matcher} model to '{target}': {exc}") from exc
-    logger.info("%s model saved to '%s'.", matcher, target)
+        raise CrossMatchError(f"Cannot save the {match_method} model to '{target}': {exc}") from exc
+    logger.info("%s model saved to '%s'.", match_method, target)
 
 
 def _ml_score(
@@ -424,7 +430,7 @@ def _ml_score(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Rank candidates with a classifier: ``ml_score`` or ``xgb_score``.
 
-    ``matcher="ml"`` is a scikit-learn Random Forest, ``"xgb"`` XGBoost, on
+    ``match_method="ml"`` is a scikit-learn Random Forest, ``"xgb"`` XGBoost, on
     :func:`_ml_features`.  Without a saved model the classifier learns from
     pseudo-labels: each primary's nearest candidate (in separation over
     error) is a positive, its other candidates and up to 1000 random pairs
@@ -442,10 +448,10 @@ def _ml_score(
 
     if left_idx.size == 0:
         return left_idx, right_idx, seps, np.zeros(0, dtype=float)
-    matcher = spec.matcher
-    model_path = spec.ml_model_path if matcher == "ml" else spec.xgb_model_path
+    match_method = spec.match_method
+    model_path = spec.ml_model_path if match_method == "ml" else spec.xgb_model_path
     features = _ml_feature_names(spec.ml_color_columns)
-    classifier = _ml_classifier(matcher)
+    classifier = _ml_classifier(match_method)
 
     radius = float(spec.radius_arcsec)
     l_ra = left[left_src.ra_column].cast(pl.Float64).to_numpy()
@@ -459,9 +465,9 @@ def _ml_score(
     X = _ml_features(left, right, left_src, right_src, left_idx, right_idx, seps, spec, density)
 
     if model_path is not None and Path(model_path).is_file():
-        model = _load_ml_model(model_path, matcher, features)
+        model = _load_ml_model(model_path, match_method, features)
         scores = np.asarray(model.predict_proba(X)[:, 1], dtype=float)
-        logger.info("%s: scored %d candidates with '%s'.", matcher, left_idx.size, model_path)
+        logger.info("%s: scored %d candidates with '%s'.", match_method, left_idx.size, model_path)
     else:
         # Pseudo-labels: each primary's nearest candidate in separation/error.
         order = np.lexsort((right_idx, X[:, 0], left_idx))
@@ -487,7 +493,7 @@ def _ml_score(
         trainable = primaries.size >= _ML_MIN_PRIMARIES and (X_neg.shape[0] > 0 or (y == 0).any())
         if not trainable:
             raise CrossMatchError(
-                f"matcher={matcher!r} cannot train: {primaries.size} primaries with candidates "
+                f"match_method={match_method!r} cannot train: {primaries.size} primaries with candidates "
                 f"(at least {_ML_MIN_PRIMARIES} needed) and {int((y == 0).sum()) + X_neg.shape[0]} "
                 "negatives. Match more sources, or load a trained model."
             )
@@ -500,7 +506,7 @@ def _ml_score(
             held = pair_fold == fold
             if not held.any():
                 continue
-            model = _ml_classifier(matcher)
+            model = _ml_classifier(match_method)
             model.fit(
                 np.vstack([X[~held], X_neg]),
                 np.concatenate([y[~held], np.zeros(X_neg.shape[0], int)]),
@@ -510,23 +516,23 @@ def _ml_score(
             classifier.fit(
                 np.vstack([X, X_neg]), np.concatenate([y, np.zeros(X_neg.shape[0], int)])
             )
-            _save_ml_model(model_path, classifier, matcher, features, spec)
+            _save_ml_model(model_path, classifier, match_method, features, spec)
         logger.info(
             "%s: %d candidates of %d primaries, %d features, out-of-fold median score %.3f.",
-            matcher,
+            match_method,
             left_idx.size,
             primaries.size,
             len(features),
             float(np.median(scores)),
         )
-    if spec.find == "best":
+    if spec.matches == "best":
         return _pick_best_per_primary(left_idx, right_idx, seps, scores)
     return left_idx, right_idx, seps, scores
 
 
 # --------------------------------------------------------------------------- #
-# Empirical counterpart probability (matcher="auf", and the positional term
-# of matcher="macauff")
+# Empirical counterpart probability (match_method="auf", and the positional term
+# of match_method="macauff")
 # --------------------------------------------------------------------------- #
 # Background annulus around every primary: [R, max(5 R, R + 10")].
 _AUF_BACKGROUND_FACTOR = 5.0
@@ -612,9 +618,9 @@ def _compute_auf_probabilities(
     background = left.height * n_bg * math.pi * (edges[1:] ** 2 - edges[:-1] ** 2)
     if seps.size < _FEW_SOURCES:
         logger.warning(
-            "matcher=%r measures the counterparts' separations from the data, and %d candidate "
+            "match_method=%r measures the counterparts' separations from the data, and %d candidate "
             "pairs are too few for reliable probabilities.",
-            spec.matcher,
+            spec.match_method,
             seps.size,
         )
     fitted = _true_fraction(observed, background)
@@ -649,7 +655,7 @@ def _auf_score(
         n_bg,
         float(np.median(auf_prob)),
     )
-    if spec.find == "best":
+    if spec.matches == "best":
         return _pick_best_per_primary(left_idx, right_idx, seps, auf_prob)
     return left_idx, right_idx, seps, auf_prob
 
@@ -748,7 +754,7 @@ def _macauff_score(
     magnitude mismatch is never neutralised by underflow.  Without
     magnitude columns it is ``auf_prob``.  A pair missing a magnitude has no evidence
     from that column.  Inspired by macauff (Wilson & Naylor 2018), with the
-    empirical radial model of ``matcher="auf"``.
+    empirical radial model of ``match_method="auf"``.
     """
     if left_idx.size == 0:
         return left_idx, right_idx, seps, np.zeros(0, dtype=float)
@@ -782,7 +788,7 @@ def _macauff_score(
         [f"{v:.2f}" for v in medians],
         float(np.median(macauff_prob)),
     )
-    if spec.find == "best":
+    if spec.matches == "best":
         return _pick_best_per_primary(left_idx, right_idx, seps, macauff_prob)
     return left_idx, right_idx, seps, macauff_prob
 
@@ -828,7 +834,7 @@ def _bayesian_qualify(
 
     Positional evidence from :func:`xmatcher.bayes.compute_p_match`; each
     ``prior_columns`` column adds the magnitude-difference log likelihood
-    ratio of :func:`_phot_log_ratio` (the same term as ``matcher="macauff"``).
+    ratio of :func:`_phot_log_ratio` (the same term as ``match_method="macauff"``).
     A pair missing that column on a side gets no evidence from it.
     """
     if not spec.probabilistic and not spec.prior_columns:

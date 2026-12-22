@@ -17,7 +17,7 @@ flowchart LR
     end
 
     subgraph SCORE["Scoring and association"]
-        M1["sky · skyerr · skyellipse"]
+        M1["sky · scaled-positional-errors · error-ellipse"]
         M2["lr · N-way Bayesian · ml / xgb · auf · macauff"]
         M3["Friends-of-Friends"]
     end

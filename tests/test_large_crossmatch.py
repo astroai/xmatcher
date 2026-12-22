@@ -148,7 +148,9 @@ def _stilts(left: pl.DataFrame, right: pl.DataFrame, spec: MatchSpec) -> pl.Data
 def test_stilts_sky_match_finds_only_injected_pairs(pair):
     """STILTS on 10k×10k @ 1.5″ returns exactly the 50 injected pairs."""
     left, right, injected_ids = pair
-    spec = MatchSpec(radius_arcsec=_RADIUS_ARCSEC, matcher="sky", find="best")
+    spec = MatchSpec(
+        radius_arcsec=_RADIUS_ARCSEC, match_method="angular-separation", matches="best"
+    )
 
     out = _stilts(left, right, spec)
 
@@ -164,7 +166,9 @@ def test_stilts_sky_match_reported_separations_match_reference(pair):
     """The reported ``sep_arcsec`` reproduces an independent great-circle
     computation to within numerical precision."""
     left, right, _ = pair
-    spec = MatchSpec(radius_arcsec=_RADIUS_ARCSEC, matcher="sky", find="best")
+    spec = MatchSpec(
+        radius_arcsec=_RADIUS_ARCSEC, match_method="angular-separation", matches="best"
+    )
 
     out = _stilts(left, right, spec).sort("source_id")
 
@@ -180,13 +184,13 @@ def test_stilts_sky_match_reported_separations_match_reference(pair):
 
 
 def test_stilts_sky_match_outer_join_keeps_unmatched_left(pair):
-    """``join_type=1or2`` must surface every left row plus the 50 matched pairs."""
+    """``keep_rows=all-sources`` must surface every left row plus the 50 matched pairs."""
     left, right, _ = pair
     spec = MatchSpec(
         radius_arcsec=_RADIUS_ARCSEC,
-        matcher="sky",
-        find="best",
-        join_type="1or2",
+        match_method="angular-separation",
+        matches="best",
+        keep_rows="all-sources",
     )
 
     out = _stilts(left, right, spec)
@@ -222,8 +226,8 @@ def test_stilts_high_level_crossmatch_streams_to_parquet(pair, tmp_path):
         left_lf,
         right_lf,
         radius_arcsec=_RADIUS_ARCSEC,
-        matcher="sky",
-        find="best",
+        match_method="angular-separation",
+        matches="best",
         engine="stilts",
         lazy=True,
     )
@@ -251,7 +255,9 @@ def test_stilts_sky_match_runs_in_reasonable_time(pair):
     bound keep this test from being flaky on slow CI but it would still
     regress if, e.g., someone disabled STILTS' HEALPix-style partitioning."""
     left, right, _ = pair
-    spec = MatchSpec(radius_arcsec=_RADIUS_ARCSEC, matcher="sky", find="best")
+    spec = MatchSpec(
+        radius_arcsec=_RADIUS_ARCSEC, match_method="angular-separation", matches="best"
+    )
 
     t0 = time.perf_counter()
     _stilts(left, right, spec)
@@ -260,7 +266,7 @@ def test_stilts_sky_match_runs_in_reasonable_time(pair):
 
 
 # --------------------------------------------------------------------------- #
-# skyerr matcher: n-sigma positional error criterion at scale
+# scaled-positional-errors matcher: n-sigma positional error criterion at scale
 # --------------------------------------------------------------------------- #
 _SKYERR_SIGMA = 0.5  # arcsec; per-side sigma = hypot(rae, dee)
 _SKYERR_ERROR_AXIS = _SKYERR_SIGMA / np.sqrt(2)  # so hypot(axis, axis) = SKYERR_SIGMA
@@ -274,12 +280,12 @@ def skyerr_pair():
 
     One "bin-scale engineer" row sits at the end of the left catalogue with
     ``rae = dee = 10"``. Without it, STILTS computes its HEALPix binning
-    scale from the per-row sigma maxima, and a tight ``max_error`` would drop
+    scale from the per-row sigma maxima, and a tight ``max_normalized_offset`` would drop
     injected candidates during coarse binning rather than rejecting them via
     the per-row n-sigma expression. The engineer row inflates the binning
     scale by an order of magnitude, so STILTS always inspects the candidates
     and the test genuinely exercises the per-row criterion at every
-    ``max_error`` it tries.
+    ``max_normalized_offset`` it tries.
     """
     rng = np.random.default_rng(43)
     base_ras = rng.uniform(60.0, 80.0, _INJECT)
@@ -343,18 +349,24 @@ def _src_err(name: str = "cat") -> CatalogueSource:
     )
 
 
-def _stilts_skyerr(left: pl.DataFrame, right: pl.DataFrame, *, max_error: float) -> pl.DataFrame:
-    spec = MatchSpec(radius_arcsec=1.0, matcher="skyerr", max_error=max_error)
+def _stilts_skyerr(
+    left: pl.DataFrame, right: pl.DataFrame, *, max_normalized_offset: float
+) -> pl.DataFrame:
+    spec = MatchSpec(
+        radius_arcsec=1.0,
+        match_method="scaled-positional-errors",
+        max_normalized_offset=max_normalized_offset,
+    )
     return sky_match(
         _src_err("L"), _src_err("R"), left.lazy(), right.lazy(), spec, engine="stilts"
     ).collect()
 
 
 def test_stilts_skyerr_matches_within_n_sigma(skyerr_pair):
-    """sep ``= 0.7"``, sigma ``= 0.5"`` each side, ``max_error = 3.0`` ⇒
+    """sep ``= 0.7"``, sigma ``= 0.5"`` each side, ``max_normalized_offset = 3.0`` ⇒
     threshold ``= 3.0·(0.5+0.5) = 3.0 > 0.7``: all 50 injected pairs match."""
     left, right, injected_ids, _, _ = skyerr_pair
-    out = _stilts_skyerr(left, right, max_error=3.0)
+    out = _stilts_skyerr(left, right, max_normalized_offset=3.0)
     assert out.height == _INJECT
     assert sorted(out["source_id"].to_list()) == sorted(injected_ids)
     right_injected_ids = list(range(_N_BASE - _INJECT, _N_BASE))
@@ -362,15 +374,15 @@ def test_stilts_skyerr_matches_within_n_sigma(skyerr_pair):
 
 
 def test_stilts_skyerr_rejects_outside_n_sigma(skyerr_pair):
-    """sep ``= 0.7"``, sigma ``= 0.5"`` each side, ``max_error = 0.5`` ⇒
+    """sep ``= 0.7"``, sigma ``= 0.5"`` each side, ``max_normalized_offset = 0.5`` ⇒
     threshold ``= 0.5·(0.5+0.5) = 0.5 < 0.7``: zero matches.
 
     The bin-scale engineer guarantees STILTS actually inspects the
     candidates rather than binning them out via the spatial pre-filter
-    (``params = max_error · (max_lsig + max_rsig) = 0.5 · (14.14 + 0.5) = 7.32 > 0.7``).
+    (``params = max_normalized_offset · (max_lsig + max_rsig) = 0.5 · (14.14 + 0.5) = 7.32 > 0.7``).
     """
     left, right, _, _, _ = skyerr_pair
-    out = _stilts_skyerr(left, right, max_error=0.5)
+    out = _stilts_skyerr(left, right, max_normalized_offset=0.5)
     assert out.height == 0
 
 
@@ -381,7 +393,7 @@ def test_stilts_skyerr_respects_the_requested_radius():
     right = pl.DataFrame(
         {"ra": [10.0 + 2.0 / 3600.0 / cos_dec], "dec": [5.0], "rae": [100.0], "dee": [0.0]}
     )
-    out = _stilts_skyerr(left, right, max_error=3.0)
+    out = _stilts_skyerr(left, right, max_normalized_offset=3.0)
     assert out.height == 0
 
 
@@ -407,7 +419,7 @@ def test_stilts_skyerr_keeps_valid_pair_without_bin_engineer():
         }
     )
 
-    out = _stilts_skyerr(left, right, max_error=0.5)
+    out = _stilts_skyerr(left, right, max_normalized_offset=0.5)
 
     assert out.height == 1
     assert out["source_id"].to_list() == [1]
@@ -418,7 +430,7 @@ def test_stilts_skyerr_separations_match_reference(skyerr_pair):
     """``sep_arcsec`` reproduces an independent great-circle reference to
     numerical precision."""
     left, right, _, _, _ = skyerr_pair
-    out = _stilts_skyerr(left, right, max_error=3.0).sort("source_id")
+    out = _stilts_skyerr(left, right, max_normalized_offset=3.0).sort("source_id")
     expected = _great_circle_arcsec(
         out["ra"].to_numpy(),
         out["dec"].to_numpy(),
@@ -431,8 +443,8 @@ def test_stilts_skyerr_separations_match_reference(skyerr_pair):
 
 
 def test_stilts_skyerr_end_to_end_via_crossmatch_streams_to_parquet(skyerr_pair, tmp_path):
-    """LazyFrame inputs → ``CrossMatch.crossmatch(lazy=True, matcher='skyerr',
-    max_error=3.0)`` → ``sink_parquet(engine='streaming')```."""
+    """LazyFrame inputs → ``CrossMatch.crossmatch(lazy=True, match_method='scaled-positional-errors',
+    max_normalized_offset=3.0)`` → ``sink_parquet(engine='streaming')```."""
     left, right, injected_ids, _, _ = skyerr_pair
     left_lf = left.lazy()
     right_lf = right.lazy()
@@ -441,8 +453,8 @@ def test_stilts_skyerr_end_to_end_via_crossmatch_streams_to_parquet(skyerr_pair,
     result_lf = cm.crossmatch(
         left_lf,
         right_lf,
-        matcher="skyerr",
-        max_error=3.0,
+        match_method="scaled-positional-errors",
+        max_normalized_offset=3.0,
         engine="stilts",
         ra_err_column_1="rae",
         dec_err_column_1="dee",

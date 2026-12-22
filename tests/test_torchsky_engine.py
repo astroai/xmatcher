@@ -110,7 +110,7 @@ def test_torchsky_engine_matches_fast_all_candidates() -> None:
             "dec": [0.0, 0.0, 0.0, 0.0],
         }
     )
-    spec = MatchSpec(radius_arcsec=2.0, find="all")
+    spec = MatchSpec(radius_arcsec=2.0, matches="all")
 
     outputs = {
         engine: sky_match(
@@ -157,7 +157,7 @@ def test_torchsky_engine_skyerr_matches_fast() -> None:
             "dec_err": [0.2, 0.2],
         }
     )
-    spec = MatchSpec(matcher="skyerr", max_error=3.0)
+    spec = MatchSpec(match_method="scaled-positional-errors", max_normalized_offset=3.0)
     left_src = CatalogueSource(
         name="left",
         is_local=True,
@@ -219,7 +219,7 @@ def test_torchsky_skyerr_rejects_nan_sigma() -> None:
             "dec_err": [0.2],
         }
     )
-    spec = MatchSpec(matcher="skyerr", max_error=3.0)
+    spec = MatchSpec(match_method="scaled-positional-errors", max_normalized_offset=3.0)
     left_src = CatalogueSource(
         name="left",
         is_local=True,

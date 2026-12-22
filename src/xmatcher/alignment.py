@@ -174,7 +174,7 @@ def _report_missing_motion(
         )
         return
     hint = (
-        "pm_prior widens their errors for matcher skyerr or skyellipse; "
+        "pm_prior widens their errors for match_method scaled-positional-errors or error-ellipse; "
         if pm_prior is False
         else ""
     )
@@ -452,7 +452,7 @@ def align_to_epoch(
     src: CatalogueSource,
     target_epoch: float,
     *,
-    matcher: str = ...,
+    match_method: str = ...,
     pm_prior: bool = ...,
     magnitude_column: str | None = ...,
     require_motion: bool = ...,
@@ -465,7 +465,7 @@ def align_to_epoch(
     src: CatalogueSource,
     target_epoch: float,
     *,
-    matcher: str = ...,
+    match_method: str = ...,
     pm_prior: bool = ...,
     magnitude_column: str | None = ...,
     require_motion: bool = ...,
@@ -477,7 +477,7 @@ def align_to_epoch(
     src: CatalogueSource,
     target_epoch: float,
     *,
-    matcher: str = "sky",
+    match_method: str = "angular-separation",
     pm_prior: bool = False,
     magnitude_column: str | None = None,
     require_motion: bool = False,
@@ -498,27 +498,27 @@ def align_to_epoch(
     epoch takes the catalogue ``epoch`` (logged).  Epochs that are no
     plausible Julian years are an error.
 
-    ``matcher`` is the matcher the frame is aligned for:
+    ``match_method`` is the matcher the frame is aligned for:
 
-    * ``"skyerr"`` adds ``_EPOCH_SIGMA``, each row's radial positional
+    * ``"scaled-positional-errors"`` adds ``_EPOCH_SIGMA``, each row's radial positional
       uncertainty at the target epoch (sqrt of the trace of its transported
       five-parameter covariance, floored at the declared default error; the
       declared errors for rows that do not move).  A moving row needs a valid
       covariance, and a deterministic radial velocity for 6D rows.  Every row
       away from the target epoch must move: a catalogue or row without motion
       is an error unless ``pm_prior``.
-    * ``"skyellipse"`` (and the N-way association) adds the transported 2x2
+    * ``"error-ellipse"`` (and the N-way association) adds the transported 2x2
       positional covariance (``_PROPAGATED_COV_*``, NaN for rows without one)
       when the catalogue declares the five-parameter covariance.
     * other matchers move positions only.
 
-    Except for ``skyerr``, a catalogue that declares neither an epoch nor
+    Except for ``scaled-positional-errors``, a catalogue that declares neither an epoch nor
     proper motions is taken to be at the target epoch.  Any other row away
     from the target epoch that cannot move (no finite motion, no motion
     columns, or no epoch at all) keeps its catalogue position: a warning, or
     an error with ``require_motion``.  ``pm_prior`` instead gives
     every dated row that cannot move the drift prior of
-    :func:`_pm_drift_arcsec`, in ``_PM_DRIFT_COLUMN`` or, for ``skyerr``, in
+    :func:`_pm_drift_arcsec`, in ``_PM_DRIFT_COLUMN`` or, for ``scaled-positional-errors``, in
     ``_EPOCH_SIGMA``.
     """
     from .astro_utils import JYEAR_PLAUSIBLE_RANGE, epoch_jyear_expr, implausible_epochs_error
@@ -529,7 +529,7 @@ def align_to_epoch(
     if not math.isfinite(target) or target <= 0:
         raise CrossMatchError("target_epoch must be a finite positive Julian year.")
     assert src.ra_column and src.dec_column
-    strict = matcher == "skyerr"
+    strict = match_method == "scaled-positional-errors"
     eager = isinstance(frame, pl.DataFrame)
     lf = frame.lazy().with_columns(
         pl.col(src.ra_column).cast(pl.Float64).alias(_EPOCH_RA),
@@ -629,7 +629,7 @@ def align_to_epoch(
     schema = lf.collect_schema()
     declared = src.astrometric_covariance_columns or {}
     transported = (
-        matcher == "skyellipse"
+        match_method == "error-ellipse"
         and set(declared) == set(ASTROMETRIC_COVARIANCE_KEYS)
         and all(name in schema for name in declared.values())
     )
@@ -670,7 +670,7 @@ def align_to_epoch(
                 target,
                 epochs[moving_rows],
                 covariance=strict or bool(transported),
-                # A skyerr uncertainty cannot keep a physically inconsistent row.
+                # A scaled-positional-errors uncertainty cannot keep a physically inconsistent row.
                 require_motion=strict or require_motion,
             )
             ra[moving_rows], dec[moving_rows] = moved_ra, moved_dec
@@ -723,11 +723,11 @@ def align_to_epoch(
 
 
 def _require_epoch_covariance(rows: pl.DataFrame, src: CatalogueSource) -> None:
-    """A target-epoch ``skyerr`` uncertainty needs every moving row's covariance."""
+    """A target-epoch ``scaled-positional-errors`` uncertainty needs every moving row's covariance."""
     covariance = _astrometric_covariance_mas(rows, src)
     if covariance is None:
         raise CrossMatchError(
-            f"'{src.name}' needs measured astrometric covariance for target-epoch skyerr."
+            f"'{src.name}' needs measured astrometric covariance for target-epoch scaled-positional-errors."
         )
     _, valid_physical, valid_angular = covariance
     complete = np.zeros(rows.height, dtype=bool)
@@ -739,7 +739,7 @@ def _require_epoch_covariance(rows: pl.DataFrame, src: CatalogueSource) -> None:
         "deterministic"
     ):
         raise CrossMatchError(
-            "target-epoch skyerr radial-velocity uncertainty must be explicitly "
+            "target-epoch scaled-positional-errors radial-velocity uncertainty must be explicitly "
             "deterministic; five-parameter covariance omits RV uncertainty."
         )
     if not np.where(complete, valid_physical, valid_angular).all():

@@ -238,7 +238,7 @@ def test_gaia_source_exposes_complete_space_motion_metadata(resolver):
     assert "Plx" in src.default_columns
     assert "RV" in src.default_columns
     # VizieR spells the RA-Dec correlation "RADEcor"; a wrong name makes the
-    # skyerr TAP query fail server-side.
+    # scaled-positional-errors TAP query fail server-side.
     assert src.corr_column == "RADEcor"
     assert src.astrometric_covariance_columns is None
     # the ESA mirror keeps the archive schema + covariance block
@@ -548,7 +548,7 @@ def three_frames():
 def test_crossmatch_multi_three_way_intersection(cm, three_frames):
     """3-way sequential crossmatch: A×B×C intersection should return 3 rows."""
     a, b, c = three_frames
-    out = cm.crossmatch_multi([a, b, c], radius_arcsec=1.0, join_type="1and2")
+    out = cm.crossmatch_multi([a, b, c], radius_arcsec=1.0, keep_rows="matched")
     assert isinstance(out, pl.DataFrame)
     # All 3 of A match B, and those 3 also match C (at small radius)
     assert out.height == 3
@@ -623,9 +623,9 @@ def test_crossmatch_multi_remote_first_over_real_tap_protocol(cm, tmp_path, monk
     try:
         out = cm.crossmatch_multi(
             ["gaia_esa", str(local2), str(local3)],
-            ra=10.0,
-            dec=5.0,
-            radius_deg=0.005,
+            cone_ra_deg=10.0,
+            cone_dec_deg=5.0,
+            cone_radius_deg=0.005,
             radius_arcsec=1.0,
             columns_1=["source_id", "ra", "dec"],
             engine="fast",
@@ -675,11 +675,11 @@ def test_crossmatch_multi_remote_first_catalogue(cm, tmp_path, gaia_csv):
     # --- 3-way: gaia_esa × local2 × local3 ----------------------------------
     out = cm.crossmatch_multi(
         ["gaia_esa", str(local2_path), str(local3_path)],
-        ra=ra_seed,
-        dec=dec_seed,
-        radius_deg=cone_deg,
+        cone_ra_deg=ra_seed,
+        cone_dec_deg=dec_seed,
+        cone_radius_deg=cone_deg,
         radius_arcsec=1.0,
-        join_type="1and2",
+        keep_rows="matched",
     )
 
     assert isinstance(out, pl.DataFrame)
@@ -785,9 +785,12 @@ def test_union_aligns_accumulated_positions_only_once():
 
 
 def test_ray_union_rejects_explicit_best_selection(union_frames, tmp_path):
-    with pytest.raises(CrossMatchError, match="ray-union' cannot honor find='best'"):
+    with pytest.raises(CrossMatchError, match="ray-union' cannot honor matches='best'"):
         CrossMatch().union_match(
-            list(union_frames), output_file=tmp_path / "out.hats", engine="ray-union", find="best"
+            list(union_frames),
+            output_file=tmp_path / "out.hats",
+            engine="ray-union",
+            matches="best",
         )
 
 
@@ -1046,14 +1049,14 @@ def test_union_match_auto_routes_all_remote_full_sky(monkeypatch, tmp_path):
         seen["n"] = len(args[0])
         seen["engine"] = kwargs.get("engine")
         seen["out"] = args[1] if len(args) > 1 else kwargs.get("output_file")
-        seen["join_type"] = kwargs.get("join_type")
+        seen["keep_rows"] = kwargs.get("keep_rows")
 
     monkeypatch.setattr(cm, "_ray_union_multi", spy_ray)
     out = tmp_path / "fullsky.hats"
     cm.union_match(["gaia", "desils", "allwise"], output_file=out, radius_arcsec=1.5)
     assert seen.get("n") == 3
     assert seen.get("engine") == "ray-union"
-    assert seen.get("join_type") in ("1or2", "all")
+    assert seen.get("keep_rows") == "all-sources"
     assert seen.get("out") == out
 
 
@@ -1075,7 +1078,13 @@ def test_union_match_with_region_does_not_auto_route(monkeypatch):
         return pl.DataFrame()
 
     monkeypatch.setattr(cm, "_multi_match_impl", spy_multi)
-    cm.union_match(["gaia", "desils"], ra=180, dec=-30, radius_deg=0.01, radius_arcsec=1.5)
+    cm.union_match(
+        ["gaia", "desils"],
+        cone_ra_deg=180,
+        cone_dec_deg=-30,
+        cone_radius_deg=0.01,
+        radius_arcsec=1.5,
+    )
     assert seen.get("engine") in (None, "auto")
 
 
@@ -1188,7 +1197,7 @@ def test_ray_cluster_is_checked_before_mirroring(monkeypatch, tmp_path, engine):
 def test_union_match_is_not_an_anchor_join(tmp_path):
     """union_match with engine='ray-anchor' used to write an anchor left join
     silently; the anchor join keeps every anchor row, not a union."""
-    with pytest.raises(CrossMatchError, match="ray-anchor' cannot honor join_type='1or2'"):
+    with pytest.raises(CrossMatchError, match="ray-anchor' cannot honor keep_rows='all-sources'"):
         CrossMatch().union_match(
             ["a.parquet", "b.parquet"], output_file=tmp_path / "out.hats", engine="ray-anchor"
         )

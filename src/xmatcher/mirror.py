@@ -124,7 +124,7 @@ def _min_free_gb(explicit: float | None) -> float:
     """Resolve the free-space floor: explicit > env > 10 GiB default."""
     if explicit is not None:
         return float(explicit)
-    env = os.environ.get("XMATCHER_MIN_FREE_GB")
+    env = os.environ.get("XMATCHER_MIN_FREE_GIB")
     return float(env) if env else _DEFAULT_MIN_FREE_GB
 
 
@@ -1301,7 +1301,7 @@ def _mirror_remote_hats(
     workers: int,
     progress_cb: Callable[[str], None] | None,
     stats: SyncStats,
-    min_free_gb: float,
+    min_free_gib: float,
     endpoint: CatalogueSource | None = None,
     target_prefix: str | None = None,
 ) -> None:
@@ -1313,7 +1313,7 @@ def _mirror_remote_hats(
     When ``target_prefix == ""`` (explicit ``output_dir`` sync), files land
     directly under ``cache.root``.
     Before any transfer, a local cache must hold the listed bytes still to
-    fetch plus ``min_free_gb`` GiB (see :func:`_assert_fits`).
+    fetch plus ``min_free_gib`` GiB (see :func:`_assert_fits`).
     """
     fetch = endpoint or src
     version = _version_dir(src)
@@ -1548,7 +1548,7 @@ def _mirror_remote_hats(
             for entry in entries:
                 do_fetch(entry)
 
-    _assert_fits(cache, src, data_todo + metadata_todo, files_existing, min_free_gb)
+    _assert_fits(cache, src, data_todo + metadata_todo, files_existing, min_free_gib)
     if progress_cb:
         progress_cb(f"sync {src.name}: {len(data_todo) + len(metadata_todo)} file(s) to fetch")
     try:
@@ -1618,7 +1618,7 @@ def _assert_fits(
     src: CatalogueSource,
     todo: list[dict[str, Any]],
     previous: dict[str, Any],
-    min_free_gb: float,
+    min_free_gib: float,
 ) -> None:
     """Refuse a sync whose remaining downloads would cross the free-space floor.
 
@@ -1641,11 +1641,11 @@ def _assert_fits(
         return
     free = shutil.disk_usage(cache.root).free
     gib = 1024**3
-    if free - need < min_free_gb * gib:
+    if free - need < min_free_gib * gib:
         raise CrossMatchError(
             f"sync {src.name}: {need / gib:.1f} GiB still to download but {cache.root} has "
             f"{free / gib:.1f} GiB free, which would leave less than the --min-free-gib "
-            f"floor of {min_free_gb:g} GiB; free space or point --cache-root elsewhere."
+            f"floor of {min_free_gib:g} GiB; free space or point --cache-root elsewhere."
         )
 
 
@@ -1800,7 +1800,7 @@ def _mirror_tap(
     bucket: TokenBucket,
     force: bool,
     page_size: int,
-    hats_threshold: int,
+    hats_split_rows: int,
     max_rows: int,
     auth_session: Any,
     progress_cb: Callable[[str], None] | None,
@@ -1941,7 +1941,7 @@ def _mirror_tap(
             src,
             [f"{raw}/pages/{page['file']}" for page in pages],
             prefix,
-            hats_threshold=hats_threshold,
+            hats_split_rows=hats_split_rows,
         )
         stats.converted = True
     else:
@@ -2075,7 +2075,7 @@ def _rebuild_tap_hats(
     page_rels: list[str],
     prefix: str,
     *,
-    hats_threshold: int,
+    hats_split_rows: int,
 ) -> None:
     """Convert the page store into the ``cache/<name>/<version>`` HATS catalogue."""
     frames = []
@@ -2095,7 +2095,7 @@ def _rebuild_tap_hats(
             tmpdir / "cat",
             ra_column=src.ra_column or "ra",
             dec_column=src.dec_column or "dec",
-            threshold=hats_threshold,
+            threshold=hats_split_rows,
             **_mirror_identity(src),
         )
         _copy_tree_up(cache, tmpdir / "cat", prefix)
@@ -2155,12 +2155,12 @@ def _sync_with_failover(
     force: bool,
     workers: int,
     page_size: int,
-    hats_threshold: int,
+    hats_split_rows: int,
     max_rows: int,
     auth_session: Any,
     progress_cb: Callable[[str], None] | None,
     stats: SyncStats,
-    min_free_gb: float,
+    min_free_gib: float,
     target_prefix: str | None = None,
 ) -> None:
     """Mirror ``src``, retrying endpoint-class failures across its fallbacks.
@@ -2198,7 +2198,7 @@ def _sync_with_failover(
                     "workers": workers,
                     "progress_cb": progress_cb,
                     "stats": stats,
-                    "min_free_gb": min_free_gb,
+                    "min_free_gib": min_free_gib,
                     "endpoint": cand,
                 }
                 if target_prefix is not None:
@@ -2220,7 +2220,7 @@ def _sync_with_failover(
                     bucket=bucket,
                     force=force,
                     page_size=page_size,
-                    hats_threshold=hats_threshold,
+                    hats_split_rows=hats_split_rows,
                     max_rows=max_rows,
                     # The credentials are the primary archive's.
                     auth_session=auth_session if cand.tap_url == src.tap_url else None,
@@ -2395,16 +2395,16 @@ def _check_sync_options(
     rate_limit_rps: float,
     workers: int,
     page_size: int,
-    hats_threshold: int,
+    hats_split_rows: int,
     max_rows: int,
     fresh_after: float | None,
-    min_free_gb: float | None,
+    min_free_gib: float | None,
 ) -> None:
     """Reject out-of-range :func:`sync_catalogue` options before any I/O."""
     for name, value in (
         ("workers", workers),
         ("page_size", page_size),
-        ("hats_threshold", hats_threshold),
+        ("hats_split_rows", hats_split_rows),
         ("max_rows", max_rows),
     ):
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -2412,7 +2412,7 @@ def _check_sync_options(
     for name, number in (
         ("rate_limit_rps", rate_limit_rps),
         ("fresh_after", fresh_after),
-        ("min_free_gb", min_free_gb),
+        ("min_free_gib", min_free_gib),
     ):
         if number is None and name != "rate_limit_rps":
             continue
@@ -2437,10 +2437,10 @@ def sync_catalogue(
     progress_cb: Callable[[str], None] | None = None,
     auth_session: Any = None,
     page_size: int = DEFAULT_PAGE_SIZE,
-    hats_threshold: int = 100_000,
+    hats_split_rows: int = 100_000,
     max_rows: int = DEFAULT_MAX_ROWS,
     fresh_after: float | None = None,
-    min_free_gb: float | None = None,
+    min_free_gib: float | None = None,
     read_roots: list[str] | None = None,
 ) -> SyncStats:
     """Mirror ``src`` into the cache (or directly into ``output_dir``), incrementally.
@@ -2464,8 +2464,8 @@ def sync_catalogue(
     holds the credentials of the source's archive; fallbacks at other services
     are read without them.
 
-    ``workers``, ``page_size``, ``hats_threshold`` and ``max_rows`` must be
-    positive integers; ``rate_limit_rps``, ``fresh_after`` and ``min_free_gb`` finite
+    ``workers``, ``page_size``, ``hats_split_rows`` and ``max_rows`` must be
+    positive integers; ``rate_limit_rps``, ``fresh_after`` and ``min_free_gib`` finite
     and non-negative (:class:`ValueError` otherwise).
 
     ``replica_roots``: after a complete sync, best-effort copies of the
@@ -2477,9 +2477,9 @@ def sync_catalogue(
     and trust the copy — the day-scale re-union pattern ("synced Monday,
     union Tuesday…") never re-pays the probe hours.  Replica roots apply to
     the cache only; combining them with ``output_dir`` is a :class:`ValueError`.
-    ``min_free_gb`` floors the free space on the cache root or output
+    ``min_free_gib`` floors the free space on the cache root or output
     directory before any fetch begins (default 10 GiB; env
-    ``XMATCHER_MIN_FREE_GB`` or config ``cache.min_free_gb`` override), and
+    ``XMATCHER_MIN_FREE_GIB`` or config ``cache.min_free_gib`` override), and
     a remote HATS sync also refuses to start when the listed bytes still to
     download would cross it.  A local cache is locked per tree for the whole
     sync: a second concurrent sync of the same tree fails fast.
@@ -2491,10 +2491,10 @@ def sync_catalogue(
         rate_limit_rps=rate_limit_rps,
         workers=workers,
         page_size=page_size,
-        hats_threshold=hats_threshold,
+        hats_split_rows=hats_split_rows,
         max_rows=max_rows,
         fresh_after=fresh_after,
-        min_free_gb=min_free_gb,
+        min_free_gib=min_free_gib,
     )
     target_prefix: str | None = None
     if output_dir is not None:
@@ -2527,7 +2527,7 @@ def sync_catalogue(
             f"Cannot sync access method '{src.access_method}'; only TAP and HATS are mirrorable."
         )
 
-    min_free = _min_free_gb(min_free_gb)
+    min_free = _min_free_gb(min_free_gib)
     assert_headroom(root, min_free, f"{label} '{root}'")
     with _sync_lock(cache, src, target_prefix=target_prefix):
         if fresh_after is not None and not force:
@@ -2566,12 +2566,12 @@ def sync_catalogue(
             force=force,
             workers=workers,
             page_size=page_size,
-            hats_threshold=hats_threshold,
+            hats_split_rows=hats_split_rows,
             max_rows=max_rows,
             auth_session=auth_session,
             progress_cb=progress_cb,
             stats=stats,
-            min_free_gb=min_free,
+            min_free_gib=min_free,
             target_prefix=target_prefix,
         )
         if stats.failed == 0 and output_dir is None:
@@ -2681,10 +2681,10 @@ def ensure_mirrored(
     force: bool = False,
     progress_cb: Callable[[str], None] | None = None,
     auth_session: Any = None,
-    hats_threshold: int = 100_000,
+    hats_split_rows: int = 100_000,
     max_rows: int = DEFAULT_MAX_ROWS,
     fresh_after: float | None = None,
-    min_free_gb: float | None = None,
+    min_free_gib: float | None = None,
     read_roots: list[str] | None = None,
 ) -> CatalogueSource:
     """Mirror a remote source and return a source pointing at the local HATS copy.
@@ -2704,7 +2704,7 @@ def ensure_mirrored(
     in_place = resolve_in_place(src, read_roots=read_roots, cache_root=root)
     if in_place is not None:
         return in_place
-    assert_headroom(root, _min_free_gb(min_free_gb), f"cache root '{root}'")
+    assert_headroom(root, _min_free_gb(min_free_gib), f"cache root '{root}'")
     if src.access_method == "hats" and not _is_remote_hats(src):
         return src
     if src.is_local:
@@ -2723,7 +2723,7 @@ def ensure_mirrored(
                     tmpdir / "cat",
                     ra_column=src.ra_column or "ra",
                     dec_column=src.dec_column or "dec",
-                    threshold=hats_threshold,
+                    threshold=hats_split_rows,
                     **_mirror_identity(src),
                 )
                 _copy_tree_up(cache, tmpdir / "cat", rel)
@@ -2736,7 +2736,7 @@ def ensure_mirrored(
                 "converted local input '%s' to HATS at %s (threshold=%d)",
                 src.name,
                 rel,
-                hats_threshold,
+                hats_split_rows,
             )
         return _mirrored_source(src, cache, rel, root)
     stats = sync_catalogue(
@@ -2748,10 +2748,10 @@ def ensure_mirrored(
         force=force,
         progress_cb=progress_cb,
         auth_session=auth_session,
-        hats_threshold=hats_threshold,
+        hats_split_rows=hats_split_rows,
         max_rows=max_rows,
         fresh_after=fresh_after,
-        min_free_gb=min_free_gb,
+        min_free_gib=min_free_gib,
         read_roots=[],  # already checked above
     )
     if stats.failed:

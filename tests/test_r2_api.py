@@ -41,7 +41,11 @@ def test_cds_xmatch_remote_first_puts_remote_columns_first(monkeypatch):
     rc = _fake_xmatch(monkeypatch, _one_match)
     local = pl.DataFrame({"ra": [10.0, 80.0], "dec": [5.0, 5.0], "mag": [18.0, 19.0]})
     out = rc.cds_xmatch_local_remote(
-        _LOCAL, _REMOTE, local.lazy(), MatchSpec(radius_arcsec=2.0, find="all"), local_first=False
+        _LOCAL,
+        _REMOTE,
+        local.lazy(),
+        MatchSpec(radius_arcsec=2.0, matches="all"),
+        local_first=False,
     )
     # remote operand first: its columns are unsuffixed, the local ones get _2
     assert out.columns == ["mag", "ra", "dec", "mag_2", "sep_arcsec"]
@@ -60,7 +64,7 @@ def test_cds_xmatch_empty_result_keeps_match_schema(monkeypatch):
     rc = _fake_xmatch(monkeypatch, empty)
     local = pl.DataFrame({"ra": [10.0], "dec": [5.0], "mag": [18.0]})
     out = rc.cds_xmatch_local_remote(
-        _LOCAL, _REMOTE, local.lazy(), MatchSpec(radius_arcsec=2.0, find="all")
+        _LOCAL, _REMOTE, local.lazy(), MatchSpec(radius_arcsec=2.0, matches="all")
     )
     assert out.is_empty()
     assert out.columns == ["ra", "dec", "mag", "mag_2", "sep_arcsec"]
@@ -70,7 +74,7 @@ def test_cds_xmatch_no_table_still_has_sep_column(monkeypatch):
     rc = _fake_xmatch(monkeypatch, lambda *a: None)
     local = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
     out = rc.cds_xmatch_local_remote(
-        _LOCAL, _REMOTE, local.lazy(), MatchSpec(radius_arcsec=2.0, find="all")
+        _LOCAL, _REMOTE, local.lazy(), MatchSpec(radius_arcsec=2.0, matches="all")
     )
     assert out.is_empty()
     assert out.columns == ["ra", "dec", "sep_arcsec"]
@@ -88,7 +92,7 @@ def test_local_vs_remote_forwards_operand_order_to_cds(monkeypatch):
     monkeypatch.setattr(remote_cds, "cds_xmatch_local_remote", fake)
     cm = CrossMatch()
     local = _LOCAL.with_frame(pl.DataFrame({"ra": [1.0], "dec": [2.0]}).lazy())
-    req = MatchRequest.from_params("viz", "loc", find="all")
+    req = MatchRequest.from_params("viz", "loc", matches="all")
     monkeypatch.setattr(
         cm.catalogues,
         "resolve_source",
@@ -121,7 +125,7 @@ def test_unknown_crossmatch_constructor_option_is_rejected():
 
 
 def test_ray_union_python_api_uses_the_shared_max_error_default(tmp_path, monkeypatch):
-    """ray-union used 1 sigma when max_error was omitted; every other engine uses 3."""
+    """ray-union used 1 sigma when max_normalized_offset was omitted; every other engine uses 3."""
     from xmatcher import CrossMatch, ray_union
 
     seen = {}
@@ -140,7 +144,7 @@ def test_ray_union_python_api_uses_the_shared_max_error_default(tmp_path, monkey
         paths,
         output_file=str(tmp_path / "out.hats"),
         engine="ray-union",
-        matcher="skyerr",
+        match_method="scaled-positional-errors",
         ra_err_column_1="e",
         dec_err_column_1="e",
         ra_err_column_2="e",
@@ -149,7 +153,7 @@ def test_ray_union_python_api_uses_the_shared_max_error_default(tmp_path, monkey
         pos_err_units_2="arcsec",
         no_sync=True,
     )
-    assert seen["max_error"] == MatchSpec().max_error == 3.0
+    assert seen["max_normalized_offset"] == MatchSpec().max_normalized_offset == 3.0
 
 
 def test_cli_help_does_not_import_the_match_stack():

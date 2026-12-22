@@ -15,17 +15,19 @@ from xmatcher.hats_properties import hats_dir
 from xmatcher.healpix import healpix
 
 
-def _combos(pools, *, max_tuples=10000, matcher="sky", **kwargs):
+def _combos(
+    pools, *, max_combinations_per_source=10000, match_method="angular-separation", **kwargs
+):
     return ray_union._block_combos(
         np.array([0.0]),
         np.array([0.0]),
         np.array([0]),
         pools,
         10.0,
-        max_tuples,
+        max_combinations_per_source,
         centre_label=1,
         cat_labels=list(range(2, len(pools) + 2)),
-        matcher=matcher,
+        match_method=match_method,
         **kwargs,
     )
 
@@ -80,7 +82,7 @@ def test_union_pairs_use_torchsky_separations_and_radius_rule():
 
 def test_union_cap_uses_actual_separations_with_sparse_pool_ids():
     ra = np.array([10.0, 2 / 3600, 20.0, 1 / 3600, 30.0, 3 / 3600])
-    sels, seps, _, _ = _combos([(ra, np.zeros(6))], max_tuples=2)
+    sels, seps, _, _ = _combos([(ra, np.zeros(6))], max_combinations_per_source=2)
     assert set(sels[0]) == {1, 3}
     np.testing.assert_allclose(np.sort(seps[0]), [1.0, 2.0], atol=1e-7)
 
@@ -90,7 +92,7 @@ def test_union_rows_are_never_part_of_another_row():
     near = (np.array([1.0, 2.0]) / 3600, np.zeros(2))
     nothing = (np.array([1.0]), np.zeros(1))
     for cap in (10, 2):
-        sels, seps, srcs, _ = _combos([near, nothing, near], max_tuples=cap)
+        sels, seps, srcs, _ = _combos([near, nothing, near], max_combinations_per_source=cap)
         rows = list(zip(*(sels[k].tolist() for k in range(3)), strict=True))
         assert rows == [(0, -1, 0), (0, -1, 1), (1, -1, 0), (1, -1, 1)][:cap]
         assert set(srcs) == {"1+2+4"}
@@ -106,7 +108,7 @@ def test_union_cap_is_exact_against_complete_product():
         (np.array([6.0, 4.0, 5.0]) / 3600, np.zeros(3)),
     ]
     _, complete, _, _ = _combos(pools)
-    sels, capped, _, _ = _combos(pools, max_tuples=5)
+    sels, capped, _, _ = _combos(pools, max_combinations_per_source=5)
     assert len(set(zip(sels[0], sels[1], strict=True))) == 5
     closest, kept = (np.sort(np.fmin(seps[0], seps[1])) for seps in (complete, capped))
     np.testing.assert_allclose(kept, closest[:5], atol=1e-7)
@@ -120,7 +122,7 @@ def test_union_separation_preserves_sub_milliarcsecond_precision():
 def test_union_ellipse_handles_ra_wrap():
     sels, seps, _, _ = _combos(
         [(np.array([359.9999]), np.array([0.0]))],
-        matcher="skyellipse",
+        match_method="error-ellipse",
         centre_err=(np.ones(1), np.ones(1), np.zeros(1)),
         pool_errs=[(np.ones(1), np.ones(1), np.zeros(1))],
     )
@@ -132,8 +134,8 @@ def _plan(sources, out, **kwargs):
     options = {
         "sep_arcsec": 1.0,
         "task_rows": 10000,
-        "chunk_memory_gb": 1.0,
-        "max_tuples": 1000,
+        "chunk_memory_gib": 1.0,
+        "max_combinations_per_source": 1000,
         "out_dir": str(out),
     }
     return ray_union.build_union_plan(sources, **(options | kwargs))
@@ -155,7 +157,7 @@ def _wide_pair(tmp_path, columns):
 def test_union_memory_estimates_read_the_column_types(tmp_path):
     """Each task's estimate comes from its own rows and column types, not a
     fixed 64 bytes per row: a wide schema costs more, and the guard compares
-    the estimate with --chunk-memory-gb in GiB."""
+    the estimate with --chunk-memory-gib in GiB."""
 
     narrow = _plan(_wide_pair(tmp_path, 0), tmp_path / "out")
     wide = _plan(_wide_pair(tmp_path, 400), tmp_path / "out")
@@ -165,12 +167,12 @@ def test_union_memory_estimates_read_the_column_types(tmp_path):
     assert chunk.memory_bytes > 2 * 2 * 402 * 8
     assert chunk.memory_bytes > 10 * narrow.chunks[0].memory_bytes
     largest = max(t.memory_bytes for t in [*wide.chunks, *wide.rest])
-    _plan(_wide_pair(tmp_path, 400), tmp_path / "out", chunk_memory_gb=largest / 1024**3)
+    _plan(_wide_pair(tmp_path, 400), tmp_path / "out", chunk_memory_gib=largest / 1024**3)
     with pytest.raises(CrossMatchError, match="from the column types"):
         _plan(
             _wide_pair(tmp_path, 400),
             tmp_path / "out",
-            chunk_memory_gb=0.999 * largest / 1024**3,
+            chunk_memory_gib=0.999 * largest / 1024**3,
         )
 
 
@@ -237,8 +239,8 @@ def test_assemble_block_does_not_allocate_unused_null_frame(monkeypatch):
     assert result.select("ra", "_union_ra").rows() == [(10.0, 10.001)]
 
 
-@pytest.mark.parametrize("matcher", ["skyerr", "skyellipse"])
-def test_union_plan_errors_never_widen_the_cone(tmp_path, monkeypatch, matcher):
+@pytest.mark.parametrize("match_method", ["scaled-positional-errors", "error-ellipse"])
+def test_union_plan_errors_never_widen_the_cone(tmp_path, monkeypatch, match_method):
     """The radius is the hard ceiling of every matcher's pair test, so large
     (or corrupt) positional errors cannot reach a pair beyond it: the plan
     reads no partition to measure them and cones stay at the radius."""
@@ -258,7 +260,7 @@ def test_union_plan_errors_never_widen_the_cone(tmp_path, monkeypatch, matcher):
         return real_read(self, rel, columns)
 
     monkeypatch.setattr(LocalStorage, "read_parquet", counted)
-    plan = _plan(sources, tmp_path / "out", matcher=matcher)
+    plan = _plan(sources, tmp_path / "out", match_method=match_method)
     assert reads == []  # no data read while planning
     assert plan.chunks[0].cand_idx.get(1) is None  # 540" away, radius 1"
     result = ray_union._run_chunk(plan, plan.chunks[0])
@@ -502,12 +504,12 @@ def test_ray_union_honors_error_and_motion_side_overrides():
 def test_ray_union_rejects_ignored_semantic_options(tmp_path):
     from xmatcher import CrossMatch
 
-    with pytest.raises(CrossMatchError, match="filter_expr"):
+    with pytest.raises(CrossMatchError, match="post_match_filter"):
         CrossMatch().union_match(
             ["missing-a", "missing-b"],
             engine="ray-union",
             output_file=tmp_path / "out",
-            filter_expr="ra > 0",
+            post_match_filter="ra > 0",
         )
 
 
@@ -527,8 +529,8 @@ def test_union_plan_rejects_nonfinite_or_nonpositive_radius(tmp_path, radius):
             [src],
             sep_arcsec=radius,
             task_rows=10000,
-            chunk_memory_gb=1.0,
-            max_tuples=1000,
+            chunk_memory_gib=1.0,
+            max_combinations_per_source=1000,
             out_dir=str(tmp_path / "out"),
         )
 
@@ -550,7 +552,7 @@ def test_cli_invalid_ranking_weights_fail_loudly(capsys):
     from xmatcher.cli.match import parse_args
 
     with pytest.raises(SystemExit) as exc:
-        parse_args(["a.csv", "b.csv", "--extra-distance-cols", "mag:oops"])
+        parse_args(["a.csv", "b.csv", "--extra-distance-columns", "mag:oops"])
     assert exc.value.code == 2
     assert "invalid weight" in capsys.readouterr().err
 
@@ -656,7 +658,7 @@ def test_union_tiles_outside_a_deep_first_catalogue_by_row_count(tmp_path, monke
     )
     sources = [
         _pixeled_catalogue(tmp_path / "deep", "deep", deep, 8),
-        _pixeled_catalogue(tmp_path / "sky", "sky", sky, 1),
+        _pixeled_catalogue(tmp_path / "angular-separation", "angular-separation", sky, 1),
     ]
     hub = {(o, p) for o, p, _ in hats_native.list_hats_pixels(sources[0].path)}
 
@@ -860,7 +862,7 @@ def test_mirrored_cone_does_not_inflate_tiny_requested_radius():
 
 def test_union_tuple_cap_handles_products_larger_than_int64():
     pools = [(np.array([1 / 3600]), np.array([0.0])) for _ in range(70)]
-    sels, seps, membership, _ = _combos(pools, max_tuples=1)
+    sels, seps, membership, _ = _combos(pools, max_combinations_per_source=1)
     assert all(sep.tolist() == pytest.approx([1.0]) for sep in seps.values())
     assert all(indices.tolist() == [0] for indices in sels.values())
     assert membership[0].count("+") == 70
@@ -889,7 +891,7 @@ def test_remote_projection_preserves_coordinates_and_scoring_columns(monkeypatch
         dec=5.0,
         radius_deg=0.1,
         prior_columns=["mag"],
-        extra_distance_cols={"colour": 1.0},
+        extra_distance_columns={"colour": 1.0},
     )
     monkeypatch.setattr(crossmatch, "_try_mirrored_cone", lambda *a: None)
     monkeypatch.setattr(
@@ -1028,7 +1030,7 @@ def test_tap_same_service_best_uses_canonical_matcher(monkeypatch):
         remote_tap, "tap_self_join", lambda *a, **k: pytest.fail("server join cannot honour best")
     )
     req = MatchRequest.from_params(
-        "a", "b", engine="fast", find="best", ra=42.0, dec=5.0, radius_deg=0.01
+        "a", "b", engine="fast", matches="best", ra=42.0, dec=5.0, radius_deg=0.01
     )
     monkeypatch.setattr(
         cm.catalogues, "resolve_source", lambda value, *_, **__: {"a": left, "b": right}[value]
@@ -1056,9 +1058,9 @@ def test_cds_uncertainty_request_uses_canonical_matcher(monkeypatch):
     monkeypatch.setattr(
         remote_cds,
         "cds_xmatch_local_remote",
-        lambda *a, **k: pytest.fail("server cannot honour skyerr"),
+        lambda *a, **k: pytest.fail("server cannot honour scaled-positional-errors"),
     )
-    req = MatchRequest.from_params("a", "b", engine="fast", matcher="skyerr")
+    req = MatchRequest.from_params("a", "b", engine="fast", match_method="scaled-positional-errors")
     monkeypatch.setattr(
         cm.catalogues, "resolve_source", lambda value, *_, **__: {"a": left, "b": right}[value]
     )
@@ -1124,13 +1126,13 @@ def test_cached_remote_download_validates_region_before_cache(monkeypatch, ra, d
     monkeypatch.setattr(
         crossmatch, "_try_mirrored_cone", lambda *a: pl.DataFrame({"ra": [42.0], "dec": [5.0]})
     )
-    req = MatchRequest("a", "b", ra=ra, dec=dec, radius_deg=radius)
+    req = MatchRequest("a", "b", cone_ra_deg=ra, cone_dec_deg=dec, cone_radius_deg=radius)
     with pytest.raises(CrossMatchError, match="region"):
         cm._download_remote(source, req, side=1)
 
 
-@pytest.mark.parametrize("find", ["best", "all"])
-def test_ray_pixel_task_uses_one_cpu(monkeypatch, find):
+@pytest.mark.parametrize("matches", ["best", "all"])
+def test_ray_pixel_task_uses_one_cpu(monkeypatch, matches):
     import ray
     import torch
 
@@ -1155,7 +1157,7 @@ def test_ray_pixel_task_uses_one_cpu(monkeypatch, find):
             xyz,
             {0: xyz},
             {0: np.array([0])},
-            matchers.MatchSpec(find=find),
+            matchers.MatchSpec(matches=matches),
             0.01,
         )
     finally:
@@ -1196,7 +1198,7 @@ def test_ray_engine_splits_a_dense_pixel_and_keeps_every_pair(monkeypatch):
     session = SimpleNamespace(
         settings=ray_cluster.RaySettings(), expected=None, target=ray_cluster.LOCAL
     )
-    spec = matchers.MatchSpec(radius_arcsec=10.0, find="all")
+    spec = matchers.MatchSpec(radius_arcsec=10.0, matches="all")
     li, rj, _ = ray_engine._ray_zone_dispatch(fake, session, left, right, src, src, spec)
     assert sorted(sizes) == [2, 4, 4]
     expected_l, expected_r, _ = matchers._local_match(left, right, src, src, spec)
@@ -1284,7 +1286,7 @@ def test_native_hats_pixel_tasks_read_only_their_right_margin(tmp_path, monkeypa
     from xmatcher.matchers import MatchSpec
 
     src1, src2, right = _native_pair(tmp_path)
-    spec = MatchSpec(radius_arcsec=2.0, find="best")
+    spec = MatchSpec(radius_arcsec=2.0, matches="best")
     expected = hats_native.hats_native_crossmatch(src1, src2, spec, engine="fast")
     seen = []
     real = hats_native._pixel_task_payload
@@ -1520,7 +1522,13 @@ def test_ray_union_checks_what_each_input_offers_before_mirroring(tmp_path, monk
     with pytest.raises(InputError, match=r"set ra_column_2, dec_column_2 to .*name, foo, bar\."):
         union(good, bare)
     with pytest.raises(OptionError, match=r"catalogue 2 \('good'\) has none. Set ra_err_column_2"):
-        union(good, good, matcher="skyerr", ra_err_column_1="e", dec_err_column_1="e")
+        union(
+            good,
+            good,
+            match_method="scaled-positional-errors",
+            ra_err_column_1="e",
+            dec_err_column_1="e",
+        )
     with pytest.raises(InputError, match=r"catalogue 2 \('.*'\) is an in-memory table"):
         union(good, frame)
     assert not (tmp_path / "out.hats").exists()
@@ -1560,7 +1568,7 @@ def test_union_magnitude_prior_reads_a_renamed_column(tmp_path):
     plan = _plan(
         sources,
         tmp_path / "out",
-        matcher="skyerr",
+        match_method="scaled-positional-errors",
         target_epoch=2000.0,
         pm_prior=True,
         pm_prior_magnitude_column="g",
@@ -1604,7 +1612,7 @@ def test_union_has_the_rows_of_the_in_memory_union(tmp_path, count):
     distributed = pl.concat(
         pl.read_parquet(path) for _, _, path in hats_native.list_hats_pixels(tmp_path / "out")
     )
-    in_memory = CrossMatch().union_match(frames, radius_arcsec=2.0, find="all")
+    in_memory = CrossMatch().union_match(frames, radius_arcsec=2.0, matches="all")
 
     ids = ["id", *(f"id_{k}" for k in range(2, count + 1))]
     separations = [c for c in in_memory.columns if c.startswith("sep_arcsec")]

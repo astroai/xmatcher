@@ -36,27 +36,26 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-SCORING_MATCHERS = frozenset({"lr", "ml", "xgb", "auf", "macauff"})
-FULL_OUTER_JOINS = frozenset({"1or2", "all"})
+SCORING_MATCHERS = frozenset({"likelihood-ratio", "ml", "xgb", "auf", "macauff"})
 
 # Text of a boolean feature in a message; value features read "name='value'".
 _FEATURE_TEXT = {
     "target_epoch": "target_epoch",
-    "epoch_uncertainty": "target-epoch skyerr uncertainty",
-    "epoch_errors": "target-epoch uncertainties (matcher other than 'sky', or pm_prior)",
+    "epoch_uncertainty": "target-epoch scaled-positional-errors uncertainty",
+    "epoch_errors": "target-epoch uncertainties (match_method other than 'angular-separation', or pm_prior)",
     "pm_prior": "pm_prior",
     "pairwise_epochs": "pairwise_epochs",
     "prior_columns": "prior_columns",
     "probabilistic": "probabilistic scoring",
-    "extra_distance_cols": "extra_distance_cols",
-    "filter_expr": "filter_expr",
+    "extra_distance_columns": "extra_distance_columns",
+    "post_match_filter": "post_match_filter",
     "diagnostics": "diagnostics",
     "id_join": "id_join",
     "columns": "columns_N",
-    "region": "a region (ra/dec/radius_deg)",
+    "region": "a region (cone_ra_deg, cone_dec_deg, cone_radius_deg)",
     "memory_budget": "memory_budget_bytes",
 }
-_VALUE_FEATURES = ("matcher", "find", "join_type")
+_VALUE_FEATURES = ("match_method", "matches", "keep_rows")
 
 
 @dataclass(frozen=True)
@@ -110,17 +109,17 @@ _RAY_ONLY = "use a pairwise or sequential engine for it"
 
 def _server(service: str) -> dict[str, Limit]:
     return {
-        "matcher": _only({"sky"}, f"{service} matches positions only"),
-        "find": _only({"all"}, f"{service} returns every pair within the radius"),
-        "join_type": _only({"1and2"}, f"{service} returns matched pairs only"),
+        "match_method": _only({"angular-separation"}, f"{service} matches positions only"),
+        "matches": _only({"all"}, f"{service} returns every pair within the radius"),
+        "keep_rows": _only({"matched"}, f"{service} returns matched pairs only"),
         "id_join": _off(f"{service} matches positions"),
         "target_epoch": _off(f"{service} matches the catalogue positions"),
         "pm_prior": _off(f"{service} matches the catalogue positions"),
         "pairwise_epochs": _off(f"{service} matches the catalogue positions"),
         "prior_columns": _off(f"{service} has no priors"),
         "probabilistic": _off(f"{service} has no probabilistic scoring"),
-        "extra_distance_cols": _off(f"{service} has no extra distance terms"),
-        "filter_expr": _off(f"{service} filters nothing"),
+        "extra_distance_columns": _off(f"{service} has no extra distance terms"),
+        "post_match_filter": _off(f"{service} filters nothing"),
         "diagnostics": _off(f"{service} returns no candidate counts"),
         "columns": _off(f"{service} returns every column"),
         "region": _off(f"{service} matches the whole table"),
@@ -128,8 +127,16 @@ def _server(service: str) -> dict[str, Limit]:
 
 
 _LR_ASSOCIATION = _only(
-    {"sky", "skyerr", "skyellipse", "ml", "xgb", "auf", "macauff"},
-    "matcher='lr' runs torchsky's association, which searches with each pair's own gate",
+    {
+        "angular-separation",
+        "scaled-positional-errors",
+        "error-ellipse",
+        "ml",
+        "xgb",
+        "auf",
+        "macauff",
+    },
+    "match_method='likelihood-ratio' runs torchsky's association, which searches with each pair's own gate",
 )
 
 PATHS: dict[str, Path] = {
@@ -141,22 +148,25 @@ PATHS: dict[str, Path] = {
             "astropy",
             "engine='astropy'",
             "raise",
-            {"matcher": _LR_ASSOCIATION},
+            {"match_method": _LR_ASSOCIATION},
         ),
         Path(
             "ray",
             "engine='ray'",
             "raise",
-            {"matcher": _LR_ASSOCIATION},
+            {"match_method": _LR_ASSOCIATION},
         ),
         Path(
             "stilts",
             "engine='stilts'",
             "raise",
             {
-                "matcher": _only({"sky", "skyerr"}, "tmatch2 has no elliptical or scoring matcher"),
+                "match_method": _only(
+                    {"angular-separation", "scaled-positional-errors"},
+                    "tmatch2 has no elliptical or scoring matcher",
+                ),
                 "pairwise_epochs": _off("tmatch2 does not move rows per pair"),
-                "extra_distance_cols": _off("tmatch2 has no extra distance terms"),
+                "extra_distance_columns": _off("tmatch2 has no extra distance terms"),
             },
         ),
         Path(
@@ -165,23 +175,23 @@ PATHS: dict[str, Path] = {
             "raise",
             {
                 "id_join": _off("an ID join has no sky partition"),
-                "join_type": _only(
-                    {"1and2", "1or2", "all"},
+                "keep_rows": _only(
+                    {"matched", "all-sources"},
                     "the zone writer emits inner and full-outer joins",
                 ),
-                "matcher": _only(
-                    {"sky", "skyerr"},
+                "match_method": _only(
+                    {"angular-separation", "scaled-positional-errors"},
                     f"zone halos need a radial error bound, and scoring matchers need {_WHOLE}",
                 ),
-                "find": _only(
+                "matches": _only(
                     {"best", "all"},
                     "unique and mutual are one-to-one over the whole candidate set",
                 ),
                 "pairwise_epochs": _off("per-pair epochs have no zone halo"),
                 "prior_columns": _off(f"priors are {_WHOLE}"),
                 "probabilistic": _off(f"probabilistic scoring uses {_WHOLE}"),
-                "extra_distance_cols": _off(f"their z-scores use {_WHOLE}"),
-                "filter_expr": _off("it is not applied across zones"),
+                "extra_distance_columns": _off(f"their z-scores use {_WHOLE}"),
+                "post_match_filter": _off("it is not applied across zones"),
                 "diagnostics": _off("they count candidates across zones"),
             },
         ),
@@ -207,13 +217,13 @@ PATHS: dict[str, Path] = {
             "HATS-native partitioned matching",
             "reroute",
             {
-                "matcher": _only(
-                    {"sky", "skyerr", "skyellipse"},
+                "match_method": _only(
+                    {"angular-separation", "scaled-positional-errors", "error-ellipse"},
                     f"scoring matchers fit {_WHOLE}",
                 ),
                 "prior_columns": _off(f"priors are {_WHOLE}"),
                 "probabilistic": _off(f"probabilistic scoring uses {_WHOLE}"),
-                "extra_distance_cols": _off(f"their z-scores use {_WHOLE}"),
+                "extra_distance_columns": _off(f"their z-scores use {_WHOLE}"),
                 "diagnostics": _off("they count candidates over the whole catalogue"),
                 "pairwise_epochs": _off("no pixel margin bounds per-pair epoch motion yet"),
             },
@@ -225,20 +235,21 @@ PATHS: dict[str, Path] = {
             "raise",
             {
                 "id_join": _off(_RAY_ONLY),
-                "matcher": _only(
-                    {"sky", "skyerr", "skyellipse"}, f"scoring matchers need {_WHOLE}"
+                "match_method": _only(
+                    {"angular-separation", "scaled-positional-errors", "error-ellipse"},
+                    f"scoring matchers need {_WHOLE}",
                 ),
-                "find": _only({"all"}, "it enumerates every counterpart combination"),
-                "join_type": _only(FULL_OUTER_JOINS, "it writes a full-outer union"),
+                "matches": _only({"all"}, "it enumerates every counterpart combination"),
+                "keep_rows": _only({"all-sources"}, "it writes a full-outer union"),
                 "pairwise_epochs": _off("it aligns every catalogue to one target_epoch"),
                 "prior_columns": _off(_RAY_ONLY),
                 "probabilistic": _off(_RAY_ONLY),
-                "extra_distance_cols": _off(_RAY_ONLY),
-                "filter_expr": _off(_RAY_ONLY),
+                "extra_distance_columns": _off(_RAY_ONLY),
+                "post_match_filter": _off(_RAY_ONLY),
                 "diagnostics": _off(_RAY_ONLY),
                 "columns": _off("it writes every column of every catalogue"),
                 "region": _off("it joins the whole sky"),
-                "memory_budget": _off("its tasks size themselves (chunk_memory_gb)"),
+                "memory_budget": _off("its tasks size themselves (chunk_memory_gib)"),
             },
         ),
         Path(
@@ -247,15 +258,17 @@ PATHS: dict[str, Path] = {
             "raise",
             {
                 "id_join": _off(_RAY_ONLY),
-                "matcher": _only({"sky"}, "it ranks counterparts by separation"),
-                "find": _only({"best"}, "it keeps the best counterpart per survey"),
-                "join_type": _only({"all1"}, "it keeps every anchor row (a left join)"),
+                "match_method": _only(
+                    {"angular-separation"}, "it ranks counterparts by separation"
+                ),
+                "matches": _only({"best"}, "it keeps the best counterpart per survey"),
+                "keep_rows": _only({"all-from-1"}, "it keeps every anchor row (a left join)"),
                 "pm_prior": _off("its anchor cones are sized from measured motion"),
                 "pairwise_epochs": _off("it aligns every catalogue to one target_epoch"),
                 "prior_columns": _off(_RAY_ONLY),
                 "probabilistic": _off(_RAY_ONLY),
-                "extra_distance_cols": _off(_RAY_ONLY),
-                "filter_expr": _off(_RAY_ONLY),
+                "extra_distance_columns": _off(_RAY_ONLY),
+                "post_match_filter": _off(_RAY_ONLY),
                 "diagnostics": _off(_RAY_ONLY),
                 "columns": _off("it writes its own anchor-join columns"),
                 "region": _off("it joins the whole sky"),
@@ -268,8 +281,8 @@ PATHS: dict[str, Path] = {
             "raise",
             {
                 "pairwise_epochs": _off("each step matches an accumulated row, not one pair"),
-                "join_type": _only(
-                    {"1and2", "all1", "1not2", "1or2", "all"},
+                "keep_rows": _only(
+                    {"matched", "all-from-1", "unmatched-1", "all-sources"},
                     "each later catalogue is matched against the rows kept so far",
                 ),
                 "memory_budget": _off(
@@ -280,19 +293,19 @@ PATHS: dict[str, Path] = {
         ),
         Path(
             "lr-association",
-            "matcher='lr' with more than two catalogues",
+            "match_method='likelihood-ratio' with more than two catalogues",
             "raise",
             {
-                "join_type": _only(
-                    {"1and2", "all1"},
+                "keep_rows": _only(
+                    {"matched", "all-from-1"},
                     "the N-way association keeps the matched or every primary row",
                 ),
                 "prior_columns": _off(
                     "it scores with likelihood ratios; nway_match takes same-band prior_columns"
                 ),
                 "probabilistic": _off("it scores with likelihood ratios"),
-                "extra_distance_cols": _off("it scores with likelihood ratios"),
-                "filter_expr": _off("it filters no pairs"),
+                "extra_distance_columns": _off("it scores with likelihood ratios"),
+                "post_match_filter": _off("it filters no pairs"),
             },
         ),
         Path(
@@ -300,9 +313,10 @@ PATHS: dict[str, Path] = {
             "fof_match",
             "raise",
             {
-                "find": _only({"all"}, "it links every pair within the radius"),
-                "matcher": _only(
-                    {"sky", "skyerr", "skyellipse"}, "it links every pair, whatever its score"
+                "matches": _only({"all"}, "it links every pair within the radius"),
+                "match_method": _only(
+                    {"angular-separation", "scaled-positional-errors", "error-ellipse"},
+                    "it links every pair, whatever its score",
                 ),
                 "pairwise_epochs": _off("it aligns every catalogue to one target_epoch"),
                 "diagnostics": _off("it reports bundles, not candidate counts"),
@@ -342,18 +356,18 @@ _OPTION_PATHS: dict[str, frozenset[str]] = {
         (
             "no_sync",
             "force_sync",
-            "synclimit",
+            "rate_limit_rps",
             "threads",
             "cache_root",
             "fresh_after",
-            "min_free_gb",
+            "min_free_gib",
             "task_rows",
-            "chunk_memory_gb",
+            "chunk_memory_gib",
             "task_memory_scale",
         ),
         _MIRRORED,
     ),
-    **dict.fromkeys(("max_tuples", "retries"), frozenset({"ray-union"})),
+    **dict.fromkeys(("max_combinations_per_source", "retries"), frozenset({"ray-union"})),
     **dict.fromkeys(
         ("anchor_id_name", "anchor_partitions", "read_threads"),
         frozenset({"ray-anchor"}),
@@ -376,18 +390,18 @@ def spec_features(spec: MatchSpec) -> dict[str, Any]:
     """The features of one :class:`~xmatcher.matchers.MatchSpec`."""
     epoch = spec.target_epoch is not None
     return {
-        "matcher": spec.matcher,
-        "find": spec.find,
-        "join_type": spec.join_type,
+        "match_method": spec.match_method,
+        "matches": spec.matches,
+        "keep_rows": spec.keep_rows,
         "target_epoch": epoch,
-        "epoch_uncertainty": epoch and spec.matcher == "skyerr",
-        "epoch_errors": epoch and (spec.matcher != "sky" or spec.pm_prior),
+        "epoch_uncertainty": epoch and spec.match_method == "scaled-positional-errors",
+        "epoch_errors": epoch and (spec.match_method != "angular-separation" or spec.pm_prior),
         "pm_prior": spec.pm_prior,
         "pairwise_epochs": spec.pairwise_epochs,
         "prior_columns": bool(spec.prior_columns),
         "probabilistic": spec.probabilistic,
-        "extra_distance_cols": bool(spec.extra_distance_cols),
-        "filter_expr": bool(spec.filter_expr),
+        "extra_distance_columns": bool(spec.extra_distance_columns),
+        "post_match_filter": bool(spec.post_match_filter),
         "diagnostics": spec.diagnostics,
     }
 
@@ -403,7 +417,9 @@ def request_features(req: MatchRequest, *, columns: bool | None = None) -> dict[
         "probabilistic": req.spec.probabilistic or req.probabilistic,
         "id_join": req.id_join,
         "columns": bool(req.side1.columns or req.side2.columns) if columns is None else columns,
-        "region": any(value is not None for value in (req.ra, req.dec, req.radius_deg)),
+        "region": any(
+            value is not None for value in (req.cone_ra_deg, req.cone_dec_deg, req.cone_radius_deg)
+        ),
         "memory_budget": req.memory_budget_bytes is not None,
     }
 
@@ -473,7 +489,7 @@ def remote_union(sources: Iterable[CatalogueSource], params: Mapping[str, Any]) 
     from .sources import is_remote_hats_uri  # noqa: PLC0415 - sources imports this module's users
 
     if str(params.get("engine") or "auto").lower() != "auto" or any(
-        params.get(key) is not None for key in ("ra", "dec", "radius_deg")
+        params.get(key) is not None for key in ("cone_ra_deg", "cone_dec_deg", "cone_radius_deg")
     ):
         return False
     return all(

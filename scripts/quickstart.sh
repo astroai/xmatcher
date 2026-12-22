@@ -21,8 +21,8 @@ pl.DataFrame({"id": range(n), "ra": ra, "dec": dec}).write_parquet("optical.parq
 pl.DataFrame({"wid": range(100), "ra": ra[::2], "dec": [2.0001] * 100}).write_csv("infrared.csv")
 PY
 
-xmatcher match optical.parquet infrared.csv --match-radius-arcsec 1.5 -o matched.parquet
-xmatcher match optical.parquet infrared.csv --match-radius-arcsec 1.5 -o matched.parquet --plan
+xmatcher match optical.parquet infrared.csv --radius-arcsec 1.5 -o matched.parquet
+xmatcher match optical.parquet infrared.csv --radius-arcsec 1.5 -o matched.parquet --plan
 xmatcher list
 xmatcher convert matched.parquet matched.fits
 

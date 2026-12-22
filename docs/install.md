@@ -72,7 +72,7 @@ A `vos:` (VOSpace) cache or output root needs the python `vos` client
 
 The repository ships a locked [Pixi](https://pixi.sh) environment with Python
 3.13, conda-forge CPU PyTorch, HATS, Ray, CDS support, scikit-learn and CPU
-XGBoost (for `matcher="ml"` and `"xgb"`). With pip, the `ml` extra adds the
+XGBoost (for `match_method="ml"` and `"xgb"`). With pip, the `ml` extra adds the
 machine-learning matchers.
 
 ```bash

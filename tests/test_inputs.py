@@ -68,7 +68,7 @@ def test_sky_coordinates_are_matched_in_icrs(cm):
 
 def test_masked_values_are_nulls(cm):
     table = Table({"ra": MaskedColumn(RA, mask=[True, False, False]), "dec": DEC, "id": IDS})
-    out = cm.crossmatch(table, RIGHT, join_type="all1")
+    out = cm.crossmatch(table, RIGHT, keep_rows="all-from-1")
     assert out.sort("id")["rid"].to_list() == [None, 2, 3]
 
 
@@ -143,7 +143,7 @@ def test_error_columns_are_read_in_their_declared_unit(cm, caplog):
     near = RIGHT.with_columns(pl.col("dec") + 0.7 / 3600)
     errors = {"ra": RA * u.deg, "dec": DEC * u.deg, "e": [100.0, 200.0, 300.0] * u.mas}
     options = {
-        "matcher": "skyerr",
+        "match_method": "scaled-positional-errors",
         "ra_err_column_1": "e",
         "dec_err_column_1": "e",
         "default_pos_error_arcsec_2": 0.05,
@@ -176,7 +176,7 @@ def test_the_units_of_a_fits_table_are_read(cm, tmp_path):
     table = Table({"ra": RA * u.deg, "dec": DEC * u.deg, "e": [100.0, 200.0, 300.0] * u.mas})
     table.write(tmp_path / "errors.fits")
     options = {
-        "matcher": "skyerr",
+        "match_method": "scaled-positional-errors",
         "ra_err_column_1": "e",
         "dec_err_column_1": "e",
         "default_pos_error_arcsec_2": 0.05,

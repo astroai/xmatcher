@@ -173,7 +173,7 @@ root: the `collection.properties` file names the primary table
 Sizes are large: the mirror's file list for the Euclid tree is 118 files (114
 pixel parts) totalling **344.6 GiB**; the bucket itself holds 123 objects
 (also skymaps, line counts and checksums, which are not mirrored). Gaia DR3 is
-~712 GiB. Check the free-space floor (`XMATCHER_MIN_FREE_GB`, default 10 GiB)
+~712 GiB. Check the free-space floor (`XMATCHER_MIN_FREE_GIB`, default 10 GiB)
 before syncing one of these.
 
 Their `partition_info.csv` carries only `Norder,Dir,Npix,count` — no `file_loc`

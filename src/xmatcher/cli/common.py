@@ -94,7 +94,7 @@ def new_parser(prog: str, **kwargs) -> argparse.ArgumentParser:
     """An ``ArgumentParser`` for one subcommand.
 
     Abbreviated long options are refused: a prefix such as ``--match-radius``
-    would otherwise be a hidden second spelling of ``--match-radius-arcsec``.
+    would otherwise be a hidden second spelling of ``--radius-arcsec``.
     """
     kwargs.setdefault("formatter_class", argparse.RawDescriptionHelpFormatter)
     return Parser(prog=prog, allow_abbrev=False, **kwargs)

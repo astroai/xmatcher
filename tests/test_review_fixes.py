@@ -276,7 +276,7 @@ def test_sizeless_listing_never_adopts_an_unrecorded_partition(tmp_path: Path, m
     monkeypatch.setattr(mirror, "_remote_hats_listing", lambda *_a, **_k: listing)
     fetched: list[str] = []
     monkeypatch.setattr(mirror, "_http_request", _fetch_parquet(fetched))
-    mirror.sync_catalogue(_remote_src(), output_dir=out, rate_limit_rps=0.0, min_free_gb=0.0)
+    mirror.sync_catalogue(_remote_src(), output_dir=out, rate_limit_rps=0.0, min_free_gib=0.0)
     assert any(url.endswith(rel) for url in fetched)
     assert pl.read_parquet(out / rel)["ra"].to_list() == [1.0]
 
@@ -304,7 +304,7 @@ def test_sizeless_listing_adopts_files_fetched_under_its_own_generation(
     fetched: list[str] = []
     monkeypatch.setattr(mirror, "_http_request", _fetch_parquet(fetched))
     stats = mirror.sync_catalogue(
-        _remote_src(), output_dir=out, rate_limit_rps=0.0, min_free_gb=0.0
+        _remote_src(), output_dir=out, rate_limit_rps=0.0, min_free_gib=0.0
     )
     assert not any(url.endswith(rel) for url in fetched)
     assert stats.files_skipped == 1
@@ -327,10 +327,10 @@ def test_output_dir_holding_another_catalogue_is_refused(tmp_path: Path, monkeyp
     fetched: list[str] = []
     monkeypatch.setattr(mirror, "_http_request", _fetch_parquet(fetched))
     with pytest.raises(CrossMatchError, match="holds a mirror of https://other.test/cat"):
-        mirror.sync_catalogue(_remote_src(), output_dir=out, rate_limit_rps=0.0, min_free_gb=0.0)
+        mirror.sync_catalogue(_remote_src(), output_dir=out, rate_limit_rps=0.0, min_free_gib=0.0)
     assert fetched == []
     mirror.sync_catalogue(
-        _remote_src(), output_dir=out, rate_limit_rps=0.0, min_free_gb=0.0, force=True
+        _remote_src(), output_dir=out, rate_limit_rps=0.0, min_free_gib=0.0, force=True
     )
     record = json.loads((out / "sync.json").read_text())
     assert record["source"] == "https://example.test/cat"

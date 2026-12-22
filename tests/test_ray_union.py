@@ -213,8 +213,8 @@ def test_union_plan_rejects_missing_partitions_for_nonempty_hats(tmp_path: Path)
             [source],
             sep_arcsec=2.0,
             task_rows=1000,
-            chunk_memory_gb=1.0,
-            max_tuples=100,
+            chunk_memory_gib=1.0,
+            max_combinations_per_source=100,
             out_dir=str(tmp_path / "never-started"),
         )
 
@@ -403,7 +403,7 @@ def test_ray_union_matches_brute_force_oracle(tmp_path: Path) -> None:
         [src_a, src_b],
         sep_arcsec=30.0,
         output_file=str(out),
-        max_tuples=100_000,
+        max_combinations_per_source=100_000,
     )
 
     df = _read_output(out)
@@ -631,7 +631,7 @@ def test_block_combos_gates_rows_with_lower_indexed_mate() -> None:
             (np.array([0.0010]), np.array([0.0])),  # catalogue 3 (higher)
         ],
         radius,
-        max_tuples=10_000,
+        max_combinations_per_source=10_000,
         centre_label=2,
         cat_labels=[1, 3],
         centre_cat=1,
@@ -647,7 +647,7 @@ def test_block_combos_gates_rows_with_lower_indexed_mate() -> None:
             (np.array([0.0010]), np.array([0.0])),
         ],
         radius,
-        max_tuples=10_000,
+        max_combinations_per_source=10_000,
         centre_label=2,
         cat_labels=[1, 3],
         centre_cat=1,
@@ -658,9 +658,9 @@ def test_block_combos_gates_rows_with_lower_indexed_mate() -> None:
 
 
 def test_max_tuples_cap_full_product_under_cap_and_sep_cut() -> None:
-    """max_tuples truncation: (1) products below the cap must emit EVERY
+    """max_combinations_per_source truncation: (1) products below the cap must emit EVERY
     combo (a per-partner pow-root cap dropped valid
-    combos at max_tuples=10_000); (2) above the cap, the cut is by
+    combos at max_combinations_per_source=10_000); (2) above the cap, the cut is by
     separation, not pool index."""
     n = 40
     ra = (0.00002 * np.arange(n)).round(9)  # 0.072" spacing, 2.9" span
@@ -675,7 +675,7 @@ def test_max_tuples_cap_full_product_under_cap_and_sep_cut() -> None:
         np.array([0], dtype=np.int64),
         [(ra, dec), (np.array([], dtype=float), np.array([], dtype=float))],
         radius,
-        max_tuples=10_000,
+        max_combinations_per_source=10_000,
         centre_label=1,
         cat_labels=[2, 3],
     )
@@ -690,7 +690,7 @@ def test_max_tuples_cap_full_product_under_cap_and_sep_cut() -> None:
         np.array([0], dtype=np.int64),
         [(ra, dec), (np.array([], dtype=float), np.array([], dtype=float))],
         radius,
-        max_tuples=10,
+        max_combinations_per_source=10,
         centre_label=1,
         cat_labels=[2, 3],
     )
@@ -705,7 +705,7 @@ def test_max_tuples_cap_full_product_under_cap_and_sep_cut() -> None:
             np.array([0], dtype=np.int64),
             [(ra, dec)],
             radius,
-            max_tuples=10,
+            max_combinations_per_source=10,
             centre_label=1,
             cat_labels=[2],
             block_label="test chunk",
@@ -807,8 +807,8 @@ def test_union_counts_centre_rows_with_several_mates(tmp_path: Path) -> None:
         sources,
         sep_arcsec=1.0,
         task_rows=100,
-        chunk_memory_gb=1.0,
-        max_tuples=10,
+        chunk_memory_gib=1.0,
+        max_combinations_per_source=10,
         out_dir=str(tmp_path / "out"),
     )
     result = ray_union._run_chunk(plan, plan.chunks[0])
@@ -965,7 +965,7 @@ def test_union_mixed_orders_oracle(tmp_path: Path) -> None:
         [src_a, src_b, src_c],
         sep_arcsec=60.0,
         output_file=str(out),
-        max_tuples=100_000,
+        max_combinations_per_source=100_000,
     )
     df = _read_output(out)
     _assert_matches_oracle(_ray_rows3(df), _oracle_union3(a, b, c, 60.0))
@@ -1021,7 +1021,7 @@ def test_union_ring_input_converted(tmp_path: Path) -> None:
         [src_a, src_b],
         sep_arcsec=60.0,
         output_file=str(out),
-        max_tuples=100_000,
+        max_combinations_per_source=100_000,
     )
 
     df = _read_output(out)
@@ -1068,7 +1068,7 @@ def test_ray_init_without_address_starts_private_local_cluster(tmp_path: Path, m
             [a, b],
             sep_arcsec=60.0,
             output_file=str(out),
-            max_tuples=100_000,
+            max_combinations_per_source=100_000,
         )
         assert [call["address"] for call in calls] == ["local"]
         result = _read_output(out)
@@ -1168,7 +1168,7 @@ def test_union_output_dir_convention_for_deep_pixels(tmp_path: Path) -> None:
         [src_a, src_b],
         sep_arcsec=5.0,
         output_file=str(out),
-        max_tuples=1_000,
+        max_combinations_per_source=1_000,
     )
 
     files = sorted(out.rglob("Npix=*.parquet"))
@@ -1190,12 +1190,12 @@ def test_union_output_dir_convention_for_deep_pixels(tmp_path: Path) -> None:
     assert hats.read_hats(out).get_healpix_pixels(), "output must be readable"
 
 
-@pytest.mark.parametrize("matcher", ["skyerr", "skyellipse"])
-def test_ray_union_skyerr_and_skyellipse(tmp_path: Path, matcher: str) -> None:
-    """ray_union_match with matcher='skyerr' and 'skyellipse' filters pairs by
+@pytest.mark.parametrize("match_method", ["scaled-positional-errors", "error-ellipse"])
+def test_ray_union_skyerr_and_skyellipse(tmp_path: Path, match_method: str) -> None:
+    """ray_union_match with match_method='scaled-positional-errors' and 'error-ellipse' filters pairs by
     per-row N-sigma / 2-D Mahalanobis distance."""
-    # Row 0: 0.45" apart with ~1.0" errors -> matches under max_error=1.0
-    # Row 1: 0.80" apart with tiny 0.05" errors -> rejected under max_error=1.0
+    # Row 0: 0.45" apart with ~1.0" errors -> matches under max_normalized_offset=1.0
+    # Row 1: 0.80" apart with tiny 0.05" errors -> rejected under max_normalized_offset=1.0
     a = pl.DataFrame(
         {
             "id": ["a0", "a1"],
@@ -1216,15 +1216,15 @@ def test_ray_union_skyerr_and_skyellipse(tmp_path: Path, matcher: str) -> None:
             "corr": [0.0, 0.0],
         }
     )
-    src_a = dataclasses_replace_err(_catalogue(tmp_path / f"a_{matcher}", "a", a))
-    src_b = dataclasses_replace_err(_catalogue(tmp_path / f"b_{matcher}", "b", b))
-    out = tmp_path / f"out_{matcher}.hats"
+    src_a = dataclasses_replace_err(_catalogue(tmp_path / f"a_{match_method}", "a", a))
+    src_b = dataclasses_replace_err(_catalogue(tmp_path / f"b_{match_method}", "b", b))
+    out = tmp_path / f"out_{match_method}.hats"
     ray_union.ray_union_match(
         [src_a, src_b],
         sep_arcsec=2.0,
         output_file=str(out),
-        matcher=matcher,
-        max_error=1.0,
+        match_method=match_method,
+        max_normalized_offset=1.0,
     )
     df = _read_output(out)
     # a0+b0 matched ("1+2"), a1 ("1") and b1 ("2") stayed unmatched singletons
@@ -1390,8 +1390,8 @@ def test_dense_block_is_split_to_fit_the_task_estimate(tmp_path: Path, monkeypat
             sources,
             sep_arcsec=2.0,
             task_rows=10_000,
-            chunk_memory_gb=1.0,
-            max_tuples=100,
+            chunk_memory_gib=1.0,
+            max_combinations_per_source=100,
             out_dir=str(out),
         )
         (chunk,) = [c for c in plan.chunks if c.center == 0]
@@ -1420,20 +1420,20 @@ def test_dense_block_is_split_to_fit_the_task_estimate(tmp_path: Path, monkeypat
 def test_union_refuses_a_budget_below_one_output_block(tmp_path: Path) -> None:
     """Each task's estimate includes one output block, so a budget that
     cannot hold it is refused while planning, before any task runs."""
-    with pytest.raises(CrossMatchError, match="--chunk-memory-gb"):
+    with pytest.raises(CrossMatchError, match="--chunk-memory-gib"):
         ray_union.build_union_plan(
             _dense_pair(tmp_path),
             sep_arcsec=2.0,
             task_rows=10_000,
-            chunk_memory_gb=1e-5,
-            max_tuples=10_000,
+            chunk_memory_gib=1e-5,
+            max_combinations_per_source=10_000,
             out_dir=str(tmp_path / "out"),
         )
 
 
 def test_union_reserves_each_tasks_own_estimate(tmp_path: Path, monkeypatch) -> None:
     """Every task reserves the worker baseline plus its own data estimate
-    (not a flat --chunk-memory-gb), and a task no worker can hold stops the
+    (not a flat --chunk-memory-gib), and a task no worker can hold stops the
     run before anything is submitted."""
     from xmatcher import ray_cluster
 
@@ -1547,8 +1547,10 @@ def test_ray_union_reads_coordinate_names_from_hats_properties(tmp_path: Path) -
     assert sorted(union["_src_cats"].to_list()) == ["1", "1+2", "2"]
 
 
-@pytest.mark.parametrize("matcher", ["skyerr", "skyellipse"])
-def test_ray_union_error_matchers_never_exceed_the_radius(tmp_path: Path, matcher: str) -> None:
+@pytest.mark.parametrize("match_method", ["scaled-positional-errors", "error-ellipse"])
+def test_ray_union_error_matchers_never_exceed_the_radius(
+    tmp_path: Path, match_method: str
+) -> None:
     """sep_arcsec is the hard ceiling, as in the serial engines: 10" errors do
     not merge a pair 5" apart at a 1" radius."""
     row = {"id": ["a0"], "ra": [10.0], "dec": [0.0], "rae": [10.0], "dee": [10.0], "corr": [0.0]}
@@ -1558,7 +1560,11 @@ def test_ray_union_error_matchers_never_exceed_the_radius(tmp_path: Path, matche
     src_b = dataclasses_replace_err(_catalogue(tmp_path / "b", "b", b))
     out = tmp_path / "out.hats"
     ray_union.ray_union_match(
-        [src_a, src_b], sep_arcsec=1.0, output_file=str(out), matcher=matcher, max_error=3.0
+        [src_a, src_b],
+        sep_arcsec=1.0,
+        output_file=str(out),
+        match_method=match_method,
+        max_normalized_offset=3.0,
     )
     assert sorted(_read_output(out)["_src_cats"].to_list()) == ["1", "2"]
 
@@ -1573,6 +1579,10 @@ def test_ray_union_skyellipse_merges_a_close_pair_across_the_pole(tmp_path: Path
     src_b = dataclasses_replace_err(_catalogue(tmp_path / "b", "b", b))
     out = tmp_path / "out.hats"
     ray_union.ray_union_match(
-        [src_a, src_b], sep_arcsec=5.0, output_file=str(out), matcher="skyellipse", max_error=1.5
+        [src_a, src_b],
+        sep_arcsec=5.0,
+        output_file=str(out),
+        match_method="error-ellipse",
+        max_normalized_offset=1.5,
     )
     assert _read_output(out)["_src_cats"].to_list() == ["1+2"]

@@ -33,7 +33,7 @@ from .discovery import (
 from .exceptions import ConfigError, CrossMatchError, InputError
 from .hats_registry import resolve_hats_short_name
 from .inputs import ACCEPTED, read_table, use_units
-from .side_options import SIDE_SOURCE_OPTIONS
+from .options import SIDE_SOURCE_OPTIONS
 from .sources import ASTROMETRIC_COVARIANCE_KEYS, CatalogueSource, is_remote_hats_uri
 from .user_config import bundled_config_path, load_merged_config
 
@@ -90,7 +90,7 @@ _SOURCE_METADATA_KEYS = frozenset(SIDE_SOURCE_OPTIONS) | {
 
 # The settings of the configuration's ``cache:`` block.
 _CACHE_KEYS = frozenset(
-    {"root", "replica_roots", "community_roots", "rate_limit_rps", "min_free_gb"}
+    {"root", "replica_roots", "community_roots", "rate_limit_rps", "min_free_gib"}
 )
 
 

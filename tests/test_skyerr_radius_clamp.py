@@ -1,4 +1,4 @@
-"""Cross-engine skyerr pre-query clamp: corrupt σ must not explode search radius."""
+"""Cross-engine scaled-positional-errors pre-query clamp: corrupt σ must not explode search radius."""
 
 from __future__ import annotations
 
@@ -54,7 +54,12 @@ def _frames():
 
 def test_fast_skyerr_clamp_survives_corrupt_sigma():
     left, right, left_src, right_src = _frames()
-    spec = MatchSpec(matcher="skyerr", max_error=5.0, radius_arcsec=2.0, find="all")
+    spec = MatchSpec(
+        match_method="scaled-positional-errors",
+        max_normalized_offset=5.0,
+        radius_arcsec=2.0,
+        matches="all",
+    )
     l_idx, r_idx, seps = _local_match(left, right, left_src, right_src, spec)
     assert len(l_idx) >= 1
     assert float(np.max(seps)) <= 2.0 + 1e-6
@@ -63,7 +68,12 @@ def test_fast_skyerr_clamp_survives_corrupt_sigma():
 def test_torchsky_skyerr_clamp_survives_corrupt_sigma():
     pytest.importorskip("torchsky")
     left, right, left_src, right_src = _frames()
-    spec = MatchSpec(matcher="skyerr", max_error=5.0, radius_arcsec=2.0, find="all")
+    spec = MatchSpec(
+        match_method="scaled-positional-errors",
+        max_normalized_offset=5.0,
+        radius_arcsec=2.0,
+        matches="all",
+    )
     l_idx, r_idx, seps = _torchsky_match(left, right, left_src, right_src, spec)
     assert len(l_idx) >= 1
     assert float(np.max(seps)) <= 2.0 + 1e-6

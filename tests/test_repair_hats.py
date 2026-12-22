@@ -126,7 +126,7 @@ def test_repair_string_photometry_vector_and_scalar_sentinels(tmp_path: Path) ->
         threshold=100,
     )
     # Raw tree fails Layer 1 due to string-typed photometry.
-    raw_qa = qa_hats(src, tmp_path / "qa_raw", id_cols=["TILE_ID", "NUMBER"])
+    raw_qa = qa_hats(src, tmp_path / "qa_raw", id_columns=["TILE_ID", "NUMBER"])
     assert raw_qa["layers"]["layer1_structure"]["verdict"] == "FAIL"
 
     staged = tmp_path / "jplus_staged"
@@ -170,7 +170,7 @@ def test_repair_string_photometry_vector_and_scalar_sentinels(tmp_path: Path) ->
     # Repaired tree passes ALL 6 QA layers!
     _chmod_tree(staged, 0o755, 0o644)
     qa_rep = qa_hats(
-        staged, tmp_path / "qa_rep", id_cols=["TILE_ID", "NUMBER"], expect_acl="public"
+        staged, tmp_path / "qa_rep", id_columns=["TILE_ID", "NUMBER"], expect_acl="public"
     )
     assert qa_rep["overall_verdict"] == "PASS", qa_rep["layers"]
 
@@ -210,7 +210,7 @@ def test_deduplicate_hats_tree_within_and_cross_partition(tmp_path: Path) -> Non
     assert "hats_coordinate_epoch=J2016.0" in props_txt
 
     _chmod_tree(staged, 0o755, 0o644)
-    qa_rep = qa_hats(staged, tmp_path / "qa_dedup", id_cols=["source_id"], expect_acl="public")
+    qa_rep = qa_hats(staged, tmp_path / "qa_dedup", id_columns=["source_id"], expect_acl="public")
     assert qa_rep["overall_verdict"] == "PASS", qa_rep["layers"]
 
 
@@ -310,7 +310,7 @@ def test_repair_partitions_surgical_only_rewrites_affected_files(tmp_path: Path)
     assert (backup_dir / p1.relative_to(tree)).is_file()
 
     _chmod_tree(tree, 0o755, 0o644)
-    qa_rep = qa_hats(tree, tmp_path / "qa_surgical", id_cols=["object_id"], expect_acl="public")
+    qa_rep = qa_hats(tree, tmp_path / "qa_surgical", id_columns=["object_id"], expect_acl="public")
     assert qa_rep["overall_verdict"] == "PASS", qa_rep["layers"]
 
 
@@ -785,7 +785,7 @@ def test_surgical_repair_keeps_the_exact_arrow_and_parquet_schema(
     assert pq.ParquetFile(p0).schema.equals(pq.ParquetFile(p1).schema)
     assert pq.ParquetFile(p0).metadata.format_version == "1.0"
     _chmod_tree(tree, 0o755, 0o644)
-    qa_rep = qa_hats(tree, tmp_path / "qa_strict", id_cols=["object_id"], expect_acl="public")
+    qa_rep = qa_hats(tree, tmp_path / "qa_strict", id_columns=["object_id"], expect_acl="public")
     assert qa_rep["overall_verdict"] == "PASS", qa_rep["layers"]
 
 

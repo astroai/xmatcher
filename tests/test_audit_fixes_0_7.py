@@ -39,7 +39,9 @@ def test_pairwise_union_writes_hats_with_second_catalogue_rows(
     pytest.importorskip("cdshealpix")
     a, b, _ = three_catalogues
     out = tmp_path / "u2.hats"
-    CrossMatch().crossmatch(str(a), str(b), radius_arcsec=1.0, join_type="1or2", output_file=out)
+    CrossMatch().crossmatch(
+        str(a), str(b), radius_arcsec=1.0, keep_rows="all-sources", output_file=out
+    )
     back = _read_hats(out, tmp_path).sort("_union_ra")
     assert back.height == 3
     assert back["bid"].to_list() == [7, None, 8]
@@ -56,7 +58,7 @@ def test_multi_catalogue_union_writes_hats_with_every_row(
     CrossMatch().crossmatch_multi(
         [str(p) for p in three_catalogues],
         radius_arcsec=1.0,
-        join_type="1or2",
+        keep_rows="all-sources",
         output_file=out,
     )
     back = _read_hats(out, tmp_path).sort("_union_ra")
@@ -108,7 +110,8 @@ def _sky_pair(tmp_path: Path) -> tuple[Path, Path]:
 
 
 @pytest.mark.parametrize(
-    "matcher_kwargs", [{"extra_distance_cols": {"mag": 1.0}}, {"filter_expr": "mag_2 > 0"}, {}]
+    "matcher_kwargs",
+    [{"extra_distance_columns": {"mag": 1.0}}, {"post_match_filter": "mag_2 > 0"}, {}],
 )
 def test_auto_never_picks_stilts_even_when_installed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, matcher_kwargs: dict
@@ -141,7 +144,7 @@ def test_explicit_stilts_still_refuses_an_unsupported_request(
             str(right),
             engine="stilts",
             radius_arcsec=1.0,
-            extra_distance_cols={"mag": 1.0},
+            extra_distance_columns={"mag": 1.0},
         )
 
 
@@ -155,7 +158,7 @@ def test_extra_distance_cols_pick_the_photometric_counterpart(tmp_path: Path, en
         str(right),
         engine=engine,
         radius_arcsec=1.0,
-        extra_distance_cols={"mag": 1.0},
+        extra_distance_columns={"mag": 1.0},
     )
     assert ranked["rid"].to_list() == [200]
 
@@ -187,7 +190,9 @@ def test_union_with_hats_inputs_uses_their_declared_position_columns(tmp_path: P
         "DEJ2000",
     )
     pair = tmp_path / "pair.hats"
-    CrossMatch().crossmatch(str(a), str(b), radius_arcsec=1.0, join_type="1or2", output_file=pair)
+    CrossMatch().crossmatch(
+        str(a), str(b), radius_arcsec=1.0, keep_rows="all-sources", output_file=pair
+    )
     back = _read_hats(pair, tmp_path).sort("_union_ra")
     assert back.select("_union_ra", "_union_dec").rows() == [(10.0, 0.0), (20.0, 1.0), (50.0, 5.0)]
 
@@ -207,7 +212,9 @@ def test_right_only_join_with_differently_named_columns_writes_hats(tmp_path: Pa
         b
     )
     out = tmp_path / "only2.hats"
-    CrossMatch().crossmatch(str(a), str(b), radius_arcsec=1.0, join_type="2not1", output_file=out)
+    CrossMatch().crossmatch(
+        str(a), str(b), radius_arcsec=1.0, keep_rows="unmatched-2", output_file=out
+    )
     back = _read_hats(out, tmp_path)
     assert back["bid"].to_list() == [8]
     assert back.select("RA_ICRS", "DE_ICRS").rows() == [(50.0, 5.0)]
@@ -238,7 +245,7 @@ def test_trailing_slash_hats_output_gets_union_positions(
     a, b, _ = three_catalogues
     out = tmp_path / "slash.hats"
     CrossMatch().crossmatch(
-        str(a), str(b), radius_arcsec=1.0, join_type="1or2", output_file=f"{out}/"
+        str(a), str(b), radius_arcsec=1.0, keep_rows="all-sources", output_file=f"{out}/"
     )
     assert _read_hats(out, tmp_path).height == 3
 

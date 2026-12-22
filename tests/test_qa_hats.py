@@ -159,13 +159,13 @@ def test_qa_hats_full_pass_with_gaia_ref_and_cli(tmp_path: Path) -> None:
             str(target_dir),
             "--output-dir",
             str(out_dir),
-            "--id-cols",
+            "--id-columns",
             "objID",
-            "--phot-cols",
+            "--phot-columns",
             "rmag",
-            "--err-cols",
+            "--err-columns",
             "ra_error,dec_error",
-            "--epoch-col",
+            "--epoch-column",
             "epochMean",
             "--epoch-format",
             "mjd",
@@ -225,7 +225,7 @@ def test_qa_hats_detects_string_photometry_jplus_style(tmp_path: Path) -> None:
         }
     )
     tree = _write_hats_v1(tmp_path / "jplus_bad", df, survey_id="TILE_ID NUMBER", threshold=100)
-    report = qa_hats(tree, tmp_path / "qa_jplus", id_cols=["TILE_ID", "NUMBER"])
+    report = qa_hats(tree, tmp_path / "qa_jplus", id_columns=["TILE_ID", "NUMBER"])
     assert report["overall_verdict"] == "FAIL"
     l1 = report["layers"]["layer1_structure"]
     assert l1["verdict"] == "FAIL"
@@ -313,8 +313,8 @@ def test_qa_hats_detects_flipped_pm_sign(tmp_path: Path) -> None:
     report = qa_hats(
         target_flipped,
         tmp_path / "qa_flipped",
-        id_cols=["objID"],
-        epoch_col="epochMean",
+        id_columns=["objID"],
+        epoch_column="epochMean",
         epoch_format="mjd",
         gaia_ref=gaia_dir,
     )
@@ -360,9 +360,9 @@ def test_qa_hats_detects_duplicate_ids_and_non_pd_cov_and_ps1_ndet(tmp_path: Pat
     report = qa_hats(
         tree,
         tmp_path / "qa_ps1",
-        id_cols=["objID"],
-        phot_cols=["gMeanPSFMag"],
-        err_cols=["gMeanPSFMagErr"],
+        id_columns=["objID"],
+        phot_columns=["gMeanPSFMag"],
+        err_columns=["gMeanPSFMagErr"],
         ps1_ndet_audit=True,
     )
     assert report["layers"]["layer3_keys"]["verdict"] == "FAIL"
@@ -403,7 +403,7 @@ def test_qa_hats_zero_ivar_is_no_measurement_but_negative_ivar_warns(tmp_path: P
     tree = _write_hats_v1(tmp_path / "ivar", df, survey_id="objID", threshold=100)
     errs = ["FLUX_IVAR_G", "FLUX_IVAR_R", "FLUX_G_ERR"]
     rep = qa_hats(
-        tree, tmp_path / "qa_ivar", id_cols=["objID"], phot_cols=["FLUX_G"], err_cols=errs
+        tree, tmp_path / "qa_ivar", id_columns=["objID"], phot_columns=["FLUX_G"], err_columns=errs
     )
     l5 = rep["layers"]["layer5_photometry"]
     ev = l5["errors_and_ivars"]
@@ -510,8 +510,8 @@ def test_qa_hats_ra_zero_wrap_pm_sign_and_cross_partition_dup_ids(tmp_path: Path
     report = qa_hats(
         target_dir,
         tmp_path / "qa_wrap",
-        id_cols=["objID"],
-        epoch_col="epoch_jy",
+        id_columns=["objID"],
+        epoch_column="epoch_jy",
         epoch_format="jyear",
         gaia_ref=gaia_dir,
     )
@@ -553,8 +553,8 @@ def test_qa_hats_unknown_epoch_warns_and_cli_epoch_override_passes(tmp_path: Pat
     rep_warn = qa_hats(
         target_dir,
         tmp_path / "qa_no_ep",
-        id_cols=["objID"],
-        phot_cols=["rmag"],
+        id_columns=["objID"],
+        phot_columns=["rmag"],
         gaia_ref=gaia_dir,
     )
     l4 = rep_warn["layers"]["layer4_astrometry"]
@@ -571,9 +571,9 @@ def test_qa_hats_unknown_epoch_warns_and_cli_epoch_override_passes(tmp_path: Pat
             str(target_dir),
             "--output-dir",
             str(out_cli),
-            "--id-cols",
+            "--id-columns",
             "objID",
-            "--phot-cols",
+            "--phot-columns",
             "rmag",
             "--epoch",
             "2005.0",
@@ -617,8 +617,8 @@ def test_qa_hats_auto_phot_excludes_non_mag_and_ps1_ndet_ignores_npt(tmp_path: P
         }
     )
     tree = _write_hats_v1(tmp_path / "ps1_auto", df, survey_id="objID", threshold=100)
-    # Run WITHOUT --phot-cols so auto-detection & --ps1-ndet-audit are exercised.
-    rep = qa_hats(tree, tmp_path / "qa_ps1_auto", id_cols=["objID"], ps1_ndet_audit=True)
+    # Run WITHOUT --phot-columns so auto-detection & --ps1-ndet-audit are exercised.
+    rep = qa_hats(tree, tmp_path / "qa_ps1_auto", id_columns=["objID"], ps1_ndet_audit=True)
     l5 = rep["layers"]["layer5_photometry"]
     phot_keys = set(l5["photometry"].keys())
     assert "gMeanPSFMag" in phot_keys
@@ -774,7 +774,7 @@ def test_epoch_format_is_not_fixed_by_a_batch_without_epochs(tmp_path: Path) -> 
         if i:
             frame = frame.with_columns(pl.lit(58000.0).alias("obs_time"))  # MJD 2017.8
         frame.write_parquet(path)
-    l4 = qa_hats(tree, tmp_path / "qa", epoch_col="obs_time")["layers"]["layer4_astrometry"]
+    l4 = qa_hats(tree, tmp_path / "qa", epoch_column="obs_time")["layers"]["layer4_astrometry"]
     assert l4["epoch"]["epoch_format"] == "mjd"
     assert l4["epoch"]["out_of_1900_2100"] == 0
 
@@ -872,7 +872,7 @@ def test_photometric_error_columns_are_not_positional_errors(tmp_path: Path) -> 
     n = 40
     df = _spread_frame(n, FLUX_G=np.full(n, 12.5), FLUX_IVAR_G=np.full(n, 3.0))
     tree = _write_hats_v1(tmp_path / "t", df, threshold=100)
-    rep = qa_hats(tree, tmp_path / "qa", phot_cols=["FLUX_G"], err_cols=["FLUX_IVAR_G"])
+    rep = qa_hats(tree, tmp_path / "qa", phot_columns=["FLUX_G"], err_columns=["FLUX_IVAR_G"])
     l4 = rep["layers"]["layer4_astrometry"]
     assert l4["positional_errors"] == {}
     assert l4["verdict"] != "FAIL", l4["issues"]
@@ -917,9 +917,9 @@ def test_gaia_check_thresholds_come_from_the_config(tmp_path: Path) -> None:
 
     gaia_dir, target_dir = _make_gaia_and_target(tmp_path)
     kw: dict[str, Any] = {
-        "id_cols": ["objID"],
-        "phot_cols": ["rmag"],
-        "epoch_col": "epochMean",
+        "id_columns": ["objID"],
+        "phot_columns": ["rmag"],
+        "epoch_column": "epochMean",
         "epoch_format": "mjd",
         "gaia_ref": gaia_dir,
     }
@@ -978,9 +978,9 @@ def test_colour_locus_moves_gaia_to_each_rows_epoch(tmp_path: Path) -> None:
     rep = qa_hats(
         target_dir,
         tmp_path / "qa",
-        id_cols=["objID"],
-        phot_cols=["rmag"],
-        epoch_col="obs_epoch",
+        id_columns=["objID"],
+        phot_columns=["rmag"],
+        epoch_column="obs_epoch",
         epoch_format="jyear",
         gaia_ref=gaia_dir,
     )
@@ -1059,13 +1059,13 @@ def test_positions_stored_as_text_fail_without_stopping(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "options, message",
     [
-        ({"id_cols": ["sorce_id"]}, "id_cols .*sorce_id. Did you mean: source_id"),
-        ({"phot_cols": ["nomag"]}, "phot_cols"),
-        ({"err_cols": ["noerr"]}, "err_cols"),
+        ({"id_columns": ["sorce_id"]}, "id_columns .*sorce_id. Did you mean: source_id"),
+        ({"phot_columns": ["nomag"]}, "phot_columns"),
+        ({"err_columns": ["noerr"]}, "err_columns"),
         ({"column_kinds": {"nomag": "mag"}}, "column_kinds"),
-        ({"epoch_col": "nomjd"}, "epoch_col"),
-        ({"ra_col": "RA"}, "ra_col"),
-        ({"epoch_col": "name"}, "'name', which holds .*string.*, not numbers"),
+        ({"epoch_column": "nomjd"}, "epoch_column"),
+        ({"ra_column": "RA"}, "ra_column"),
+        ({"epoch_column": "name"}, "'name', which holds .*string.*, not numbers"),
         ({"column_kinds": {"name": "pos_error_mas"}}, "not numbers"),
     ],
 )
@@ -1152,12 +1152,12 @@ def test_old_epochs_and_large_positional_errors_do_not_fail(tmp_path: Path) -> N
     tree = _quadrants(
         tmp_path / "plates", epoch=[1953.2] * 40, ra_error=[25_000.0] * 40, dec_error=[3e4] * 40
     )
-    layer = qa_hats(tree, epoch_col="epoch")["layers"]["layer4_astrometry"]
+    layer = qa_hats(tree, epoch_column="epoch")["layers"]["layer4_astrometry"]
     assert layer["epoch"]["out_of_1900_2100"] == 0
     assert layer["verdict"] == "WARN"
     assert any("--column-kind" in w for w in layer["warnings"])
     kinds = {"ra_error": "pos_error_mas", "dec_error": "pos_error_mas"}
-    layer = qa_hats(tree, epoch_col="epoch", column_kinds=kinds)["layers"]["layer4_astrometry"]
+    layer = qa_hats(tree, epoch_column="epoch", column_kinds=kinds)["layers"]["layer4_astrometry"]
     assert layer["verdict"] == "PASS", layer
 
 
@@ -1168,7 +1168,7 @@ def test_a_guessed_identifier_that_repeats_warns(tmp_path: Path) -> None:
         _rewrite(file, lambda d: d.drop("source_id"))
     layer = qa_hats(tree)["layers"]["layer3_keys"]
     assert (layer["id_columns"], layer["verdict"]) == (["object_id"], "WARN")
-    assert qa_hats(tree, id_cols=["object_id"])["layer_verdicts"]["layer3_keys"] == "FAIL"
+    assert qa_hats(tree, id_columns=["object_id"])["layer_verdicts"]["layer3_keys"] == "FAIL"
 
 
 def test_sampling_says_what_the_duplicate_check_did_not_see(tmp_path: Path) -> None:

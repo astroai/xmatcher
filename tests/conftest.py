@@ -22,9 +22,9 @@ def _isolate_disk_headroom(monkeypatch: pytest.MonkeyPatch) -> None:
     The production sync/union guard defaults to 10 GiB, but CI runners and
     small volumes can sit below that; failing every mirror test there would
     test the runner, not the code.  Tests that exercise the guard pass
-    ``min_free_gb`` explicitly, so the default is disabled for the suite.
+    ``min_free_gib`` explicitly, so the default is disabled for the suite.
     """
-    monkeypatch.setenv("XMATCHER_MIN_FREE_GB", "0")
+    monkeypatch.setenv("XMATCHER_MIN_FREE_GIB", "0")
 
 
 @pytest.fixture(autouse=True)

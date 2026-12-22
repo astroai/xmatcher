@@ -882,7 +882,7 @@ def deduplicate_hats_tree(
     epoch: float | None = None,
     overwrite: bool = False,
 ) -> dict[str, Any]:
-    """Deterministically deduplicate a HATS tree on ``id_cols`` into ``staging_dir``.
+    """Deterministically deduplicate a HATS tree on ``id_columns`` into ``staging_dir``.
 
     Handles both within-partition and cross-partition duplicates in bounded
     memory, keeping the row with the most finite science values (tie-breaking
@@ -1522,7 +1522,7 @@ def verify_and_swap_staged_tree(
     report = qa_hats(
         staged,
         qa_output_dir,
-        id_cols=id_cols,
+        id_columns=id_cols,
         epoch=epoch,
         gaia_ref=gaia_ref,
         sample_parts=sample_parts,

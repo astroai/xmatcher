@@ -295,7 +295,7 @@ def project_hats(
     columns: Sequence[str],
     *,
     cache_root: str | None = None,
-    hats_threshold: int = 100_000,
+    hats_split_rows: int = 100_000,
     sync: bool = True,
     rate_limit_rps: float = 1.0,
     resume: bool = False,
@@ -341,7 +341,7 @@ def project_hats(
         mirrored = ensure_mirrored(
             source,
             cache_root=cache_root,
-            hats_threshold=hats_threshold,
+            hats_split_rows=hats_split_rows,
             progress_cb=progress_cb,
         )
     else:

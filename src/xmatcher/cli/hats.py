@@ -160,14 +160,14 @@ def build_project_hats_parser():
     )
     parser.add_argument(
         "--hats-split-rows",
-        dest="hats_threshold",
+        dest="hats_split_rows",
         metavar="ROWS",
         type=positive_int,
         default=100_000,
         help="Subdivide a HEALPix cell above this row count when converting to HATS.",
     )
     parser.add_argument(
-        "--rate-limit",
+        "--rate-limit-rps",
         dest="rate_limit_rps",
         type=non_negative_float,
         default=1.0,
@@ -235,7 +235,7 @@ def build_qa_hats_parser():
             "  xmatcher qa-hats ./survey.hats\n"
             "  xmatcher qa-hats /arc/projects/hats/gaia/dr4 --output-dir ./qa/gaia_dr4 --expect-acl public\n"
             "  xmatcher qa-hats /arc/projects/hats/ps1/otmo --output-dir ./qa/ps1 \\\n"
-            "      --id-cols objID --epoch-col epochMean --epoch-format mjd \\\n"
+            "      --id-columns objID --epoch-column epochMean --epoch-format mjd \\\n"
             "      --gaia-ref /arc/projects/hats/gaia/dr4 --sample-parts 64 --ps1-ndet-audit\n"
         ),
     )
@@ -257,20 +257,17 @@ def build_qa_hats_parser():
         help="Print the full report as JSON on stdout.",
     )
     parser.add_argument(
-        "--id-cols",
-        dest="id_cols",
+        "--id-columns",
         metavar="COL,...",
         help="Comma-separated native ID column(s) for Layer 3 uniqueness checks.",
     )
     parser.add_argument(
-        "--phot-cols",
-        dest="phot_cols",
+        "--phot-columns",
         metavar="COL,...",
         help="Comma-separated photometric columns for Layer 1 dtype and Layer 5 checks.",
     )
     parser.add_argument(
-        "--err-cols",
-        dest="err_cols",
+        "--err-columns",
         metavar="COL,...",
         help="Comma-separated photometric error or inverse-variance columns (layer 5). "
         "Positional errors come from RA/Dec error pairs or a positional --column-kind.",
@@ -282,7 +279,7 @@ def build_qa_hats_parser():
         type=_column_kind,
         action="append",
         default=[],
-        help="Check COL as KIND, overriding its name and --phot-cols/--err-cols; repeatable. "
+        help="Check COL as KIND, overriding its name and --phot-columns/--err-columns; repeatable. "
         f"KIND: {', '.join(COLUMN_KINDS)}.",
     )
     parser.add_argument(
@@ -293,8 +290,7 @@ def build_qa_hats_parser():
         help="Static catalogue coordinate epoch in Julian years (e.g. 2016.0); overrides hats_coordinate_epoch.",
     )
     parser.add_argument(
-        "--epoch-col",
-        dest="epoch_col",
+        "--epoch-column",
         metavar="COL",
         help="Per-row observation epoch column for Layer 4 epoch & PM-sign checks.",
     )
@@ -302,7 +298,7 @@ def build_qa_hats_parser():
         "--epoch-format",
         dest="epoch_format",
         choices=("jyear", "mjd", "jd"),
-        help="Format of --epoch-col (default: auto-detect).",
+        help="Format of --epoch-column (default: auto-detect).",
     )
     parser.add_argument(
         "--gaia-ref",
@@ -330,14 +326,12 @@ def build_qa_hats_parser():
         help="Compute the PS1 nDetections / nStackDetections finite-photometry matrix in Layer 5.",
     )
     parser.add_argument(
-        "--ra-col",
-        dest="ra_col",
+        "--ra-column",
         metavar="COL",
         help="Override RA column name (default: hats_col_ra from properties).",
     )
     parser.add_argument(
-        "--dec-col",
-        dest="dec_col",
+        "--dec-column",
         metavar="COL",
         help="Override Dec column name (default: hats_col_dec from properties).",
     )
@@ -376,7 +370,7 @@ def build_qa_match_parser():
     parser.add_argument("result", help="Match result (.parquet, .csv, .fits or .hats).")
     parser.add_argument(
         "-r",
-        "--match-radius-arcsec",
+        "--radius-arcsec",
         dest="radius_arcsec",
         metavar="ARCSEC",
         type=bounded_float(0.0, math.inf, low_open=True),
@@ -406,7 +400,7 @@ def build_convert_parser():
             "Examples:\n"
             "  xmatcher convert gaia_field.fits gaia_field.hats\n"
             "  xmatcher convert gaia_field.hats gaia_field.parquet --columns source_id,ra,dec\n"
-            "  xmatcher convert survey.parquet survey.hats --ra-col RA_ICRS --dec-col DE_ICRS\n"
+            "  xmatcher convert survey.parquet survey.hats --ra-column RA_ICRS --dec-column DE_ICRS\n"
             "  xmatcher convert survey.hats survey.fits --overwrite\n"
         ),
     )
@@ -417,11 +411,10 @@ def build_convert_parser():
         "--hdu",
         help="FITS table to read (HDU number or EXTNAME); needed when a file holds several.",
     )
-    parser.add_argument("--ra-col", dest="ra_col", help="RA column for a HATS output.")
-    parser.add_argument("--dec-col", dest="dec_col", help="Dec column for a HATS output.")
+    parser.add_argument("--ra-column", help="RA column for a HATS output.")
+    parser.add_argument("--dec-column", help="Dec column for a HATS output.")
     parser.add_argument(
         "--hats-split-rows",
-        dest="hats_max_rows",
         metavar="ROWS",
         type=positive_int,
         default=1_000_000,
@@ -481,7 +474,7 @@ def run_project_hats(argv: Sequence[str]) -> int:
                 args.output,
                 split_csv(args.columns),
                 cache_root=args.cache_root,
-                hats_threshold=int(args.hats_threshold),
+                hats_split_rows=int(args.hats_split_rows),
                 sync=not args.no_sync,
                 rate_limit_rps=float(args.rate_limit_rps),
                 resume=bool(args.resume),
@@ -550,18 +543,18 @@ def run_qa_hats(argv: Sequence[str]) -> int:
         report = qa_hats(
             args.hats_path,
             args.output_dir,
-            id_cols=split_csv(args.id_cols) or None,
-            phot_cols=split_csv(args.phot_cols) or None,
-            err_cols=split_csv(args.err_cols) or None,
+            id_columns=split_csv(args.id_columns) or None,
+            phot_columns=split_csv(args.phot_columns) or None,
+            err_columns=split_csv(args.err_columns) or None,
             epoch=args.epoch,
-            epoch_col=args.epoch_col,
+            epoch_column=args.epoch_column,
             epoch_format=args.epoch_format,
             gaia_ref=args.gaia_ref,
             sample_parts=args.sample_parts,
             expect_acl=args.expect_acl,
             ps1_ndet_audit=bool(args.ps1_ndet_audit),
-            ra_col=args.ra_col,
-            dec_col=args.dec_col,
+            ra_column=args.ra_column,
+            dec_column=args.dec_column,
             column_kinds=column_kinds or None,
             gaia_checks=GaiaChecks(**thresholds) if thresholds else None,
         )
@@ -623,9 +616,9 @@ def run_convert(argv: Sequence[str]) -> int:
             args.output,
             columns=split_csv(args.columns) or None,
             hdu=hdu,
-            ra_column=args.ra_col,
-            dec_column=args.dec_col,
-            hats_max_rows=int(args.hats_max_rows),
+            ra_column=args.ra_column,
+            dec_column=args.dec_column,
+            hats_split_rows=int(args.hats_split_rows),
             hats_max_order=int(args.hats_max_order),
             keep_healpix29=bool(args.keep_healpix29),
             batch_rows=int(args.batch_rows),

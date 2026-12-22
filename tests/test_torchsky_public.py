@@ -109,8 +109,8 @@ def _region(rng: np.random.Generator, n: int, region: str) -> tuple[np.ndarray, 
 
 @needs_torchsky
 @pytest.mark.parametrize("region", ["plain", "wrap", "north_pole", "south_pole"])
-@pytest.mark.parametrize("find", ["all", "best"])
-def test_torchsky_sky_engine_agrees_with_astropy(region: str, find: str) -> None:
+@pytest.mark.parametrize("matches", ["all", "best"])
+def test_torchsky_sky_engine_agrees_with_astropy(region: str, matches: str) -> None:
     rng = np.random.default_rng(5)
     ra1, dec1 = _region(rng, 300, region)
     ra2, dec2 = _region(rng, 400, region)
@@ -119,7 +119,7 @@ def test_torchsky_sky_engine_agrees_with_astropy(region: str, find: str) -> None
     radius = 10.0
     c1, c2 = SkyCoord(ra1 * u.deg, dec1 * u.deg), SkyCoord(ra2 * u.deg, dec2 * u.deg)
     i1, i2, sep, _ = search_around_sky(c1, c2, radius * u.arcsec)
-    if find == "all":
+    if matches == "all":
         expected = set(zip(i1.tolist(), i2.tolist(), strict=True))
     else:
         nearest: dict[int, tuple[float, int]] = {}
@@ -132,7 +132,7 @@ def test_torchsky_sky_engine_agrees_with_astropy(region: str, find: str) -> None
         _src("b"),
         left.lazy(),
         right.lazy(),
-        MatchSpec(radius_arcsec=radius, find=find),
+        MatchSpec(radius_arcsec=radius, matches=matches),
         engine="torchsky",
     ).collect()
 
@@ -144,9 +144,9 @@ def test_torchsky_sky_engine_agrees_with_astropy(region: str, find: str) -> None
 
 
 @needs_torchsky
-@pytest.mark.parametrize("find", ["all", "best"])
+@pytest.mark.parametrize("matches", ["all", "best"])
 @pytest.mark.parametrize("radius", [1.0, 30.0], ids=["radius-capped", "sigma-bound"])
-def test_torchsky_skyerr_engine_agrees_with_fast(find: str, radius: float) -> None:
+def test_torchsky_skyerr_engine_agrees_with_fast(matches: str, radius: float) -> None:
     rng = np.random.default_rng(9)
     n1, n2 = 400, 500
     ra1, dec1 = rng.uniform(150.0, 150.05, n1), rng.uniform(2.0, 2.05, n1)
@@ -158,7 +158,12 @@ def test_torchsky_skyerr_engine_agrees_with_fast(find: str, radius: float) -> No
     right = pl.DataFrame(
         {"id": np.arange(n2), "ra": ra2, "dec": dec2, "e_ra": rng.uniform(0.05, 3.0, n2)}
     ).with_columns(pl.col("e_ra").alias("e_dec"))
-    spec = MatchSpec(radius_arcsec=radius, matcher="skyerr", max_error=3.0, find=find)
+    spec = MatchSpec(
+        radius_arcsec=radius,
+        match_method="scaled-positional-errors",
+        max_normalized_offset=3.0,
+        matches=matches,
+    )
 
     def run(engine: str) -> pl.DataFrame:
         return (
@@ -198,7 +203,7 @@ def test_torchsky_engine_matches_galactic_inputs_like_fast() -> None:
                 _src("b", frame="galactic"),
                 left.lazy(),
                 right.lazy(),
-                MatchSpec(radius_arcsec=1.0, find="all"),
+                MatchSpec(radius_arcsec=1.0, matches="all"),
                 engine=engine,
             )
             .collect()
@@ -285,7 +290,7 @@ def test_torchsky_propagation_agrees_with_astropy(source, target) -> None:
 def test_torchsky_motion_jacobian_matches_astropy_finite_differences() -> None:
     """The (east, north, pm_east, pm_north) Jacobian, in mas, against Astropy.
 
-    Target-epoch skyellipse propagates Gaia-style covariances with it, so its
+    Target-epoch error-ellipse propagates Gaia-style covariances with it, so its
     local tangent basis and units must be those of ``ra_error``/``dec_error``.
     """
     # Away from the poles: there a 26-year path can pass the pole itself and
@@ -372,7 +377,7 @@ def test_torchsky_pruned_hats_match_equals_brute_force(tmp_path: Path) -> None:
     left, right = _boundary_pairs(6000, radius, seed=8)
     right = right.head(300)  # a sparse right side, so most left pixels are pruned
     lroot = _reference_tree(tmp_path / "left", left, 4)
-    spec = MatchSpec(radius_arcsec=radius, join_type="1and2", find="all")
+    spec = MatchSpec(radius_arcsec=radius, keep_rows="matched", matches="all")
     got = _pairs(
         hats_native.hats_native_crossmatch(
             _hats_source("L", lroot), _src("R"), spec, local_lf2=right.lazy()

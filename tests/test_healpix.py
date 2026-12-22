@@ -72,8 +72,8 @@ def _vertex_frame() -> pl.DataFrame:
 def test_converted_tree_with_exact_vertices_passes_qa_layer2(tmp_path: Path) -> None:
     frame = _vertex_frame()
     frame.write_parquet(tmp_path / "v.parquet")
-    convert(tmp_path / "v.parquet", tmp_path / "v.hats", hats_max_rows=20)
-    report = qa_hats(tmp_path / "v.hats", tmp_path / "qa", id_cols=["source_id"])
+    convert(tmp_path / "v.parquet", tmp_path / "v.hats", hats_split_rows=20)
+    report = qa_hats(tmp_path / "v.hats", tmp_path / "qa", id_columns=["source_id"])
     layer2 = report["layers"]["layer2_coordinates"]
     assert layer2["verdict"] == "PASS", layer2
     assert layer2["hp29_checked"] == frame.height
@@ -93,7 +93,7 @@ def test_converted_tree_with_exact_vertices_passes_qa_layer2(tmp_path: Path) -> 
 def test_mirrored_tree_with_exact_vertices_puts_each_row_in_its_cell(tmp_path: Path) -> None:
     frame = _vertex_frame()
     mirror._write_hats_native(frame, tmp_path / "m", ra_column="ra", dec_column="dec", threshold=20)
-    report = qa_hats(tmp_path / "m", tmp_path / "qa", id_cols=["source_id"])
+    report = qa_hats(tmp_path / "m", tmp_path / "qa", id_columns=["source_id"])
     layer2 = report["layers"]["layer2_coordinates"]
     assert layer2["out_of_partition"] == 0, layer2
     assert not layer2["issues"]

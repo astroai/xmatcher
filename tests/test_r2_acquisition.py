@@ -250,15 +250,15 @@ def test_a_second_concurrent_sync_of_one_tree_fails_fast(tmp_path, monkeypatch) 
     with open(lock, "a") as held:
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)  # the other sync
         with pytest.raises(CrossMatchError, match="Another 'xmatcher sync'"):
-            mirror.sync_catalogue(src, cache_root=str(cache_root), min_free_gb=0)
+            mirror.sync_catalogue(src, cache_root=str(cache_root), min_free_gib=0)
     assert ran == []
     # Released (as when the other process exits): the sync runs.
-    mirror.sync_catalogue(src, cache_root=str(cache_root), min_free_gb=0)
+    mirror.sync_catalogue(src, cache_root=str(cache_root), min_free_gib=0)
     assert ran == ["sync"]
     # A different tree is not blocked by this one's lock.
     with mirror._sync_lock(LocalStorage(cache_root), src):
         other = _remote_src("https://example.test/other")
-        mirror.sync_catalogue(other, cache_root=str(cache_root), min_free_gb=0)
+        mirror.sync_catalogue(other, cache_root=str(cache_root), min_free_gib=0)
     assert ran == ["sync", "sync"]
 
 
@@ -283,7 +283,7 @@ def test_sync_refuses_when_remaining_downloads_cross_the_floor(tmp_path, monkeyp
 
     monkeypatch.setattr(mirror, "_http_request", no_fetch)
     with pytest.raises(CrossMatchError, match="5.0 GiB still to download"):
-        mirror.sync_catalogue(_remote_src(), cache_root=str(tmp_path / "cache"), min_free_gb=1)
+        mirror.sync_catalogue(_remote_src(), cache_root=str(tmp_path / "cache"), min_free_gib=1)
     # Within the floor, the same listing is fetched normally.
     fetched: list[str] = []
 
@@ -303,5 +303,5 @@ def test_sync_refuses_when_remaining_downloads_cross_the_floor(tmp_path, monkeyp
     monkeypatch.setattr(
         mirror.shutil, "disk_usage", lambda _p: usage(100 * gib, 80 * gib, 20 * gib)
     )
-    stats = mirror.sync_catalogue(_remote_src(), cache_root=str(tmp_path / "cache"), min_free_gb=1)
+    stats = mirror.sync_catalogue(_remote_src(), cache_root=str(tmp_path / "cache"), min_free_gib=1)
     assert stats.files_downloaded == 3 and len(fetched) == 3

@@ -121,7 +121,9 @@ def test_union_four_catalogues_match_sequential_oracle(tmp_path: Path, small_ray
         _pixeled_catalogue(tmp_path / f"c{k}", f"c{k}", f, orders[k]) for k, f in enumerate(frames)
     ]
     out = tmp_path / "out"
-    ray_union.ray_union_match(srcs, sep_arcsec=2.0, output_file=str(out), max_tuples=10**6)
+    ray_union.ray_union_match(
+        srcs, sep_arcsec=2.0, output_file=str(out), max_combinations_per_source=10**6
+    )
     df = _read_output(out)
     assert _ray_sets(df, 4) == _oracle_union(frames, 2.0)
     for k, frame in enumerate(frames):
@@ -213,7 +215,7 @@ def test_anchor_resume_fingerprint_tracks_epochs_and_input_content(
 
 @needs_ray
 def test_union_resume_survives_raising_sizing_knobs(tmp_path: Path, small_ray) -> None:
-    """The run-time guard tells the user to raise --chunk-memory-gb; doing so
+    """The run-time guard tells the user to raise --chunk-memory-gib; doing so
     (or changing --task-rows) does not change the output and must not wipe the
     finished chunks of a day-scale run."""
     frames = [
@@ -229,7 +231,7 @@ def test_union_resume_survives_raising_sizing_knobs(tmp_path: Path, small_ray) -
         srcs,
         sep_arcsec=1.0,
         output_file=str(out),
-        chunk_memory_gb=16.0,
+        chunk_memory_gib=16.0,
         task_rows=4_000_000,
     )
     assert {p.name: p.stat().st_mtime_ns for p in (out / "chunks").glob("*.parquet")} == stamps

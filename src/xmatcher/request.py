@@ -13,7 +13,7 @@ dict twice.
     req = MatchRequest(
         cat1="gaia",
         cat2="wise.parquet",
-        spec=MatchSpec(radius_arcsec=2.0, matcher="skyerr"),
+        spec=MatchSpec(radius_arcsec=2.0, match_method="scaled-positional-errors"),
         side2=SideOverrides(ra_column="RAJ2000", dec_column="DEJ2000"),
     )
     cm.crossmatch_request(req)
@@ -32,12 +32,12 @@ from . import capabilities
 from .exceptions import OptionError, UnknownOptionError
 from .inputs import number
 from .matchers import MatchSpec, require_used_options
+from .options import SIDE_SOURCE_OPTIONS
 from .resolver import FrameInput
-from .side_options import SIDE_SOURCE_OPTIONS
 
 # Per-catalogue keyword parameters, spelled ``<key>_<n>`` for catalogue n:
 # the source options, plus secondary catalogue n's magnitude column for
-# matcher="lr" / nway_match.
+# match_method="likelihood-ratio" / nway_match.
 _SIDE_PARAM_KEYS = frozenset({*SIDE_SOURCE_OPTIONS, "lr_magnitude_column"})
 # Every other keyword the ``CrossMatch`` match methods read from ``**params``:
 # every MatchSpec field, and the request and engine options below.
@@ -50,29 +50,29 @@ _MATCH_PARAM_KEYS = frozenset(
         "columns_1",
         "columns_2",
         "endpoint",
-        "ra",
-        "dec",
-        "radius_deg",
+        "cone_ra_deg",
+        "cone_dec_deg",
+        "cone_radius_deg",
         "memory_budget_bytes",
         "scratch_dir",
         "partition_order",
-        "hats_threshold",
+        "hats_split_rows",
         # ray-union / ray-anchor and their mirrors
         "no_sync",
         "force_sync",
-        "synclimit",
+        "rate_limit_rps",
         "threads",
         "task_rows",
         "cache_root",
-        "max_tuples",
-        "chunk_memory_gb",
+        "max_combinations_per_source",
+        "chunk_memory_gib",
         "anchor_id_name",
         "anchor_partitions",
         "read_threads",
         "task_memory_scale",
         "retries",
         "fresh_after",
-        "min_free_gb",
+        "min_free_gib",
     }
 )
 _SIDE_PARAM_RE = re.compile(r"^(?P<key>[a-z_]+)_(?P<side>[1-9][0-9]*)$")
@@ -125,13 +125,13 @@ class SideOverrides:
     """Identifier column name on this side."""
 
     ra_err_column: str | None = None
-    """Right-ascension uncertainty column for local ``skyerr`` matching."""
+    """Right-ascension uncertainty column for local ``scaled-positional-errors`` matching."""
 
     dec_err_column: str | None = None
-    """Declination uncertainty column for local ``skyerr`` matching."""
+    """Declination uncertainty column for local ``scaled-positional-errors`` matching."""
 
     corr_column: str | None = None
-    """RA/Dec uncertainty correlation column for ``skyellipse`` matching."""
+    """RA/Dec uncertainty correlation column for ``error-ellipse`` matching."""
 
     astrometric_covariance_columns: dict[str, str] | None = None
     """Canonical Gaia-style five-parameter error/correlation column mapping."""
@@ -250,13 +250,13 @@ class MatchRequest:
     """Per-catalogue overrides for the second catalogue."""
 
     # ---------------------------------------------------------- remote region
-    ra: float | None = None
+    cone_ra_deg: float | None = None
     """Region centre RA (deg) for remote downloads."""
 
-    dec: float | None = None
+    cone_dec_deg: float | None = None
     """Region centre Dec (deg) for remote downloads."""
 
-    radius_deg: float | None = None
+    cone_radius_deg: float | None = None
     """Region radius (deg) for remote downloads."""
 
     # --------------------------------------------------------------- Bayesian
@@ -264,13 +264,15 @@ class MatchRequest:
     """Signal that Tier-3 Bayesian qualification should be attempted."""
 
     def __post_init__(self) -> None:
-        region = (self.ra, self.dec, self.radius_deg)
+        region = (self.cone_ra_deg, self.cone_dec_deg, self.cone_radius_deg)
         if any(value is not None for value in region) and None in region:
-            raise OptionError("ra, dec and radius_deg must be given together")
-        if self.ra is not None:
-            self.ra = number(self.ra, "ra", "deg")
-            self.dec = number(self.dec, "dec", "deg")
-            self.radius_deg = number(self.radius_deg, "radius_deg", "deg")
+            raise OptionError(
+                "cone_ra_deg, cone_dec_deg and cone_radius_deg must be given together"
+            )
+        if self.cone_ra_deg is not None:
+            self.cone_ra_deg = number(self.cone_ra_deg, "cone_ra_deg", "deg")
+            self.cone_dec_deg = number(self.cone_dec_deg, "cone_dec_deg", "deg")
+            self.cone_radius_deg = number(self.cone_radius_deg, "cone_radius_deg", "deg")
         if not isinstance(self.probabilistic, bool):
             raise OptionError("probabilistic must be a boolean")
         if self.probabilistic or self.spec.probabilistic:
@@ -311,27 +313,27 @@ class MatchRequest:
     ) -> MatchRequest:
         """:meth:`from_params` for keywords a multi-catalogue caller already checked."""
         prior: list[str] = list(params.get("prior_columns") or [])
-        extra_distance: dict[str, float] = dict(params.get("extra_distance_cols") or {})
-        # Normalise extra_distance_cols values to float (may arrive as str/int).
+        extra_distance: dict[str, float] = dict(params.get("extra_distance_columns") or {})
+        # Normalise extra_distance_columns values to float (may arrive as str/int).
         if extra_distance:
             extra_distance = {str(k): float(v) for k, v in extra_distance.items()}
         spec = MatchSpec(
             radius_arcsec=params.get("radius_arcsec", 1.0),
-            matcher=params.get("matcher") or "sky",
-            max_error=params.get("max_error", 3.0),
-            join_type=params.get("join_type", "1and2"),
-            find=params.get("find", "best"),
+            match_method=params.get("match_method") or "angular-separation",
+            max_normalized_offset=params.get("max_normalized_offset", 3.0),
+            keep_rows=params.get("keep_rows", "matched"),
+            matches=params.get("matches", "best"),
             prior_columns=prior,
             probabilistic=params.get("probabilistic", False),
             target_epoch=params.get("target_epoch"),
             pairwise_epochs=params.get("pairwise_epochs", False),
             diagnostics=params.get("diagnostics", False),
-            filter_expr=params.get("filter_expr"),
-            extra_distance_cols=extra_distance,
+            post_match_filter=params.get("post_match_filter"),
+            extra_distance_columns=extra_distance,
             lr_magnitude_column=params.get("lr_magnitude_column_2")
             or params.get("lr_magnitude_column"),
-            lr_color_column=params.get("lr_color_column"),
-            lr_q=params.get("lr_q"),
+            lr_primary_magnitude_column=params.get("lr_primary_magnitude_column"),
+            lr_counterpart_fraction=params.get("lr_counterpart_fraction"),
             ml_color_columns=list(params.get("ml_color_columns") or []),
             ml_model_path=params.get("ml_model_path"),
             xgb_model_path=params.get("xgb_model_path"),
@@ -355,9 +357,9 @@ class MatchRequest:
             id_column_2=params.get("id_column_2"),
             side1=SideOverrides.from_params(params, 1),
             side2=SideOverrides.from_params(params, 2),
-            ra=params.get("ra"),
-            dec=params.get("dec"),
-            radius_deg=params.get("radius_deg"),
+            cone_ra_deg=params.get("cone_ra_deg"),
+            cone_dec_deg=params.get("cone_dec_deg"),
+            cone_radius_deg=params.get("cone_radius_deg"),
             probabilistic=params.get("probabilistic", False),
         )
 

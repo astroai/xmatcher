@@ -89,7 +89,7 @@ def test_local_hats_union_uses_sequential_default(cm, tmp_path):
 
     assert set(result["_src_cats"]) == {"1", "2"}
     with pytest.raises(CrossMatchError, match="full-outer join types"):
-        cm.union_match([left, right], join_type="1and2")
+        cm.union_match([left, right], keep_rows="matched")
 
 
 def test_hats_match_uses_declared_errors_and_units(cm, tmp_path):
@@ -101,7 +101,7 @@ def test_hats_match_uses_declared_errors_and_units(cm, tmp_path):
     result = cm.crossmatch(
         root,
         right,
-        matcher="skyerr",
+        match_method="scaled-positional-errors",
         ra_err_column_1="sigma",
         dec_err_column_1="sigma",
         pos_err_units_1="mas",
@@ -120,9 +120,9 @@ def _stars(n, offset_arcsec, *, name):
     return pl.DataFrame({name: np.arange(n), "ra": ra, "dec": dec + offset_arcsec / 3600.0})
 
 
-@pytest.mark.parametrize("join_type", ["1and2", "all1", "1not2", "1or2"])
+@pytest.mark.parametrize("keep_rows", ["matched", "all-from-1", "unmatched-1", "all-sources"])
 @pytest.mark.parametrize("trees", [(0,), (1,), (2,), (0, 1, 2)])
-def test_multi_of_hats_trees_equals_the_match_of_frames(cm, tmp_path, join_type, trees):
+def test_multi_of_hats_trees_equals_the_match_of_frames(cm, tmp_path, keep_rows, trees):
     frames = [
         _stars(300, 0.0, name="a"),
         _stars(400, 0.2, name="b").tail(350),
@@ -132,7 +132,7 @@ def test_multi_of_hats_trees_equals_the_match_of_frames(cm, tmp_path, join_type,
     for k in trees:
         inputs[k] = tmp_path / f"cat{k}.hats"
         io_utils.write_hats(frames[k], inputs[k], threshold=100)
-    options = {"radius_arcsec": 1.0, "join_type": join_type, "find": "all"}
+    options = {"radius_arcsec": 1.0, "keep_rows": keep_rows, "matches": "all"}
     expected = cm.crossmatch_multi(frames, **options)
     got = cm.crossmatch_multi(inputs, **options)
     order = [c for c in ("a", "b", "c") if c in expected.columns]

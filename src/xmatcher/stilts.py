@@ -121,8 +121,8 @@ def stilts_pairs(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Every pair ``spec`` admits, from STILTS ``tmatch2``: row numbers and separations.
 
-    STILTS reads only row numbers, positions and, for ``skyerr``, each row's
-    error radius: ``max_error`` times its positional error, so that its
+    STILTS reads only row numbers, positions and, for ``match_method="scaled-positional-errors"``, each row's
+    error radius: ``max_normalized_offset`` times its positional error, so that its
     ``sep <= err1 + err2`` rule is xmatcher's. The error radius is capped at
     the search radius: STILTS bins the sky by the largest error, which one
     corrupted row would otherwise blow up.
@@ -143,6 +143,7 @@ def stilts_pairs(
     from .positions import _pos_sigma_arcsec
 
     radius = float(spec.radius_arcsec)
+    scaled = spec.match_method == "scaled-positional-errors"
     sides, limits = [], []
     for frame, src in ((left, left_src), (right, right_src)):
         columns = {
@@ -150,11 +151,13 @@ def stilts_pairs(
             "ra": frame[src.ra_column].cast(pl.Float64).to_numpy(),
             "dec": frame[src.dec_column].cast(pl.Float64).to_numpy(),
         }
-        if spec.matcher == "skyerr":
+        if scaled:
             sigma = _pos_sigma_arcsec(frame, src)
             if sigma is None:
-                raise StiltsError(f"matcher='skyerr' needs positional errors for '{src.name}'.")
-            limits.append(spec.max_error * sigma)
+                raise StiltsError(
+                    f"match_method={spec.match_method!r} needs positional errors for '{src.name}'."
+                )
+            limits.append(spec.max_normalized_offset * sigma)
             columns["err"] = np.minimum(limits[-1], radius)
         sides.append(columns)
     with tempfile.TemporaryDirectory(prefix="xmatcher_stilts_") as tmp:
@@ -168,12 +171,12 @@ def stilts_pairs(
                 f"values{n}": " ".join(name for name in columns if name != "row"),
             }
         out = Path(tmp) / "out.fits"
-        if spec.matcher == "sky":
+        if not scaled:
             scale = radius
         else:  # only the size of the sky bins
             scale = max(min(radius, sum(float(limit.max()) for limit in limits)), 1e-6)
         params |= {
-            "matcher": spec.matcher,
+            "matcher": "skyerr" if scaled else "sky",
             "params": repr(scale),
             "join": "1and2",
             "find": "all",
@@ -189,7 +192,7 @@ def stilts_pairs(
     seps = _great_circle_arcsec(
         sides[0]["ra"][l_idx], sides[0]["dec"][l_idx], sides[1]["ra"][r_idx], sides[1]["dec"][r_idx]
     )
-    if spec.matcher == "skyerr":
+    if scaled:
         keep = seps <= np.minimum(limits[0][l_idx] + limits[1][r_idx], radius)
         l_idx, r_idx, seps = l_idx[keep], r_idx[keep], seps[keep]
     return l_idx, r_idx, seps

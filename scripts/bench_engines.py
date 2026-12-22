@@ -4,14 +4,14 @@
 Every timed run is checked before its time is reported:
 
 * ``identity``: a catalogue matched with itself must return exactly the
-  identity pairs (``find="best"``).
+  identity pairs (``matches="best"``).
 * ``offset``: counterparts displaced by 0.1" per axis among as many unrelated
-  sources (``find="best"``); every engine must return the pairs ``fast``
+  sources (``matches="best"``); every engine must return the pairs ``fast``
   returns, and the fraction of true pairs recovered is reported.
-* ``crowded``: about two sources per match disc (``find="all"``); every
+* ``crowded``: about two sources per match disc (``matches="all"``); every
   engine must return the pairs ``fast`` returns.
-* ``skyerr``: per-row errors of 0.05"-0.5" and displacements drawn from them
-  (``matcher="skyerr"``, ``find="best"``); as ``offset``.
+* ``scaled-positional-errors``: per-row errors of 0.05"-0.5" and displacements drawn from them
+  (``match_method="scaled-positional-errors"``, ``matches="best"``); as ``offset``.
 * ``wide``: ``CrossMatch.crossmatch`` on Parquet files with 200 extra
   columns, whole and projected to the matched columns (``fast`` only).
 * ``cli``: ``xmatcher match`` end to end on Parquet files (a subprocess).
@@ -52,7 +52,7 @@ from xmatcher.matchers import MatchSpec, sky_match  # noqa: E402
 from xmatcher.sources import CatalogueSource  # noqa: E402
 
 ENGINES = ("fast", "astropy", "torchsky", "ray")
-WORKLOADS = ("identity", "offset", "crowded", "skyerr", "wide", "cli")
+WORKLOADS = ("identity", "offset", "crowded", "scaled-positional-errors", "wide", "cli")
 _ARCSEC = 1.0 / 3600.0
 _WIDE_COLUMNS = 200
 
@@ -129,22 +129,24 @@ def _case(workload: str, n: int, radius: float, density: float, seed: int) -> Ca
         rng = np.random.default_rng(seed)
         ra, dec = _patch(n, density, rng)
         frame = pl.DataFrame({"id": np.arange(n), "ra": ra, "dec": dec})
-        spec = MatchSpec(radius_arcsec=radius, find="best")
+        spec = MatchSpec(radius_arcsec=radius, matches="best")
         return Case(frame, frame, spec, expected=tuple((i, i) for i in range(n)))
     if workload == "offset":
         left, right = _counterparts(n, density, 0.1, seed)
-        spec = MatchSpec(radius_arcsec=radius, find="best")
+        spec = MatchSpec(radius_arcsec=radius, matches="best")
         return Case(left, right, spec, truth=n)
     if workload == "crowded":
         # About two sources per match disc: pi R^2 rho = 2.
         crowded = 2.0 / (math.pi * (radius * _ARCSEC) ** 2)
         left, right = _counterparts(n, crowded, 0.1, seed)
-        spec = MatchSpec(radius_arcsec=radius, find="all")
+        spec = MatchSpec(radius_arcsec=radius, matches="all")
         return Case(left, right, spec)
-    if workload == "skyerr":
+    if workload == "scaled-positional-errors":
         rng = np.random.default_rng(seed + 1)
         left, right = _counterparts(n, density, rng.uniform(0.05, 0.5, n), seed)
-        spec = MatchSpec(radius_arcsec=radius, matcher="skyerr", find="best")
+        spec = MatchSpec(
+            radius_arcsec=radius, match_method="scaled-positional-errors", matches="best"
+        )
         return Case(left, right, spec, errors=True, truth=n)
     raise ValueError(workload)
 
@@ -305,7 +307,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--engines", default="fast", help=f"Engines: {', '.join(ENGINES)}.")
     parser.add_argument(
         "--workloads",
-        default="identity,offset,crowded,skyerr",
+        default="identity,offset,crowded,scaled-positional-errors",
         help=f"Workloads: {', '.join(WORKLOADS)}.",
     )
     parser.add_argument("--radius", type=float, default=1.0, help="Match radius (arcsec).")

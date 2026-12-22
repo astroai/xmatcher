@@ -2,7 +2,7 @@
 
 Sky-match engines (drop-in alternatives):
 
-* ``stilts`` – shells out to STILTS ``tmatch2`` (``sky`` and ``skyerr`` only),
+* ``stilts`` – shells out to STILTS ``tmatch2`` (``angular-separation`` and ``scaled-positional-errors`` only),
   as an explicit reference engine; ``engine="auto"`` never selects it.
 * ``astropy`` – ``match_to_catalog_sky`` / ``search_around_sky`` from astropy.
 * ``fast``   – the in-memory engine and what ``engine="auto"`` selects:
@@ -10,27 +10,27 @@ Sky-match engines (drop-in alternatives):
   ``match_within``, ``match_nearest``), then the matcher filters and rankings
   of this module.
 * ``torchsky`` – torchsky ``crossmatch_sky`` directly. Geometry only:
-  ``matcher='sky'`` and ``matcher='skyerr'`` (per-row radii).
+  ``match_method='angular-separation'`` and ``match_method='scaled-positional-errors'`` (per-row radii).
 
 All engines share an identical schema: source columns (left unchanged, right
 collisions get a ``_2`` suffix) plus a true great-circle ``sep_arcsec``
-column, and the same pairs: ``find="best"`` keeps the lowest right row index
+column, and the same pairs: ``matches="best"`` keeps the lowest right row index
 among equally good counterparts on every engine. ``id_join`` is a pure polars
 relational join and is engine-agnostic.
 
 Match criteria:
 
-* ``sky`` – pairs within ``radius_arcsec``.
-* ``skyerr`` – radial N-sigma matching from per-row positional errors.
-* ``skyellipse`` – full local 2D Mahalanobis matching, including declared
+* ``angular-separation`` – pairs within ``radius_arcsec``.
+* ``scaled-positional-errors`` – radial N-sigma matching from per-row positional errors.
+* ``error-ellipse`` – full local 2D Mahalanobis matching, including declared
   correlations and target-epoch transported covariance when available.
-* ``lr``, ``ml``, ``xgb``, ``auf``, ``macauff`` – candidates within the radius,
+* ``likelihood-ratio``, ``ml``, ``xgb``, ``auf``, ``macauff`` – candidates within the radius,
   ranked by the score of :mod:`xmatcher.scoring`.
 
 With ``MatchSpec.prior_columns``, every matched pair of a geometric matcher
 also gets ``p_match`` in [0, 1]: the positional evidence of
 :func:`xmatcher.bayes.compute_p_match` plus, for each prior column, the
-magnitude-difference log likelihood ratio that ``matcher="macauff"`` uses
+magnitude-difference log likelihood ratio that ``match_method="macauff"`` uses
 (:func:`xmatcher.scoring._bayesian_qualify`).
 
 Positions and their uncertainties come from :mod:`xmatcher.positions`, and
@@ -61,6 +61,7 @@ from .astro_utils import (
 )
 from .exceptions import CrossMatchError, InputError, OptionError
 from .inputs import check_units, number
+from .options import KEEP_ROWS, MATCH_METHODS, MATCHES
 from .positions import (
     _MAX_RADIUS_ARCSEC,
     _arcsec_to_chord,
@@ -98,15 +99,11 @@ from .sources import (
 
 logger = logging.getLogger(__name__)
 
-# Accepted match-criteria vocabularies, validated up front.
-_MATCHER_KINDS = frozenset({"sky", "skyerr", "skyellipse", "lr", "ml", "xgb", "auf", "macauff"})
 # Matchers that rank candidates by a score column of their own.
 _SCORING_MATCHERS = frozenset(SCORE_COLUMNS)
-_JOIN_TYPES = frozenset({"1and2", "1or2", "all", "all1", "all2", "1not2", "2not1"})
-_FIND_MODES = frozenset({"best", "all", "unique", "mutual"})
 # Modes that keep at most one pair per source on each side: the engines and
-# scorers run with find="all" and the admitted pairs are reduced afterwards.
-_ONE_TO_ONE_FIND_MODES = frozenset({"unique", "mutual"})
+# scorers run with matches="all" and the admitted pairs are reduced afterwards.
+_ONE_TO_ONE_MATCHES = frozenset({"unique", "mutual"})
 # Above this many dominance rounds the one-to-one assignment finishes the
 # remaining pairs with a sequential greedy pass (same result, bounded rounds).
 _UNIQUE_MAX_ROUNDS = 64
@@ -115,24 +112,23 @@ _UNIQUE_MAX_ROUNDS = 64
 @dataclass
 class MatchSpec:
     radius_arcsec: float = 1.0
-    matcher: str = (
-        "sky"  # "sky" | "skyerr" | "skyellipse" | "lr" | "ml" | "xgb" | "auf" | "macauff"
-    )
-    max_error: float = 3.0  # N-sigma for skyerr/skyellipse
+    # One of ``options.MATCH_METHODS``.
+    match_method: str = "angular-separation"
+    max_normalized_offset: float = 3.0  # N-sigma for scaled-positional-errors/error-ellipse
     # Magnitude column for Likelihood Ratio matcher (Sutherland & Saunders 1992).
     # Used to estimate the true-counterpart magnitude distribution q(m) and
-    # background surface density n(m).  Required when matcher="lr".
+    # background surface density n(m).  Required when match_method="likelihood-ratio".
     lr_magnitude_column: str | None = None
     # Optional primary-catalogue magnitude column for the LR matcher: the
     # photometric term becomes the pair colour ``secondary magnitude -
-    # primary[lr_color_column]`` (e.g. W1 - G) instead of the secondary
+    # primary[lr_primary_magnitude_column]`` (e.g. W1 - G) instead of the secondary
     # magnitude alone.
-    lr_color_column: str | None = None
+    lr_primary_magnitude_column: str | None = None
     # Likelihood Ratio matcher: the fraction of primary sources that have a
     # detectable counterpart in the secondary catalogue.  None fits it to the
     # data.
-    lr_q: float | None = None
-    # Photometric columns for the Random Forest ML matcher (matcher="ml").
+    lr_counterpart_fraction: float | None = None
+    # Photometric columns for the Random Forest ML matcher (match_method="ml").
     # Color differences |mag_L - mag_R| on these columns become features
     # alongside separation and local density.  Requires scikit-learn.
     ml_color_columns: list[str] = field(default_factory=list)
@@ -142,13 +138,14 @@ class MatchSpec:
     # is trained on-the-fly and saved to this path for future reuse.
     ml_model_path: str | None = None
     # Path to save/load a pre-trained XGBoost model (joblib format).
-    # Mirrors ml_model_path for the XGBoost matcher (matcher="xgb").
+    # Mirrors ml_model_path for the XGBoost matcher (match_method="xgb").
     xgb_model_path: str | None = None
     # Magnitude columns, in both catalogues, for the macauff matcher
-    # (matcher="macauff"): their differences are combined with the AUF
+    # (match_method="macauff"): their differences are combined with the AUF
     # positional probability.
     macauff_magnitude_columns: list[str] = field(default_factory=list)
-    join_type: str = "1and2"
+    # One of ``options.KEEP_ROWS``.
+    keep_rows: str = "matched"
     # "best": each primary keeps its top-ranked counterpart (a counterpart may
     # serve several primaries). "all": every admitted pair. "unique": a greedy
     # one-to-one assignment, best-ranked pairs first, so each source on either
@@ -156,7 +153,7 @@ class MatchSpec:
     # best free one. "mutual": only the pairs that are the best of both their
     # rows (STILTS ``find=best``, TOPCAT's symmetric best match), a subset of
     # "unique".
-    find: str = "best"
+    matches: str = "best"
     # Magnitude columns, in both catalogues, whose differences add a
     # photometric likelihood ratio to ``p_match``.
     prior_columns: list[str] = field(default_factory=list)
@@ -165,11 +162,11 @@ class MatchSpec:
     probabilistic: bool = False
     # Epoch to propagate coordinates to before spatial matching (Julian year).
     # Requires pm_ra_column / pm_dec_column + epoch metadata on the catalogue.
-    # Target-epoch skyerr requires measured motion covariance or pm_prior.
+    # Target-epoch scaled-positional-errors requires measured motion covariance or pm_prior.
     target_epoch: float | None = None
     # When True, a row away from ``target_epoch`` that cannot be moved (no
     # finite proper motion, or no epoch) is an error; by default it keeps its
-    # catalogue position, with a warning.  Target-epoch skyerr always
+    # catalogue position, with a warning.  Target-epoch scaled-positional-errors always
     # requires it.
     require_motion: bool = False
     # When True, sources that lack measured proper motions get a probabilistic
@@ -184,23 +181,23 @@ class MatchSpec:
     # ``10^{-0.2 (mag - 15)}``, clipped to [0.3, 3.0].
     pm_prior_magnitude_column: str | None = None
     # Optional polars SQL expression applied as a boolean filter to the final
-    # matched pairs, after the engine has reduced to ``find="best"``: a best
+    # matched pairs, after the engine has reduced to ``matches="best"``: a best
     # match the filter rejects is dropped, not replaced by the next candidate.
     # Left-side column names are used as-is; right-side collisions gain a
     # ``_2`` suffix (e.g. ``abs(mag_g - mag_g_2) < 0.5``).
-    filter_expr: str | None = None
+    post_match_filter: str | None = None
     # Extra columns for N-dimensional candidate ranking, mapping column name
     # to a dimensionless weight.  Columns are z-score normalized across the
     # union of both catalogues and appended to the 3-D Cartesian unit-sphere
     # embedding.  The spatial ``radius_arcsec`` is still enforced as a hard
     # bound; among candidates within that bound the nearest in N-d feature
     # space is chosen.
-    extra_distance_cols: dict[str, float] = field(default_factory=dict)
+    extra_distance_columns: dict[str, float] = field(default_factory=dict)
     # Match every pair at the epoch of its row in the catalogue without proper
     # motions (e.g. 2MASS ``jdate``) instead of at one ``target_epoch``: the
     # catalogue with motions is propagated to each candidate's own epoch, and
     # an ``observer="earth"`` catalogue also gets the star's annual parallax at
-    # that epoch.  Plain ``sky`` matching only; output keeps catalogue
+    # that epoch.  Plain ``angular-separation`` matching only; output keeps catalogue
     # positions and ``separation`` is the per-pair epoch separation.
     pairwise_epochs: bool = False
     # Per-pair ambiguity columns over every admitted candidate:
@@ -209,47 +206,52 @@ class MatchSpec:
 
     def __post_init__(self) -> None:
         self.radius_arcsec = number(self.radius_arcsec, "radius_arcsec", "arcsec")
-        self.max_error = number(self.max_error, "max_error")
-        if self.lr_q is not None:
-            self.lr_q = number(self.lr_q, "lr_q")
+        self.max_normalized_offset = number(self.max_normalized_offset, "max_normalized_offset")
+        if self.lr_counterpart_fraction is not None:
+            self.lr_counterpart_fraction = number(
+                self.lr_counterpart_fraction, "lr_counterpart_fraction"
+            )
         if self.target_epoch is not None:
             self.target_epoch = number(self.target_epoch, "target_epoch")
         if not 0.0 < self.radius_arcsec <= 648_000.0:
             raise OptionError("radius_arcsec must be in (0, 648000]")
-        if self.max_error <= 0.0:
-            raise OptionError("max_error must be positive")
-        if self.lr_q is not None and not 0.0 <= self.lr_q <= 1.0:
-            raise OptionError("lr_q must be in [0, 1]")
+        if self.max_normalized_offset <= 0.0:
+            raise OptionError("max_normalized_offset must be positive")
+        if (
+            self.lr_counterpart_fraction is not None
+            and not 0.0 <= self.lr_counterpart_fraction <= 1.0
+        ):
+            raise OptionError("lr_counterpart_fraction must be in [0, 1]")
         try:
-            self.extra_distance_cols = {
-                name: float(weight) for name, weight in self.extra_distance_cols.items()
+            self.extra_distance_columns = {
+                name: float(weight) for name, weight in self.extra_distance_columns.items()
             }
         except (AttributeError, TypeError, ValueError) as exc:
             raise OptionError(
-                "extra_distance_cols must map column names to finite weights"
+                "extra_distance_columns must map column names to finite weights"
             ) from exc
         if any(
             not isinstance(name, str) or not name or not math.isfinite(weight) or weight < 0.0
-            for name, weight in self.extra_distance_cols.items()
+            for name, weight in self.extra_distance_columns.items()
         ):
             raise OptionError(
-                "extra_distance_cols must map nonempty names to finite nonnegative weights"
+                "extra_distance_columns must map nonempty names to finite nonnegative weights"
             )
-        if self.matcher not in _MATCHER_KINDS:
+        if self.match_method not in MATCH_METHODS:
             raise OptionError(
-                f"matcher must be one of {sorted(_MATCHER_KINDS)}, got {self.matcher!r}"
+                f"match_method must be one of {', '.join(MATCH_METHODS)}, got {self.match_method!r}"
             )
-        if self.extra_distance_cols and self.matcher in _SCORING_MATCHERS:
+        if self.extra_distance_columns and self.match_method in _SCORING_MATCHERS:
             raise OptionError(
-                f"extra_distance_cols ranks pairs by an N-d distance and matcher="
-                f"{self.matcher!r} by its score; use one or the other"
+                f"extra_distance_columns ranks pairs by an N-d distance and match_method="
+                f"{self.match_method!r} by its score; use one or the other"
             )
-        if self.join_type not in _JOIN_TYPES:
+        if self.keep_rows not in KEEP_ROWS:
             raise OptionError(
-                f"join_type must be one of {sorted(_JOIN_TYPES)}, got {self.join_type!r}"
+                f"keep_rows must be one of {', '.join(KEEP_ROWS)}, got {self.keep_rows!r}"
             )
-        if self.find not in _FIND_MODES:
-            raise OptionError(f"find must be one of {sorted(_FIND_MODES)}, got {self.find!r}")
+        if self.matches not in MATCHES:
+            raise OptionError(f"matches must be one of {', '.join(MATCHES)}, got {self.matches!r}")
         if not isinstance(self.probabilistic, bool):
             raise OptionError("probabilistic must be a boolean")
         if not isinstance(self.pairwise_epochs, bool):
@@ -262,10 +264,10 @@ class MatchSpec:
                     "pairwise_epochs and target_epoch are exclusive: pairwise matching "
                     "moves each pair to its own row's epoch"
                 )
-            if self.matcher != "sky":
-                raise OptionError("pairwise_epochs supports matcher='sky' only")
-            if self.extra_distance_cols:
-                raise OptionError("pairwise_epochs does not support extra_distance_cols")
+            if self.match_method != "angular-separation":
+                raise OptionError("pairwise_epochs supports match_method='angular-separation' only")
+            if self.extra_distance_columns:
+                raise OptionError("pairwise_epochs does not support extra_distance_columns")
             if self.pm_prior:
                 raise OptionError(
                     "pm_prior widens positional errors at target_epoch; "
@@ -277,7 +279,7 @@ class MatchSpec:
             )
         if self.pm_prior and not self.uses_errors:
             raise OptionError(
-                f"pm_prior widens positional errors, which matcher={self.matcher!r} does not use"
+                f"pm_prior widens positional errors, which match_method={self.match_method!r} does not use"
             )
         if self.pm_prior_magnitude_column and not self.pm_prior:
             raise OptionError("pm_prior_magnitude_column requires pm_prior")
@@ -286,7 +288,7 @@ class MatchSpec:
     def uses_errors(self) -> bool:
         """Whether the match reads positional errors."""
         return (
-            self.matcher in ("skyerr", "skyellipse", "lr")
+            self.match_method in ("scaled-positional-errors", "error-ellipse", "likelihood-ratio")
             or self.probabilistic
             or bool(self.prior_columns)
         )
@@ -294,17 +296,17 @@ class MatchSpec:
 
 # The matchers that read each matcher-specific option.
 _MATCHER_OPTIONS: dict[str, tuple[str, ...]] = {
-    "max_error": ("skyerr", "skyellipse"),
-    "lr_magnitude_column": ("lr",),
-    "lr_color_column": ("lr",),
-    "lr_q": ("lr",),
+    "max_normalized_offset": ("scaled-positional-errors", "error-ellipse"),
+    "lr_magnitude_column": ("likelihood-ratio",),
+    "lr_primary_magnitude_column": ("likelihood-ratio",),
+    "lr_counterpart_fraction": ("likelihood-ratio",),
     "ml_color_columns": ("ml", "xgb"),
     "ml_model_path": ("ml",),
     "xgb_model_path": ("xgb",),
     "macauff_magnitude_columns": ("macauff",),
 }
 # The options an ID join reads.
-_ID_JOIN_OPTIONS = frozenset({"join_type", "filter_expr"})
+_ID_JOIN_OPTIONS = frozenset({"keep_rows", "post_match_filter"})
 
 
 def require_used_options(spec: MatchSpec, *, id_join: bool = False) -> None:
@@ -320,16 +322,16 @@ def require_used_options(spec: MatchSpec, *, id_join: bool = False) -> None:
         return
     for name in changed:
         matchers = _MATCHER_OPTIONS.get(name)
-        if matchers and spec.matcher not in matchers:
+        if matchers and spec.match_method not in matchers:
             raise OptionError(
-                f"{name} has no effect with matcher={spec.matcher!r}; it is an option of "
-                + " and ".join(f"matcher={m!r}" for m in matchers)
+                f"{name} has no effect with match_method={spec.match_method!r}; it is an option of "
+                + " and ".join(f"match_method={m!r}" for m in matchers)
                 + "."
             )
-    if spec.extra_distance_cols and spec.find == "all":
+    if spec.extra_distance_columns and spec.matches == "all":
         raise OptionError(
-            "extra_distance_cols ranks the candidates of a source, and find='all' keeps them "
-            "all; use find='best', 'unique' or 'mutual'."
+            "extra_distance_columns ranks the candidates of a source, and matches='all' keeps them "
+            "all; use matches='best', 'unique' or 'mutual'."
         )
 
 
@@ -370,7 +372,7 @@ def _validate_coordinate_frames(
 
 
 # --------------------------------------------------------------------------- #
-# positional errors (for skyerr / skyellipse sigma criterion)
+# positional errors (for scaled-positional-errors / error-ellipse sigma criterion)
 # --------------------------------------------------------------------------- #
 def _has_error_info(src: CatalogueSource) -> bool:
     return (
@@ -383,20 +385,20 @@ def _has_error_info(src: CatalogueSource) -> bool:
 def require_error_columns(
     spec: MatchSpec, left_src: CatalogueSource, right_src: CatalogueSource
 ) -> None:
-    """Raise when the catalogues lack the positional errors ``spec.matcher`` needs.
+    """Raise when the catalogues lack the positional errors ``spec.match_method`` needs.
 
-    ``skyerr`` and ``skyellipse`` need positional errors (error columns, an
+    ``scaled-positional-errors`` and ``error-ellipse`` need positional errors (error columns, an
     astrometric covariance or a default error) on both catalogues.  Every
     path checks them here once.
     """
-    if spec.matcher not in ("skyerr", "skyellipse"):
+    if spec.match_method not in ("scaled-positional-errors", "error-ellipse"):
         return
     missing = [
         (n, src) for n, src in enumerate((left_src, right_src), start=1) if not _has_error_info(src)
     ]
     if missing:
         raise OptionError(
-            f"matcher={spec.matcher!r} needs the positional errors of both catalogues; "
+            f"match_method={spec.match_method!r} needs the positional errors of both catalogues; "
             f"{' and '.join(f'catalogue {n} ({src.name!r})' for n, src in missing)} "
             f"{'has' if len(missing) == 1 else 'have'} none. Set "
             + " and ".join(
@@ -468,13 +470,16 @@ def match_columns(src: CatalogueSource, spec: MatchSpec, *, side: int) -> dict[s
         # reads it to report the rows away from the target that cannot move.
         need([src.epoch_column], "epoch/motion")
     need(spec.prior_columns, "prior_columns")
-    need(spec.extra_distance_cols, "extra_distance_cols")
-    if spec.matcher in ("ml", "xgb"):
+    need(spec.extra_distance_columns, "extra_distance_columns")
+    if spec.match_method in ("ml", "xgb"):
         need(spec.ml_color_columns, "ml_color_columns")
-    if spec.matcher == "macauff":
+    if spec.match_method == "macauff":
         need(spec.macauff_magnitude_columns, "macauff_magnitude_columns")
-    if spec.matcher == "lr":
-        need([spec.lr_magnitude_column if side == 1 else spec.lr_color_column], "lr")
+    if spec.match_method == "likelihood-ratio":
+        need(
+            [spec.lr_magnitude_column if side == 1 else spec.lr_primary_magnitude_column],
+            "likelihood-ratio",
+        )
     return needed
 
 
@@ -527,10 +532,10 @@ def _require_declared_columns(
 def _skyellipse_search_chord_max(
     cov_l: tuple[np.ndarray, np.ndarray, np.ndarray],
     cov_r: tuple[np.ndarray, np.ndarray, np.ndarray],
-    max_error: float,
+    max_normalized_offset: float,
     radius_arcsec: float | None = None,
 ) -> float:
-    """Maximum chord distance for skyellipse spatial pre-filter.
+    """Maximum chord distance for error-ellipse spatial pre-filter.
 
     The largest eigenvalue of any combined covariance bounds the search radius.
     We use the maximum across all rows as a conservative search bound, capped
@@ -546,7 +551,7 @@ def _skyellipse_search_chord_max(
     # We also add the worst-case off-diagonal term for extra safety.
     max_cov = math.sqrt(max(max_sra2, 0.0) * max(max_sde2, 0.0))
     max_eig = max_sra2 + max_sde2 + max_cov
-    search_radius_arcsec = max_error * math.sqrt(max(max_eig, 0.0))
+    search_radius_arcsec = max_normalized_offset * math.sqrt(max(max_eig, 0.0))
     if radius_arcsec is not None:
         search_radius_arcsec = min(search_radius_arcsec, float(radius_arcsec))
     return _arcsec_to_chord(search_radius_arcsec)
@@ -562,7 +567,7 @@ def _mahalanobis_pairwise(
     sde2_r: np.ndarray,
     rho_r: np.ndarray,
 ) -> np.ndarray:
-    """Mahalanobis distance squared for skyellipse pairs.
+    """Mahalanobis distance squared for error-ellipse pairs.
 
     For each pair with combined covariance C = C_left + C_right, computes
     ``d² = Δᵀ·C⁻¹·Δ`` where Δ = (delta_ra, delta_dec) in arcsec.
@@ -687,7 +692,7 @@ def _lowest_duplicate(right_idx: np.ndarray, r_ra: np.ndarray, r_dec: np.ndarray
     Nearest-neighbour queries (``cKDTree.query``, ``match_to_catalog_sky``)
     return an arbitrary member of a set of exact-duplicate counterparts.
     Duplicates are at the same distance, so mapping to the lowest row index
-    changes no separation and gives every engine the same ``find="best"``
+    changes no separation and gives every engine the same ``matches="best"``
     tie-break as :func:`_best_per_primary` (lowest right index).
     """
     if right_idx.size == 0:
@@ -713,14 +718,14 @@ def _skyerr_pair_filter(
     seps: np.ndarray,
     lsig: np.ndarray,
     rsig: np.ndarray,
-    max_error: float,
+    max_normalized_offset: float,
     *,
-    find: str,
+    matches: str,
     radius_arcsec: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Apply the per-row N-sigma criterion to candidate pairs.
 
-    ``skyerr`` matches a pair iff ``sep <= max_error * (sigma_l + sigma_r)``,
+    ``scaled-positional-errors`` matches a pair iff ``sep <= max_normalized_offset * (sigma_l + sigma_r)``,
     bounded by the requested ``radius_arcsec`` when one is supplied.  Without
     that bound a single corrupted error in the catalogue (some PS1 rows carry
     errors of hundreds of arcseconds) would accept unrelated counterparts far
@@ -731,13 +736,13 @@ def _skyerr_pair_filter(
     Rows with a non-finite per-row sigma are rejected — an unknown uncertainty
     is not an infinite acceptance radius.
 
-    With ``find="best"`` the surviving candidates are ranked by *normalised*
+    With ``matches="best"`` the surviving candidates are ranked by *normalised*
     separation ``sep / (sigma_l + sigma_r)``, matching astropy's score, then
     reduced to one row per primary source.
     """
     if left_idx.size == 0:
         return left_idx, right_idx, seps
-    limit = max_error * (lsig[left_idx] + rsig[right_idx])
+    limit = max_normalized_offset * (lsig[left_idx] + rsig[right_idx])
     if radius_arcsec is not None:
         limit = np.minimum(limit, float(radius_arcsec))
     keep = np.isfinite(limit) & np.isfinite(seps) & (seps <= limit)
@@ -747,7 +752,7 @@ def _skyerr_pair_filter(
         seps[keep],
         limit[keep],
     )
-    if find != "best" or left_idx.size == 0:
+    if matches != "best" or left_idx.size == 0:
         return left_idx, right_idx, seps
     scores = np.divide(seps, limit, out=np.full_like(seps, np.inf), where=limit > 0.0)
     return _best_per_primary(left_idx, right_idx, seps, scores)
@@ -763,16 +768,16 @@ def _skyellipse_pair_filter(
     r_dec: np.ndarray,
     cov_l: tuple[np.ndarray, np.ndarray, np.ndarray],
     cov_r: tuple[np.ndarray, np.ndarray, np.ndarray],
-    max_error: float,
+    max_normalized_offset: float,
     *,
-    find: str,
+    matches: str,
     radius_arcsec: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Apply the per-pair 2-D Mahalanobis d² <= max_error² criterion.
+    """Apply the per-pair 2-D Mahalanobis d² <= max_normalized_offset² criterion.
 
     Shared across the numerical engines so every engine evaluates
     identical error-ellipse geometry and tie-breaking.  ``radius_arcsec`` is
-    the hard separation ceiling: as for ``skyerr``, the error criterion may
+    the hard separation ceiling: as for ``scaled-positional-errors``, the error criterion may
     only narrow the requested radius, so one corrupt error ellipse cannot
     accept an unrelated counterpart far outside it.
     """
@@ -786,7 +791,7 @@ def _skyellipse_pair_filter(
         tuple(values[left_idx] for values in cov_l),
         tuple(values[right_idx] for values in cov_r),
     )
-    keep = np.isfinite(d2) & (d2 <= max_error**2)
+    keep = np.isfinite(d2) & (d2 <= max_normalized_offset**2)
     if radius_arcsec is not None:
         keep &= seps <= float(radius_arcsec)
     left_idx, right_idx, seps, d2 = (
@@ -795,7 +800,7 @@ def _skyellipse_pair_filter(
         seps[keep],
         d2[keep],
     )
-    if find == "best" and left_idx.size > 0:
+    if matches == "best" and left_idx.size > 0:
         return _best_per_primary(left_idx, right_idx, seps, d2)
     return left_idx, right_idx, seps
 
@@ -883,11 +888,11 @@ def _rank_nd_candidates(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Select the N-dimensional nearest candidate per primary source.
 
-    Used by ``fast`` and ``ray`` whenever ``spec.extra_distance_cols``
-    is set with ``find="best"``.  Evaluates N-d Euclidean distance in chunks of
+    Used by ``fast`` and ``ray`` whenever ``spec.extra_distance_columns``
+    is set with ``matches="best"``.  Evaluates N-d Euclidean distance in chunks of
     ``_ND_CHUNK_SIZE`` candidate pairs to bound memory.
     """
-    if left_idx.size == 0 or not spec.extra_distance_cols or spec.find != "best":
+    if left_idx.size == 0 or not spec.extra_distance_columns or spec.matches != "best":
         return left_idx, right_idx, seps
     nd_dists = _nd_distances(left_idx, right_idx, l_ra, l_dec, r_ra, r_dec, left, right, spec)
     return _best_per_primary(left_idx, right_idx, seps, nd_dists)
@@ -904,12 +909,16 @@ def _nd_distances(
     right: pl.DataFrame,
     spec: MatchSpec,
 ) -> np.ndarray:
-    """N-d Euclidean distance of each candidate pair (``extra_distance_cols``).
+    """N-d Euclidean distance of each candidate pair (``extra_distance_columns``).
 
     Evaluated in chunks of ``_ND_CHUNK_SIZE`` pairs to bound memory.
     """
-    l_feat, stats = _build_nd_features(l_ra, l_dec, left, spec.extra_distance_cols, union_df=right)
-    r_feat, _ = _build_nd_features(r_ra, r_dec, right, spec.extra_distance_cols, union_mean=stats)
+    l_feat, stats = _build_nd_features(
+        l_ra, l_dec, left, spec.extra_distance_columns, union_df=right
+    )
+    r_feat, _ = _build_nd_features(
+        r_ra, r_dec, right, spec.extra_distance_columns, union_mean=stats
+    )
 
     n_pairs = left_idx.size
     nd_dists = np.empty(n_pairs, dtype=float)
@@ -961,7 +970,7 @@ def _one_to_one(
     neither of its rows is already taken, so a row whose best counterpart went
     to a better pair takes its best free one. Non-finite ranks sort last.
 
-    ``mutual=True`` (``find="mutual"``) keeps only the first round below: the
+    ``mutual=True`` (``matches="mutual"``) keeps only the first round below: the
     pairs that are the best of both their rows, as STILTS ``find=best`` does.
     A row whose best counterpart prefers another row stays unmatched.
 
@@ -1033,11 +1042,11 @@ def _unique_rank(
     spec: MatchSpec,
     score: np.ndarray | None,
 ) -> np.ndarray:
-    """Per-pair rank (lower is better) that ``find="best"`` uses, for ``unique`` and ``mutual``.
+    """Per-pair rank (lower is better) that ``matches="best"`` uses, for ``unique`` and ``mutual``.
 
-    ``extra_distance_cols`` (geometric matchers only) rank by the N-d
-    distance; scoring matchers rank by their score, descending; ``skyerr`` by separation over
-    the pair's limit; ``skyellipse`` by Mahalanobis d²; ``sky`` by separation.
+    ``extra_distance_columns`` (geometric matchers only) rank by the N-d
+    distance; scoring matchers rank by their score, descending; ``scaled-positional-errors`` by separation over
+    the pair's limit; ``error-ellipse`` by Mahalanobis d²; ``angular-separation`` by separation.
     """
     if left_idx.size == 0:
         return np.array([], dtype=float)
@@ -1045,19 +1054,20 @@ def _unique_rank(
     l_dec = left[left_src.dec_column].to_numpy()
     r_ra = right[right_src.ra_column].to_numpy()
     r_dec = right[right_src.dec_column].to_numpy()
-    if spec.extra_distance_cols:
+    if spec.extra_distance_columns:
         return _nd_distances(left_idx, right_idx, l_ra, l_dec, r_ra, r_dec, left, right, spec)
     if score is not None:
         return -np.asarray(score, dtype=float)
-    if spec.matcher == "skyerr":
+    if spec.match_method == "scaled-positional-errors":
         lsig = _pos_sigma_arcsec(left, left_src)
         rsig = _pos_sigma_arcsec(right, right_src)
         if lsig is not None and rsig is not None:
             limit = np.minimum(
-                spec.max_error * (lsig[left_idx] + rsig[right_idx]), float(spec.radius_arcsec)
+                spec.max_normalized_offset * (lsig[left_idx] + rsig[right_idx]),
+                float(spec.radius_arcsec),
             )
             return np.divide(seps, limit, out=np.full_like(seps, np.inf), where=limit > 0.0)
-    if spec.matcher == "skyellipse":
+    if spec.match_method == "error-ellipse":
         cov_l = _pos_covariance(left, left_src)
         cov_r = _pos_covariance(right, right_src)
         if cov_l is not None and cov_r is not None:
@@ -1100,29 +1110,31 @@ def _local_match(
     r_ra = right[right_src.ra_column].to_numpy()
     r_dec = right[right_src.dec_column].to_numpy()
 
-    if spec.matcher == "sky":
+    if spec.match_method == "angular-separation":
         chord_max = _arcsec_to_chord(spec.radius_arcsec)
-    elif spec.matcher in ("lr", "ml", "xgb", "auf", "macauff"):
+    elif spec.match_method in ("likelihood-ratio", "ml", "xgb", "auf", "macauff"):
         # Likelihood Ratio / ML / XGB / AUF / macauff: retrieve ALL candidates
         # within radius_arcsec, then score with post-processing.
         chord_max = _arcsec_to_chord(spec.radius_arcsec)
-    elif spec.matcher == "skyellipse":
+    elif spec.match_method == "error-ellipse":
         # Full 2-D Mahalanobis distance with error ellipses.
         cov_l = _pos_covariance(left, left_src)
         cov_r = _pos_covariance(right, right_src)
         if cov_l is None or cov_r is None:
             raise CrossMatchError(
-                f"matcher={spec.matcher!r} needs positional errors on both catalogues"
+                f"match_method={spec.match_method!r} needs positional errors on both catalogues"
             )
-        chord_max = _skyellipse_search_chord_max(cov_l, cov_r, spec.max_error, spec.radius_arcsec)
+        chord_max = _skyellipse_search_chord_max(
+            cov_l, cov_r, spec.max_normalized_offset, spec.radius_arcsec
+        )
     else:
         lsig = _pos_sigma_arcsec(left, left_src)
         rsig = _pos_sigma_arcsec(right, right_src)
         if lsig is None or rsig is None:
             raise CrossMatchError(
-                f"matcher={spec.matcher!r} needs positional errors on both catalogues"
+                f"match_method={spec.match_method!r} needs positional errors on both catalogues"
             )
-        search_radius = spec.max_error * (
+        search_radius = spec.max_normalized_offset * (
             float(lsig.max(initial=0.0)) + float(rsig.max(initial=0.0))
         )
         if spec.radius_arcsec is not None:
@@ -1138,18 +1150,20 @@ def _local_match(
     # the scoring function can compute reliabilities across the full candidate set.
     # ND ranking also needs every in-radius candidate; a nearest-k cap can drop
     # the best photometric candidate in crowded fields.
-    if spec.matcher in ("lr", "ml", "xgb", "auf", "macauff") or (
-        spec.matcher == "sky" and spec.extra_distance_cols and spec.find == "best"
+    if spec.match_method in ("likelihood-ratio", "ml", "xgb", "auf", "macauff") or (
+        spec.match_method == "angular-separation"
+        and spec.extra_distance_columns
+        and spec.matches == "best"
     ):
         left_idx, right_idx, seps = search.within(l_ra, l_dec, radius)
-        if spec.extra_distance_cols and spec.find == "best":
+        if spec.extra_distance_columns and spec.matches == "best":
             return _rank_nd_candidates(
                 left_idx, right_idx, seps, l_ra, l_dec, r_ra, r_dec, left, right, spec
             )
         return left_idx, right_idx, seps
 
-    if spec.matcher == "skyerr":
-        # ``skyerr`` is a per-row criterion, so the global-chord candidate set
+    if spec.match_method == "scaled-positional-errors":
+        # ``scaled-positional-errors`` is a per-row criterion, so the global-chord candidate set
         # must be scored rather than reduced to the nearest candidate.
         assert lsig is not None and rsig is not None
         left_idx, right_idx, seps = search.within(l_ra, l_dec, radius)
@@ -1159,17 +1173,17 @@ def _local_match(
             seps,
             lsig,
             rsig,
-            spec.max_error,
-            find="all" if spec.extra_distance_cols else spec.find,
+            spec.max_normalized_offset,
+            matches="all" if spec.extra_distance_columns else spec.matches,
             radius_arcsec=spec.radius_arcsec,
         )
-        if spec.extra_distance_cols and spec.find == "best":
+        if spec.extra_distance_columns and spec.matches == "best":
             return _rank_nd_candidates(
                 left_idx, right_idx, seps, l_ra, l_dec, r_ra, r_dec, left, right, spec
             )
         return left_idx, right_idx, seps
 
-    if spec.matcher == "skyellipse":
+    if spec.match_method == "error-ellipse":
         assert cov_l is not None and cov_r is not None
         left_idx, right_idx, seps = search.within(l_ra, l_dec, radius)
         left_idx, right_idx, seps = _skyellipse_pair_filter(
@@ -1182,21 +1196,21 @@ def _local_match(
             r_dec,
             cov_l,
             cov_r,
-            spec.max_error,
-            find="all" if spec.extra_distance_cols else spec.find,
+            spec.max_normalized_offset,
+            matches="all" if spec.extra_distance_columns else spec.matches,
             radius_arcsec=spec.radius_arcsec,
         )
-        if spec.extra_distance_cols and spec.find == "best":
+        if spec.extra_distance_columns and spec.matches == "best":
             return _rank_nd_candidates(
                 left_idx, right_idx, seps, l_ra, l_dec, r_ra, r_dec, left, right, spec
             )
         return left_idx, right_idx, seps
 
-    if spec.find == "best":
+    if spec.matches == "best":
         # --- plain sky: spatial-nearest match ------------------------------
         return search.nearest(l_ra, l_dec, radius)
 
-    # find == "all": every right row within the radius.
+    # matches == "all": every right row within the radius.
     return search.within(l_ra, l_dec, radius)
 
 
@@ -1214,15 +1228,18 @@ def _torchsky_match(
     right_src: CatalogueSource,
     spec: MatchSpec,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Run Torchsky's catalog matcher for ``sky`` and ``skyerr``.
+    """Run Torchsky's catalog matcher for ``angular-separation`` and ``scaled-positional-errors``.
 
     Both sides share one frame (:func:`_validate_coordinate_frames`), so the
     coordinates are matched as given, like every other engine.
     """
-    if spec.extra_distance_cols or spec.matcher not in {"sky", "skyerr"}:
+    if spec.extra_distance_columns or spec.match_method not in {
+        "angular-separation",
+        "scaled-positional-errors",
+    }:
         raise CrossMatchError(
-            "engine='torchsky' currently supports only matcher='sky' or 'skyerr' "
-            "and no extra_distance_cols"
+            "engine='torchsky' currently supports only match_method='angular-separation' or 'scaled-positional-errors' "
+            "and no extra_distance_columns"
         )
     empty = (
         np.array([], dtype=np.int64),
@@ -1246,24 +1263,24 @@ def _torchsky_match(
     right_dec_t = _tensor(right[right_src.dec_column].to_numpy())
 
     lsig = rsig = None
-    if spec.matcher == "skyerr":
+    if spec.match_method == "scaled-positional-errors":
         lsig = _pos_sigma_arcsec(left, left_src)
         rsig = _pos_sigma_arcsec(right, right_src)
         if lsig is None or rsig is None:
             raise CrossMatchError(
-                "engine='torchsky' matcher='skyerr' requires positional errors on both sides"
+                "engine='torchsky' match_method='scaled-positional-errors' requires positional errors on both sides"
             )
-        radius = spec.max_error * (lsig + float(rsig.max(initial=0.0)))
+        radius = spec.max_normalized_offset * (lsig + float(rsig.max(initial=0.0)))
         radius = np.maximum(radius, 1e-12)
         # Pre-query clamp: N-sigma may only narrow the hard radius ceiling.
         # Without this, a corrupt σ can OOM the torchsky neighbour search.
         if spec.radius_arcsec is not None:
             radius = np.minimum(radius, float(spec.radius_arcsec))
-        find = "all"
+        matches = "all"
         radius_arg = _tensor(radius)
     else:
         radius_arg = float(spec.radius_arcsec)
-        find = spec.find
+        matches = spec.matches
 
     result = crossmatch_sky(
         left_ra_t,
@@ -1271,7 +1288,7 @@ def _torchsky_match(
         right_ra_t,
         right_dec_t,
         radius_arcsec=radius_arg,
-        find=find,
+        find=matches,
     )
 
     def as_numpy(value, dtype):
@@ -1282,17 +1299,17 @@ def _torchsky_match(
     left_idx = as_numpy(result.left_index, np.int64)
     right_idx = as_numpy(result.right_index, np.int64)
     seps = as_numpy(result.separation_arcsec, float)
-    if spec.matcher == "skyerr" and left_idx.size:
+    if spec.match_method == "scaled-positional-errors" and left_idx.size:
         # Same per-row criterion and normalised-separation ranking as every
-        # other engine, so `skyerr` pair sets are engine-independent.
+        # other engine, so `scaled-positional-errors` pair sets are engine-independent.
         left_idx, right_idx, seps = _skyerr_pair_filter(
             left_idx,
             right_idx,
             seps,
             lsig,
             rsig,
-            spec.max_error,
-            find=spec.find,
+            spec.max_normalized_offset,
+            matches=spec.matches,
             radius_arcsec=spec.radius_arcsec,
         )
     return left_idx, right_idx, seps
@@ -1347,11 +1364,11 @@ def _astropy_match(
     if left.height == 0 or right.height == 0:
         return empty
 
-    if spec.extra_distance_cols and spec.find == "best":
+    if spec.extra_distance_columns and spec.matches == "best":
         # As ``fast``: keep every candidate the matcher accepts, then pick the
         # N-dimensional nearest per primary.
         left_idx, right_idx, seps = _astropy_match(
-            left, right, left_src, right_src, dataclasses.replace(spec, find="all")
+            left, right, left_src, right_src, dataclasses.replace(spec, matches="all")
         )
         return _rank_nd_candidates(
             left_idx,
@@ -1374,9 +1391,9 @@ def _astropy_match(
         right[right_src.dec_column].to_numpy() * u.deg,
     )
 
-    # Plain radius match: fast nearest-neighbour path for find="best".
-    if spec.matcher not in {"skyerr", "skyellipse"}:
-        if spec.matcher == "sky" and spec.find == "best":
+    # Plain radius match: fast nearest-neighbour path for matches="best".
+    if spec.match_method not in {"scaled-positional-errors", "error-ellipse"}:
+        if spec.match_method == "angular-separation" and spec.matches == "best":
             idx, sep2d, _ = lcoord.match_to_catalog_sky(rcoord)
             seps = sep2d.arcsec
             within = seps <= spec.radius_arcsec
@@ -1392,12 +1409,12 @@ def _astropy_match(
         return left_idx, right_idx, sep2d.arcsec
 
     # Error-based match: a pair matches iff within sigma criterion.
-    if spec.matcher == "skyellipse":
+    if spec.match_method == "error-ellipse":
         cov_l = _pos_covariance(left, left_src)
         cov_r = _pos_covariance(right, right_src)
         if cov_l is None or cov_r is None:
             raise CrossMatchError(
-                f"matcher={spec.matcher!r} needs positional errors on both catalogues"
+                f"match_method={spec.match_method!r} needs positional errors on both catalogues"
             )
         # Same conservative chord bound as ``fast``/``torchsky``.
         # Taking ``max(sigma_ra^2, sigma_dec^2)`` per side under-estimates the
@@ -1406,7 +1423,9 @@ def _astropy_match(
         # engines accept.  One shared bound keeps the engines on the same
         # *candidate* set; the d^2 filter below is the actual criterion.
         search_radius_arcsec = _chord_to_arcsec(
-            _skyellipse_search_chord_max(cov_l, cov_r, spec.max_error, spec.radius_arcsec)
+            _skyellipse_search_chord_max(
+                cov_l, cov_r, spec.max_normalized_offset, spec.radius_arcsec
+            )
         )
         if search_radius_arcsec <= 0:
             return empty
@@ -1425,8 +1444,8 @@ def _astropy_match(
             right[right_src.dec_column].to_numpy(),
             cov_l,
             cov_r,
-            spec.max_error,
-            find=spec.find,
+            spec.max_normalized_offset,
+            matches=spec.matches,
             radius_arcsec=spec.radius_arcsec,
         )
 
@@ -1434,9 +1453,11 @@ def _astropy_match(
     rsig = _pos_sigma_arcsec(right, right_src)
     if lsig is None or rsig is None:
         raise CrossMatchError(
-            f"matcher={spec.matcher!r} needs positional errors on both catalogues"
+            f"match_method={spec.match_method!r} needs positional errors on both catalogues"
         )
-    search_radius = spec.max_error * (float(lsig.max(initial=0.0)) + float(rsig.max(initial=0.0)))
+    search_radius = spec.max_normalized_offset * (
+        float(lsig.max(initial=0.0)) + float(rsig.max(initial=0.0))
+    )
     if spec.radius_arcsec is not None:
         # The N-sigma criterion may only narrow the requested radius.
         search_radius = min(search_radius, float(spec.radius_arcsec))
@@ -1449,8 +1470,8 @@ def _astropy_match(
         sep2d.arcsec,
         lsig,
         rsig,
-        spec.max_error,
-        find=spec.find,
+        spec.max_normalized_offset,
+        matches=spec.matches,
         radius_arcsec=spec.radius_arcsec,
     )
 
@@ -1633,7 +1654,7 @@ def _pairwise_epoch_pairs(
     annual parallax added when the fixed catalogue was observed from the
     Earth.  Candidates come from ``engine_pairs`` around a reference-epoch
     position, with each row's search radius widened by how far it can move
-    over the fixed catalogue's epoch range.  ``spec.find`` is applied here
+    over the fixed catalogue's epoch range.  ``spec.matches`` is applied here
     (``"best"`` keeps the nearest pair per left row); ``"unique"`` and
     ``"mutual"`` arrive as ``"all"`` and are reduced by the caller.
     """
@@ -1694,7 +1715,7 @@ def _pairwise_epoch_pairs(
         rows = np.flatnonzero(group == value)
         search_spec = dataclasses.replace(
             spec,
-            find="all",
+            matches="all",
             radius_arcsec=min(radius + step * 2.0 ** float(value), _MAX_RADIUS_ARCSEC),
         )
         moved_pos = pl.DataFrame(
@@ -1737,7 +1758,7 @@ def _pairwise_epoch_pairs(
     l_idx, r_idx = (m_all, f_all) if mover_is_left else (f_all, m_all)
     order = np.lexsort((r_idx, seps, l_idx))
     l_idx, r_idx, seps = l_idx[order], r_idx[order], seps[order]
-    if spec.find == "best":
+    if spec.matches == "best":
         return _best_per_primary(l_idx, r_idx, seps, seps)
     return l_idx, r_idx, seps
 
@@ -1792,7 +1813,7 @@ def sky_match(
 ) -> pl.LazyFrame:
     """Run a positional crossmatch and return a lazy result frame.
 
-    ``_rank_column`` (internal) adds each pair's ``find="unique"``/``"mutual"``
+    ``_rank_column`` (internal) adds each pair's ``matches="unique"``/``"mutual"``
     rank, so a partitioned caller can reduce the pairs over all partitions.
     """
     _validate_coordinate_frames(
@@ -1810,25 +1831,25 @@ def sky_match(
         spec,
     )
 
-    if spec.matcher == "lr":
+    if spec.match_method == "likelihood-ratio":
         if not spec.lr_magnitude_column:
             raise CrossMatchError(
-                "matcher='lr' requires lr_magnitude_column to be set "
+                "match_method='likelihood-ratio' requires lr_magnitude_column to be set "
                 "(the magnitude column for background density estimation)."
             )
-    elif spec.matcher in ("ml", "xgb"):
+    elif spec.match_method in ("ml", "xgb"):
         if not spec.ml_color_columns:
-            raise CrossMatchError(f"matcher={spec.matcher!r} requires ml_color_columns")
-        _ml_classifier(spec.matcher)
+            raise CrossMatchError(f"match_method={spec.match_method!r} requires ml_color_columns")
+        _ml_classifier(spec.match_method)
     require_error_columns(spec, left_src, right_src)
 
-    # ``find="unique"`` and ``"mutual"`` are global over the admitted pairs:
-    # every engine and scorer runs with ``find="all"`` and the pairs are
-    # reduced one-to-one after scoring, before ``filter_expr`` (as for ``best``).
-    one_to_one = spec.find in _ONE_TO_ONE_FIND_MODES
-    # Diagnostics need every admitted candidate: find="best" reduces here.
-    best_here = spec.diagnostics and spec.find == "best"
-    engine_spec = dataclasses.replace(spec, find="all") if one_to_one or best_here else spec
+    # ``matches="unique"`` and ``"mutual"`` are global over the admitted pairs:
+    # every engine and scorer runs with ``matches="all"`` and the pairs are
+    # reduced one-to-one after scoring, before ``post_match_filter`` (as for ``best``).
+    one_to_one = spec.matches in _ONE_TO_ONE_MATCHES
+    # Diagnostics need every admitted candidate: matches="best" reduces here.
+    best_here = spec.diagnostics and spec.matches == "best"
+    engine_spec = dataclasses.replace(spec, matches="all") if one_to_one or best_here else spec
 
     # ``auto`` is the in-memory torchsky engine on every machine: the result
     # must not depend on whether a JVM and STILTS happen to be installed.
@@ -1850,7 +1871,7 @@ def sky_match(
     right, right_rows, right_src = _positioned(right_all, right_src, spec)
 
     # --- candidate pairs ---------------------------------------------------
-    if spec.matcher == "lr":
+    if spec.match_method == "likelihood-ratio":
         # torchsky's association searches with each pair's own gate; an
         # engine search would be discarded.
         l_idx = r_idx = np.zeros(0, dtype=np.int64)
@@ -1868,7 +1889,7 @@ def sky_match(
             java_opts=java_opts,
             tmpdir=tmpdir,
         )
-        if engine_spec.find == "best":
+        if engine_spec.matches == "best":
             rank = _unique_rank(left, right, left_src, right_src, l_idx, r_idx, seps, spec, None)
             l_idx, r_idx, seps, _ = _pick_best_per_primary(l_idx, r_idx, seps, -rank)
     elif chosen not in _ENGINE_LABELS:
@@ -1888,28 +1909,28 @@ def sky_match(
         l_idx, r_idx, seps = _engine_pairs(
             chosen, left, right, left_src, right_src, engine_spec, tree_workers=_tree_workers
         )
-    if spec.matcher != "lr":
+    if spec.match_method != "likelihood-ratio":
         logger.info("%s: %d matched pairs.", _ENGINE_LABELS[chosen], len(l_idx))
 
     # --- scores ------------------------------------------------------------
     sides = (left, right, left_src, right_src)
     scores: dict[str, np.ndarray] = {}
-    if spec.matcher == "lr":
+    if spec.match_method == "likelihood-ratio":
         l_idx, r_idx, seps, log_lr, reliability = _likelihood_ratio_scoring(*sides, engine_spec)
         scores = {"reliability": reliability, LOG_LR_COLUMN: log_lr}
-    elif spec.matcher in _SCORING_MATCHERS:
-        scorer = {"auf": _auf_score, "macauff": _macauff_score}.get(spec.matcher, _ml_score)
+    elif spec.match_method in _SCORING_MATCHERS:
+        scorer = {"auf": _auf_score, "macauff": _macauff_score}.get(spec.match_method, _ml_score)
         l_idx, r_idx, seps, score = scorer(*sides, l_idx, r_idx, seps, engine_spec)
-        scores = {SCORE_COLUMNS[spec.matcher][0]: score}
+        scores = {SCORE_COLUMNS[spec.match_method][0]: score}
     pair: dict[str, np.ndarray] = {SEP_COLUMN: np.asarray(seps, dtype=float), **scores}
     if spec.diagnostics:
         pair |= _match_diagnostics(*sides, l_idx, r_idx, seps, spec)
 
     def rank_pairs() -> np.ndarray:
-        score = pair[SCORE_COLUMNS[spec.matcher][0]] if scores else None
+        score = pair[SCORE_COLUMNS[spec.match_method][0]] if scores else None
         return _unique_rank(*sides, l_idx, r_idx, pair[SEP_COLUMN], spec, score)
 
-    # --- reduction over the admitted pairs (find="unique", "mutual", or
+    # --- reduction over the admitted pairs (matches="unique", "mutual", or
     # "best" with diagnostics) ----------------------------------------------
     if (one_to_one or best_here) and l_idx.size:
         rank = rank_pairs()
@@ -1917,8 +1938,8 @@ def sky_match(
             order = np.lexsort((r_idx, seps, rank, l_idx))
             keep = np.sort(order[_first_occurrence_indices(l_idx[order])])
         else:
-            keep = _one_to_one(l_idx, r_idx, seps, rank, mutual=spec.find == "mutual")
-        logger.info("find=%r kept %d of %d admitted pairs.", spec.find, keep.size, l_idx.size)
+            keep = _one_to_one(l_idx, r_idx, seps, rank, mutual=spec.matches == "mutual")
+        logger.info("matches=%r kept %d of %d admitted pairs.", spec.matches, keep.size, l_idx.size)
         l_idx, r_idx = l_idx[keep], r_idx[keep]
         pair = {name: values[keep] for name, values in pair.items()}
 
@@ -1981,7 +2002,7 @@ def _positioned(
         frame,
         src,
         float(spec.target_epoch),
-        matcher=spec.matcher,
+        match_method=spec.match_method,
         pm_prior=spec.pm_prior,
         magnitude_column=spec.pm_prior_magnitude_column,
         require_motion=spec.require_motion,
@@ -2008,7 +2029,7 @@ def _match_diagnostics(
     * ``chance_match_prob``: ``1 - exp(-pi sep^2 n_bg)``, the probability of
       an unrelated secondary at least this close. ``n_bg`` is the
       secondary's density in the annulus ``[R, max(5R, R + 10")]`` around the
-      primary (as for ``matcher="auf"``), with one extra source at the mean
+      primary (as for ``match_method="auf"``), with one extra source at the mean
       density of all the primaries' annuli.  That mean counts one source more
       than they hold: empty annuli do not make a chance match impossible.
     """
@@ -2062,19 +2083,19 @@ def id_join(
     right_lf: pl.LazyFrame,
     id_left: str,
     id_right: str,
-    join_type: str = "1and2",
+    keep_rows: str = "matched",
     suffix: str = RIGHT_SUFFIX,
     *,
-    filter_expr: str | None = None,
+    post_match_filter: str | None = None,
     names: tuple[str, str] = ("catalogue 1", "catalogue 2"),
 ) -> pl.LazyFrame:
     """Join two catalogues on equal IDs: every pair of rows with the same ID.
 
     Rows and columns are laid out as in a positional match (matched pairs in
-    catalogue-1 order, then the rows without a counterpart that ``join_type``
+    catalogue-1 order, then the rows without a counterpart that ``keep_rows``
     keeps), but there is no pair column, and the ID appears once, under
     ``id_left``, whichever catalogue a row comes from. A null ID matches
-    nothing. ``filter_expr`` keeps the pairs that satisfy it.
+    nothing. ``post_match_filter`` keeps the pairs that satisfy it.
     """
     left_schema, right_schema = left_lf.collect_schema(), right_lf.collect_schema()
     for lf_schema, column, name in (
@@ -2097,11 +2118,11 @@ def id_join(
             )
         left_lf = left_lf.with_columns(pl.col(id_left).cast(pl.Int64))
         right_lf = right_lf.with_columns(pl.col(id_right).cast(pl.Int64))
-    if join_type == "1not2" and not filter_expr:
+    if keep_rows == "unmatched-1" and not post_match_filter:
         return left_lf.join(
             right_lf, left_on=id_left, right_on=id_right, how="anti", maintain_order="left"
         )
-    if join_type == "2not1" and not filter_expr:
+    if keep_rows == "unmatched-2" and not post_match_filter:
         return right_lf.join(
             left_lf, left_on=id_right, right_on=id_left, how="anti", maintain_order="left"
         )
@@ -2112,26 +2133,28 @@ def id_join(
     )
     named = right.rename({**renames, id_right: id_left})
     pairs = left.join(named, on=id_left, how="inner", maintain_order="left_right")
-    if filter_expr:
+    if post_match_filter:
         try:
-            pairs = pl.SQLContext(pairs=pairs).execute(f"SELECT * FROM pairs WHERE {filter_expr}")
+            pairs = pl.SQLContext(pairs=pairs).execute(
+                f"SELECT * FROM pairs WHERE {post_match_filter}"
+            )
             pairs.collect_schema()
         except (pl.exceptions.PolarsError, TypeError, ValueError) as exc:
             raise OptionError(
-                f"filter_expr {filter_expr!r} cannot be applied: {str(exc).splitlines()[0]}"
+                f"post_match_filter {post_match_filter!r} cannot be applied: {str(exc).splitlines()[0]}"
             ) from exc
 
     def others(rows: pl.LazyFrame, row: str) -> pl.LazyFrame:
         return rows.join(pairs.select(row).unique(), on=row, how="anti", maintain_order="left")
 
-    if join_type == "1not2":
+    if keep_rows == "unmatched-1":
         return others(left, left_row).drop(left_row)
-    if join_type == "2not1":
+    if keep_rows == "unmatched-2":
         return others(right, right_row).drop(right_row)
     parts = [pairs]
-    if join_type in ("all1", "1or2", "all"):
+    if keep_rows in ("all-from-1", "all-sources"):
         parts.append(others(left, left_row))
-    if join_type in ("all2", "1or2", "all"):
+    if keep_rows in ("all-from-2", "all-sources"):
         parts.append(others(named, right_row))
     result = parts[0] if len(parts) == 1 else pl.concat(parts, how="diagonal")
     return result.drop(left_row, right_row)

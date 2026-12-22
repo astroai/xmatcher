@@ -79,7 +79,7 @@ class CatalogueSource:
     dec_column: str | None = None
     id_column: str | None = None
 
-    # Positional error metadata (for skyerr / skyellipse).
+    # Positional error metadata (for scaled-positional-errors / error-ellipse).
     ra_err_column: str | None = None
     dec_err_column: str | None = None
     corr_column: str | None = None

@@ -246,7 +246,7 @@ def test_cli_match_help_is_concise_and_help_all_shows_every_option(capsys, monke
     for action in match.build_parser()._actions:
         for flag in action.option_strings:
             assert flag in full, f"--help-all is missing {flag}"
-    assert "--chunk-memory-gb" not in concise
+    assert "--chunk-memory-gib" not in concise
     assert "Distributed HATS matching" in full
     # Every catalogue option key is listed, dashed.
     for key in match.CATALOGUE_OPTIONS:
@@ -268,19 +268,26 @@ def test_top_level_help_all_prints_every_command(capsys):
     assert "usage: xmatcher [-h]" in out
     for name in xmatcher.cli.COMMANDS:
         assert f"usage: xmatcher {name}" in out
-    assert "--chunk-memory-gb" in out
+    assert "--chunk-memory-gib" in out
 
 
 @pytest.mark.parametrize(
     "removed",
     [
         ["--radius", "2.5"],
-        ["--matcher", "skyerr"],
-        ["--match-method", "skyerr"],
+        ["--match-radius-arcsec", "2.5"],
+        ["--matcher", "sky"],
+        ["--method", "sky"],
+        ["--match-method", "sky"],
         ["--join", "1or2"],
         ["--keep-rows", "1or2"],
-        ["--keep-rows", "all"],
         ["--find", "all"],
+        ["--priors", "g,r"],
+        ["--ml-color-cols", "g,r"],
+        ["--extra-distance-cols", "g:0.5"],
+        ["--pm-prior-mag-col", "g"],
+        ["--synclimit", "2"],
+        ["--chunk-memory-gb", "4"],
         ["--ra1", "RA"],
         ["--dec2", "DEC"],
         ["--id1", "uid"],
@@ -359,9 +366,9 @@ def test_cli_nway_fits_completeness_unless_a_counterpart_fraction_is_given():
     # --lr-counterpart-fraction defaulted to 0.8, so --nway always fixed every
     # catalogue's completeness and never ran the EM fit of nway_match.
     argv = ["a.parquet", "b.parquet", "c.parquet", "--nway"]
-    assert "lr_q" not in build_params(*parse_args(argv))
+    assert "lr_counterpart_fraction" not in build_params(*parse_args(argv))
     given = build_params(*parse_args([*argv, "--lr-counterpart-fraction", "0.6"]))
-    assert given["lr_q"] == 0.6
+    assert given["lr_counterpart_fraction"] == 0.6
 
 
 def test_cli_likelihood_ratio_fits_the_counterpart_fraction_unless_it_is_given():
@@ -379,14 +386,14 @@ def test_cli_likelihood_ratio_fits_the_counterpart_fraction_unless_it_is_given()
     )
     params = build_params(args, options)
     request = MatchRequest.from_params("a.parquet", "b.parquet", **params)
-    assert request.spec.lr_q is None
+    assert request.spec.lr_counterpart_fraction is None
 
 
 def test_cli_match_union_keeps_its_own_join_default():
     args, options = parse_args(["targets.fits", "comparison.parquet", "--union"])
     params = build_params(args, options)
-    assert params["matcher"] == "sky"
-    assert "join_type" not in params
+    assert params["match_method"] == "angular-separation"
+    assert "keep_rows" not in params
 
 
 @pytest.mark.parametrize(
@@ -394,7 +401,7 @@ def test_cli_match_union_keeps_its_own_join_default():
     [
         (build_sync_parser, ["gaia"], "--hats-threshold"),
         (build_sync_parser, ["gaia"], "--min-free-gb"),
-        (build_sync_parser, ["gaia"], "--rate-limit-rps"),
+        (build_sync_parser, ["gaia"], "--rate-limit"),
         (build_sync_parser, ["gaia"], "--threads"),
         (
             build_project_hats_parser,
@@ -424,7 +431,7 @@ def test_cli_match_keeps_unmatched_targets(local_files, tmp_path):
                 "fast",
                 "--match-method",
                 "angular-separation",
-                "--match-radius-arcsec",
+                "--radius-arcsec",
                 "1",
                 "--matches",
                 "best",
@@ -1086,7 +1093,7 @@ def test_cli_completion_dispatches_through_main(capsys):
         (["lst"], "did you mean `xmatcher list`?"),
         (
             ["a", "b", "--radius", "2"],
-            "unknown option --radius; did you mean --match-radius-arcsec",
+            "unknown option --radius; did you mean --radius-arcsec",
         ),
         (["a", "b", "--ra-colum-1", "x"], "unknown option --ra-colum-1"),
         (["sync", "gaia", "--worker", "2"], "unknown option --worker; did you mean --workers"),

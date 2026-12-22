@@ -881,7 +881,7 @@ def convert(
     hdu: int | str | None = None,
     ra_column: str | None = None,
     dec_column: str | None = None,
-    hats_max_rows: int = 1_000_000,
+    hats_split_rows: int = 1_000_000,
     hats_max_order: int = 10,
     keep_healpix29: bool = False,
     batch_rows: int = 262_144,
@@ -899,7 +899,7 @@ def convert(
     declared epoch is kept and other sources record none. A HATS source that
     declares another epoch, or an ``epoch`` with another output format, is
     an error.
-    ``hats_max_rows`` is the partition size at which a HEALPix cell is split,
+    ``hats_split_rows`` is the partition size at which a HEALPix cell is split,
     down to ``hats_max_order``. ``batch_rows`` bounds the rows in memory per
     batch; ``spill_rows`` bounds the rows buffered before a HATS spill.
     ``overwrite`` replaces an existing output, once the new one is complete:
@@ -907,7 +907,7 @@ def convert(
     files other than a catalogue's is never replaced.
     """
     for name, value, low in (
-        ("hats_max_rows", hats_max_rows, 1),
+        ("hats_split_rows", hats_split_rows, 1),
         ("hats_max_order", hats_max_order, 0),
         ("batch_rows", batch_rows, 1),
         ("spill_rows", spill_rows, 1),
@@ -985,7 +985,7 @@ def convert(
                 tmp,
                 ra=ra,
                 dec=dec,
-                max_rows=hats_max_rows,
+                max_rows=hats_split_rows,
                 max_order=hats_max_order,
                 spill_rows=spill_rows,
                 name=dst_p.stem,

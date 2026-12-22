@@ -100,7 +100,7 @@ recomputes every separation. Every failure is a `ReleaseError`.
 
 ## Candidate scope and association alternatives
 
-Candidate generation runs `matcher="sky"`, `find="all"` and
+Candidate generation runs `match_method="angular-separation"`, `matches="all"` and
 `require_motion=True` on the local partitioned spill engine.
 `memory_budget_bytes` (1 GiB by default) bounds the rows and pairs of each
 batch; it does not guarantee resident memory for Polars scans, sorting, or

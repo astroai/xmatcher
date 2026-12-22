@@ -165,7 +165,7 @@ def test_hats_native_inner_match(tmp_path: Path):
     out = hats_native.hats_native_crossmatch(
         src1,
         src2,
-        MatchSpec(radius_arcsec=2.0, join_type="1and2"),
+        MatchSpec(radius_arcsec=2.0, keep_rows="matched"),
         engine="fast",
     )
     assert out.height >= 1
@@ -204,7 +204,7 @@ def test_hats_native_torchsky_engine(tmp_path: Path):
     out = hats_native.hats_native_crossmatch(
         src1,
         src2,
-        MatchSpec(radius_arcsec=2.0, join_type="1and2"),
+        MatchSpec(radius_arcsec=2.0, keep_rows="matched"),
         engine="torchsky",
     )
     assert out.height >= 1
@@ -239,7 +239,7 @@ def test_hats_native_outer_join(tmp_path: Path):
     out = hats_native.hats_native_crossmatch(
         src1,
         src2,
-        MatchSpec(radius_arcsec=2.0, join_type="1or2"),
+        MatchSpec(radius_arcsec=2.0, keep_rows="all-sources"),
         engine="fast",
     )
     assert out.height >= 2
@@ -286,7 +286,7 @@ def test_hats_native_with_local_lazyframe(tmp_path: Path):
     out = hats_native.hats_native_crossmatch(
         src_hats,
         src_local,
-        MatchSpec(radius_arcsec=1.0, join_type="1and2"),
+        MatchSpec(radius_arcsec=1.0, keep_rows="matched"),
         local_lf2=local_df.lazy(),
         engine="fast",
     )
@@ -324,7 +324,7 @@ def test_empty_native_hats_retains_schema_through_full_outer_match(tmp_path: Pat
     result = hats_native.hats_native_crossmatch(
         nonempty_src,
         empty_src,
-        MatchSpec(radius_arcsec=2.0, join_type="1or2"),
+        MatchSpec(radius_arcsec=2.0, keep_rows="all-sources"),
         engine="fast",
     )
 
@@ -339,10 +339,10 @@ def test_hats_inner_no_matches_has_the_same_schema(tmp_path: Path, left_rows: in
     right = pl.DataFrame({"ra": [200.0], "dec": [0.0], "id": [9]})
     root = tmp_path / "left.hats"
     mirror._write_hats_native(left.head(left_rows), root, ra_column="ra", dec_column="dec")
-    matcher = CrossMatch()
+    match_method = CrossMatch()
 
-    result = matcher.crossmatch(root, right, engine="fast")
-    expected = matcher.crossmatch(left.head(left_rows), right, engine="fast")
+    result = match_method.crossmatch(root, right, engine="fast")
+    expected = match_method.crossmatch(left.head(left_rows), right, engine="fast")
 
     assert result.is_empty()
     assert result.schema == expected.schema
@@ -384,8 +384,8 @@ def test_margin_pixels_includes_healpix_neighbors():
     assert 9999 not in marg
 
 
-@pytest.mark.parametrize("join_type", ["1and2", "all1", "1not2", "1or2"])
-def test_hats_native_ray_engine_joins(tmp_path: Path, join_type: str):
+@pytest.mark.parametrize("keep_rows", ["matched", "all-from-1", "unmatched-1", "all-sources"])
+def test_hats_native_ray_engine_joins(tmp_path: Path, keep_rows: str):
     ray = pytest.importorskip("ray")
     left = _write_hats(
         tmp_path / "left",
@@ -423,7 +423,12 @@ def test_hats_native_ray_engine_joins(tmp_path: Path, join_type: str):
         ra_err_column="rae",
         dec_err_column="dee",
     )
-    spec = MatchSpec(radius_arcsec=2.0, join_type=join_type, matcher="skyerr", max_error=3.0)
+    spec = MatchSpec(
+        radius_arcsec=2.0,
+        keep_rows=keep_rows,
+        match_method="scaled-positional-errors",
+        max_normalized_offset=3.0,
+    )
     if not ray.is_initialized():
         ray.init(ignore_reinit_error=True, logging_level=40)
     fast_out = hats_native.hats_native_crossmatch(src1, src2, spec, engine="fast")
@@ -432,8 +437,8 @@ def test_hats_native_ray_engine_joins(tmp_path: Path, join_type: str):
     assert set(ray_out.columns) == set(fast_out.columns)
 
 
-@pytest.mark.parametrize("matcher", ["skyellipse", "ml", "auf", "macauff"])
-def test_hats_native_ray_engine_matchers(tmp_path: Path, matcher: str):
+@pytest.mark.parametrize("match_method", ["error-ellipse", "ml", "auf", "macauff"])
+def test_hats_native_ray_engine_matchers(tmp_path: Path, match_method: str):
     ray = pytest.importorskip("ray")
     left_rows = [
         {
@@ -461,8 +466,8 @@ def test_hats_native_ray_engine_matchers(tmp_path: Path, matcher: str):
         }
         for i in range(12)
     ]
-    left = _write_hats(tmp_path / f"left_{matcher}", left_rows, pix=0)
-    right = _write_hats(tmp_path / f"right_{matcher}", right_rows, pix=0)
+    left = _write_hats(tmp_path / f"left_{match_method}", left_rows, pix=0)
+    right = _write_hats(tmp_path / f"right_{match_method}", right_rows, pix=0)
     src1 = CatalogueSource(
         name="L",
         is_local=False,
@@ -487,11 +492,11 @@ def test_hats_native_ray_engine_matchers(tmp_path: Path, matcher: str):
     )
     spec = MatchSpec(
         radius_arcsec=2.0,
-        matcher=matcher,
-        max_error=3.0,
-        lr_magnitude_column="mag" if matcher == "lr" else None,
-        ml_color_columns=["mag", "color"] if matcher == "ml" else None,
-        macauff_magnitude_columns=["mag"] if matcher == "macauff" else None,
+        match_method=match_method,
+        max_normalized_offset=3.0,
+        lr_magnitude_column="mag" if match_method == "likelihood-ratio" else None,
+        ml_color_columns=["mag", "color"] if match_method == "ml" else None,
+        macauff_magnitude_columns=["mag"] if match_method == "macauff" else None,
     )
     if not ray.is_initialized():
         ray.init(ignore_reinit_error=True, logging_level=40)
@@ -504,7 +509,7 @@ def test_hats_native_ray_engine_matchers(tmp_path: Path, matcher: str):
 # --------------------------------------------------------------------------- #
 # partitioned pixel tasks against one global match
 # --------------------------------------------------------------------------- #
-_ALL_JOINS = ["1and2", "all1", "all2", "1or2", "all", "1not2", "2not1"]
+_ALL_JOINS = ["matched", "all-from-1", "all-from-2", "all-sources", "unmatched-1", "unmatched-2"]
 
 
 def _clustered_pair(tmp_path: Path, *, moving: bool = False, seed: int = 5):
@@ -646,13 +651,13 @@ def test_clustered_trees_have_mixed_orders(clustered):
         assert len({order for order, _, _ in hats_native.list_hats_pixels(src.path)}) > 2
 
 
-@pytest.mark.parametrize("join_type", _ALL_JOINS)
-@pytest.mark.parametrize("find", ["best", "all", "unique", "mutual"])
-def test_mixed_order_pixel_tasks_match_the_global_match(clustered, monkeypatch, join_type, find):
+@pytest.mark.parametrize("keep_rows", _ALL_JOINS)
+@pytest.mark.parametrize("matches", ["best", "all", "unique", "mutual"])
+def test_mixed_order_pixel_tasks_match_the_global_match(clustered, monkeypatch, keep_rows, matches):
     """Two HATS trees of mixed orders match as pixel tasks, every join and
     find mode giving the rows of one global match."""
     src1, src2, _ = clustered
-    spec = MatchSpec(radius_arcsec=2.0, find=find, join_type=join_type)
+    spec = MatchSpec(radius_arcsec=2.0, matches=matches, keep_rows=keep_rows)
     expected = _global(src1, src2, spec)
     tasks = _tasks(monkeypatch)
     got = hats_native.hats_native_crossmatch(src1, src2, spec)
@@ -660,13 +665,15 @@ def test_mixed_order_pixel_tasks_match_the_global_match(clustered, monkeypatch, 
     _assert_same_rows(got, expected)
 
 
-@pytest.mark.parametrize("matcher", ["skyerr", "skyellipse"])
-@pytest.mark.parametrize("join_type", ["1and2", "all"])
-def test_error_matchers_run_as_pixel_tasks(clustered, monkeypatch, matcher, join_type):
-    """skyerr and skyellipse never admit a pair beyond radius_arcsec: the
+@pytest.mark.parametrize("match_method", ["scaled-positional-errors", "error-ellipse"])
+@pytest.mark.parametrize("keep_rows", ["matched", "all"])
+def test_error_matchers_run_as_pixel_tasks(clustered, monkeypatch, match_method, keep_rows):
+    """scaled-positional-errors and error-ellipse never admit a pair beyond radius_arcsec: the
     radius is their pixel margin."""
     src1, src2, _ = clustered
-    spec = MatchSpec(radius_arcsec=2.0, matcher=matcher, max_error=3.0, join_type=join_type)
+    spec = MatchSpec(
+        radius_arcsec=2.0, match_method=match_method, max_normalized_offset=3.0, keep_rows=keep_rows
+    )
     expected = _global(src1, src2, spec)
     tasks = _tasks(monkeypatch)
     got = hats_native.hats_native_crossmatch(src1, src2, spec)
@@ -674,11 +681,11 @@ def test_error_matchers_run_as_pixel_tasks(clustered, monkeypatch, matcher, join
     _assert_same_rows(got, expected)
 
 
-@pytest.mark.parametrize("join_type", ["1and2", "all1", "all", "2not1"])
-def test_local_right_outer_joins_run_as_pixel_tasks(clustered, monkeypatch, join_type):
+@pytest.mark.parametrize("keep_rows", ["matched", "all-from-1", "all", "unmatched-2"])
+def test_local_right_outer_joins_run_as_pixel_tasks(clustered, monkeypatch, keep_rows):
     src1, src2, right = clustered
     local = _local(src2)
-    spec = MatchSpec(radius_arcsec=2.0, find="unique", join_type=join_type)
+    spec = MatchSpec(radius_arcsec=2.0, matches="unique", keep_rows=keep_rows)
     expected = _global(src1, src2, spec, right_frame=right)
     tasks = _tasks(monkeypatch)
     got = hats_native.hats_native_crossmatch(src1, local, spec, local_lf2=right.lazy())
@@ -686,10 +693,10 @@ def test_local_right_outer_joins_run_as_pixel_tasks(clustered, monkeypatch, join
     _assert_same_rows(got, expected)
 
 
-@pytest.mark.parametrize("join_type", ["1and2", "all"])
+@pytest.mark.parametrize("keep_rows", ["matched", "all"])
 @pytest.mark.parametrize("right_hats", [True, False], ids=["hats-right", "local-right"])
 def test_target_epoch_pixel_tasks_widen_their_margin_by_the_motion(
-    clustered_moving, monkeypatch, join_type, right_hats
+    clustered_moving, monkeypatch, keep_rows, right_hats
 ):
     """At a target epoch the rows move by several pixels: each pixel's margin
     grows by its rows' largest move and the right side's (a local right
@@ -700,7 +707,7 @@ def test_target_epoch_pixel_tasks_widen_their_margin_by_the_motion(
         args, kwargs, expected_right = (src1, src2), {}, None
     else:
         args, kwargs, expected_right = (src1, _local(src2)), {"local_lf2": right.lazy()}, right
-    spec = MatchSpec(radius_arcsec=2.0, target_epoch=2000.0, join_type=join_type)
+    spec = MatchSpec(radius_arcsec=2.0, target_epoch=2000.0, keep_rows=keep_rows)
     expected = _global(src1, src2, spec, right_frame=expected_right)
     assert expected.filter(pl.col("rid").is_not_null() & pl.col("id").is_not_null()).height > 900
     tasks = _tasks(monkeypatch)
@@ -769,11 +776,14 @@ def test_target_epoch_pixel_tasks_report_rows_without_motion_once(tmp_path, capl
 @pytest.mark.parametrize(
     ("options", "reason"),
     [
-        ({"matcher": "lr", "lr_magnitude_column": "err"}, "matcher='lr'"),
+        (
+            {"match_method": "likelihood-ratio", "lr_magnitude_column": "err"},
+            "match_method='likelihood-ratio'",
+        ),
         ({"prior_columns": ["err"]}, "prior_columns"),
         ({"probabilistic": True}, "probabilistic scoring"),
         ({"diagnostics": True}, "diagnostics"),
-        ({"extra_distance_cols": {"err": 1.0}}, "extra_distance_cols"),
+        ({"extra_distance_columns": {"err": 1.0}}, "extra_distance_columns"),
     ],
 )
 def test_whole_catalogue_requests_run_one_global_match(
@@ -807,14 +817,14 @@ def _read_pixels(monkeypatch) -> list[int]:
 
 
 @pytest.mark.parametrize("fixture", ["clustered", "clustered_moving"])
-@pytest.mark.parametrize("find", ["best", "all", "unique", "mutual"])
-@pytest.mark.parametrize("join_type", ["1and2", "all1", "1not2"])
+@pytest.mark.parametrize("matches", ["best", "all", "unique", "mutual"])
+@pytest.mark.parametrize("keep_rows", ["matched", "all-from-1", "unmatched-1"])
 def test_local_targets_read_only_the_right_pixels_in_reach(
-    request, monkeypatch, fixture, find, join_type
+    request, monkeypatch, fixture, matches, keep_rows
 ):
     src1, src2, _ = request.getfixturevalue(fixture)
     epoch = 2000.0 if fixture == "clustered_moving" else None
-    spec = MatchSpec(radius_arcsec=2.0, find=find, join_type=join_type, target_epoch=epoch)
+    spec = MatchSpec(radius_arcsec=2.0, matches=matches, keep_rows=keep_rows, target_epoch=epoch)
     targets = hats_native.load_hats_all(src1).filter(pl.col("ra") > 151.2)
     expected = hats_native._match_frames(
         _local(src1), src2, targets, hats_native.load_hats_all(src2), spec, "fast", "_2"
@@ -835,7 +845,7 @@ def test_a_join_keeping_right_rows_reads_the_whole_right_tree(clustered, monkeyp
     got = hats_native.hats_native_crossmatch(
         _local(src1),
         src2,
-        MatchSpec(radius_arcsec=2.0, join_type="all2"),
+        MatchSpec(radius_arcsec=2.0, keep_rows="all-from-2"),
         local_lf1=targets.lazy(),
     )
     assert got["rid"].n_unique() == right.height
@@ -846,19 +856,19 @@ def test_targets_away_from_the_tree_match_nothing(clustered):
     src1, src2, _ = clustered
     targets = pl.DataFrame({"id": [1], "ra": [10.0], "dec": [-60.0]})
     got = hats_native.hats_native_crossmatch(
-        _local(src1), src2, MatchSpec(join_type="all1"), local_lf1=targets.lazy()
+        _local(src1), src2, MatchSpec(keep_rows="all-from-1"), local_lf1=targets.lazy()
     )
     assert got["id"].to_list() == [1]
     assert got["rid"].to_list() == [None]
 
 
-@pytest.mark.parametrize("join_type", ["1and2", "all1", "1or2", "2not1"])
-def test_local_right_rows_without_a_position_are_unmatched(clustered, join_type, caplog):
+@pytest.mark.parametrize("keep_rows", ["matched", "all-from-1", "all-sources", "unmatched-2"])
+def test_local_right_rows_without_a_position_are_unmatched(clustered, keep_rows, caplog):
     src1, src2, right = clustered
     blank = right.with_columns(
         pl.when(pl.col("rid") % 7 == 0).then(None).otherwise(pl.col("ra")).alias("ra")
     )
-    spec = MatchSpec(radius_arcsec=2.0, join_type=join_type)
+    spec = MatchSpec(radius_arcsec=2.0, keep_rows=keep_rows)
     got = hats_native.hats_native_crossmatch(src1, _local(src2), spec, local_lf2=blank.lazy())
     _assert_same_rows(got, _global(src1, src2, spec, blank))
     assert "rows have no position" in caplog.text

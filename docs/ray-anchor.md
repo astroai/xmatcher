@@ -291,14 +291,14 @@ including why SDSS DR16 is the photometry source, are in
 - The anchor must have a usable identifier column (`id_column` in the
   catalogue entry, `--id-column-1`, or a recognised name such as `source_id`/`Source`
   in its HATS schema).
-- The current engine supports `matcher="sky"` and keeps the best counterpart
-  per survey. Use `ray-union` for `skyerr`/`skyellipse`.
+- The current engine supports `match_method="angular-separation"` and keeps the best counterpart
+  per survey. Use `ray-union` for `scaled-positional-errors`/`error-ellipse`.
 - The output always keeps every row from the first catalogue: leave
   `--keep-rows` unset or give `all-from-1`; any other value is an error.
 - The engine rejects (exit 2) any `--match-method` but
   `angular-separation`, `--matches` other than `best`, `--keep-rows` other
-  than `all-from-1`, `--id-join`, `--probabilistic`, `--priors`,
-  `--post-match-filter`, `--extra-distance-cols`, `--diagnostics`,
+  than `all-from-1`, `--id-join`, `--probabilistic`, `--prior-columns`,
+  `--post-match-filter`, `--extra-distance-columns`, `--diagnostics`,
   `--pairwise-epochs`, `--columns-1`/`--columns-2`, `--memory-budget-bytes`,
   `--pm-prior`, and a region (`--cone-ra-deg`/`--cone-dec-deg`/`--cone-radius-deg`).
 - The output is a local HATS directory; a `vos:` output is refused (stage it
@@ -306,7 +306,7 @@ including why SDSS DR16 is the photometry source, are in
 - Planning stops with an actionable error when one anchor partition would
   hold more than `--task-rows` rows at once (its anchor rows plus the largest
   survey's candidates, since surveys are matched one at a time) or when its
-  memory estimate without the worker baseline exceeds `--chunk-memory-gb`;
+  memory estimate without the worker baseline exceeds `--chunk-memory-gib`;
   raise the limits, or re-tile the input with smaller partitions
   (`xmatcher convert --hats-split-rows`). Row counts come from the Parquet
   footers, on local and `vos:` roots alike; a footer that cannot be read is

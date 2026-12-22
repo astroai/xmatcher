@@ -582,7 +582,7 @@ def _with_union_position(
     """Add ``_union_ra``/``_union_dec``: per row, the first non-null position
     among ``(ra_column, dec_column)`` and ``fallback_positions``.
 
-    Pairs absent from the frame are skipped (a ``2not1`` result has no
+    Pairs absent from the frame are skipped (a ``unmatched-2`` result has no
     catalogue-1 columns). Existing ``_union_ra``/``_union_dec`` values, from an
     earlier union, are kept and only their nulls are filled. With no usable
     pair the frame and column names are returned unchanged.
@@ -615,7 +615,7 @@ def _write_frame_vospace(
     *,
     ra_column: str,
     dec_column: str,
-    hats_threshold: int,
+    hats_split_rows: int,
     epoch: float | None,
 ) -> None:
     """Write a frame to a ``vos:`` node: VOSpace has no POSIX path, so the
@@ -641,7 +641,7 @@ def _write_frame_vospace(
                 staging / Path(rel).name,
                 ra_column=ra_column,
                 dec_column=dec_column,
-                threshold=hats_threshold,
+                threshold=hats_split_rows,
                 epoch=epoch,
             )
             from .mirror import _replicate_tree
@@ -703,7 +703,7 @@ def write_frame(
     *,
     ra_column: str = "ra",
     dec_column: str = "dec",
-    hats_threshold: int = 100_000,
+    hats_split_rows: int = 100_000,
     fallback_positions: Sequence[tuple[str, str]] = (),
     epoch: float | None = None,
 ) -> None:
@@ -720,7 +720,7 @@ def write_frame(
 
     When the suffix is ``.hats`` the result is written as a HATS catalogue
     directory.  ``ra_column`` and ``dec_column`` identify
-    the spatial columns for partitioning; ``hats_threshold`` controls the
+    the spatial columns for partitioning; ``hats_split_rows`` controls the
     maximum rows per HEALPix pixel. ``fallback_positions`` lists the other
     catalogues' ``(ra, dec)`` columns of an outer-join result: a HATS output
     then gains ``_union_ra``/``_union_dec``, the first non-null position per
@@ -743,7 +743,7 @@ def write_frame(
             output_file,
             ra_column=ra_column,
             dec_column=dec_column,
-            hats_threshold=hats_threshold,
+            hats_split_rows=hats_split_rows,
             epoch=epoch,
         )
         return
@@ -756,7 +756,7 @@ def write_frame(
                 out,
                 ra_column=ra_column,
                 dec_column=dec_column,
-                threshold=hats_threshold,
+                threshold=hats_split_rows,
                 epoch=epoch,
             )
             return

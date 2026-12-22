@@ -153,6 +153,6 @@ def test_hats_native_ray_stops_only_the_cluster_it_started(
         )
     with pytest.raises(CrossMatchError, match="Ray execution failed: no workers in this test"):
         hats_native.hats_native_crossmatch(
-            sources[0], sources[1], MatchSpec(radius_arcsec=1.0, join_type="1and2"), engine="ray"
+            sources[0], sources[1], MatchSpec(radius_arcsec=1.0, keep_rows="matched"), engine="ray"
         )
     assert calls == ([] if initialized else ["init", "shutdown"])

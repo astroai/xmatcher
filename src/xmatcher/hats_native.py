@@ -9,11 +9,11 @@ streaming pass before the tasks).  Each task moves its rows to the target
 epoch and matches them with :func:`~xmatcher.matchers.sky_match`, so a pixel
 task and one in-memory match agree row for row.
 
-Every join type and ``find`` mode is partitioned: ``unique``/``mutual``
+Every join type and ``matches`` mode is partitioned: ``unique``/``mutual``
 reduce the pairs of every pixel on the driver, and the right rows in no
-pair (``all2``, ``1or2``, ``all``, ``2not1``) are those whose identity no
+pair (``all-from-2``, ``all-sources``, ``unmatched-2``) are those whose identity no
 task returned.  Requests that need whole-catalogue statistics (scoring
-matchers, priors, probabilistic scoring, ``extra_distance_cols``,
+matchers, priors, probabilistic scoring, ``extra_distance_columns``,
 diagnostics) or per-pair epochs run one global match of the materialised
 catalogues, as declared by the ``hats-native`` entry of
 :mod:`xmatcher.capabilities`; so do a non-HATS left side and RING-ordered
@@ -40,7 +40,7 @@ from .alignment import align_to_epoch, drop_epoch_columns, epoch_source
 from .exceptions import CrossMatchError, InputError
 from .hats_properties import _pixel_parquet_files
 from .matchers import (
-    _ONE_TO_ONE_FIND_MODES,
+    _ONE_TO_ONE_MATCHES,
     MatchSpec,
     _positioned,
     _require_declared_columns,
@@ -55,7 +55,7 @@ logger = logging.getLogger(__name__)
 
 # Row identities on the pixel path: a pixel's position in its catalogue's
 # pixel inventory (-1 for a local right catalogue) and the row's number in
-# it.  ``find="unique"`` and ``"mutual"`` reduce every pixel's admitted
+# it.  ``matches="unique"`` and ``"mutual"`` reduce every pixel's admitted
 # pairs (with their rank) on the driver, as a counterpart near a pixel
 # boundary is a candidate of left rows in several pixels; the outer joins
 # find the right rows that no pixel matched.  Inventory positions keep the
@@ -64,10 +64,15 @@ _LPIX, _LROW = "__xm_left_pix", "__xm_left_row"
 _RPIX, _RROW = "__xm_right_pix", "__xm_right_row"
 _RANK = "__xm_unique_rank"
 _UNIQUE_COLUMNS = (_LPIX, _LROW, _RPIX, _RROW, _RANK)
-_RIGHT_ROW_JOINS = frozenset({"all2", "1or2", "all", "2not1"})
+_RIGHT_ROW_JOINS = frozenset({"all-from-2", "all-sources", "unmatched-2"})
 # The join each pixel task runs: matched pairs, with the left rows the
 # request keeps; the right rows in no pair are added on the driver.
-_TASK_JOIN = {"1and2": "1and2", "all2": "1and2", "2not1": "1and2", "1not2": "1not2"}
+_TASK_JOIN = {
+    "matched": "matched",
+    "all-from-2": "matched",
+    "unmatched-2": "matched",
+    "unmatched-1": "unmatched-1",
+}
 # A local (non-HATS) right catalogue is sharded by HEALPix pixel; each shard
 # row keeps its original row number here, so a task restores the original
 # row order (and with it every tie-break) of the shards it reads.
@@ -402,14 +407,14 @@ def _with_row_ids(df: pl.DataFrame, pix: int, pix_column: str, row_column: str) 
 
 
 def _unique_over_pixels(
-    frame: pl.DataFrame, spec: MatchSpec, join_type: str, left_columns: Sequence[str]
+    frame: pl.DataFrame, spec: MatchSpec, keep_rows: str, left_columns: Sequence[str]
 ) -> pl.DataFrame:
     """One-to-one reduction over the pairs of every pixel (``unique``, ``mutual``).
 
-    *frame* holds every pixel's admitted pairs (and, unless ``join_type`` is
-    ``"1and2"``, its left rows without any) with the row identities and rank
+    *frame* holds every pixel's admitted pairs (and, unless ``keep_rows`` is
+    ``"matched"``, its left rows without any) with the row identities and rank
     columns.  The pairs are reduced as :func:`xmatcher.matchers._one_to_one`
-    does in memory, then ``filter_expr`` and ``join_type`` (the pixel tasks'
+    does in memory, then ``post_match_filter`` and ``keep_rows`` (the pixel tasks'
     join, see :data:`_TASK_JOIN`) apply, as in :func:`sky_match`.  The row
     identities are kept for the caller.
     """
@@ -433,13 +438,13 @@ def _unique_over_pixels(
         dense(_RPIX, _RROW),
         pairs[matchers.SEP_COLUMN].to_numpy(),
         pairs[_RANK].to_numpy(),
-        mutual=spec.find == "mutual",
+        mutual=spec.matches == "mutual",
     )
     kept = pairs[keep]
-    if spec.filter_expr and kept.height:
-        kept = kept[filter_pairs(kept, spec.filter_expr)]
+    if spec.post_match_filter and kept.height:
+        kept = kept[filter_pairs(kept, spec.post_match_filter)]
     order = [_LPIX, _LROW]
-    if join_type == "1and2":
+    if keep_rows == "matched":
         return kept.sort(order)
     left_ids = frame.select(order).unique()
     unmatched = (
@@ -448,7 +453,7 @@ def _unique_over_pixels(
         .select([c for c in left_columns if c in frame.columns])
         .sort(order)
     )
-    if join_type == "1not2":
+    if keep_rows == "unmatched-1":
         return unmatched
     return pl.concat([kept.sort(order), unmatched], how="diagonal_relaxed")
 
@@ -527,7 +532,7 @@ def _aligned(frame: pl.DataFrame, src: CatalogueSource, spec: MatchSpec) -> pl.D
             frame,
             src,
             float(spec.target_epoch),
-            matcher=spec.matcher,
+            match_method=spec.match_method,
             pm_prior=spec.pm_prior,
             magnitude_column=spec.pm_prior_magnitude_column,
             require_motion=spec.require_motion,
@@ -602,7 +607,7 @@ def _pixel_halos(
         lf,
         src,
         float(spec.target_epoch),
-        matcher=spec.matcher,
+        match_method=spec.match_method,
         pm_prior=spec.pm_prior,
         magnitude_column=spec.pm_prior_magnitude_column,
         require_motion=spec.require_motion,
@@ -895,7 +900,7 @@ def _unmatched_right(
             ids, on=[_RPIX, _RROW], how="anti", maintain_order="left"
         )
         rows = drop_epoch_columns(rows.drop(_RPIX, _RROW))
-    if plan.spec.join_type == "2not1":
+    if plan.spec.keep_rows == "unmatched-2":
         return rows
     _, names = result_names(left_columns, rows.columns, pair_columns(plan.spec), plan.right_suffix)
     return rows.rename(names)
@@ -930,7 +935,7 @@ def _reads_near_only(spec: MatchSpec, right_root: Path | None) -> bool:
     measures the background over the whole right catalogue.
     """
     return (
-        spec.join_type not in _RIGHT_ROW_JOINS
+        spec.keep_rows not in _RIGHT_ROW_JOINS
         and capabilities.first_gap("hats-native", capabilities.spec_features(spec)) is None
         and right_root is not None
         and not _is_ring(right_root)
@@ -1012,10 +1017,10 @@ def hats_native_crossmatch(
         return _match_frames(src1, src2, left, right, spec, eng, right_suffix)
     if reason is not None:
         logger.info(
-            "HATS native global match (join=%s, matcher=%s, engine=%s): %s; "
+            "HATS native global match (join=%s, match_method=%s, engine=%s): %s; "
             "materializing catalogues",
-            spec.join_type,
-            spec.matcher,
+            spec.keep_rows,
+            spec.match_method,
             eng,
             reason,
         )
@@ -1068,18 +1073,18 @@ def _partitioned(
     local_lf2: pl.LazyFrame | None,
 ) -> pl.DataFrame:
     """The match as one task per left pixel (see the module docstring)."""
-    unique = spec.find in _ONE_TO_ONE_FIND_MODES
-    right_rows = spec.join_type in _RIGHT_ROW_JOINS
+    unique = spec.matches in _ONE_TO_ONE_MATCHES
+    right_rows = spec.keep_rows in _RIGHT_ROW_JOINS
     pair_ids = unique or right_rows
-    task_join = _TASK_JOIN.get(spec.join_type, "all1")
-    # find="unique"/"mutual": pixels return all their admitted pairs (with
+    task_join = _TASK_JOIN.get(spec.keep_rows, "all-from-1")
+    # matches="unique"/"mutual": pixels return all their admitted pairs (with
     # their unmatched left rows for the outer joins); the reduction, the
     # filter and the join apply over all pixels (_unique_over_pixels).
     task_spec = replace(
         spec,
-        find="all" if unique else spec.find,
-        filter_expr=None if unique else spec.filter_expr,
-        join_type=("1and2" if task_join == "1and2" else "all1") if unique else task_join,
+        matches="all" if unique else spec.matches,
+        post_match_filter=None if unique else spec.post_match_filter,
+        keep_rows=("matched" if task_join == "matched" else "all-from-1") if unique else task_join,
         # Each task moves its rows itself (_aligned), then matches them.
         target_epoch=None,
         pm_prior=False,
@@ -1139,7 +1144,7 @@ def _partitioned(
         rank=unique,
     )
     # Joins that keep no unmatched left row skip pixels with nothing in reach.
-    prune = task_join == "1and2"
+    prune = task_join == "matched"
     tasks = []
     for i, (order, pix, path) in enumerate(left_pixels):
         reach = spec.radius_arcsec + left_halos[i] + right_halo
@@ -1185,12 +1190,14 @@ def _partitioned(
         frame = _unique_over_pixels(
             frame, spec, task_join, [names.get(name, name) for name in left_columns]
         )
-        if spec.join_type == "1not2":
+        if spec.keep_rows == "unmatched-1":
             frame = frame.rename({name: column for column, name in names.items()}, strict=False)
     if right_rows:
         rest = _unmatched_right(plan, frame, right_pixels, shards, left_columns)
         frame = (
-            rest if spec.join_type == "2not1" else pl.concat([frame, rest], how="diagonal_relaxed")
+            rest
+            if spec.keep_rows == "unmatched-2"
+            else pl.concat([frame, rest], how="diagonal_relaxed")
         )
     return frame.drop([c for c in _UNIQUE_COLUMNS if c in frame.columns])
 

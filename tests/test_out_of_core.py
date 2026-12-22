@@ -90,7 +90,7 @@ def test_forced_spill_outer_matches_eager_with_unmatched_islands(tmp_path):
     left.write_parquet(p1)
     right.write_csv(p2)
     cm = CrossMatch()
-    expected = cm.crossmatch(p1, p2, radius_arcsec=1.0, join_type="1or2", engine="fast")
+    expected = cm.crossmatch(p1, p2, radius_arcsec=1.0, keep_rows="all-sources", engine="fast")
     output = tmp_path / "outer.parquet"
     scratch = tmp_path / "scratch"
 
@@ -99,7 +99,7 @@ def test_forced_spill_outer_matches_eager_with_unmatched_islands(tmp_path):
         p2,
         output_file=output,
         radius_arcsec=1.0,
-        join_type="1or2",
+        keep_rows="all-sources",
         engine="fast",
         memory_budget_bytes=1024,
         scratch_dir=scratch,
@@ -122,7 +122,7 @@ def test_forced_spill_outer_matches_eager_with_unmatched_islands(tmp_path):
         p2,
         output_file=second,
         radius_arcsec=1.0,
-        join_type="1or2",
+        keep_rows="all-sources",
         engine="fast",
         memory_budget_bytes=1024,
         partition_order=4,
@@ -166,9 +166,15 @@ def test_outer_spill_preserves_colliding_right_payload_names(tmp_path):
     out = tmp_path / "out.parquet"
     cm = CrossMatch()
 
-    expected = cm.crossmatch(p1, p2, join_type="1or2", engine="fast")
+    expected = cm.crossmatch(p1, p2, keep_rows="all-sources", engine="fast")
     cm.crossmatch(
-        p1, p2, out, join_type="1or2", engine="fast", memory_budget_bytes=4096, partition_order=2
+        p1,
+        p2,
+        out,
+        keep_rows="all-sources",
+        engine="fast",
+        memory_budget_bytes=4096,
+        partition_order=2,
     )
 
     assert expected.filter(pl.col("id").is_null()).select("ra_2", "ra_2_2").rows() == [
@@ -190,7 +196,9 @@ def test_forced_spill_outer_preserves_nonempty_side(tmp_path, empty_side):
     p1, p2 = tmp_path / "left.parquet", tmp_path / "right.parquet"
     left.write_parquet(p1)
     right.write_parquet(p2)
-    expected = CrossMatch().crossmatch(p1, p2, radius_arcsec=1.0, join_type="1or2", engine="fast")
+    expected = CrossMatch().crossmatch(
+        p1, p2, radius_arcsec=1.0, keep_rows="all-sources", engine="fast"
+    )
     output = tmp_path / "empty-side.parquet"
 
     CrossMatch().crossmatch(
@@ -198,7 +206,7 @@ def test_forced_spill_outer_preserves_nonempty_side(tmp_path, empty_side):
         p2,
         output_file=output,
         radius_arcsec=1.0,
-        join_type="1or2",
+        keep_rows="all-sources",
         engine="fast",
         memory_budget_bytes=1024,
         partition_order=2,
@@ -222,7 +230,7 @@ def test_forced_spill_outer_find_all_matches_eager(tmp_path):
     left.write_csv(p1)
     right.write_csv(p2)
     expected = CrossMatch().crossmatch(
-        p1, p2, radius_arcsec=1.0, find="all", join_type="1or2", engine="fast"
+        p1, p2, radius_arcsec=1.0, matches="all", keep_rows="all-sources", engine="fast"
     )
     output = tmp_path / "all-outer.parquet"
 
@@ -231,8 +239,8 @@ def test_forced_spill_outer_find_all_matches_eager(tmp_path):
         p2,
         output_file=output,
         radius_arcsec=1.0,
-        find="all",
-        join_type="1or2",
+        matches="all",
+        keep_rows="all-sources",
         engine="fast",
         memory_budget_bytes=1024,
         partition_order=2,
@@ -241,8 +249,8 @@ def test_forced_spill_outer_find_all_matches_eager(tmp_path):
     assert pl.read_parquet(output).equals(expected)
 
 
-@pytest.mark.parametrize("find", ["best", "all"])
-def test_spill_is_deterministic_with_equal_distance_ties(tmp_path, find):
+@pytest.mark.parametrize("matches", ["best", "all"])
+def test_spill_is_deterministic_with_equal_distance_ties(tmp_path, matches):
     padding = "z" * 600
     left = pl.DataFrame({"id": [1], "ra": [10.0], "dec": [0.0], "pad": [padding]})
     right = pl.DataFrame(
@@ -264,14 +272,14 @@ def test_spill_is_deterministic_with_equal_distance_ties(tmp_path, find):
             p2,
             output_file=output,
             radius_arcsec=1.0,
-            find=find,
+            matches=matches,
             engine="fast",
             memory_budget_bytes=1024,
             partition_order=order,
         )
         digests.append(hashlib.sha256(output.read_bytes()).hexdigest())
         matched = pl.read_csv(output)
-        assert matched["id_2"].to_list() == ([10] if find == "best" else [10, 11])
+        assert matched["id_2"].to_list() == ([10] if matches == "best" else [10, 11])
     assert digests[0] == digests[1]
 
 
@@ -300,7 +308,9 @@ def test_uncertainty_halo_matches_exact_astropy_path(tmp_path):
     left.write_parquet(p1)
     right.write_parquet(p2)
     side = SideOverrides(ra_err_column="ra_err", dec_err_column="dec_err")
-    spec = MatchSpec(matcher="skyerr", max_error=3.0, find="best")
+    spec = MatchSpec(
+        match_method="scaled-positional-errors", max_normalized_offset=3.0, matches="best"
+    )
     cm = CrossMatch()
     expected = cm.crossmatch_request(
         MatchRequest(p1, p2, spec=spec, side1=side, side2=side, engine="astropy")
@@ -324,8 +334,8 @@ def test_uncertainty_halo_matches_exact_astropy_path(tmp_path):
     assert pl.read_parquet(output).sort("id").equals(expected)
 
 
-@pytest.mark.parametrize("join_type", ["1and2", "1or2"])
-def test_spill_failure_is_atomic_and_keeps_resumable_work(tmp_path, monkeypatch, join_type):
+@pytest.mark.parametrize("keep_rows", ["matched", "all-sources"])
+def test_spill_failure_is_atomic_and_keeps_resumable_work(tmp_path, monkeypatch, keep_rows):
     p1, p2 = _catalogues(tmp_path)
     output = tmp_path / "matches.parquet"
     output.write_bytes(b"original")
@@ -341,7 +351,7 @@ def test_spill_failure_is_atomic_and_keeps_resumable_work(tmp_path, monkeypatch,
             p2,
             output_file=output,
             radius_arcsec=1.0,
-            join_type=join_type,
+            keep_rows=keep_rows,
             engine="fast",
             memory_budget_bytes=4096,
             scratch_dir=scratch,
@@ -430,7 +440,12 @@ def test_spill_ranks_capped_skyerr_candidates_like_the_eager_path(tmp_path):
     left.write_parquet(p1)
     right.write_parquet(p2)
     side = SideOverrides(ra_err_column="ra_err", dec_err_column="dec_err")
-    spec = MatchSpec(matcher="skyerr", max_error=3.0, find="best", radius_arcsec=1.0)
+    spec = MatchSpec(
+        match_method="scaled-positional-errors",
+        max_normalized_offset=3.0,
+        matches="best",
+        radius_arcsec=1.0,
+    )
     cm = CrossMatch()
     expected = cm.crossmatch_request(
         MatchRequest(p1, p2, spec=spec, side1=side, side2=side, engine="fast")
@@ -555,7 +570,7 @@ def _dense_request(tmp_path: Path, **spec) -> MatchRequest:
     return MatchRequest(
         p1,
         p2,
-        spec=MatchSpec(radius_arcsec=3.0, find="all", **spec),
+        spec=MatchSpec(radius_arcsec=3.0, matches="all", **spec),
         engine="fast",
         memory_budget_bytes=64 * 1024,
         output_file=tmp_path / "matches.parquet",
@@ -600,7 +615,7 @@ def _spill_directly(left: Path, right: Path, output: Path, budget: int, **option
     request = MatchRequest(
         left,
         right,
-        spec=MatchSpec(radius_arcsec=options.pop("radius_arcsec", 3.0), find="all"),
+        spec=MatchSpec(radius_arcsec=options.pop("radius_arcsec", 3.0), matches="all"),
         output_file=output,
         memory_budget_bytes=budget,
         **options,
@@ -634,7 +649,7 @@ def test_crowded_field_spill_stays_within_the_budget(tmp_path):
     assert stats["batch_pairs"] > 10
     assert stats["peak_proxy_bytes"] <= budget
     assert stats["observed_batch_bytes"] <= budget
-    expected = CrossMatch().crossmatch(left, right, radius_arcsec=3.0, find="all")
+    expected = CrossMatch().crossmatch(left, right, radius_arcsec=3.0, matches="all")
     assert expected.height == 160_000
     keys = ["id", "id_2", "sep_arcsec"]
     assert pl.read_parquet(output, columns=keys).sort(keys).equals(expected.select(keys).sort(keys))
@@ -740,8 +755,8 @@ def test_spill_replaces_only_a_hats_tree(tmp_path, stray):
         assert (out / "dataset").is_dir()
 
 
-@pytest.mark.parametrize("join_type", ["1and2", "1or2"])
-def test_spill_writes_a_hats_tree(tmp_path, join_type):
+@pytest.mark.parametrize("keep_rows", ["matched", "all-sources"])
+def test_spill_writes_a_hats_tree(tmp_path, keep_rows):
     """A bounded-memory match writes .hats through the streaming converter:
     the tree holds the rows of the in-memory match, and an outer join's
     catalogue-2-only rows are placed by catalogue 2's position."""
@@ -768,7 +783,7 @@ def test_spill_writes_a_hats_tree(tmp_path, join_type):
     left.write_parquet(p1)
     right.write_parquet(p2)
     cm = CrossMatch()
-    expected = cm.crossmatch(p1, p2, radius_arcsec=0.5, engine="fast", join_type=join_type)
+    expected = cm.crossmatch(p1, p2, radius_arcsec=0.5, engine="fast", keep_rows=keep_rows)
     out = tmp_path / "matches.hats"
     cm.crossmatch(
         p1,
@@ -776,10 +791,10 @@ def test_spill_writes_a_hats_tree(tmp_path, join_type):
         output_file=out,
         radius_arcsec=0.5,
         engine="fast",
-        join_type=join_type,
+        keep_rows=keep_rows,
         memory_budget_bytes=4096,
         partition_order=2,
-        hats_threshold=10,
+        hats_split_rows=10,
     )
     assert cm.last_spill_stats is not None
     got = scan_hats(
@@ -792,5 +807,5 @@ def test_spill_writes_a_hats_tree(tmp_path, join_type):
     assert_frame_equal(
         got.select(expected.columns), expected, check_row_order=False, check_dtypes=False
     )
-    if join_type == "1or2":
+    if keep_rows == "all-sources":
         assert expected.filter(pl.col("id").is_null()).height > 0

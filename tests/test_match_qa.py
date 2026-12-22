@@ -31,7 +31,12 @@ def _matched(diagnostics=True):
         }
     )
     return CrossMatch().crossmatch(
-        left, right, radius_arcsec=1.0, find="all", join_type="all1", diagnostics=diagnostics
+        left,
+        right,
+        radius_arcsec=1.0,
+        matches="all",
+        keep_rows="all-from-1",
+        diagnostics=diagnostics,
     )
 
 
@@ -80,7 +85,7 @@ def test_qa_match_command(tmp_path, capsys):
     assert main(["qa-match", str(path), "-r", "1", "--json"]) == 0
     summary = json.loads(capsys.readouterr().out)
     assert summary["status"] == "WARN" and summary["pairs"] == 5
-    assert main(["qa-match", str(path), "--match-radius-arcsec", "0.5"]) == 1
+    assert main(["qa-match", str(path), "--radius-arcsec", "0.5"]) == 1
     assert "[FAIL] radius" in capsys.readouterr().out
     plain = tmp_path / "plain.csv"
     pl.DataFrame({"ra": [1.0]}).write_csv(plain)
@@ -92,9 +97,10 @@ def test_qa_match_command(tmp_path, capsys):
 
 @pytest.mark.parametrize("suffix", ["parquet", "csv", "fits", "hats"])
 @pytest.mark.parametrize(
-    "join_type, fraction", [("1and2", None), ("all1", 3 / 4), ("all2", 3 / 5), ("1or2", 3 / 4)]
+    "keep_rows, fraction",
+    [("matched", None), ("all-from-1", 3 / 4), ("all-from-2", 3 / 5), ("all-sources", 3 / 4)],
 )
-def test_matched_fraction_counts_the_sources_the_join_keeps(tmp_path, suffix, join_type, fraction):
+def test_matched_fraction_counts_the_sources_the_join_keeps(tmp_path, suffix, keep_rows, fraction):
     left = pl.DataFrame({"lid": [0, 1, 2, 3], "ra": [10.0, 40.0, 20.0, 30.0], "dec": [0.0] * 4})
     right = pl.DataFrame(
         {
@@ -103,10 +109,10 @@ def test_matched_fraction_counts_the_sources_the_join_keeps(tmp_path, suffix, jo
             "dec": [0.1 * _ARCSEC, 0.1 * _ARCSEC, 0.1 * _ARCSEC, 0.0, 0.0],
         }
     )
-    frame = CrossMatch().crossmatch(left, right, radius_arcsec=1.0, join_type=join_type)
+    frame = CrossMatch().crossmatch(left, right, radius_arcsec=1.0, keep_rows=keep_rows)
     path = tmp_path / f"m.{suffix}"
     if suffix == "hats":
-        if join_type in ("all2", "1or2"):
+        if keep_rows in ("all-from-2", "all-sources"):
             pytest.skip("rows without a first position have no HATS pixel")
         convert_to_hats(frame, path)
     else:
