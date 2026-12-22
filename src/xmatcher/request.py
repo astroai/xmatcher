@@ -159,10 +159,14 @@ def check_match_params(
     ``radius_arcsec=5``) and run with the default. Per-catalogue keys must name
     an existing catalogue (``ra_column_3`` needs three inputs).
     """
-    capabilities.require(
-        capabilities.method_path(method, params.get("engine")),
-        {option: bool(params.get(option)) for option in ("pairwise_epochs", "diagnostics")},
-    )
+    if method == "crossmatch_multi" and n_catalogues == 2:
+        path = capabilities.method_path("crossmatch", params.get("engine"))  # one pairwise match
+    else:
+        path = capabilities.method_path(method, params.get("engine"))
+    checked = ["pairwise_epochs", "diagnostics"]
+    if path == "sequential" and n_catalogues == 2:
+        checked.remove("diagnostics")  # its only step counts every row of catalogue 1
+    capabilities.require(path, {option: bool(params.get(option)) for option in checked})
     unknown = []
     for key in params:
         if key in MATCH_OPTIONS:

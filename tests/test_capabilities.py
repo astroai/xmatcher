@@ -144,7 +144,9 @@ def _option_error_cases(tmp_path):
         "engine without the matcher": lambda: capabilities.require(
             "stilts", {"match_method": "error-ellipse"}
         ),
-        "check_match_params": lambda: cm.crossmatch_multi(["a.csv", "b.csv"], pairwise_epochs=True),
+        "check_match_params": lambda: cm.crossmatch_multi(
+            ["a.csv", "b.csv", "c.csv"], pairwise_epochs=True
+        ),
         "union keep_rows": lambda: cm.union_match(["a.csv", "b.csv"], keep_rows="matched"),
         "nway post_match_filter": lambda: cm.nway_match(
             ["a.csv", "b.csv"], post_match_filter="sep_arcsec < 1"

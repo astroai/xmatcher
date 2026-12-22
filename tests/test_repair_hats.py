@@ -948,7 +948,9 @@ def test_string_repair_refuses_text_the_cast_would_lose(
     tmp_path: Path, monkeypatch, column: str, kind: str | None, value: str
 ) -> None:
     good = "1 2" if (kind or "").startswith("list") else "18"
-    values = [good] * 7 + [value]  # the value is past what auto-detection samples
+    # Partitions are in _healpix_29 order: row 8 is the first of the last one, and row 7
+    # is past what auto-detection samples.
+    values = [good] * 6 + [value, good]
     monkeypatch.setattr(repair_hats, "_SAMPLE_ROWS", 1)
     src = _write_tree(tmp_path / "raw", _four_partition_frame(**{column: values}), threshold=100)
     options = {kind: [column]} if kind else {}
@@ -958,8 +960,9 @@ def test_string_repair_refuses_text_the_cast_would_lose(
     assert not (tmp_path / "staged").exists()
     repair_string_photometry_tree(src, tmp_path / "staged", null_text=[lost], **options)
     out = _rows(tmp_path / "staged").sort("object_id")[column].to_list()
-    assert out[-1] is None or out[-1][-1] is None
-    assert None not in out[:-1]
+    repaired = out.pop(6)
+    assert repaired is None or repaired[-1] is None
+    assert None not in out
 
 
 def test_repair_writes_refuse_a_read_only_root(tmp_path: Path, monkeypatch) -> None:

@@ -9,7 +9,7 @@ import polars as pl
 import pytest
 
 from xmatcher import CrossMatch
-from xmatcher.exceptions import CrossMatchError
+from xmatcher.exceptions import CrossMatchError, OptionError
 from xmatcher.matchers import MatchSpec, sky_match
 from xmatcher.sources import CatalogueSource
 
@@ -148,13 +148,23 @@ def test_crossmatch_and_cli_carry_diagnostics(tmp_path):
     assert set(_DIAGNOSTICS) <= set(pl.read_parquet(result).columns)
 
 
-def test_each_step_of_a_chain_has_its_own_diagnostics():
+def test_diagnostics_of_two_catalogues_through_every_method():
     left, right, _ = _scene()
-    pair = CrossMatch().crossmatch(left, right, radius_arcsec=1.0, diagnostics=True)
-    chain = CrossMatch().crossmatch_multi([left, right, right], radius_arcsec=1.0, diagnostics=True)
-    for step in (2, 3):
-        for name in ["sep_arcsec", *_DIAGNOSTICS]:
-            assert chain[f"{name}_{step}"].to_list() == pair[name].to_list(), (name, step)
+    cm = CrossMatch()
+    pair = cm.crossmatch(left, right, radius_arcsec=1.0, diagnostics=True)
+    names = ["lid", "rid", "sep_arcsec", *_DIAGNOSTICS]
+    multi = cm.crossmatch_multi([left, right], radius_arcsec=1.0, diagnostics=True)
+    assert multi.select(names).equals(pair.select(names))
+    union = cm.union_match([left, right], radius_arcsec=1.0, diagnostics=True)
+    both = union.filter(pl.col("sep_arcsec").is_not_null()).select(names)
+    assert both.sort("lid").equals(pair.select(names).sort("lid"))
+
+
+def test_a_chain_refuses_diagnostics_of_the_rows_kept_so_far():
+    left, right, _ = _scene()
+    for method in (CrossMatch().crossmatch_multi, CrossMatch().union_match):
+        with pytest.raises(OptionError, match="only the rows kept so far would be counted"):
+            method([left, right, right], radius_arcsec=1.0, diagnostics=True)
 
 
 @pytest.mark.parametrize(
