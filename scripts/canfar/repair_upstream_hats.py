@@ -47,6 +47,7 @@ from repair_hats import (
     verify_and_swap_staged_tree,
 )
 
+from xmatcher.exceptions import CrossMatchError
 from xmatcher.hats_qa import qa_hats
 
 # Exact survey coordinate epochs (from pensus/config/full-union-v1.yaml) and native IDs.
@@ -445,15 +446,20 @@ def run_re_qa(
         )
         out_dir = qa_root / rel
         _log(f"[Re-QA] {rel} -> {out_dir}")
-        rep = qa_hats(
-            target,
-            out_dir,
-            id_cols=spec.get("id_cols"),
-            epoch=spec.get("epoch"),
-            gaia_ref=g_ref,
-            sample_parts=sample_parts,
-            expect_acl="public",
-        )
+        try:
+            rep = qa_hats(
+                target,
+                out_dir,
+                id_cols=spec.get("id_cols"),
+                epoch=spec.get("epoch"),
+                gaia_ref=g_ref,
+                sample_parts=sample_parts,
+                expect_acl="public",
+            )
+        except CrossMatchError as exc:  # a tree that cannot be checked does not stop the others
+            _log(f"WARN [Re-QA] {rel}: {exc}")
+            results.append({"survey": rel, "overall_verdict": "ERROR", "error": str(exc)})
+            continue
         results.append(
             {
                 "survey": rel,

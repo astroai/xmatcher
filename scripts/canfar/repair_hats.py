@@ -1050,6 +1050,8 @@ def upgrade_hats_metadata_additive(
     """Atomically write/update ``hats.properties`` (and optional Parquet metadata) without touching data files.
 
     Preserves legacy ``properties`` untouched so older readers keep working.
+    A property the tree already declares keeps its value; one that differs
+    from the value asked for is listed in ``kept``.
     Returns ``status="skipped_permission_denied"`` if the target directory is not writable.
     """
     root = Path(root_path).expanduser().resolve()
@@ -1064,6 +1066,7 @@ def upgrade_hats_metadata_additive(
         raise CrossMatchError(f"No properties or hats.properties file under {root}")
 
     updates: dict[str, str] = {}
+    kept: dict[str, str] = {}
     wrote_hats_props = False
     need_write = False
     generated_meta = False
@@ -1075,10 +1078,18 @@ def upgrade_hats_metadata_additive(
         updates.update(_v1_update(base_lines))
         if "hats_ordering" not in existing_map:
             updates["hats_ordering"] = "NESTED"
-        if epoch is not None and not existing_map.get("hats_coordinate_epoch"):
-            updates["hats_coordinate_epoch"] = format_epoch(epoch)
-        if survey_id and not existing_map.get("hats_cols_survey_id"):
-            updates["hats_cols_survey_id"] = " ".join(c.strip() for c in survey_id if c.strip())
+        wanted = {}
+        if epoch is not None:
+            wanted["hats_coordinate_epoch"] = format_epoch(epoch)
+        if survey_id:
+            wanted["hats_cols_survey_id"] = " ".join(c.strip() for c in survey_id if c.strip())
+        for key, value in wanted.items():
+            declared = existing_map.get(key)
+            if not declared:
+                updates[key] = value
+            elif declared.removesuffix(".0").lstrip("J") != value.removesuffix(".0").lstrip("J"):
+                kept[key] = declared
+                logger.warning("%s declares %s=%s; %s was not written", root, key, declared, value)
 
         need_write = (not hats_props.is_file()) or bool(updates)
         if need_write and not dry_run:
@@ -1111,6 +1122,7 @@ def upgrade_hats_metadata_additive(
             "error": str(exc),
             "legacy_properties_preserved": legacy_props.is_file(),
             "updates": updates,
+            "kept": kept,
             "wrote_hats_properties": wrote_hats_props,
             "would_write_hats_properties": need_write,
             "generated_parquet_metadata": generated_meta,
@@ -1124,6 +1136,7 @@ def upgrade_hats_metadata_additive(
         "status": "ok",
         "legacy_properties_preserved": legacy_props.is_file(),
         "updates": updates,
+        "kept": kept,
         "wrote_hats_properties": wrote_hats_props,
         "would_write_hats_properties": need_write,
         "generated_parquet_metadata": generated_meta,

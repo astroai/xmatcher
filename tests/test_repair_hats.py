@@ -560,6 +560,21 @@ def test_canfar_repair_upstream_script_end_to_end(tmp_path: Path) -> None:
     }
 
 
+def test_re_qa_goes_on_after_a_directory_that_is_no_catalogue(tmp_path: Path) -> None:
+    (tmp_path / "hats" / "clauds").mkdir(parents=True)
+    _small_tree(tmp_path / "hats" / "gaia" / "dr3")
+    results = _script("repair_upstream_hats").run_re_qa(
+        hats_root=tmp_path / "hats",
+        qa_root=tmp_path / "qa",
+        gaia_ref=None,
+        only=None,
+        sample_parts=8,
+    )
+    verdicts = {r["survey"]: r["overall_verdict"] for r in results}
+    assert verdicts.pop("clauds") == "ERROR"
+    assert verdicts and "ERROR" not in verdicts.values()
+
+
 def test_permission_denied_resilience_in_acl_metadata_and_batch_a(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1298,6 +1313,17 @@ def test_metadata_upgrade_keeps_a_later_hats_version(tmp_path: Path) -> None:
     props.write_text(re.sub("hats_version=.*", "hats_version=v1.1", props.read_text()))
     assert upgrade_hats_metadata_additive(tree)["updates"] == {}
     assert "hats_version=v1.1" in props.read_text()
+
+
+def test_metadata_upgrade_reports_a_declared_value_that_differs(tmp_path: Path) -> None:
+    tree = _small_tree(tmp_path / "tree")
+    with (tree / "hats.properties").open("a") as props:
+        props.write("hats_coordinate_epoch=J2015.5\n")
+    before = (tree / "hats.properties").read_text()
+    assert upgrade_hats_metadata_additive(tree, epoch=2015.5)["kept"] == {}
+    kept = upgrade_hats_metadata_additive(tree, epoch=2016.0)["kept"]
+    assert kept == {"hats_coordinate_epoch": "J2015.5"}
+    assert (tree / "hats.properties").read_text() == before
 
 
 @pytest.mark.parametrize("compliant", [True, False])

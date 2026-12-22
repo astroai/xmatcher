@@ -782,6 +782,12 @@ def _overlapping_cells(
 # --------------------------------------------------------------------------- #
 # Layer 1: Structure & interop
 # --------------------------------------------------------------------------- #
+def _cell_names(cells: Sequence[tuple[int, int]]) -> str:
+    """The first of ``cells`` as ``Norder=O/Npix=N``."""
+    names = ", ".join(f"Norder={order}/Npix={pix}" for order, pix in cells[:3])
+    return f"{names}, ..." if len(cells) > 3 else names
+
+
 def _column_class(dtype: pa.DataType) -> str:
     """What a check can do with a column: ``number``, ``text`` or another Arrow type."""
     if _is_arrow_numeric(dtype):
@@ -881,14 +887,20 @@ def _run_layer1(cfg: QAConfig) -> tuple[dict[str, Any], _Tree]:
     overlaps = _find_healpix_overlaps(declared_cells if declared_cells else disk_cells)
 
     if missing_on_disk:
-        issues.append(f"{len(missing_on_disk)} partition(s) declared in {info_rel} missing on disk")
+        issues.append(
+            f"{len(missing_on_disk)} partition(s) declared in {info_rel} missing on disk "
+            f"({_cell_names(missing_on_disk)})"
+        )
     if strays:
         issues.append(
             f"{len(strays)} Npix= entries are not partitions of this tree "
             f"(first: {strays[0].relative_to(root)})"
         )
     if orphan_on_disk:
-        issues.append(f"{len(orphan_on_disk)} orphan partition(s) on disk not in {info_rel}")
+        issues.append(
+            f"{len(orphan_on_disk)} orphan partition(s) on disk not in {info_rel} "
+            f"({_cell_names(orphan_on_disk)})"
+        )
     if overlaps:
         issues.append(f"{len(overlaps)} overlapping or duplicate HEALPix partition(s)")
 
