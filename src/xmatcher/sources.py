@@ -136,6 +136,10 @@ class CatalogueSource:
     # ("community" or "local_paths"); such a tree is never written.
     read_only_origin: str | None = None
 
+    # Registry names of the same release at other archives (their columns have
+    # their own names), named in the error when this archive cannot be reached.
+    also_at: list[str] = field(default_factory=list)
+
     # The units an in-memory table declares for its columns.
     column_units: dict[str, str] = field(default_factory=dict, repr=False)
 

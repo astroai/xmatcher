@@ -60,6 +60,19 @@ class TapError(CrossMatchError):
     """Raised when a TAP query (ADQL) or sync/async job fails."""
 
 
+class ArchiveUnreachableError(TapError):
+    """Raised when an archive's server accepts no connection.
+
+    ``host`` is the server's name.
+    """
+
+    def __init__(self, host: str, hint: str = "") -> None:
+        super().__init__(
+            f"No connection to {host}: its server is down, or this computer is offline.{hint}"
+        )
+        self.host = host
+
+
 class StiltsError(CrossMatchError):
     """Raised when the STILTS subprocess fails or is not available."""
 

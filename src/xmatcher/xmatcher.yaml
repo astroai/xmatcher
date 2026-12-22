@@ -190,6 +190,7 @@ catalogues:
   gaia_dr3_cds:
     description: "Gaia (Source Catalogue) via CDS VizieR"
     archive: cds
+    also_at: [gaia_esa, gaia_noirlab]
     service_id: tap_service
     release: "dr3"
     access_identifier: "I/355/gaiadr3"
@@ -1493,6 +1494,7 @@ catalogues:
   gaia_noirlab:
     description: "Gaia (Source Catalogue) mirrored/available via NOIRLab Data Lab TAP"
     archive: noao_datalab
+    also_at: [gaia_esa, gaia_dr3_cds]
     service_id: tap_service
     release: "dr3"
     access_identifier: "gaia_dr3.gaia_source"
@@ -1722,6 +1724,7 @@ catalogues:
   gaia_esa:
     description: "Gaia Data Release 3 (ESA Archive mirror; `gaia` defaults to CDS VizieR)"
     archive: esa_gaia
+    also_at: [gaia_noirlab, gaia_dr3_cds]
     service_id: tap_service
     release: "dr3"
     access_identifier: "gaiadr3.gaia_source"

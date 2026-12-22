@@ -9,7 +9,7 @@ from typing import Any
 import polars as pl
 
 from . import capabilities
-from .exceptions import CrossMatchError, TapError
+from .exceptions import ArchiveUnreachableError, CrossMatchError, TapError
 from .io_utils import astropy_table_to_polars
 from .matchers import MatchSpec
 from .results import SEP_COLUMN, result_names
@@ -155,6 +155,8 @@ def download_from_tap(
         progress_cb(f"connecting to {src.tap_url}")
     try:
         table = execute_tap_query(service, query, maxrec=maxrec, progress_cb=progress_cb)
+    except ArchiveUnreachableError as exc:
+        raise ArchiveUnreachableError(exc.host, other_archives(src)) from exc
     except TapError as exc:
         hint = ""
         if ra is not None and not _uses_box_cone(src.tap_url):
@@ -165,6 +167,16 @@ def download_from_tap(
         raise TapError(f"{exc}{hint}") from exc
     logger.info("Downloaded %d rows from %s.", len(table), src.name)
     return astropy_table_to_polars(table)
+
+
+def other_archives(src: CatalogueSource) -> str:
+    """A sentence for an error, naming where else the registry has ``src``."""
+    if not src.also_at:
+        return ""
+    return (
+        f" The registry has the same catalogue at other archives: {', '.join(src.also_at)} "
+        "(column names differ)."
+    )
 
 
 def _join_columns(src: CatalogueSource, auth_session: Any | None) -> list[str]:

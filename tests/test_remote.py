@@ -11,8 +11,8 @@ import polars as pl
 import pytest
 from astropy.coordinates import SkyCoord
 
-from xmatcher import CrossMatch
-from xmatcher.exceptions import CrossMatchError
+from xmatcher import CatalogueResolver, CrossMatch
+from xmatcher.exceptions import ArchiveUnreachableError, CrossMatchError
 from xmatcher.matchers import MatchSpec
 from xmatcher.request import MatchRequest
 from xmatcher.sources import CatalogueSource
@@ -660,7 +660,33 @@ def test_cds_download_retries_transient_http_errors(monkeypatch):
     out = rc.download_from_cds(src, ra=10.0, dec=0.0, radius_arcsec=1.0)
     assert out["source_id"].to_list() == [1]
     assert len(calls) == 2
-    assert created["timeout"] == tap.READ_TIMEOUT_S
+    assert created["timeout"] == (tap.CONNECT_TIMEOUT_S, tap.READ_TIMEOUT_S)
+
+
+def test_an_archive_that_is_down_names_the_other_copies(cm, monkeypatch):
+    """``gaia`` is at CDS: its error says where else the registry has it."""
+    import requests
+
+    import xmatcher.tap as tap
+
+    def no_connection(self, request, **kwargs):
+        raise requests.ConnectTimeout(request=request)
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", no_connection)
+    monkeypatch.setattr(tap, "backoff_sleep", lambda delay, attempt: None)
+    stars = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
+    with pytest.raises(ArchiveUnreachableError, match="gaia_esa, gaia_noirlab") as caught:
+        cm.crossmatch(stars, "gaia", radius_arcsec=1.0)
+    assert caught.value.host == "tapvizier.cds.unistra.fr"
+
+
+def test_also_at_names_the_same_release_at_another_archive():
+    config = CatalogueResolver().catalogues_config
+    pairs = [(name, other) for name in config for other in config[name].get("also_at", [])]
+    assert ("gaia_dr3_cds", "gaia_esa") in pairs
+    for name, other in pairs:
+        assert config[other]["release"] == config[name]["release"]
+        assert config[other]["archive"] != config[name]["archive"]
 
 
 def _vizier(monkeypatch, answer):

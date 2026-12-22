@@ -1180,6 +1180,7 @@ CrossMatchError          (base class; matching and request errors)
 │                         combination no execution path runs; also a ValueError)
 ├── UnknownOptionError   (unknown **params keyword; also a TypeError)
 ├── TapError             (failed TAP query or job)
+│   └── ArchiveUnreachableError (no connection to the archive's server; .host)
 └── StiltsError          (STILTS subprocess failure or missing STILTS)
 ```
 

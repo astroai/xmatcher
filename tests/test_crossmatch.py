@@ -677,8 +677,8 @@ def test_crossmatch_multi_remote_first_catalogue(cm, tmp_path, gaia_csv):
     assert "id" in out.columns
     # Local cat-3 "id" — collides with cat-2's "id" → _3 suffix
     assert "id_3" in out.columns
-    # sep_arcsec appears exactly once
-    assert out.columns.count("sep_arcsec") == 1
+    # One separation from catalogue 1 for each later catalogue.
+    assert {"sep_arcsec_2", "sep_arcsec_3"} <= set(out.columns)
 
 
 # ----------------------------------------------------------- union match

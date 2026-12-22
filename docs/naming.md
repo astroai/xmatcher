@@ -186,6 +186,9 @@ existing mirror, move the directory before the first sync
    from the primary's is rejected). A HATS tree with its own columns gets a
    `<survey>_<release>_hats` key. A tree that the IVOA registry already names
    needs no key: use `hats:<name>`.
-5. Run `xmatcher doctor` after editing the user overlay; an entry that
+5. `also_at:` lists the registry names of the same release at other archives.
+   They are named in the error when the entry's own archive cannot be reached;
+   nothing is read from them on its own.
+6. Run `xmatcher doctor` after editing the user overlay; an entry that
    differs from the bundled one in a structural field (`ra_column`,
    `default_columns`, …) is reported as outdated.

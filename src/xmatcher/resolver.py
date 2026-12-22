@@ -712,6 +712,7 @@ class CatalogueResolver:
             src.expected_hats_nrows = int(cfg["hats_nrows"])
         if cfg.get("obs_collection") is not None:
             src.expected_obs_collection = str(cfg["obs_collection"])
+        src.also_at = [str(name) for name in cfg.get("also_at") or []]
         raw_fallbacks = cfg.get("fallback")
         if isinstance(raw_fallbacks, str):
             raw_fallbacks = [raw_fallbacks]

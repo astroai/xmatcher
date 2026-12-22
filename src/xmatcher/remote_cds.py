@@ -8,16 +8,41 @@ from typing import Any
 import polars as pl
 
 from . import capabilities
-from .exceptions import CrossMatchError
+from .exceptions import ArchiveUnreachableError, CrossMatchError
 from .io_utils import astropy_table_to_polars
 from .matchers import MatchSpec
+from .remote_tap import other_archives
 from .results import SEP_COLUMN, result_names
 from .sources import CatalogueSource
-from .tap import DEFAULT_QUERY_TIMEOUT_S, READ_TIMEOUT_S, call_with_retry, deadline
+from .tap import (
+    CONNECT_TIMEOUT_S,
+    DEFAULT_QUERY_TIMEOUT_S,
+    READ_TIMEOUT_S,
+    call_with_retry,
+    deadline,
+    unreachable_host,
+)
 
 logger = logging.getLogger(__name__)
 
 _XMATCH_KEY = "__xmatch_row_id__"
+#: astroquery hands its timeout to requests: seconds to connect, seconds to read.
+_TIMEOUT = (CONNECT_TIMEOUT_S, READ_TIMEOUT_S)
+
+
+def _ask_cds(request: Callable[[], Any], src: CatalogueSource, *, service: str) -> Any:
+    """Send ``request`` to a CDS service, with retries; its failure is a CrossMatchError."""
+    import requests
+
+    try:
+        with deadline(DEFAULT_QUERY_TIMEOUT_S):
+            return call_with_retry(request, host=service)
+    except requests.RequestException as exc:
+        if host := unreachable_host(exc):
+            raise ArchiveUnreachableError(host, other_archives(src)) from exc
+        raise CrossMatchError(
+            f"{service} refused the request for '{src.name}': {exc}.{other_archives(src)}"
+        ) from exc
 
 
 def download_from_cds(
@@ -32,10 +57,11 @@ def download_from_cds(
 ) -> pl.DataFrame:
     """Download a VizieR catalogue (cone-limited if a region is given).
 
-    Requests time out after :data:`xmatcher.tap.READ_TIMEOUT_S` and are
-    retried under the :mod:`xmatcher.http_retry` policy.  VizieR answers a
-    region without rows with no table at all: the result then has no rows, and
-    the positions and the requested columns.
+    Requests time out after :data:`xmatcher.tap.CONNECT_TIMEOUT_S` to connect
+    and :data:`xmatcher.tap.READ_TIMEOUT_S` to read, and are retried under the
+    :mod:`xmatcher.http_retry` policy.  VizieR answers a region without rows
+    with no table at all: the result then has no rows, and the positions and
+    the requested columns.
 
     ``progress_cb`` (when supplied) is invoked with short status strings
     before (``"querying VizieR"``) and after (``"received N tables"`` /
@@ -79,17 +105,18 @@ def download_from_cds(
     vizier = Vizier(
         columns=names or ["*"],
         row_limit=-1,
-        timeout=READ_TIMEOUT_S,
+        timeout=_TIMEOUT,
     )
     center = SkyCoord(ra=ra % 360.0 * u.deg, dec=dec * u.deg, frame="icrs")
     if progress_cb is not None:
         progress_cb("querying VizieR")
-    with deadline(DEFAULT_QUERY_TIMEOUT_S):
-        tables = call_with_retry(
-            lambda: vizier.query_region(
-                center, radius=radius_arcsec * u.arcsec, catalog=src.access_identifier
-            )
-        )
+    tables = _ask_cds(
+        lambda: vizier.query_region(
+            center, radius=radius_arcsec * u.arcsec, catalog=src.access_identifier
+        ),
+        src,
+        service="VizieR",
+    )
     if not tables:
         logger.warning(
             "VizieR has no rows of '%s' within %.4g arcsec of %.6f %+.6f (or no such table).",
@@ -153,16 +180,19 @@ def cds_xmatch_local_remote(
 
     upload = polars_to_astropy(local.select([key_col, ra_col, dec_col]))
 
-    with deadline(DEFAULT_QUERY_TIMEOUT_S):
-        result_table = call_with_retry(
-            lambda: XMatch().query(
-                cat1=upload,
-                cat2=f"vizier:{remote_src.access_identifier}",
-                max_distance=spec.radius_arcsec * u.arcsec,
-                colRA1=ra_col,
-                colDec1=dec_col,
-            )
-        )
+    service = XMatch()
+    service.TIMEOUT = _TIMEOUT
+    result_table = _ask_cds(
+        lambda: service.query(
+            cat1=upload,
+            cat2=f"vizier:{remote_src.access_identifier}",
+            max_distance=spec.radius_arcsec * u.arcsec,
+            colRA1=ra_col,
+            colDec1=dec_col,
+        ),
+        remote_src,
+        service="CDS X-Match",
+    )
     if result_table is None:
         matched = pl.DataFrame(schema={key_col: local[key_col].dtype, "angDist": pl.Float64})
     else:

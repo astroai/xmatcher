@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
-from .exceptions import InputError
+from .exceptions import ArchiveUnreachableError, InputError
 from .tap import execute_tap_query, get_tap_service
 
 if TYPE_CHECKING:
@@ -349,6 +349,8 @@ def discover_columns(
     for query in candidates:
         try:
             df = astropy_table_to_polars(execute_tap_query(service, query))
+        except ArchiveUnreachableError:
+            raise
         except Exception as exc:  # noqa: BLE001 - try the next spelling
             last_error = exc
             continue

@@ -6,7 +6,7 @@ import pytest
 import pyvo
 
 from xmatcher import tap
-from xmatcher.exceptions import TapError
+from xmatcher.exceptions import ArchiveUnreachableError, TapError
 
 from . import tap_fake
 from .tap_fake import FakeTAPServer, make_rows
@@ -160,7 +160,7 @@ def test_call_with_retry_retries_transient_http_errors_only(monkeypatch):
             raise requests.HTTPError(response=response)
         return "ok"
 
-    assert tap.call_with_retry(flaky) == "ok"
+    assert tap.call_with_retry(flaky, host="VizieR") == "ok"
     assert len(calls) == 3
 
     def forbidden():
@@ -169,7 +169,44 @@ def test_call_with_retry_retries_transient_http_errors_only(monkeypatch):
         raise requests.HTTPError(response=response)
 
     with pytest.raises(requests.HTTPError):
-        tap.call_with_retry(forbidden)
+        tap.call_with_retry(forbidden, host="VizieR")
+
+
+def test_a_server_that_accepts_no_connection_is_given_up_soon(monkeypatch, caplog):
+    """Two attempts, a visible notice, and an error that says what is wrong."""
+    import socket
+
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    sleeps = []
+    monkeypatch.setattr(tap, "backoff_sleep", lambda delay, attempt: sleeps.append(delay))
+    service = tap.get_tap_service(f"http://127.0.0.1:{port}/tap")
+    with pytest.raises(ArchiveUnreachableError, match="No connection to 127.0.0.1") as caught:
+        tap.execute_tap_query(service, "SELECT 1 FROM t")
+    assert caught.value.host == "127.0.0.1"
+    assert len(sleeps) == tap.CONNECT_ATTEMPTS - 1
+    assert "127.0.0.1 accepts no connection; trying again (attempt 2 of 2)." in caplog.text
+
+
+def test_only_a_failed_connection_makes_a_server_unreachable():
+    import requests
+    from urllib3.exceptions import MaxRetryError, NameResolutionError, ReadTimeoutError
+
+    request = requests.Request("GET", "https://tap.example.org/tap").prepare()
+    unknown = MaxRetryError(None, "/tap", NameResolutionError("tap.example.org", None, OSError()))
+    dropped = MaxRetryError(None, "/tap", ReadTimeoutError(None, "/tap", "read timed out"))
+    for exc, host in (
+        (requests.ConnectTimeout(request=request), "tap.example.org"),
+        (requests.ConnectionError(unknown, request=request), "tap.example.org"),
+        (requests.ConnectionError(dropped, request=request), None),
+        (requests.ConnectionError("reset by peer"), None),
+        (requests.ReadTimeout(request=request), None),
+    ):
+        assert tap.unreachable_host(exc) == host
+        outer = RuntimeError("the client library's own error")
+        outer.__cause__ = exc
+        assert tap.unreachable_host(outer) == host
 
 
 def test_service_cache_is_bounded_and_keyed_by_session(monkeypatch):

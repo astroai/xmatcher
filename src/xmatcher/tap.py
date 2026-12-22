@@ -22,17 +22,20 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from typing import Any
+from urllib.parse import urlsplit
 
-from .exceptions import TapError
+from .exceptions import ArchiveUnreachableError, TapError
 from .http_retry import BACKOFF_CAP_S, DEFAULT_DELAY_S, backoff_sleep, retry_after_seconds
 
 logger = logging.getLogger(__name__)
 
 #: Connect / read timeout of one HTTP request (seconds) when the client sets none.
-CONNECT_TIMEOUT_S = 30.0
+CONNECT_TIMEOUT_S = 15.0
 READ_TIMEOUT_S = 300.0
 #: Attempts per HTTP request (rate limits, transient 5xx, dropped connections).
 HTTP_ATTEMPTS = 5
+#: Attempts to connect to a server that accepts no connection.
+CONNECT_ATTEMPTS = 2
 #: Status codes retried with ``Retry-After`` / exponential backoff.
 RETRY_STATUSES = frozenset({429, 502, 503, 504})
 #: Default budget of one TAP query (submit + run + fetch), in seconds.
@@ -100,8 +103,44 @@ def _sleep_before_retry(delay: float, attempt: int) -> None:
     backoff_sleep(delay, attempt)
 
 
-def call_with_retry[T](fn: Callable[[], T]) -> T:
-    """Call ``fn`` under the :mod:`xmatcher.http_retry` policy.
+def unreachable_host(exc: BaseException | None) -> str | None:
+    """The server ``exc`` could not connect to, or ``None`` for any other failure.
+
+    A name that does not resolve, a refused connection and no answer to the
+    connection count; a connection that was made and then failed does not.
+    """
+    import requests
+    from urllib3.exceptions import NewConnectionError
+
+    while exc is not None:
+        if isinstance(exc, requests.ConnectionError):
+            reason = getattr(exc.args[0] if exc.args else None, "reason", None)
+            if isinstance(exc, requests.ConnectTimeout) or isinstance(reason, NewConnectionError):
+                url = exc.request.url if exc.request is not None else None
+                return urlsplit(url or "").hostname or "the archive"
+        exc = exc.__cause__ or exc.__context__
+    return None
+
+
+def _retry_failure(exc: Exception, attempt: int, host: str) -> bool:
+    """Whether to repeat a request that got no answer; says so when it is repeated."""
+    unreachable = unreachable_host(exc)
+    attempts = CONNECT_ATTEMPTS if unreachable else HTTP_ATTEMPTS
+    if attempt >= attempts - 1:
+        return False
+    logger.warning(
+        "%s %s; trying again (attempt %d of %d).",
+        unreachable or host,
+        "accepts no connection" if unreachable else "did not complete a request",
+        attempt + 2,
+        attempts,
+    )
+    logger.info("%s", exc)
+    return True
+
+
+def call_with_retry[T](fn: Callable[[], T], *, host: str) -> T:
+    """Call ``fn``, a request to ``host``, under the :mod:`xmatcher.http_retry` policy.
 
     For clients that own their HTTP session (astroquery VizieR / XMatch):
     dropped connections, timeouts and HTTP 429/502/503/504 are retried with
@@ -119,14 +158,15 @@ def call_with_retry[T](fn: Callable[[], T]) -> T:
                 response is None or response.status_code not in RETRY_STATUSES
             ):
                 raise
-            if attempt == HTTP_ATTEMPTS - 1:
-                raise
-            delay = (
-                retry_after_seconds(response.headers.get("Retry-After"))
-                if response is not None
-                else DEFAULT_DELAY_S
-            )
-            logger.info("retrying after %s (attempt %d)", exc, attempt + 1)
+            if response is None:
+                if not _retry_failure(exc, attempt, host):
+                    raise
+                delay = DEFAULT_DELAY_S
+            else:
+                if attempt == HTTP_ATTEMPTS - 1:
+                    raise
+                delay = retry_after_seconds(response.headers.get("Retry-After"))
+                logger.info("retrying after %s (attempt %d)", exc, attempt + 1)
             _sleep_before_retry(delay, attempt)
     raise AssertionError("unreachable")  # pragma: no cover
 
@@ -151,9 +191,8 @@ def _adapter_class() -> type:
                         proxies=proxies,
                     )
                 except (requests.ConnectionError, requests.Timeout) as exc:
-                    if attempt == HTTP_ATTEMPTS - 1:
+                    if not _retry_failure(exc, attempt, urlsplit(request.url).hostname or ""):
                         raise
-                    logger.info("TAP request %s failed (%s); retrying", request.url, exc)
                     delay = DEFAULT_DELAY_S
                 else:
                     if response.status_code not in RETRY_STATUSES or attempt == HTTP_ATTEMPTS - 1:
@@ -367,4 +406,6 @@ def execute_tap_query(
     except TapError:
         raise
     except Exception as exc:
+        if host := unreachable_host(exc):
+            raise ArchiveUnreachableError(host) from exc
         raise TapError(f"TAP query failed: {exc}") from exc
