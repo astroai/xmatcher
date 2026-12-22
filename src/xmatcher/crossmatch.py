@@ -1943,9 +1943,8 @@ class CrossMatch:
         This is the preferred entry point for new code. It gives mypy and IDEs
         full visibility into every parameter.
 
-        ``progress_cb``, when supplied, is forwarded to
-        :meth:`_dispatch` so the CLI can render a spinner during TAP/CDS
-        downloads.
+        ``progress_cb``, when supplied, is called with one line of progress
+        text during downloads and long matches.
         """
         if req.memory_budget_bytes is not None:
             from .out_of_core import preflight_request

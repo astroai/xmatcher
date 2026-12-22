@@ -86,9 +86,8 @@ def test_target_epoch_forces_remote_space_motion_columns(cm, monkeypatch):
         dec=5.0,
         radius_deg=0.01,
     )
-    req.side1.columns = ["source_id"]
 
-    cm._download_remote(src, req, prefix="1")
+    cm._download_remote(src, req, side=1, columns=["source_id"])
 
     assert set(captured["columns"]) == {
         "source_id",
@@ -121,9 +120,8 @@ def test_target_epoch_skyellipse_forces_remote_astrometric_covariance(cm, monkey
         dec=5.0,
         radius_deg=0.01,
     )
-    req.side1.columns = ["source_id"]
 
-    cm._download_remote(src, req, prefix="1")
+    cm._download_remote(src, req, side=1, columns=["source_id"])
 
     assert src.astrometric_covariance_columns is not None
     assert set(src.astrometric_covariance_columns.values()).issubset(captured["columns"])
@@ -132,11 +130,22 @@ def test_target_epoch_skyellipse_forces_remote_astrometric_covariance(cm, monkey
     )
 
 
+_GAIA_MOTION = pl.DataFrame(
+    {
+        "ra": [10.0],
+        "dec": [5.0],
+        "pmra": [100.0],
+        "pmdec": [0.0],
+        "ref_epoch": [2016.0],
+        "parallax": [1.0],
+        "radial_velocity": [0.0],
+    }
+)
+
+
 def test_target_epoch_bypasses_unpropagated_tap_self_join(cm, monkeypatch):
     import xmatcher.remote_tap as rt
 
-    src1 = cm.catalogues.resolve_source("gaia_esa", {})
-    src2 = cm.catalogues.resolve_source("gaia_esa", {})
     req = MatchRequest(
         "gaia_esa",
         "gaia_esa",
@@ -152,26 +161,22 @@ def test_target_epoch_bypasses_unpropagated_tap_self_join(cm, monkeypatch):
 
     def fake_download(src, req, **kwargs):
         downloads.append(src.name)
-        return pl.DataFrame({"ra": [], "dec": []})
-
-    def fake_local_match(*args, **kwargs):
-        return pl.DataFrame({"ok": [True]}).lazy()
+        return _GAIA_MOTION
 
     monkeypatch.setattr(rt, "tap_self_join", fail_self_join)
     monkeypatch.setattr(cm, "_download_remote", fake_download)
-    monkeypatch.setattr(cm, "_local_match", fake_local_match)
 
-    result = cm._remote_vs_remote(src1, src2, req).collect()
+    result = cm.crossmatch_request(req)
 
-    assert result["ok"].to_list() == [True]
+    assert result["sep_arcsec"].to_list() == [0.0]
     assert downloads == ["gaia_esa", "gaia_esa"]
 
 
 def test_target_epoch_bypasses_unpropagated_cds_xmatch(cm, monkeypatch):
     import xmatcher.remote_cds as rc
 
-    local = cm.catalogues.resolve_source(pl.DataFrame({"ra": [10.0], "dec": [5.0]}), {})
     remote = cm.catalogues.resolve_source("gaia_cds", {})
+    row = (10.0, 5.0, 0.0, 0.0, 1.0, 0.0)
     request = MatchRequest(
         pl.DataFrame({"ra": [10.0], "dec": [5.0]}),
         "gaia_cds",
@@ -187,18 +192,22 @@ def test_target_epoch_bypasses_unpropagated_cds_xmatch(cm, monkeypatch):
 
     def fake_download(src, req, **kwargs):
         downloads.append(src.name)
-        return pl.DataFrame({"RA_ICRS": [], "DE_ICRS": []})
-
-    def fake_local_match(*args, **kwargs):
-        return pl.DataFrame({"ok": [True]}).lazy()
+        columns = [
+            remote.ra_column,
+            remote.dec_column,
+            remote.pm_ra_column,
+            remote.pm_dec_column,
+            remote.parallax_column,
+            remote.radial_velocity_column,
+        ]
+        return pl.DataFrame({name: [value] for name, value in zip(columns, row, strict=True)})
 
     monkeypatch.setattr(rc, "cds_xmatch_local_remote", fail_cds_xmatch)
     monkeypatch.setattr(cm, "_download_remote", fake_download)
-    monkeypatch.setattr(cm, "_local_match", fake_local_match)
 
-    result = cm._local_vs_remote(local, remote, request).collect()
+    result = cm.crossmatch_request(request)
 
-    assert result["ok"].to_list() == [True]
+    assert result["sep_arcsec"].to_list() == [0.0]
     assert downloads == ["gaia_dr3_cds"]
 
 
@@ -208,7 +217,7 @@ def test_download_remote_requires_region_when_no_local(cm):
     src = cm.catalogues.resolve_source("gaia_esa", {})
     req = MatchRequest("gaia", "gaia")  # no ra/dec/radius set
     with pytest.raises(CrossMatchError):
-        cm._download_remote(src, req, prefix="1")  # no ra/dec/radius and no local extent
+        cm._download_remote(src, req, side=1)  # no ra/dec/radius and no local extent
 
 
 def test_datalab_cone_box_is_a_conservative_spherical_bound():
@@ -380,7 +389,15 @@ def test_cds_xmatch_local_remote_rejoins_on_surrogate_id(monkeypatch):
         def query(self, cat1, cat2, max_distance, colRA1, colDec1):
             # Echo the surrogate id for the first local row plus a remote column.
             key_col = rc._XMATCH_KEY
-            return Table({key_col: [0], colRA1: [10.0], colDec1: [5.0], "remote_mag": [21.0]})
+            return Table(
+                {
+                    "angDist": [0.4],
+                    key_col: [0],
+                    colRA1: [10.0],
+                    colDec1: [5.0],
+                    "remote_mag": [21.0],
+                }
+            )
 
     fake_module = types.ModuleType("astroquery.xmatch")
     fake_module.XMatch = FakeXMatch
@@ -408,7 +425,15 @@ def test_cds_xmatch_local_remote_avoids_local_surrogate_column_collision(monkeyp
     class FakeXMatch:
         def query(self, cat1, cat2, max_distance, colRA1, colDec1):
             key_col = next(c for c in cat1.colnames if c not in {colRA1, colDec1})
-            return Table({key_col: [0], colRA1: [10.0], colDec1: [5.0], "remote_mag": [21.0]})
+            return Table(
+                {
+                    "angDist": [0.4],
+                    key_col: [0],
+                    colRA1: [10.0],
+                    colDec1: [5.0],
+                    "remote_mag": [21.0],
+                }
+            )
 
     fake_module = types.ModuleType("astroquery.xmatch")
     fake_module.XMatch = FakeXMatch
@@ -707,15 +732,9 @@ def test_unsynced_remote_hats_input_says_how_to_get_a_copy(cm):
         dec_column="dec",
     )
     req = MatchRequest(cat1="a", cat2="b", spec=MatchSpec(radius_arcsec=1.0))
-    local = CatalogueSource(name="mine", is_local=True, ra_column="ra", dec_column="dec")
+    local = cm.catalogues.resolve_source(pl.DataFrame({"ra": [10.0], "dec": [5.0]}), {})
     with pytest.raises(CrossMatchError, match="xmatcher sync far_hats.*ray-union"):
-        cm._download_remote(
-            remote,
-            req,
-            prefix="2",
-            region_from=pl.DataFrame({"ra": [10.0], "dec": [5.0]}),
-            local=local,
-        )
+        cm._download_remote(remote, req, side=2, around=[local])
 
 
 # ------------------------------------------- derived halos for remote epochs
@@ -734,7 +753,7 @@ def _cone_radii(cm, monkeypatch, spec, rows, **remote_overrides):
     remote = cm.catalogues.resolve_source("gaia_esa", remote_overrides)
     local = cm.catalogues.resolve_source(frame, {})
     req = MatchRequest("a", "b", spec=spec)
-    cm._download_remote(remote, req, prefix="2", region_from=frame.lazy(), local=local)
+    cm._download_remote(remote, req, side=2, around=[local])
     return radii
 
 
@@ -812,6 +831,7 @@ def _route_cases(tmp_path):
 
 
 def test_match_route_names_the_path_the_match_takes(cm, monkeypatch, tmp_path):
+    import xmatcher.crossmatch as crossmatch
     import xmatcher.hats_native as hn
     import xmatcher.out_of_core as ooc
     import xmatcher.remote_cds as rc
@@ -832,9 +852,8 @@ def test_match_route_names_the_path_the_match_takes(cm, monkeypatch, tmp_path):
     monkeypatch.setattr(rc, "cds_xmatch_local_remote", record("cds-xmatch"))
     monkeypatch.setattr(rt, "tap_self_join", record("tap-self-join"))
     monkeypatch.setattr(cm, "_download_remote", record("download"))
-    monkeypatch.setattr(
-        cm, "_local_match", lambda *a, **k: (taken.append("local"), empty)[1].lazy()
-    )
+    monkeypatch.setattr(crossmatch, "sky_match", record("local", empty.lazy()))
+    monkeypatch.setattr(crossmatch, "id_join", record("local", empty.lazy()))
     # No bundled catalogue is served by CDS XMatch itself.
     xmatch = CatalogueSource(
         name="xmatch",

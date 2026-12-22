@@ -476,7 +476,7 @@ def test_invalid_upper_limit_is_retained_and_flagged():
     assert row["status"] == "invalid" and row["flags"] == ["invalid_upper_limit"]
 
 
-def test_dispatch_rejects_mixed_frames_before_matching_and_keeps_id_join_available():
+def test_mixed_frames_are_rejected_before_matching_and_keeps_id_join_available():
     from xmatcher.exceptions import CrossMatchError
     from xmatcher.request import MatchRequest
 
@@ -485,9 +485,9 @@ def test_dispatch_rejects_mixed_frames_before_matching_and_keeps_id_join_availab
     cm = CrossMatch()
     request = MatchRequest(source.lazy(), other.lazy(), engine="fast")
     with pytest.raises(CrossMatchError, match="frame"):
-        cm._dispatch(source, other, request)
+        cm._match(source, other, request)
     request.id_join = True
-    assert cm._dispatch(source, other, request).collect().height == 1
+    assert cm._match(source, other, request).collect().height == 1
 
 
 def test_local_target_epoch_requires_icrs_even_when_frames_agree():
@@ -500,7 +500,7 @@ def test_local_target_epoch_requires_icrs_even_when_frames_agree():
         source.lazy(), source.lazy(), engine="fast", spec=MatchSpec(target_epoch=2020.0)
     )
     with pytest.raises(CrossMatchError, match="ICRS"):
-        CrossMatch()._local_match(source, source, source.lazy(), source.lazy(), request)
+        CrossMatch()._match(source, source, request)
 
 
 def test_nway_rejects_mixed_frames_before_remote_download():
@@ -526,4 +526,4 @@ def test_same_frame_spherical_geometry_does_not_require_icrs():
 
     source = _source({"id": [1], "ra": [10.0], "dec": [20.0]}, frame="galactic")
     request = MatchRequest(source.lazy(), source.lazy(), engine="fast")
-    assert CrossMatch()._dispatch(source, source, request).collect().height == 1
+    assert CrossMatch()._match(source, source, request).collect().height == 1

@@ -783,7 +783,7 @@ def test_remote_projection_preserves_coordinates_and_scoring_columns(monkeypatch
         "download_from_tap",
         lambda *a, columns=None, **k: captured.append(columns) or pl.DataFrame(),
     )
-    CrossMatch()._download_remote(source, req, prefix="1")
+    CrossMatch()._download_remote(source, req, side=1)
     assert {"id", "ra", "dec", "err", "mag", "colour"}.issubset(captured[0])
 
 
@@ -910,16 +910,17 @@ def test_tap_same_service_best_uses_canonical_matcher(monkeypatch):
         pl.DataFrame({"ra": [42.0], "dec": [5.0]}),
         pl.DataFrame({"ra": [42.0 + 0.2 / 3600, 42.0 + 0.8 / 3600], "dec": [5.0, 5.0]}),
     ]
-    monkeypatch.setattr(
-        cm, "_download_remote", lambda src, *a, prefix=None, **k: frames[int(prefix) - 1]
-    )
+    monkeypatch.setattr(cm, "_download_remote", lambda src, *a, side, **k: frames[side - 1])
     monkeypatch.setattr(
         remote_tap, "tap_self_join", lambda *a, **k: pytest.fail("server join cannot honour best")
     )
     req = MatchRequest.from_params(
         "a", "b", engine="fast", find="best", ra=42.0, dec=5.0, radius_deg=0.01
     )
-    result = cm._remote_vs_remote(left, right, req).collect()
+    monkeypatch.setattr(
+        cm.catalogues, "resolve_source", lambda value, _: {"a": left, "b": right}[value]
+    )
+    result = cm.crossmatch_request(req)
     assert result.height == 1
     assert result["sep_arcsec"][0] < 0.3
 
@@ -945,7 +946,10 @@ def test_cds_uncertainty_request_uses_canonical_matcher(monkeypatch):
         lambda *a, **k: pytest.fail("server cannot honour skyerr"),
     )
     req = MatchRequest.from_params("a", "b", engine="fast", matcher="skyerr")
-    assert cm._local_vs_remote(left, right, req).collect().is_empty()
+    monkeypatch.setattr(
+        cm.catalogues, "resolve_source", lambda value, _: {"a": left, "b": right}[value]
+    )
+    assert cm.crossmatch_request(req).is_empty()
 
 
 def test_nway_accepts_explicit_uncertainties_for_every_catalogue(monkeypatch):
@@ -1010,7 +1014,7 @@ def test_cached_remote_download_validates_region_before_cache(monkeypatch, ra, d
     )
     req = MatchRequest("a", "b", ra=ra, dec=dec, radius_deg=radius)
     with pytest.raises(CrossMatchError, match="region"):
-        cm._download_remote(source, req, prefix="1")
+        cm._download_remote(source, req, side=1)
 
 
 @pytest.mark.parametrize("find", ["best", "all"])
@@ -1232,6 +1236,8 @@ def test_native_hats_ray_preflight_checks_the_input_trees(tmp_path, monkeypatch)
         for i, (_, _, path) in enumerate(hats_native.list_hats_pixels(src1.path))
     ]
     plan = hats_native._PixelPlan(
+        src1,
+        src2,
         src1,
         src2,
         MatchSpec(),

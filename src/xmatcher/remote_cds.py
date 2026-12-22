@@ -157,10 +157,8 @@ def cds_xmatch_local_remote(
         matched = pl.DataFrame(schema={key_col: local[key_col].dtype, "angDist": pl.Float64})
     else:
         matched = astropy_table_to_polars(result_table)
-    if key_col not in matched.columns:
-        raise CrossMatchError(
-            "CDS XMatch result lacks its local-row identifier; cannot rejoin rows."
-        )
+    if missing := [name for name in (key_col, "angDist") if name not in matched.columns]:
+        raise CrossMatchError(f"The CDS XMatch result lacks its {missing} column(s).")
 
     # Join remote match columns back onto the full local rows via the surrogate id.
     matched = matched.with_columns(pl.col(key_col).cast(local[key_col].dtype))

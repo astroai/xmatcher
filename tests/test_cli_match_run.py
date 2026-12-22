@@ -135,11 +135,12 @@ def test_summary_json_counts_rows_without_separations_and_collects_warnings(
     record = json.loads(capsys.readouterr().out)
     assert (record["rows"], record["pairs"]) == (3, None)
 
-    # Scaled positional errors without error columns warn and fall back.
-    argv = ["match", *inputs[:2], "--match-method", "scaled-positional-errors"]
-    assert main([*argv, "-o", str(out), "--summary-json", "-"]) == 0
+    blank = tmp_path / "blank.csv"
+    blank.write_text("id,ra,dec\n1,10.0,5.0\n2,,\n")
+    argv = ["match", str(blank), inputs[1], "-o", str(out), "--summary-json", "-"]
+    assert main(argv) == 0
     record = json.loads(capsys.readouterr().out)
-    assert record["warnings"]
+    assert any("1 of 2 rows have no position" in text for text in record["warnings"])
 
 
 def test_quiet_prints_no_summary_line(inputs, tmp_path, capsys):

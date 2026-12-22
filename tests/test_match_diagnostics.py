@@ -135,9 +135,7 @@ def test_crossmatch_and_cli_carry_diagnostics(tmp_path):
 def test_each_step_of_a_chain_has_its_own_diagnostics():
     left, right, _ = _scene()
     pair = CrossMatch().crossmatch(left, right, radius_arcsec=1.0, diagnostics=True)
-    chain = CrossMatch().crossmatch_multi(
-        [left, right, right], radius_arcsec=1.0, diagnostics=True
-    )
+    chain = CrossMatch().crossmatch_multi([left, right, right], radius_arcsec=1.0, diagnostics=True)
     for step in (2, 3):
         for name in ["sep_arcsec", *_DIAGNOSTICS]:
             assert chain[f"{name}_{step}"].to_list() == pair[name].to_list(), (name, step)

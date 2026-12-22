@@ -89,7 +89,10 @@ def test_local_vs_remote_forwards_operand_order_to_cds(monkeypatch):
     cm = CrossMatch()
     local = _LOCAL.with_frame(pl.DataFrame({"ra": [1.0], "dec": [2.0]}).lazy())
     req = MatchRequest.from_params("viz", "loc", find="all")
-    cm._local_vs_remote(_REMOTE, local, req)
+    monkeypatch.setattr(
+        cm.catalogues, "resolve_source", lambda value, _: _REMOTE if value == "viz" else local
+    )
+    cm.crossmatch_request(req)
     assert seen == {"local_first": False}
 
 
