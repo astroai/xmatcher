@@ -1218,7 +1218,7 @@ def test_ray_union_no_sync_reads_surviving_replica(tmp_path):
     (replica / rel / "properties").write_text(
         "hats_col_ra=RA_ICRS\nhats_col_dec=DE_ICRS\nhats_ordering=NESTED\n"
     )
-    cm.catalogues.config["cache"] = {"roots": [str(replica)]}
+    cm.catalogues.config["cache"] = {"replica_roots": [str(replica)]}
     out = tmp_path / "union.hats"
     cm.union_match(
         ["gaia_cds", str(_tiny_hats(tmp_path, "b", 10.001, 5.001))],

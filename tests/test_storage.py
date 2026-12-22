@@ -539,7 +539,7 @@ def test_all_cache_roots_precedence_and_dedup(monkeypatch) -> None:
     assert all_cache_roots() == [default]
 
     # config root primary, replicas appended, blanks dropped
-    cfg = {"root": "/cfg/root", "roots": ["vos:rep-a", "", "vos:rep-a", "vos:rep-b"]}
+    cfg = {"root": "/cfg/root", "replica_roots": ["vos:rep-a", "", "vos:rep-a", "vos:rep-b"]}
     assert all_cache_roots(cfg) == ["/cfg/root", "vos:rep-a", "vos:rep-b"]
 
     # env wins the primary slot; configured replicas still ride along
@@ -548,7 +548,7 @@ def test_all_cache_roots_precedence_and_dedup(monkeypatch) -> None:
     assert all_cache_roots() == ["/env/root"]
 
     # env identical to a replica does not duplicate it
-    assert all_cache_roots({"roots": ["/env/root", "vos:rep-a"]}) == [
+    assert all_cache_roots({"replica_roots": ["/env/root", "vos:rep-a"]}) == [
         "/env/root",
         "vos:rep-a",
     ]

@@ -84,6 +84,12 @@ _SOURCE_METADATA_KEYS = frozenset(SIDE_SOURCE_OPTIONS) | {
 }
 
 
+# The settings of the configuration's ``cache:`` block.
+_CACHE_KEYS = frozenset(
+    {"root", "replica_roots", "community_roots", "rate_limit_rps", "min_free_gb"}
+)
+
+
 def _source_metadata(overrides: dict[str, Any]) -> dict[str, Any]:
     return {
         key: value
@@ -137,10 +143,16 @@ class CatalogueResolver:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
+    def _roots(self) -> dict[str, list[str]]:
+        """Where a remote source's mirrored and community copies are."""
+        from .storage import all_cache_roots, community_roots  # noqa: PLC0415
+
+        cache = self.cache_config()
+        return {"cache_roots": all_cache_roots(cache), "read_roots": community_roots(cache)}
+
     def cache_config(self) -> dict[str, Any]:
         """The configuration's ``cache:`` block (empty when it has none)."""
-        cfg = self.config.get("cache", {})
-        return cfg if isinstance(cfg, dict) else {}
+        return self.config.get("cache") or {}
 
     # ------------------------------------------------------------------ config
     def _validate_config(self) -> None:
@@ -151,6 +163,15 @@ class CatalogueResolver:
                 raise ConfigError(f"Missing required top-level key: '{key}'")
             if not isinstance(self.config[key], dict):
                 raise ConfigError(f"Top-level key '{key}' must be a mapping.")
+
+        cache = self.config.get("cache") or {}
+        if not isinstance(cache, dict):
+            raise ConfigError("Top-level key 'cache' must be a mapping.")
+        if unknown := sorted(set(cache) - _CACHE_KEYS):
+            raise ConfigError(
+                f"Unknown 'cache' setting(s) {', '.join(map(str, unknown))}; "
+                f"known: {', '.join(sorted(_CACHE_KEYS))}."
+            )
 
         canonical_names: dict[str, str] = {}
         for name in self.catalogues_config:
@@ -491,6 +512,7 @@ class CatalogueResolver:
             is_local=False,
             access_method="hats",
             access_identifier=url,
+            **self._roots(),
             **_source_metadata(overrides),
         )
 
@@ -644,6 +666,7 @@ class CatalogueResolver:
             access_identifier=access_identifier,
             tap_url=cfg.get("access_url") or cfg.get("tap_url"),
             default_columns=cfg.get("default_columns"),
+            **self._roots(),
             **metadata,
         )
         raw_local = cfg.get("local_paths")

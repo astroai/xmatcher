@@ -38,8 +38,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from xmatcher.hats_qa import qa_hats
-from xmatcher.repair_hats import (
+from repair_hats import (
     deduplicate_hats_tree,
     fix_acl_public,
     repair_partitions_surgical,
@@ -47,6 +46,9 @@ from xmatcher.repair_hats import (
     upgrade_hats_metadata_additive,
     verify_and_swap_staged_tree,
 )
+
+from xmatcher.exceptions import CrossMatchError
+from xmatcher.hats_qa import qa_hats
 
 # Exact survey coordinate epochs (from pensus/config/full-union-v1.yaml) and native IDs.
 SURVEY_METADATA_UPGRADES: dict[str, dict[str, Any]] = {
@@ -213,6 +215,7 @@ def run_batch_a(
     execute: bool,
     allow_warn: bool,
     skip_rebuilds: bool = False,
+    overwrite_staging: bool = False,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
 
@@ -241,6 +244,7 @@ def run_batch_a(
                     scalar_float_cols=spec["scalar_float_cols"],
                     list_int_cols=spec["list_int_cols"],
                     list_float_cols=spec["list_float_cols"],
+                    overwrite=overwrite_staging,
                 )
                 swap_res = verify_and_swap_staged_tree(
                     staged,
@@ -281,7 +285,11 @@ def run_batch_a(
                 continue
             try:
                 dedup_res = deduplicate_hats_tree(
-                    target, staged, id_cols=spec["id_cols"], epoch=spec["epoch"]
+                    target,
+                    staged,
+                    id_cols=spec["id_cols"],
+                    epoch=spec["epoch"],
+                    overwrite=overwrite_staging,
                 )
                 swap_res = verify_and_swap_staged_tree(
                     staged,
@@ -380,6 +388,7 @@ def run_batch_b(
     execute: bool,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     for rel, spec in SURGICAL_BATCH_B_TARGETS.items():
         if not _matches_only(rel, only):
             continue
@@ -387,7 +396,8 @@ def run_batch_b(
         if not target.is_dir():
             _log(f"SKIP missing {target}")
             continue
-        backup_dir = staging_root / "surgical_backups" / rel
+        # A dated directory per run: a backup is never replaced.
+        backup_dir = staging_root / "surgical_backups" / stamp / rel
         _log(f"[Batch B] surgical-repair {rel} (execute={execute})")
         results.append(
             repair_partitions_surgical(
@@ -436,15 +446,20 @@ def run_re_qa(
         )
         out_dir = qa_root / rel
         _log(f"[Re-QA] {rel} -> {out_dir}")
-        rep = qa_hats(
-            target,
-            out_dir,
-            id_cols=spec.get("id_cols"),
-            epoch=spec.get("epoch"),
-            gaia_ref=g_ref,
-            sample_parts=sample_parts,
-            expect_acl="public",
-        )
+        try:
+            rep = qa_hats(
+                target,
+                out_dir,
+                id_cols=spec.get("id_cols"),
+                epoch=spec.get("epoch"),
+                gaia_ref=g_ref,
+                sample_parts=sample_parts,
+                expect_acl="public",
+            )
+        except CrossMatchError as exc:  # a tree that cannot be checked does not stop the others
+            _log(f"WARN [Re-QA] {rel}: {exc}")
+            results.append({"survey": rel, "overall_verdict": "ERROR", "error": str(exc)})
+            continue
         results.append(
             {
                 "survey": rel,
@@ -506,6 +521,11 @@ def main(argv: list[str] | None = None) -> int:
         help="In Batch A, skip full string/dedup rebuilds and run only ACL + metadata upgrades.",
     )
     parser.add_argument(
+        "--overwrite-staging",
+        action="store_true",
+        help="In Batch A, replace staged trees that an earlier run left in --staging-root.",
+    )
+    parser.add_argument(
         "--execute",
         action="store_true",
         help="Apply changes (without --execute, runs in safe --dry-run mode).",
@@ -534,6 +554,7 @@ def main(argv: list[str] | None = None) -> int:
             execute=bool(args.execute),
             allow_warn=bool(args.allow_warn),
             skip_rebuilds=bool(args.skip_rebuilds),
+            overwrite_staging=bool(args.overwrite_staging),
         )
     if args.batch in ("B", "all"):
         summary["results"]["batch_B"] = run_batch_b(

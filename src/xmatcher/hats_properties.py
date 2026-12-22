@@ -250,6 +250,17 @@ def properties_text(props: Mapping[str, str]) -> str:
     return "".join(f"{k}={props[k]}\n" for k in sorted(props))
 
 
+def _pixel_parquet_files(path: Path) -> list[Path]:
+    """The Parquet files of a partition: ``path`` itself, or those in its directory.
+
+    Hidden files (macOS writes a ``._name`` beside each file it copies to a
+    foreign disk) are not data.
+    """
+    if path.is_file():
+        return [path]
+    return sorted(f for f in path.glob("*.parquet") if not f.name.startswith("."))
+
+
 @dataclass(frozen=True)
 class _Partition:
     """One partition (a file or an ``Npix=N/`` directory): its files, their footers and schemas."""
@@ -272,7 +283,7 @@ def _read_partitions(pixels: Sequence[tuple[int, int, Path]]) -> list[_Partition
 
     out = []
     for order, pix, path in pixels:
-        files = (path,) if path.is_file() else tuple(sorted(path.glob("*.parquet")))
+        files = tuple(_pixel_parquet_files(path))
         footers, schemas = [], []
         for f in files:
             with pq.ParquetFile(f) as pf:

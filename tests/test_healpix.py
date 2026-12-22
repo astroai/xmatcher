@@ -1,4 +1,4 @@
-"""One HEALPix rule (cdshealpix, as HATS uses) for every HATS writer, repair and QA check."""
+"""One HEALPix rule (cdshealpix, as HATS uses) for every HATS writer and QA check."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ from pathlib import Path
 import cdshealpix
 import numpy as np
 import polars as pl
-import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from astropy.coordinates import Latitude, Longitude
@@ -18,7 +17,6 @@ from xmatcher.convert import convert
 from xmatcher.exceptions import CrossMatchError
 from xmatcher.hats_qa import qa_hats
 from xmatcher.healpix import HEALPIX29, healpix, healpix29
-from xmatcher.repair_hats import repair_partitions_surgical
 
 # Cell vertices and edges: torchsky.catalogs.healpix29 (0.6) puts these in a
 # different order-29 cell than cdshealpix, and (45, 0) in another base cell.
@@ -108,37 +106,6 @@ def test_mirrored_tree_with_exact_vertices_puts_each_row_in_its_cell(tmp_path: P
         assert np.all(_cds(part["ra"].to_numpy(), part["dec"].to_numpy(), order) == pix)
         rows += part.height
     assert rows == frame.height
-
-
-def test_surgical_repair_leaves_cdshealpix_indices_alone(tmp_path: Path) -> None:
-    frame = _vertex_frame()
-    frame.write_parquet(tmp_path / "v.parquet")
-    convert(tmp_path / "v.parquet", tmp_path / "v.hats", hats_max_rows=20)
-    result = repair_partitions_surgical(tmp_path / "v.hats", recompute_hp29=True, dry_run=True)
-    assert result["hp29_rows_fixed"] == 0
-    assert result["partitions_modified"] == 0
-
-
-def test_surgical_repair_writes_the_cdshealpix_index(tmp_path: Path) -> None:
-    import pyarrow.compute as pc
-
-    frame = _vertex_frame()
-    frame.write_parquet(tmp_path / "v.parquet")
-    convert(tmp_path / "v.parquet", tmp_path / "v.hats", hats_max_rows=1000)
-    files = sorted((tmp_path / "v.hats" / "dataset").glob("Norder=*/Dir=*/Npix=*.parquet"))
-    for f in files:
-        table = pq.read_table(f)
-        at = table.schema.get_field_index(HEALPIX29)
-        wrong = pc.add(table.column(HEALPIX29), pa.scalar(1, pa.int64()))
-        pq.write_table(table.set_column(at, HEALPIX29, wrong), f)
-    result = repair_partitions_surgical(tmp_path / "v.hats", recompute_hp29=True)
-    assert result["hp29_rows_fixed"] == frame.height
-    for f in files:
-        fixed = pq.read_table(f)
-        assert np.array_equal(
-            fixed.column(HEALPIX29).to_numpy(),
-            _cds(fixed.column("ra").to_numpy(), fixed.column("dec").to_numpy(), 29),
-        )
 
 
 def test_cdshealpix_is_a_core_dependency_not_an_extra() -> None:

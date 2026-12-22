@@ -2655,10 +2655,10 @@ def locate_mirrored(
     A verified read-only copy (community tree or ``local_paths``) wins and is
     returned as ``(tree_path, "")``, like a local HATS catalogue.
 
-    ``cache_roots`` (primary first) probes each root in order and returns the
-    first one holding the copy — the union reader's fallback across
-    replicated cache roots.  ``cache_root`` still wins when both are given
-    (single-root callers are unchanged).  Raises :class:`CrossMatchError`
+    ``cache_roots`` (primary first; default: ``cache_root``, else those of the
+    configuration ``src`` was resolved with) are probed in order for the first
+    one holding the copy, and ``read_roots`` are its community roots.  Raises
+    :class:`CrossMatchError`
     when no mirror exists on any probed root (run ``xmatcher sync`` or drop
     ``--no-sync``), or when a remote HATS mirror's last sync did not complete
     (no ``fetched_at`` in its manifest).
@@ -2667,7 +2667,9 @@ def locate_mirrored(
     from .storage import default_cache_root
 
     if cache_roots is None:
-        cache_roots = [cache_root or default_cache_root()]
+        cache_roots = [cache_root] if cache_root else src.cache_roots or [default_cache_root()]
+    if read_roots is None:
+        read_roots = src.read_roots or None
     in_place = resolve_in_place(src, read_roots=read_roots, cache_root=cache_roots[0])
     if in_place is not None:
         return str(in_place.path), ""

@@ -931,15 +931,15 @@ def export_hats(
 
 ---
 
-## HATS quality checks and repair
+## HATS quality checks
 
 `xmatcher.qa_hats` runs the checks of [`xmatcher qa-hats`](cli.md#xmatcher-qa-hats)
-and returns the report it writes:
+and returns the report, which it also writes to `output_dir` when given:
 
 ```python
 def qa_hats(
     hats_path: str | Path,
-    output_dir: str | Path,
+    output_dir: str | Path | None = None,
     *,
     id_cols: Sequence[str] | None = None,
     phot_cols: Sequence[str] | None = None,
@@ -959,19 +959,23 @@ def qa_hats(
 ```
 
 `report["overall_verdict"]` is `"PASS"`, `"WARN"` or `"FAIL"`, and the report
-holds each layer's checks. `QAConfig` is the same settings as a dataclass.
+holds each layer's checks; `xmatcher.hats_qa.format_report(report)` is the text
+the command prints. A column name that is not in the files raises `OptionError`,
+and a path that is not a HATS catalogue `InputError`; damage inside the tree
+is a finding of the report, never an exception.
 
 - `err_cols` are photometric error or inverse-variance columns (layer 5).
   Positional errors (layer 4) are the first known RA/Dec error pair
   (`ra_error`/`dec_error`, `raMeanErr`/`decMeanErr`, ...) or the columns
-  `column_kinds` gives a positional kind.
+  `column_kinds` gives a positional kind. `e_RA_ICRS`/`e_DE_ICRS`, in mas or
+  arcsec depending on the VizieR catalogue, are summarised as stored.
 - `column_kinds` maps a column to what it is, overriding name detection,
   `phot_cols` and `err_cols` for that column: `mag` or `flux` (photometry;
   a `mag` column is also in the Gaia colour locus), `phot_error` (must be
   positive), `phot_ivar` (0 is no measurement), `pos_error_mas`,
   `pos_error_arcsec`, `pos_error_deg`, `pos_ivar_deg2`, or `ignore`
-  (`xmatcher.hats_qa.COLUMN_KINDS`). Another kind raises `CrossMatchError`.
-- `gaia_checks` (`xmatcher.hats_qa.GaiaChecks`, a frozen dataclass) holds the
+  (`xmatcher.hats_qa.COLUMN_KINDS`). Another kind raises `OptionError`.
+- `gaia_checks` (`xmatcher.GaiaChecks`, a frozen dataclass) holds the
   thresholds of the `gaia_ref` checks: `pm_min_mas_yr=50`,
   `pm_radius_arcsec=1.5`, `pm_unknown_epoch_radius_arcsec=5`,
   `locus_radius_arcsec=1`, `locus_g_min=15`, `locus_g_max=18`,
@@ -984,22 +988,6 @@ holds each layer's checks. `QAConfig` is the same settings as a dataclass.
   structure checks of layer 1 or the access check of layer 6, which walks
   every directory and file and reports the exact number of violations
   (`acl.n_violations`; the first 20 are listed).
-
-`xmatcher.repair_hats` repairs a HATS tree without exposing a half-written
-one: each function writes to a staging directory, or rewrites only the files
-it must, atomically. They return a summary dict.
-
-| Function | What it does |
-|---|---|
-| `repair_string_photometry_tree(src_path, staging_dir, ...)` | Rebuilds the tree in `staging_dir` with string-typed photometry and morphology columns (scalar, or space- or comma-separated per band, as in J-PLUS and J-PAS) cast to numbers or numeric lists, streaming each file. Columns are found from every file's schema and a sample of 16 files; name, identifier and unit columns are never cast. Placeholder values (`99`, `-99`, `-999`, empty) become null only in magnitude-like columns; flux and inverse-variance columns only lose non-finite values. A value holding several numbers where one is expected, or an explicit column missing from the tree, raises. The staging directory must not be, contain or lie inside the source. |
-| `deduplicate_hats_tree(src_path, staging_dir, *, id_cols, epoch=None)` | Writes the tree to `staging_dir` with one row per `id_cols` key, within and across partitions, keeping the row with the most finite values, and updates the row counts and metadata. Duplicates are found through hash buckets on disk, so memory stays bounded; file names and the schema are kept. |
-| `fix_acl_public(root_path, *, dry_run=False)` | Adds world read and traverse permission (`o+rX`) to a tree, leaving owner, group and special bits alone, and skips paths it may not change. |
-| `upgrade_hats_metadata_additive(root_path, *, epoch=None, survey_id=None, generate_parquet_metadata=False, dry_run=False)` | Writes or updates `hats.properties` (HATS v1.0, with `hats_coordinate_epoch` and `hats_cols_survey_id`) next to a legacy `properties` file, which stays, and optionally `_common_metadata` and `_metadata`; data files are not touched. |
-| `repair_partitions_surgical(root_path, *, recompute_hp29=False, dedup_id_cols=None, epoch=None, backup_dir=None, dry_run=False)` | Scans every partition in bounded batches and rewrites only those with a wrong or null `_healpix_29` or duplicate identifiers (across all the files of one `Npix=N/` partition), after backing them up. The partition index is updated in its own format and place (CSV or Parquet, root or `dataset/`); an index that disagrees with the files raises. |
-| `verify_and_swap_staged_tree(staged_path, target_path, *, qa_output_dir, ...)` | Runs `qa_hats` on a staged tree and swaps it into `target_path` atomically only if every layer passes (with `allow_warn=True`, if none fails), keeping a backup and rolling back on error. |
-
-`scripts/canfar/repair_upstream_hats.py` applies these to the shared trees on
-CANFAR, in batches, and defaults to a dry run.
 
 ---
 
@@ -1026,8 +1014,7 @@ from xmatcher.storage import open_storage
   `~/.cache/xmatcher`. A catalogue is stored under
   `<cache>/<name>/<version>/`.
 - **Cache roots.** `xmatcher.storage.all_cache_roots(cache_cfg)` returns the
-  writable roots (primary, then `replica_roots(cache_cfg)`: `cache.replica_roots`
-  followed by the legacy `cache.roots`). `community_roots(cache_cfg)` returns
+  writable roots (primary, then `cache.replica_roots`). `community_roots(cache_cfg)` returns
   the read-only roots (`XMATCHER_COMMUNITY_ROOTS`, else
   `cache.community_roots`, else an empty list). `assert_writable(path, label)` raises
   `xmatcher.ReadOnlyRootError` (a `ConfigError`) for a path inside a read-only

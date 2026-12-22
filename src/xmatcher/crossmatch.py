@@ -511,31 +511,28 @@ def _try_mirrored_cone(
         return None
     try:
         from .mirror import locate_mirrored
-        from .storage import default_cache_root
 
-        root, rel = locate_mirrored(src, cache_root=default_cache_root())
+        # A vos: replica would be probed over the network for each cone.
+        local = [root for root in src.cache_roots if not root.startswith("vos:")]
+        root, rel = locate_mirrored(src, cache_roots=local or None)
     except CrossMatchError:
-        return None  # not mirrored yet — plain remote download
+        return None  # not mirrored: download
     if str(root).startswith("vos:") or not Path(root).is_dir():
         return None  # vos: roots need staging; the ray-union engine owns those
     try:
         from .hats_native import _ra_dec_columns, _read_properties, list_hats_pixels
+        from .hats_properties import _pixel_parquet_files
         from .ray_union import _pixel_center_deg, _pixel_diagonal_deg
 
         hats_dir = Path(root) / rel
-        partitions = list_hats_pixels(hats_dir)
-        if not partitions:
+        partitions = [
+            (order, pix, _pixel_parquet_files(path))
+            for order, pix, path in list_hats_pixels(hats_dir)
+        ]
+        first_files = next((files for _, _, files in partitions if files), None)
+        if first_files is None:
             return None
-        schema: set | None = None
-        first_files: list[Path] | None = None
-        for _order, _pix, part_path in partitions:
-            files = [part_path] if part_path.is_file() else sorted(part_path.glob("*.parquet"))
-            if files:
-                schema = set(pl.scan_parquet(files[0]).collect_schema().names())
-                first_files = files
-                break
-        if schema is None or first_files is None:
-            return None
+        schema = set(pl.scan_parquet(first_files[0]).collect_schema().names())
         want = set(columns) if columns else schema
         if not want.issubset(schema):
             return None
@@ -544,7 +541,7 @@ def _try_mirrored_cone(
             return None
         ring_ordering = _read_properties(hats_dir).get("hats_ordering", "NESTED").upper() == "RING"
         lazy_parts: list[pl.LazyFrame] = []
-        for order, pix, part_path in partitions:
+        for order, pix, files in partitions:
             if ring_ordering:
                 from .ray_union import _cdshealpix
 
@@ -552,12 +549,8 @@ def _try_mirrored_cone(
             cen_ra, cen_dec = _pixel_center_deg(order, pix)
             if _angsep_deg(cen_ra, cen_dec, ra, dec) > radius_deg + _pixel_diagonal_deg(order, pix):
                 continue
-            if part_path.is_file():
-                lazy_parts.append(pl.scan_parquet(part_path))
-            else:
-                files = sorted(part_path.glob("*.parquet"))
-                if files:
-                    lazy_parts.append(pl.scan_parquet(files))
+            if files:
+                lazy_parts.append(pl.scan_parquet(files))
         if not lazy_parts:
             return pl.scan_parquet(first_files).head(0).collect()
         frame = pl.concat(lazy_parts, how="vertical").collect()

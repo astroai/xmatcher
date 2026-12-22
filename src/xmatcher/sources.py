@@ -136,6 +136,11 @@ class CatalogueSource:
     # ("community" or "local_paths"); such a tree is never written.
     read_only_origin: str | None = None
 
+    # Where the configuration keeps mirrored copies (primary first) and
+    # read-only community trees; empty: the default cache root.
+    cache_roots: list[str] = field(default_factory=list, repr=False)
+    read_roots: list[str] = field(default_factory=list, repr=False)
+
     # What ``epoch_column`` holds: "jyear" (Julian years), "jd" (Julian Dates)
     # or "mjd" (Modified Julian Dates).  ``epoch`` is always a Julian year.
     epoch_unit: str = "jyear"

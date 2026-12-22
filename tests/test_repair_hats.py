@@ -1,13 +1,15 @@
-"""Unit and integration tests for ``xmatcher.repair_hats`` and ``scripts/canfar/repair_upstream_hats.py``."""
+"""Tests of the CANFAR repair scripts: ``scripts/canfar/repair_hats.py`` and ``repair_upstream_hats.py``."""
 
 from __future__ import annotations
 
 import errno
-import importlib.util
+import importlib
 import json
 import os
+import re
 import stat
 from pathlib import Path
+from typing import Any
 
 import cdshealpix
 import numpy as np
@@ -18,16 +20,27 @@ import pytest
 from astropy.coordinates import Latitude, Longitude
 
 from xmatcher import hats_native, mirror
+from xmatcher.convert import convert
 from xmatcher.exceptions import CrossMatchError
 from xmatcher.hats_qa import qa_hats
-from xmatcher.repair_hats import (
-    deduplicate_hats_tree,
-    fix_acl_public,
-    repair_partitions_surgical,
-    repair_string_photometry_tree,
-    upgrade_hats_metadata_additive,
-    verify_and_swap_staged_tree,
-)
+
+_SCRIPTS = Path(__file__).resolve().parents[1] / "scripts" / "canfar"
+
+
+def _script(name: str) -> Any:
+    """A module of ``scripts/canfar``, imported as when a script there runs."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(_SCRIPTS))
+        return importlib.import_module(name)
+
+
+repair_hats = _script("repair_hats")
+deduplicate_hats_tree = repair_hats.deduplicate_hats_tree
+fix_acl_public = repair_hats.fix_acl_public
+repair_partitions_surgical = repair_hats.repair_partitions_surgical
+repair_string_photometry_tree = repair_hats.repair_string_photometry_tree
+upgrade_hats_metadata_additive = repair_hats.upgrade_hats_metadata_additive
+verify_and_swap_staged_tree = repair_hats.verify_and_swap_staged_tree
 
 
 def _hp29(ra: np.ndarray, dec: np.ndarray) -> np.ndarray:
@@ -428,13 +441,7 @@ def test_verify_and_swap_handles_cephfs_same_stdev_exdev(
 
 def test_canfar_repair_upstream_script_end_to_end(tmp_path: Path) -> None:
     """Exercise scripts/canfar/repair_upstream_hats.py Batch A, Batch B, and Re-QA end-to-end."""
-    script_path = (
-        Path(__file__).resolve().parents[1] / "scripts" / "canfar" / "repair_upstream_hats.py"
-    )
-    spec = importlib.util.spec_from_file_location("repair_upstream_hats", script_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    mod = _script("repair_upstream_hats")
 
     hats_root = tmp_path / "hats"
     staging_root = tmp_path / "staging"
@@ -553,17 +560,26 @@ def test_canfar_repair_upstream_script_end_to_end(tmp_path: Path) -> None:
     }
 
 
+def test_re_qa_goes_on_after_a_directory_that_is_no_catalogue(tmp_path: Path) -> None:
+    (tmp_path / "hats" / "clauds").mkdir(parents=True)
+    _small_tree(tmp_path / "hats" / "gaia" / "dr3")
+    results = _script("repair_upstream_hats").run_re_qa(
+        hats_root=tmp_path / "hats",
+        qa_root=tmp_path / "qa",
+        gaia_ref=None,
+        only=None,
+        sample_parts=8,
+    )
+    verdicts = {r["survey"]: r["overall_verdict"] for r in results}
+    assert verdicts.pop("clauds") == "ERROR"
+    assert verdicts and "ERROR" not in verdicts.values()
+
+
 def test_permission_denied_resilience_in_acl_metadata_and_batch_a(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """PermissionError on externally-owned trees skips cleanly without aborting Batch A."""
-    script_path = (
-        Path(__file__).resolve().parents[1] / "scripts" / "canfar" / "repair_upstream_hats.py"
-    )
-    spec = importlib.util.spec_from_file_location("repair_upstream_hats_perm", script_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    mod = _script("repair_upstream_hats")
 
     hats_root = tmp_path / "hats"
     staging_root = tmp_path / "staging"
@@ -607,16 +623,14 @@ def test_permission_denied_resilience_in_acl_metadata_and_batch_a(
     assert acl_res["paths_changed"] >= 1
 
     # 2. Direct upgrade_hats_metadata_additive skips non-writable tree cleanly.
-    import xmatcher.repair_hats as repair_mod
-
-    real_atomic_write = repair_mod.write_text_atomic
+    real_atomic_write = repair_hats.write_text_atomic
 
     def fake_atomic_write(text: str, path: Path) -> None:
         if "clauds" in str(path):
             raise PermissionError(errno.EACCES, "Permission denied", str(path))
         real_atomic_write(text, path)
 
-    monkeypatch.setattr(repair_mod, "write_text_atomic", fake_atomic_write)
+    monkeypatch.setattr(repair_hats, "write_text_atomic", fake_atomic_write)
 
     meta_denied = upgrade_hats_metadata_additive(clauds_dir, epoch=2018.0, dry_run=False)
     assert meta_denied["status"] == "skipped_permission_denied"
@@ -663,7 +677,7 @@ def test_permission_denied_resilience_in_acl_metadata_and_batch_a(
     assert des_meta[0]["wrote_hats_properties"] is True
 
 
-def test_repair_partitions_surgical_preserves_non_nullable_arrow_schema_and_recovers_polars_mismatch(
+def test_surgical_repair_keeps_the_exact_arrow_and_parquet_schema(
     tmp_path: Path,
 ) -> None:
     """Surgical repair preserves nullable=False / Arrow types / format_version so append_row_groups passes."""
@@ -774,29 +788,9 @@ def test_repair_partitions_surgical_preserves_non_nullable_arrow_schema_and_reco
     qa_rep = qa_hats(tree, tmp_path / "qa_strict", id_cols=["object_id"], expect_acl="public")
     assert qa_rep["overall_verdict"] == "PASS", qa_rep["layers"]
 
-    # Simulate recovery from an earlier aborted Polars rewrite that left p0 with nullable=True
-    # while hp29 values are already clean: re-running surgical repair heals p0's schema only.
-    pl.read_parquet(p0).write_parquet(p0)
-    assert not pq.ParquetFile(p0).schema.equals(pq.ParquetFile(p1).schema)
-    res_recover = repair_partitions_surgical(
-        tree,
-        recompute_hp29=True,
-        dedup_id_cols=["object_id"],
-        epoch=2024.0,
-        backup_dir=backup_dir,
-        dry_run=False,
-    )
-    assert res_recover["partitions_modified"] == 1
-    assert res_recover["schema_files_fixed"] == 1
-    assert res_recover["hp29_rows_fixed"] == 0
-    assert (p1.stat().st_ino, p1.stat().st_mtime_ns) == p1_stat_before
-    assert pq.read_schema(p0).equals(p1_schema, check_metadata=True)
-    assert pq.read_schema(p0).field("_healpix_29").nullable is False
-    assert pq.ParquetFile(p0).schema.equals(pq.ParquetFile(p1).schema)
-
 
 # --------------------------------------------------------------------------- #
-# Audit 2026-12-21 Q2/Q3: staging overlap and read-only roots
+# Staging, backups and read-only roots: nothing that exists is lost
 # --------------------------------------------------------------------------- #
 def _small_tree(root: Path) -> Path:
     df = pl.DataFrame(
@@ -832,18 +826,140 @@ def test_staging_that_overlaps_the_source_is_refused_before_deleting(
     assert _listing(tree) == before
 
 
-def test_staging_replaces_only_an_earlier_staged_tree(tmp_path: Path) -> None:
+def _rows(root: Path) -> pl.DataFrame:
+    return hats_native.load_hats_all(mirror.CatalogueSource(name="t", is_local=True, path=root))
+
+
+def _bytes(root: Path) -> dict[str, bytes]:
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def test_staging_replaces_an_existing_tree_only_when_asked(tmp_path: Path) -> None:
     tree = _small_tree(tmp_path / "tree")
-    staging = tmp_path / "staged"
-    repair_string_photometry_tree(tree, staging)
-    # A second run replaces the earlier staged HATS tree.
-    assert deduplicate_hats_tree(tree, staging, id_cols=["source_id"])["rows_after"] == 6
+    staging = _small_tree(tmp_path / "another_catalogue")
+    before = _bytes(staging)
+    calls = (
+        lambda **k: repair_string_photometry_tree(tree, staging, **k),
+        lambda **k: deduplicate_hats_tree(tree, staging, id_cols=["source_id"], **k),
+    )
+    for call in calls:
+        with pytest.raises(CrossMatchError, match="already holds a HATS tree"):
+            call()
+        assert _bytes(staging) == before
+    assert calls[1](overwrite=True)["rows_after"] == 6
+    assert _bytes(staging) != before
+    # overwrite never extends to a directory that is no HATS tree.
     unrelated = tmp_path / "notes"
     unrelated.mkdir()
     (unrelated / "keep.txt").write_text("mine")
     with pytest.raises(CrossMatchError, match="holds no HATS tree"):
-        repair_string_photometry_tree(tree, unrelated)
+        repair_string_photometry_tree(tree, unrelated, overwrite=True)
     assert (unrelated / "keep.txt").read_text() == "mine"
+
+
+def test_a_failed_rebuild_leaves_the_staging_directory_as_it_was(tmp_path: Path) -> None:
+    src = _write_tree(tmp_path / "raw", _four_partition_frame(MAG_APER=["18 19"] * 8), threshold=2)
+    staging = _small_tree(tmp_path / "staged")
+    before = _bytes(staging)
+    with pytest.raises(CrossMatchError, match="not in the tree"):
+        repair_string_photometry_tree(src, staging, scalar_float_cols=["NOPE"], overwrite=True)
+    with pytest.raises(CrossMatchError, match="holds several numbers"):
+        repair_string_photometry_tree(src, staging, scalar_float_cols=["MAG_APER"], overwrite=True)
+    assert _bytes(staging) == before
+    # The message's advice works in the same new directory after a failure.
+    fresh = tmp_path / "fresh"
+    with pytest.raises(CrossMatchError, match="pass it in list_float_cols"):
+        repair_string_photometry_tree(src, fresh, scalar_float_cols=["MAG_APER"])
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["raw", "staged"]
+    assert repair_string_photometry_tree(src, fresh, list_float_cols=["MAG_APER"])["rows"] == 8
+
+
+@pytest.mark.parametrize("blank", [None, "", "  "])
+def test_dedup_keeps_every_row_without_a_complete_key(tmp_path: Path, blank: str | None) -> None:
+    ids = ["a", "a", "b", blank, blank, blank, blank, "c"]
+    src = _write_tree(tmp_path / "raw", _four_partition_frame(name=ids), threshold=100)
+    res = deduplicate_hats_tree(src, tmp_path / "staged", id_cols=["name"])
+    assert (res["rows_before"], res["rows_after"], res["rows_without_id"]) == (8, 7, 4)
+    assert _rows(tmp_path / "staged")["name"].to_list().count(blank) == 4
+    # A composite key with one missing part identifies nothing either.
+    res = deduplicate_hats_tree(src, tmp_path / "staged2", id_cols=["name", "object_id"])
+    assert (res["rows_after"], res["rows_without_id"]) == (8, 4)
+
+
+def test_surgical_dedup_keeps_rows_without_an_id(tmp_path: Path) -> None:
+    ids = pl.Series([1, 1, None, None, None, None, 5, 6], dtype=pl.Int64)
+    frame = _four_partition_frame().with_columns(object_id=ids)
+    tree = _write_tree(tmp_path / "tree", frame, threshold=2)
+    res = repair_partitions_surgical(tree, dedup_id_cols=["object_id"])
+    assert (res["duplicate_rows_dropped"], res["new_nrows"]) == (1, 7)
+    assert _rows(tree)["object_id"].null_count() == 4
+
+
+def test_swap_never_replaces_an_existing_backup_path(tmp_path: Path) -> None:
+    frame = _four_partition_frame(gmag=[18.0] * 8)
+    staged = _write_tree(tmp_path / "staged", frame, survey_id="object_id", epoch="J2016.0")
+    target = _write_tree(tmp_path / "live", frame, survey_id="object_id", epoch="J2016.0")
+    folder = tmp_path / "backups"
+    folder.mkdir()
+    (folder / "thesis.txt").write_text("precious")
+    before = _bytes(target)
+    with pytest.raises(CrossMatchError, match="already exists"):
+        verify_and_swap_staged_tree(
+            staged, target, qa_output_dir=tmp_path / "qa", backup_path=folder, allow_warn=True
+        )
+    assert (folder / "thesis.txt").read_text() == "precious"
+    assert _bytes(target) == before and staged.is_dir()
+    done = verify_and_swap_staged_tree(
+        staged, target, qa_output_dir=tmp_path / "qa", backup_path=folder / "live", allow_warn=True
+    )
+    assert done["swapped"] and _bytes(folder / "live") == before
+
+
+def test_swap_changes_permissions_only_when_asked_and_never_in_a_dry_run(tmp_path: Path) -> None:
+    frame = _four_partition_frame(gmag=[18.0] * 8)
+    staged = _write_tree(tmp_path / "staged", frame, survey_id="object_id", epoch="J2016.0")
+    _chmod_tree(staged, 0o700, 0o600)
+
+    def swap(**options: Any) -> dict[str, Any]:
+        return verify_and_swap_staged_tree(
+            staged, tmp_path / "live", qa_output_dir=tmp_path / "qa", allow_warn=True, **options
+        )
+
+    def modes(root: Path) -> set[int]:
+        return {stat.S_IMODE(p.stat().st_mode) for p in [root, *root.rglob("*")]}
+
+    assert swap(dry_run=True, chmod_public=True)["swapped"] is False
+    assert modes(staged) == {0o700, 0o600}
+    assert swap()["swapped"] is True
+    assert modes(tmp_path / "live") == {0o700, 0o600}
+
+
+@pytest.mark.parametrize(
+    "column, kind, value",
+    [
+        ("MAG_AUTO", "scalar_float_cols", "<21.5"),
+        ("MAG_AUTO", None, "<21.5"),
+        ("NUMBER", "scalar_int_cols", "9.7"),
+        ("FLAGS", "list_int_cols", "0 4294967296"),
+        ("MAG_APER", "list_float_cols", "18.1 bad"),
+    ],
+)
+def test_string_repair_refuses_text_the_cast_would_lose(
+    tmp_path: Path, monkeypatch, column: str, kind: str | None, value: str
+) -> None:
+    good = "1 2" if (kind or "").startswith("list") else "18"
+    values = [good] * 7 + [value]  # the value is past what auto-detection samples
+    monkeypatch.setattr(repair_hats, "_SAMPLE_ROWS", 1)
+    src = _write_tree(tmp_path / "raw", _four_partition_frame(**{column: values}), threshold=100)
+    options = {kind: [column]} if kind else {}
+    lost = value.split()[-1]
+    with pytest.raises(CrossMatchError, match=f"{column}.*{re.escape(lost)}.*null_text"):
+        repair_string_photometry_tree(src, tmp_path / "staged", **options)
+    assert not (tmp_path / "staged").exists()
+    repair_string_photometry_tree(src, tmp_path / "staged", null_text=[lost], **options)
+    out = _rows(tmp_path / "staged").sort("object_id")[column].to_list()
+    assert out[-1] is None or out[-1][-1] is None
+    assert None not in out[:-1]
 
 
 def test_repair_writes_refuse_a_read_only_root(tmp_path: Path, monkeypatch) -> None:
@@ -881,7 +997,7 @@ def test_repair_writes_refuse_a_read_only_root(tmp_path: Path, monkeypatch) -> N
 
 
 # --------------------------------------------------------------------------- #
-# Audit 2026-12-21 Q4: column kinds, schema scan, uniform schema, dedup, index
+# Column kinds, schema scan, uniform schema, dedup, index
 # --------------------------------------------------------------------------- #
 def _four_partition_frame(**extra: list) -> pl.DataFrame:
     """Eight rows in four order-0 pixels (two rows each)."""
@@ -1035,8 +1151,6 @@ def test_surgical_fixes_null_healpix_and_updates_a_parquet_index(tmp_path: Path)
 
 def test_dedup_external_buckets_keep_the_complete_row(tmp_path: Path, monkeypatch) -> None:
     """Many tiny hash buckets give the same result: one complete row per id."""
-    from xmatcher import repair_hats
-
     rng = np.random.default_rng(3)
     n = 120
     ids = rng.integers(0, 40, size=n)
@@ -1090,3 +1204,136 @@ def test_staged_rebuild_of_a_legacy_tree_writes_only_hats_properties(tmp_path: P
     assert not (staged / "properties").exists()
     meta = pq.read_metadata(staged / "dataset" / "_metadata")
     assert meta.num_rows == 3
+
+
+# --------------------------------------------------------------------------- #
+# Surgical repair: checks first, recovers from an interruption, keeps backups
+# --------------------------------------------------------------------------- #
+def _tree_with_a_duplicate(root: Path) -> Path:
+    """Eight rows in four partitions; ``object_id`` 1 appears twice in one of them."""
+    frame = _four_partition_frame(gmag=[18.0] * 8)
+    first = pl.col("object_id") == 2
+    return _write_tree(
+        root,
+        frame.with_columns(object_id=pl.when(first).then(1).otherwise("object_id")),
+        threshold=2,
+    )
+
+
+@pytest.mark.parametrize("problem", ["index", "schema"])
+def test_surgical_repair_checks_the_tree_before_it_writes(tmp_path: Path, problem: str) -> None:
+    tree = _tree_with_a_duplicate(tmp_path / "tree")
+    if problem == "index":
+        info = tree / "partition_info.csv"
+        pl.read_csv(info)[:-1].write_csv(info)
+        match = "does not list the partitions on disk"
+    else:
+        odd = hats_native.list_hats_pixels(tree)[-1][2]
+        pl.read_parquet(odd).with_columns(extra=pl.lit(1.5)).write_parquet(odd)
+        match = "different schema"
+    before = _bytes(tree)
+    with pytest.raises(CrossMatchError, match=match):
+        repair_partitions_surgical(tree, dedup_id_cols=["object_id"])
+    assert _bytes(tree) == before
+
+
+def test_an_interrupted_surgical_repair_is_finished_by_the_next_run(
+    tmp_path: Path, monkeypatch
+) -> None:
+    tree = _tree_with_a_duplicate(tmp_path / "tree")
+    original = _bytes(tree)
+
+    def interrupt(*_args: object) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repair_hats, "_update_partition_indexes", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            repair_partitions_surgical(
+                tree, dedup_id_cols=["object_id"], backup_dir=tmp_path / "bak"
+            )
+    assert _rows(tree).height == 7
+    assert "hats_nrows=8" in (tree / "hats.properties").read_text()
+
+    res = repair_partitions_surgical(tree, dedup_id_cols=["object_id"], backup_dir=tmp_path / "bak")
+    assert (res["resumed"], res["partitions_modified"], res["new_nrows"]) == (True, 0, 7)
+    assert "hats_nrows=7" in (tree / "hats.properties").read_text()
+    assert pl.read_csv(tree / "partition_info.csv")["count"].sum() == 7
+    assert pq.read_metadata(tree / "dataset" / "_metadata").num_rows == 7
+    assert _listing(tree) == sorted({*original, *(p for p in _listing(tree) if "." not in p)})
+    # The backup holds the original of every file that changed.
+    backup = _bytes(tmp_path / "bak")
+    after = _bytes(tree)
+    assert {k for k in original if original[k] != after[k]} <= set(backup)
+    assert all(original[name] == content for name, content in backup.items())
+    assert repair_partitions_surgical(tree, dedup_id_cols=["object_id"])["resumed"] is False
+
+
+def test_a_backup_of_another_version_is_kept_and_never_a_reference(tmp_path: Path) -> None:
+    tree = _tree_with_a_duplicate(tmp_path / "tree")
+    backup = tmp_path / "bak"
+    repair_partitions_surgical(tree, dedup_id_cols=["object_id"], backup_dir=backup)
+    for _, _, path in hats_native.list_hats_pixels(tree):
+        pl.read_parquet(path).with_columns(new=pl.lit(1.5)).write_parquet(path)
+    before, saved = _bytes(tree), _bytes(backup)
+    # Nothing to repair: the new column stays.
+    res = repair_partitions_surgical(tree, recompute_hp29=True, backup_dir=backup)
+    assert res["partitions_modified"] == 0 and _bytes(tree) == before
+    # The same partition needs a repair again: its earlier backup is not overwritten.
+    path = next(
+        p for _, _, p in hats_native.list_hats_pixels(tree) if pq.read_table(p).num_rows == 1
+    )
+    frame = pl.read_parquet(path)
+    pl.concat([frame, frame]).write_parquet(path)
+    before = _bytes(tree)
+    with pytest.raises(CrossMatchError, match="another version .* choose a new backup_dir"):
+        repair_partitions_surgical(tree, dedup_id_cols=["object_id"], backup_dir=backup)
+    assert _bytes(tree) == before and _bytes(backup) == saved
+
+
+def test_surgical_repair_uses_the_cdshealpix_index(tmp_path: Path) -> None:
+    """Cell vertices and edges, where HEALPix codes differ, are left alone or fixed exactly."""
+    ra = np.array([0.0, 90.0, 45.0, 180.0, 270.0, 0.0, 0.0, 45.0, 135.0])
+    dec = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 90.0, -90.0, 41.8103148957786, -41.8103148957786])
+    pl.DataFrame({"ra": ra, "dec": dec}).write_parquet(tmp_path / "v.parquet")
+    tree = tmp_path / "v.hats"
+    convert(tmp_path / "v.parquet", tree)
+    assert repair_partitions_surgical(tree, recompute_hp29=True)["hp29_rows_fixed"] == 0
+    for _, _, f in hats_native.list_hats_pixels(tree):
+        pl.read_parquet(f).with_columns(pl.col("_healpix_29") + 1).write_parquet(f)
+    assert repair_partitions_surgical(tree, recompute_hp29=True)["hp29_rows_fixed"] == ra.size
+    fixed = _rows(tree)
+    want = _hp29(fixed["ra"].to_numpy(), fixed["dec"].to_numpy())
+    assert np.array_equal(fixed["_healpix_29"].to_numpy(), want)
+
+
+def test_metadata_upgrade_keeps_a_later_hats_version(tmp_path: Path) -> None:
+    tree = _small_tree(tmp_path / "tree")
+    props = tree / "hats.properties"
+    props.write_text(re.sub("hats_version=.*", "hats_version=v1.1", props.read_text()))
+    assert upgrade_hats_metadata_additive(tree)["updates"] == {}
+    assert "hats_version=v1.1" in props.read_text()
+
+
+def test_metadata_upgrade_reports_a_declared_value_that_differs(tmp_path: Path) -> None:
+    tree = _small_tree(tmp_path / "tree")
+    with (tree / "hats.properties").open("a") as props:
+        props.write("hats_coordinate_epoch=J2015.5\n")
+    before = (tree / "hats.properties").read_text()
+    assert upgrade_hats_metadata_additive(tree, epoch=2015.5)["kept"] == {}
+    kept = upgrade_hats_metadata_additive(tree, epoch=2016.0)["kept"]
+    assert kept == {"hats_coordinate_epoch": "J2015.5"}
+    assert (tree / "hats.properties").read_text() == before
+
+
+@pytest.mark.parametrize("compliant", [True, False])
+def test_surgical_repair_keeps_the_names_of_list_elements(tmp_path: Path, compliant: bool) -> None:
+    tree = _tree_with_a_duplicate(tmp_path / "tree")
+    for _, _, path in hats_native.list_hats_pixels(tree):
+        frame = pl.read_parquet(path).with_columns(FLUX=pl.Series([[1.0, 2.0], [3.0]]))
+        pq.write_table(frame.to_arrow(), path, use_compliant_nested_type=compliant)
+    schema = pq.ParquetFile(hats_native.list_hats_pixels(tree)[0][2]).schema
+    res = repair_partitions_surgical(tree, dedup_id_cols=["object_id"])
+    assert res["partitions_modified"] == 1
+    for _, _, path in hats_native.list_hats_pixels(tree):
+        assert pq.ParquetFile(path).schema.equals(schema)

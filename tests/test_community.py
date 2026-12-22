@@ -380,7 +380,7 @@ def test_every_write_path_refuses_a_read_only_root(
         lambda: ensure_mirrored(_remote_src(), cache_root=str(community_root / "cache")),
         lambda: hats_registry._write_cache(community_root / "registry" / "r.json", []),
         lambda: all_cache_roots({"root": str(community_root / "cache")}),
-        lambda: all_cache_roots({"roots": [str(community_root / "replica")]}),
+        lambda: all_cache_roots({"replica_roots": [str(community_root / "replica")]}),
         lambda: assert_writable(community_root / "out.hats", "output directory"),
     ):
         with pytest.raises(ReadOnlyRootError):
@@ -417,13 +417,12 @@ def test_configured_community_roots_are_protected(tmp_path: Path, monkeypatch) -
         assert_writable(root / "xmatcher", "output directory", cache_cfg=cfg)
 
 
-def test_cache_roots_backward_compatible_and_split(tmp_path: Path, monkeypatch) -> None:
+def test_cache_roots_are_the_primary_then_the_replicas(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("XMATCHER_CACHE_ROOT", raising=False)
     monkeypatch.setenv("XMATCHER_COMMUNITY_ROOTS", str(tmp_path / "community"))
     a, b, c = (str(tmp_path / n) for n in "abc")
-    assert all_cache_roots({"root": a, "roots": [b]}) == [a, b]
-    assert all_cache_roots({"root": a, "replica_roots": [c], "roots": [b, c]}) == [a, c, b]
-    assert replica_roots({"roots": b}) == [b]
+    assert all_cache_roots({"root": a, "replica_roots": [c, a, b, c]}) == [a, c, b]
+    assert replica_roots({"replica_roots": b}) == [b]
     # community roots never become cache roots
     assert str(tmp_path / "community") not in all_cache_roots({"root": a})
 
