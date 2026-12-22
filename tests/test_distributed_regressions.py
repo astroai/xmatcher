@@ -1542,10 +1542,12 @@ def test_union_planner_checks_the_columns_of_a_tree(tmp_path):
     with pytest.raises(InputError, match=r"'pmra', 'pmdec': set pm_ra_column_2, pm_dec_column_2"):
         _plan([good, wrong], tmp_path / "out", target_epoch=2000.0)
     _plan([good, wrong], tmp_path / "out")  # without a target epoch it is not read
+    dated = dataclasses.replace(good, epoch=2016.0, default_pos_error_arcsec=0.1)
     with pytest.raises(InputError, match="pm_prior_magnitude_column 'z' is in none of"):
         _plan(
-            [good, good],
+            [dated, dated],
             tmp_path / "out",
+            matcher="skyerr",
             target_epoch=2000.0,
             pm_prior=True,
             pm_prior_magnitude_column="z",
