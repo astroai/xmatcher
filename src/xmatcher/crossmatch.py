@@ -128,8 +128,9 @@ def _ray_union_takes(
     """Whether ``engine='ray'`` runs a multi-catalogue request as ``ray-union``.
 
     A full-outer join of files written to a HATS (or ``vos:``) output runs
-    the distributed union when it honours the whole request; otherwise the
-    sequential path runs, with the in-memory Ray engine for each step.
+    the distributed union when it honours the whole request, ``matches="all"``
+    included; otherwise the sequential path runs, with the in-memory Ray
+    engine for each step.
     """
     return (
         (union_match or params.get("keep_rows") == "all-sources")
@@ -137,7 +138,8 @@ def _ray_union_takes(
         and (str(output_file).endswith(".hats") or str(output_file).startswith("vos:"))
         and not any(isinstance(c, (pl.DataFrame, pl.LazyFrame)) for c in catalogues)
         and capabilities.first_gap(
-            "ray-union", _multi_features(catalogues, params, matches="all", keep_rows="all-sources")
+            "ray-union",
+            _multi_features(catalogues, params, matches="best", keep_rows="all-sources"),
         )
         is None
     )
@@ -963,7 +965,8 @@ class CrossMatch:
         When every catalogue is a remote survey and no ``cone_ra_deg``/``cone_dec_deg``/
         ``cone_radius_deg`` is given, :meth:`union_match` auto-routes to
         ``engine='ray-union'``: the full tables are mirrored and joined
-        sky-wide (an ``output_file`` is required). A region or an explicit
+        sky-wide (an ``output_file`` is required), with every counterpart
+        within the radius (``matches="all"``). A region or an explicit
         ``engine`` keeps the sequential in-process path.
         """
         check_match_params(params, method="union_match", n_catalogues=len(catalogues))
@@ -1005,6 +1008,12 @@ class CrossMatch:
                     "(no region given; full-sky union)",
                     len(catalogues),
                 )
+                if params.get("matches") is None:
+                    logger.warning(
+                        "A full-sky union of remote surveys keeps every counterpart within the "
+                        "radius (matches='all'), so an ambiguous source has several rows. Give a "
+                        "region to keep the best counterpart only."
+                    )
                 union_params["engine"] = "ray-union"
         return self._multi_match_impl(
             catalogues,
@@ -1333,6 +1342,53 @@ class CrossMatch:
     # ------------------------------------------------------------------ #
     # Shared multi-catalogue implementation (crossmatch_multi + union_match).
     # ------------------------------------------------------------------ #
+    def _hats_inputs(
+        self,
+        sources: list[CatalogueSource],
+        params: dict[str, Any],
+        *,
+        roots: list[str],
+        read_roots: list[str],
+        rate_limit: float,
+        workers: int,
+        min_free: float,
+        progress: Callable[[str], None],
+    ) -> list[CatalogueSource]:
+        """Each of ``sources`` as a HATS tree the Ray workers read.
+
+        A remote catalogue is mirrored; with ``no_sync`` its copy must be
+        there already, under any of ``roots``.  A local file is converted
+        either way, since that asks nothing of an archive.
+        """
+        from .mirror import _mirrored_source, ensure_mirrored, locate_mirrored
+        from .storage import open_storage
+
+        fresh_after = params.get("fresh_after")
+
+        def tree(src: CatalogueSource) -> CatalogueSource:
+            local = src.is_local or (
+                src.access_method == "hats" and not is_remote_hats_uri(src.access_identifier)
+            )
+            if params.get("no_sync") and not local:
+                root, rel = locate_mirrored(src, cache_roots=roots, read_roots=read_roots)
+                return _mirrored_source(src, open_storage(root), rel, root)
+            return ensure_mirrored(
+                src,
+                cache_root=roots[0],
+                replica_roots=roots[1:],
+                rate_limit_rps=rate_limit,
+                workers=workers,
+                force=bool(params.get("force_sync")),
+                progress_cb=progress,
+                hats_split_rows=int(params.get("hats_split_rows", DEFAULT_HATS_THRESHOLD)),
+                fresh_after=None if fresh_after is None else float(fresh_after),
+                min_free_gib=min_free,
+                read_roots=read_roots,
+                auth_session=self._auth_session(src),
+            )
+
+        return [tree(src) for src in sources]
+
     def _ray_union_multi(
         self,
         catalogues: list[FrameInput],
@@ -1357,7 +1413,6 @@ class CrossMatch:
         match_method = features["match_method"]
 
         from . import ray_cluster, ray_union
-        from .mirror import ensure_mirrored, locate_mirrored
 
         # What is wrong with the inputs or the cluster is reported before
         # mirroring, and before the output directory is made.
@@ -1478,9 +1533,6 @@ class CrossMatch:
                 progress_cb(msg)
             _append_run("progress", msg=msg)
 
-        fresh_after = params.get("fresh_after")
-        if fresh_after is not None:
-            fresh_after = float(fresh_after)
         retries = int(params.get("retries") or 0)
 
         # Driver-level retry: mirror gaps refill incrementally and finished
@@ -1491,45 +1543,16 @@ class CrossMatch:
             attempt += 1
             try:
                 _append_run("attempt_start", attempt=attempt)
-                if not params.get("no_sync"):
-                    trees = [
-                        ensure_mirrored(
-                            src,
-                            cache_root=cache_root,
-                            replica_roots=roots[1:],
-                            rate_limit_rps=rate_limit,
-                            workers=workers,
-                            force=bool(params.get("force_sync")),
-                            progress_cb=progress,
-                            hats_split_rows=int(
-                                params.get("hats_split_rows", DEFAULT_HATS_THRESHOLD)
-                            ),
-                            fresh_after=fresh_after,
-                            min_free_gib=min_free,
-                            read_roots=read_roots,
-                            auth_session=self._auth_session(src),
-                        )
-                        for src in sources
-                    ]
-                else:
-                    # --no-sync: require cached HATS copies up front, with the actionable
-                    # "run xmatcher sync" error instead of a path-shaped crash downstream,
-                    # and repoint each remote source at the first surviving copy
-                    # (primary root, then replicas) so the union reads a replica when
-                    # the primary is gone instead of failing on an empty directory.
-                    from .mirror import _mirrored_source
-                    from .storage import open_storage
-
-                    trees = list(sources)
-                    for i, src in enumerate(sources):
-                        if src.access_method == "tap" or (
-                            src.access_method == "hats"
-                            and is_remote_hats_uri(src.access_identifier)
-                        ):
-                            root, rel = locate_mirrored(
-                                src, cache_roots=roots, read_roots=read_roots
-                            )
-                            trees[i] = _mirrored_source(src, open_storage(root), rel, root)
+                trees = self._hats_inputs(
+                    sources,
+                    params,
+                    roots=roots,
+                    read_roots=read_roots,
+                    rate_limit=rate_limit,
+                    workers=workers,
+                    min_free=min_free,
+                    progress=progress,
+                )
                 _append_run("mirror_done", attempt=attempt, sources=[s.name for s in trees])
                 ray_union.ray_union_match(
                     trees,
@@ -1600,7 +1623,6 @@ class CrossMatch:
             )
 
         from . import ray_anchor, ray_cluster
-        from .mirror import _mirrored_source, ensure_mirrored, locate_mirrored
 
         # What is wrong with the inputs or the cluster is reported before
         # mirroring, and before the output directory is made. Without Ray the
@@ -1650,38 +1672,16 @@ class CrossMatch:
             if progress_cb:
                 progress_cb(msg)
 
-        if not params.get("no_sync"):
-            sources = [
-                ensure_mirrored(
-                    src,
-                    cache_root=cache_root,
-                    replica_roots=roots[1:],
-                    rate_limit_rps=rate_limit,
-                    workers=workers,
-                    force=bool(params.get("force_sync")),
-                    progress_cb=progress,
-                    hats_split_rows=int(params.get("hats_split_rows", DEFAULT_HATS_THRESHOLD)),
-                    fresh_after=(
-                        float(params["fresh_after"])
-                        if params.get("fresh_after") is not None
-                        else None
-                    ),
-                    min_free_gib=min_free,
-                    read_roots=read_roots,
-                    auth_session=self._auth_session(src),
-                )
-                for src in sources
-            ]
-        else:
-            from .storage import open_storage
-
-            for i, src in enumerate(sources):
-                if src.access_method == "tap" or (
-                    src.access_method == "hats" and is_remote_hats_uri(src.access_identifier)
-                ):
-                    root, rel = locate_mirrored(src, cache_roots=roots, read_roots=read_roots)
-                    sources[i] = _mirrored_source(src, open_storage(root), rel, root)
-
+        sources = self._hats_inputs(
+            sources,
+            params,
+            roots=roots,
+            read_roots=read_roots,
+            rate_limit=rate_limit,
+            workers=workers,
+            min_free=min_free,
+            progress=progress,
+        )
         ray_anchor.ray_anchor_match(
             sources[0],
             sources[1:],

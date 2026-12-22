@@ -117,7 +117,7 @@ def _hats_root(src: CatalogueSource, *, task: str = "match") -> Path:
                 f"local cache root{alternative}."
             )
         return Path(cache_root) / rel
-    root = Path(path).expanduser()
+    root = Path(path).expanduser().absolute()  # Ray workers have another directory
     if not root.exists():
         raise CrossMatchError(f"HATS path does not exist: {root}")
     from .io_utils import is_hats_dir  # noqa: PLC0415

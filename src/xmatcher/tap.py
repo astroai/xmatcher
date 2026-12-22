@@ -117,7 +117,7 @@ def unreachable_host(exc: BaseException | None) -> str | None:
             reason = getattr(exc.args[0] if exc.args else None, "reason", None)
             if isinstance(exc, requests.ConnectTimeout) or isinstance(reason, NewConnectionError):
                 url = exc.request.url if exc.request is not None else None
-                return urlsplit(url or "").hostname or "the archive"
+                return urlsplit(str(url or "")).hostname or "the archive"
         exc = exc.__cause__ or exc.__context__
     return None
 

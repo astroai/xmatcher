@@ -1547,7 +1547,7 @@ def test_union_planner_checks_the_columns_of_a_tree(tmp_path):
         _plan(
             [dated, dated],
             tmp_path / "out",
-            matcher="skyerr",
+            match_method="scaled-positional-errors",
             target_epoch=2000.0,
             pm_prior=True,
             pm_prior_magnitude_column="z",

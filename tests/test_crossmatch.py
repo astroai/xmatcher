@@ -3,7 +3,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from xmatcher import CatalogueResolver, CrossMatch
+from xmatcher import CatalogueResolver, CrossMatch, scan_hats
 from xmatcher.exceptions import ConfigError, CrossMatchError, InputError, OptionError
 
 
@@ -1014,7 +1014,7 @@ def _fake_remote(name: str = "remote-survey"):
     )
 
 
-def test_union_match_auto_routes_all_remote_full_sky(monkeypatch, tmp_path):
+def test_union_match_auto_routes_all_remote_full_sky(monkeypatch, tmp_path, caplog):
     """No region + every input remote -> union routes to engine='ray-union'."""
     cm = CrossMatch()
     monkeypatch.setattr(cm.catalogues, "resolve_source", lambda *_, **__: _fake_remote())
@@ -1033,6 +1033,7 @@ def test_union_match_auto_routes_all_remote_full_sky(monkeypatch, tmp_path):
     assert seen.get("engine") == "ray-union"
     assert seen.get("keep_rows") == "all-sources"
     assert seen.get("out") == out
+    assert "keeps every counterpart within the radius" in caplog.text
 
 
 def test_union_match_all_remote_without_output_gives_actionable_error(monkeypatch):
@@ -1214,6 +1215,31 @@ def test_ray_union_no_sync_reads_surviving_replica(tmp_path):
     )
     n = sum(pl.read_parquet(p).height for p in (out / "dataset").rglob("Npix=*.parquet"))
     assert n == 2  # gaia mirror row + local b row, each its own island
+
+
+@pytest.mark.parametrize("engine", ["ray-union", "ray-anchor"])
+def test_no_sync_still_converts_local_files(tmp_path, engine):
+    """Nothing is downloaded for a local file: ``no_sync`` left it unconverted,
+    and the engine found "no HATS partitions under ''"."""
+    pytest.importorskip("ray")
+    first, second = tmp_path / "a.parquet", tmp_path / "b.csv"
+    pl.DataFrame({"ra": [10.0, 50.0], "dec": [5.0, 5.0], "source_id": [1, 2]}).write_parquet(first)
+    pl.DataFrame({"ra": [10.0001], "dec": [5.0], "name": ["x"]}).write_csv(second)
+    out = tmp_path / "out.hats"
+    cm = CrossMatch()
+    match = cm.union_match if engine == "ray-union" else cm.anchor_match
+    match(
+        [str(first), str(second)],
+        output_file=out,
+        engine=engine,
+        no_sync=True,
+        cache_root=str(tmp_path / "cache"),
+        radius_arcsec=2.0,
+    )
+    rows = scan_hats(out).collect().sort("source_id")
+    assert rows["source_id"].to_list() == [1, 2]
+    column = "name" if engine == "ray-union" else "name_b"
+    assert rows[column].to_list() == ["x", None]
 
 
 def test_union_vos_output_stages_local_and_uploads(monkeypatch, tmp_path):

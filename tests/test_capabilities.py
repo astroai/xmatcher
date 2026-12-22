@@ -116,6 +116,7 @@ def test_ray_anchor_writes_a_left_join(tmp_path, monkeypatch):
         {"columns_1": ["ra", "dec"]},
         {"cone_ra_deg": 10.0, "cone_dec_deg": 0.0, "cone_radius_deg": 0.1},
         {"memory_budget_bytes": 4096},
+        {"matches": None},  # the best counterpart, as with the other engines
     ],
 )
 def test_engine_ray_routes_to_ray_union_only_when_it_honours_the_request(params):
@@ -123,8 +124,9 @@ def test_engine_ray_routes_to_ray_union_only_when_it_honours_the_request(params)
     from xmatcher.crossmatch import _ray_union_takes
 
     cats = ["a.parquet", "b.parquet", "c.parquet"]
-    assert _ray_union_takes(cats, "out.hats", {}, union_match=True)
-    assert not _ray_union_takes(cats, "out.hats", params, union_match=True)
+    every = {"matches": "all"}
+    assert _ray_union_takes(cats, "out.hats", every, union_match=True)
+    assert not _ray_union_takes(cats, "out.hats", every | params, union_match=True)
 
 
 def test_multi_catalogue_memory_budget_is_refused_by_the_matrix():

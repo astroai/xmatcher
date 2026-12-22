@@ -569,7 +569,10 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     g_ray.add_argument(
         "--no-sync",
         action="store_true",
-        help=more("Skip auto-mirroring of remote inputs; require cached HATS copies."),
+        help=more(
+            "Skip auto-mirroring of remote inputs; require cached HATS copies. Local files are "
+            "still converted to HATS."
+        ),
     )
     g_ray.add_argument(
         "--force-sync",

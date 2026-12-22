@@ -238,8 +238,8 @@ contributing catalogues (`"1+2+3"`).
   RING inputs; distributed tasks widen the search by measured per-source
   uncertainty and epoch-motion halos, so planning may read additional
   partitions.
-- `engine="ray"` with a full-outer join, a `.hats` or `vos:` output, a
-  `angular-separation`/`scaled-positional-errors`/`error-ellipse` matcher, and
+- `engine="ray"` with a full-outer join, `matches="all"`, a `.hats` or `vos:`
+  output, an `angular-separation`/`scaled-positional-errors`/`error-ellipse` matcher, and
   compatible inputs and options is also routed to `ray-union`. Otherwise
   `engine="ray"` distributes only the pairwise candidate search; inputs are
   materialized and the result is collected on the coordinator.
@@ -601,8 +601,10 @@ counterparts.
   remote rows, logged at information level.
 - The spill path (`memory_budget_bytes`) uses `fast`.
 - `union_match` with all-remote inputs and no cone routes to `ray-union`
-  (`capabilities.remote_union`); so does `engine="ray"` for a full-outer
-  join of files written to a `.hats` or `vos:` output that `ray-union` can run.
+  (`capabilities.remote_union`), which keeps every counterpart; a warning says
+  so when `matches` is not given. `engine="ray"` routes there too for a
+  full-outer join with `matches="all"` of files written to a `.hats` or `vos:`
+  output, when `ray-union` can run the request.
 
 Paths outside the `engine` switch:
 
