@@ -85,8 +85,8 @@ from .hats_properties import (
 )
 from .healpix import HEALPIX29, healpix29
 from .matchers import MatchSpec
+from .options import SIDE_SOURCE_OPTIONS
 from .results import SEP_COLUMN
-from .side_options import SIDE_SOURCE_OPTIONS
 from .sources import CatalogueSource
 from .storage import LocalStorage, Storage, durable_replace, open_storage
 

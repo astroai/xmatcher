@@ -508,7 +508,7 @@ def test_ray_union_rejects_ignored_semantic_options(tmp_path):
         CrossMatch().union_match(
             ["missing-a", "missing-b"],
             engine="ray-union",
-            output_file=tmp_path / "out",
+            output_file=tmp_path / "out.hats",
             post_match_filter="ra > 0",
         )
 
@@ -887,9 +887,9 @@ def test_remote_projection_preserves_coordinates_and_scoring_columns(monkeypatch
     req = MatchRequest.from_params(
         "a",
         "b",
-        ra=42.0,
-        dec=5.0,
-        radius_deg=0.1,
+        cone_ra_deg=42.0,
+        cone_dec_deg=5.0,
+        cone_radius_deg=0.1,
         prior_columns=["mag"],
         extra_distance_columns={"colour": 1.0},
     )
@@ -1030,7 +1030,13 @@ def test_tap_same_service_best_uses_canonical_matcher(monkeypatch):
         remote_tap, "tap_self_join", lambda *a, **k: pytest.fail("server join cannot honour best")
     )
     req = MatchRequest.from_params(
-        "a", "b", engine="fast", matches="best", ra=42.0, dec=5.0, radius_deg=0.01
+        "a",
+        "b",
+        engine="fast",
+        matches="best",
+        cone_ra_deg=42.0,
+        cone_dec_deg=5.0,
+        cone_radius_deg=0.01,
     )
     monkeypatch.setattr(
         cm.catalogues, "resolve_source", lambda value, *_, **__: {"a": left, "b": right}[value]
@@ -1118,17 +1124,11 @@ def test_mirrored_cone_honours_ring_partition_ordering(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     "ra,dec,radius", [(np.nan, 5.0, 0.1), (42.0, 95.0, 0.1), (42.0, 5.0, -1.0)]
 )
-def test_cached_remote_download_validates_region_before_cache(monkeypatch, ra, dec, radius):
-    from xmatcher import CrossMatch, MatchRequest, crossmatch
+def test_an_impossible_region_is_refused(ra, dec, radius):
+    from xmatcher import MatchRequest
 
-    cm = CrossMatch()
-    source = cm.catalogues.resolve_source("gaia_esa")
-    monkeypatch.setattr(
-        crossmatch, "_try_mirrored_cone", lambda *a: pl.DataFrame({"ra": [42.0], "dec": [5.0]})
-    )
-    req = MatchRequest("a", "b", cone_ra_deg=ra, cone_dec_deg=dec, cone_radius_deg=radius)
-    with pytest.raises(CrossMatchError, match="region"):
-        cm._download_remote(source, req, side=1)
+    with pytest.raises(CrossMatchError, match="cone_.* must be"):
+        MatchRequest("a", "b", cone_ra_deg=ra, cone_dec_deg=dec, cone_radius_deg=radius)
 
 
 @pytest.mark.parametrize("matches", ["best", "all"])

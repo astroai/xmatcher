@@ -288,7 +288,7 @@ def test_nway_rejects_options_it_does_not_use(tmp_path, capsys):
         frame.write_parquet(path)
         paths.append(str(path))
     assert main(["match", *paths, "--nway", "--post-match-filter", "sep_arcsec < 1"]) == 2
-    assert "nway_match does not use post_match_filter" in capsys.readouterr().err
+    assert "--nway does not use --post-match-filter" in capsys.readouterr().err
     with pytest.raises(SystemExit) as exc:
         main(["match", *paths, "--nway", "--fof"])
     assert exc.value.code == 2

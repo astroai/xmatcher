@@ -666,7 +666,7 @@ def test_mixed_order_pixel_tasks_match_the_global_match(clustered, monkeypatch, 
 
 
 @pytest.mark.parametrize("match_method", ["scaled-positional-errors", "error-ellipse"])
-@pytest.mark.parametrize("keep_rows", ["matched", "all"])
+@pytest.mark.parametrize("keep_rows", ["matched", "all-sources"])
 def test_error_matchers_run_as_pixel_tasks(clustered, monkeypatch, match_method, keep_rows):
     """scaled-positional-errors and error-ellipse never admit a pair beyond radius_arcsec: the
     radius is their pixel margin."""
@@ -681,7 +681,7 @@ def test_error_matchers_run_as_pixel_tasks(clustered, monkeypatch, match_method,
     _assert_same_rows(got, expected)
 
 
-@pytest.mark.parametrize("keep_rows", ["matched", "all-from-1", "all", "unmatched-2"])
+@pytest.mark.parametrize("keep_rows", ["matched", "all-from-1", "all-sources", "unmatched-2"])
 def test_local_right_outer_joins_run_as_pixel_tasks(clustered, monkeypatch, keep_rows):
     src1, src2, right = clustered
     local = _local(src2)
@@ -693,7 +693,7 @@ def test_local_right_outer_joins_run_as_pixel_tasks(clustered, monkeypatch, keep
     _assert_same_rows(got, expected)
 
 
-@pytest.mark.parametrize("keep_rows", ["matched", "all"])
+@pytest.mark.parametrize("keep_rows", ["matched", "all-sources"])
 @pytest.mark.parametrize("right_hats", [True, False], ids=["hats-right", "local-right"])
 def test_target_epoch_pixel_tasks_widen_their_margin_by_the_motion(
     clustered_moving, monkeypatch, keep_rows, right_hats

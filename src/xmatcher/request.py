@@ -315,6 +315,12 @@ class MatchRequest:
             self.cone_ra_deg = number(self.cone_ra_deg, "cone_ra_deg", "deg")
             self.cone_dec_deg = number(self.cone_dec_deg, "cone_dec_deg", "deg")
             self.cone_radius_deg = number(self.cone_radius_deg, "cone_radius_deg", "deg")
+            if not -90.0 <= self.cone_dec_deg <= 90.0:
+                raise OptionError(f"cone_dec_deg must be in [-90, 90], got {self.cone_dec_deg:g}")
+            if not 0.0 < self.cone_radius_deg <= 180.0:
+                raise OptionError(
+                    f"cone_radius_deg must be in (0, 180], got {self.cone_radius_deg:g}"
+                )
         if not isinstance(self.probabilistic, bool):
             raise OptionError("probabilistic must be a boolean")
         if self.probabilistic or self.spec.probabilistic:

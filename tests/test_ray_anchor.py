@@ -617,7 +617,7 @@ def test_anchor_partition_subset_rejects_unknown_cells(survey_tree: Path) -> Non
 
 def test_anchor_partitions_need_the_anchor_engine() -> None:
     cm = CrossMatch()
-    with pytest.raises(CrossMatchError, match="only to engine='ray-anchor'"):
+    with pytest.raises(CrossMatchError, match="an option of engine='ray-anchor'"):
         cm.crossmatch_multi(
             ["a.parquet", "b.parquet", "c.parquet"],
             output_file="out.hats",

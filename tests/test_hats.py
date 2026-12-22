@@ -88,7 +88,7 @@ def test_local_hats_union_uses_sequential_default(cm, tmp_path):
     result = cm.union_match([left, right])
 
     assert set(result["_src_cats"]) == {"1", "2"}
-    with pytest.raises(CrossMatchError, match="full-outer join types"):
+    with pytest.raises(CrossMatchError, match="can only be 'all-sources'"):
         cm.union_match([left, right], keep_rows="matched")
 
 

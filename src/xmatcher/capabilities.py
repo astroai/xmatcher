@@ -373,15 +373,15 @@ _OPTION_PATHS: dict[str, frozenset[str]] = {
         frozenset({"ray-anchor"}),
     ),
 }
-_OPTION_DEFAULTS = {"anchor_id_name": "source_id"}
 
 
 def require_read(path: str, params: Mapping[str, Any]) -> None:
     """Raise when ``params`` sets an option that ``path`` does not read."""
+    from .request import MATCH_OPTIONS  # noqa: PLC0415 - request imports this module
+
     for option, readers in _OPTION_PATHS.items():
         value = params.get(option)
-        unset = value is None or value is False or value == _OPTION_DEFAULTS.get(option)
-        if path in readers or unset:
+        if path in readers or value is None or value == MATCH_OPTIONS[option][1]:
             continue
         engines = " and ".join(f"engine={name!r}" for name in sorted(readers, reverse=True))
         raise OptionError(f"{option} has no effect here; it is an option of {engines}.")

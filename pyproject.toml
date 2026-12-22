@@ -104,6 +104,11 @@ warn_return_any = false
 warn_unreachable = true
 disable_error_code = ["import-untyped", "union-attr", "arg-type", "index"]
 
+# A missing module of the package itself is an error.
+[[tool.mypy.overrides]]
+module = "xmatcher.*"
+ignore_missing_imports = false
+
 [tool.codespell]
 ignore-words-list = "aas,anc,fof,hav,nd,ned"
 skip = "*.ipynb,pyproject.toml,*.json,pixi.lock,paper/*.cls"

@@ -168,4 +168,4 @@ def test_no_clobber_refuses_an_existing_output(inputs, tmp_path, capsys):
 def test_library_option_errors_are_usage_errors(inputs, capsys):
     argv = ["match", *inputs[:2], "--pairwise-epochs", "--match-method", "likelihood-ratio"]
     assert main(argv) == 2
-    assert "pairwise_epochs" in capsys.readouterr().err
+    assert "--pairwise-epochs supports" in capsys.readouterr().err

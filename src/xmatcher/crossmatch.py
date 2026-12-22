@@ -36,7 +36,6 @@ from . import capabilities, io_utils
 from .astro_utils import (
     coord_arrays,
     epoch_jyear_expr,
-    require_finite_coordinates,
     sky_extent,
 )
 from .exceptions import CrossMatchError, InputError, OptionError
@@ -2005,7 +2004,7 @@ class CrossMatch:
             raise OptionError(
                 f"nway_match does not use {', '.join(sorted(unhonoured))}: N-way association "
                 "keeps every counterpart hypothesis and scores it with positions, "
-                "prior_columns and the lr_* magnitude terms"
+                "prior_columns and magnitude likelihood ratios"
             )
         if len(catalogues) < 2:
             raise CrossMatchError(
@@ -2454,10 +2453,6 @@ class CrossMatch:
             regions = [(ra, dec, radius)]
         else:
             regions = _regions_around(src, req.spec, around)
-        for ra, dec, radius_deg in regions:
-            require_finite_coordinates([ra], [dec], label="remote region")
-            if not np.isfinite(radius_deg) or not 0.0 < radius_deg <= 180.0:
-                raise CrossMatchError("cone_radius_deg must be finite and in (0, 180]")
         if src.access_method not in ("tap", "cds_xmatch", "hats"):
             raise CrossMatchError(f"Cannot download from access method '{src.access_method}'.")
 
