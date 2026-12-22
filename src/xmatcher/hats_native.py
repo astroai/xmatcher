@@ -881,7 +881,11 @@ def hats_native_crossmatch(
             src2.name,
             src1.name,
         )
-        right = _load_hats_pixels(right_root, near) if near else _empty_hats_frame(right_root)
+        right = (
+            _load_hats_pixels(right_root, near)
+            if near
+            else pl.DataFrame(schema=_pixel_schema(right_root, right_pixels))
+        )
         return _match_frames(src1, src2, left, right, spec, eng, right_suffix)
     if reason is not None:
         logger.info(
