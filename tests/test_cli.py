@@ -774,7 +774,7 @@ _BUNDLED_TEXT = (
     "  cds:\n"
     "    description: CDS\n"
     "    tap_service:\n"
-    '      access_url: "http://tapvizier.u-strasbg.fr/TAPVizieR/tap"\n'
+    '      access_url: "https://tapvizier.cds.unistra.fr/TAPVizieR/tap"\n'
     "  noao_datalab:\n"
     "    description: NOAO\n"
     "    tap_service:\n"

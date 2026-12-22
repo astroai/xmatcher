@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Breaking
 
+- The credentials variables `XMATCHER_VIZIER_*` and `XMATCHER_GAIA_ARCHIVE_*`
+  are gone: use `XMATCHER_CDS_*` and `XMATCHER_ESA_GAIA_*`.
 - `sync_catalogue` and `ensure_mirrored` take `max_rows` instead of
   `estimated_size`; the hidden limit of 750,000 rows, met only after
   downloading that many, is gone. TAP mirrors made before 0.8 are fetched again
@@ -118,6 +120,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `xmatcher sync` uses the archive's credentials, as the other commands do, and
+  credentials are sent only to the host of the service they belong to: a TAP
+  service could direct them to another host, or to plain `http`. VizieR's TAP
+  service is reached over `https`. The credentials variables are documented.
 - `xmatcher sync` over HTTP fetches the files of `Npix=N/` directory partitions
   (`hats_npix_suffix=/`); it stored the server's HTML index of the directory
   as the partition. A remote tree whose partitions hold fewer rows than its

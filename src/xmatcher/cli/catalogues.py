@@ -1074,6 +1074,7 @@ def run_sync(argv: Sequence[str]) -> int:
                     workers=int(args.workers),
                     force=bool(args.force_sync),
                     progress_cb=progress.update,
+                    auth_session=resolver.auth_config.get_auth_session(src.archive or ""),
                     hats_threshold=int(args.hats_threshold),
                     max_rows=int(args.max_rows),
                     fresh_after=args.fresh_after,

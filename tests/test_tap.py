@@ -187,3 +187,19 @@ def test_service_cache_is_bounded_and_keyed_by_session(monkeypatch):
     assert ("https://one.example.org/tap", first) not in tap._service_cache
     with pytest.raises(TypeError, match="requests.Session"):
         tap.get_tap_service("https://three.example.org/tap", auth_session=object())
+
+
+def test_credentials_stay_on_the_host_of_their_service():
+    import requests
+
+    from xmatcher.auth import _make_basic_auth_session
+
+    session = _make_basic_auth_session("user", "secret")
+    tap.get_tap_service("https://archive.example/tap", auth_session=session)
+
+    def sent(url: str) -> bool:
+        return "Authorization" in session.prepare_request(requests.Request("GET", url)).headers
+
+    assert sent("https://archive.example/tap/async/1/results/result")
+    assert not sent("https://elsewhere.example/results/1")
+    assert not sent("http://archive.example/tap/async/1")

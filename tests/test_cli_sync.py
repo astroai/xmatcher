@@ -203,3 +203,24 @@ def test_cli_resolves_bare_output_under_configured_root(monkeypatch) -> None:
 
     monkeypatch.delenv("XMATCHER_OUTPUT_ROOT")
     assert resolve_output_path("full.hats") == "full.hats"
+
+
+def test_cli_sync_passes_the_archives_credentials(tmp_path, tap_server, monkeypatch) -> None:
+    from xmatcher.auth import AuthConfig
+
+    session, used = object(), []
+    monkeypatch.setattr(
+        AuthConfig,
+        "get_auth_session",
+        lambda self, name: session if name == "probe_archive" else None,
+    )
+
+    def record(src, **options):
+        used.append((options["auth_session"], options["max_rows"]))
+        return mirror.SyncStats()
+
+    monkeypatch.setattr(mirror, "sync_catalogue", record)
+    cfg = _config_path(tmp_path, tap_server.url)
+    argv = ["sync", "probe", "--config", str(cfg), "--cache-root", str(tmp_path / "cache")]
+    assert main([*argv, "--max-rows", "77"]) == 0
+    assert used == [(session, 77)]

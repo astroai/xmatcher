@@ -184,6 +184,20 @@ post-filter, N-D feature, column projection, target epoch or
 probabilistic/photometric scoring. Other requests download a region and match
 locally.
 
+#### Archive credentials
+
+Public tables need no account. For the tables of an account, set the archive's
+user name and password in the environment; `match`, `sync`, `discover`,
+`search` and `adopt` then send them (HTTP basic authentication) to that
+archive's own TAP host and nowhere else:
+
+| Archive | Variables |
+|---|---|
+| NOIRLab Astro Data Lab | `XMATCHER_NOAO_DATALAB_USER`, `XMATCHER_NOAO_DATALAB_PASSWORD` |
+| CDS VizieR | `XMATCHER_CDS_USER`, `XMATCHER_CDS_PASSWORD` |
+| ESA Gaia | `XMATCHER_ESA_GAIA_USER`, `XMATCHER_ESA_GAIA_PASSWORD` |
+| CADC | `XMATCHER_CADC_USER`, `XMATCHER_CADC_PASSWORD` |
+
 The same-endpoint join returns each table's `default_columns`, or every column
 its `TAP_SCHEMA` lists when it has none, like a local match. Every TAP and
 VizieR request carries a timeout (30 s to connect, 300 s per read) and is

@@ -17,6 +17,7 @@ import functools
 import logging
 import threading
 import time
+import urllib.parse
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
@@ -188,6 +189,40 @@ def retrying_session(session: Any | None = None) -> Any:
     return session
 
 
+class _HostAuth:
+    """A session's credentials, sent only to the services it was opened for.
+
+    A TAP service names its job and result URLs itself, and they may point to
+    another host.  Credentials for an ``https`` service never go over ``http``.
+    """
+
+    def __init__(self, auth: Any) -> None:
+        self.auth = auth
+        self.origins: set[tuple[str, str | None]] = set()
+
+    def allow(self, url: str) -> None:
+        parts = urllib.parse.urlsplit(url)
+        self.origins |= {(parts.scheme, parts.hostname), ("https", parts.hostname)}
+
+    def __call__(self, request: Any) -> Any:
+        parts = urllib.parse.urlsplit(request.url)
+        return self.auth(request) if (parts.scheme, parts.hostname) in self.origins else request
+
+
+def _bind_credentials(session: Any, tap_url: str) -> None:
+    """Restrict the credentials of ``session`` to the hosts of its services."""
+    import requests
+
+    auth = session.auth
+    if auth is None:
+        return
+    if not isinstance(auth, _HostAuth):
+        session.auth = auth = _HostAuth(
+            requests.auth.HTTPBasicAuth(*auth) if isinstance(auth, tuple) else auth
+        )
+    auth.allow(tap_url)
+
+
 _default_session: Any = None
 _service_cache: OrderedDict[tuple[str, Any], Any] = OrderedDict()
 _cache_lock = threading.Lock()
@@ -198,7 +233,8 @@ def get_tap_service(tap_url: str, auth_session: Any | None = None):
 
     The cache holds :data:`SERVICE_CACHE_SIZE` services, least recently used
     first out, keyed by URL and the session object itself (so a collected
-    session can never be confused with a new one).
+    session can never be confused with a new one).  The credentials of
+    ``auth_session`` are sent only to the hosts of the services opened with it.
     """
     import pyvo
 
@@ -215,6 +251,7 @@ def get_tap_service(tap_url: str, auth_session: Any | None = None):
             session = _default_session
         else:
             session = retrying_session(auth_session)
+            _bind_credentials(session, tap_url)
         try:
             service = pyvo.dal.TAPService(tap_url, session=session)
         except Exception as exc:

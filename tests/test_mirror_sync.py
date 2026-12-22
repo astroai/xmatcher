@@ -21,6 +21,7 @@ import shutil
 import threading
 import urllib.error
 from collections.abc import Iterator
+from dataclasses import replace
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -28,7 +29,7 @@ import polars as pl
 import pytest
 
 from xmatcher import hats_native, mirror
-from xmatcher.exceptions import CrossMatchError, InputError
+from xmatcher.exceptions import CrossMatchError, InputError, TapError
 from xmatcher.sources import CatalogueSource
 from xmatcher.storage import LocalStorage, Storage
 
@@ -1237,6 +1238,24 @@ def test_sync_falls_back_to_alternate_endpoint(tmp_path: Path, monkeypatch) -> N
     finally:
         srv_a.shutdown()
         srv_b.shutdown()
+
+
+def test_sync_sends_credentials_to_the_primary_service_only(
+    tmp_path: Path, tap_server, monkeypatch
+) -> None:
+    src = _tap_source(tap_server)
+    src.fallbacks = [replace(src, name="probe-b", tap_url="https://b.example/tap")]
+    seen: list[tuple[str | None, object]] = []
+
+    def fail(src, cache, *, auth_session, endpoint, **options):
+        seen.append((endpoint.tap_url, auth_session))
+        raise TapError("down")
+
+    monkeypatch.setattr(mirror, "_mirror_tap", fail)
+    session = object()
+    with pytest.raises(TapError):
+        _sync(src, str(tmp_path / "cache"), auth_session=session)
+    assert seen == [(src.tap_url, session), ("https://b.example/tap", None)]
 
 
 def test_sync_hats_partial_transfer_fails_over(tmp_path: Path, monkeypatch) -> None:

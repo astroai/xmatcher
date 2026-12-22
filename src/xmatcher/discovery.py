@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 # Known TAP endpoints that we can query without authentication.
 _PUBLIC_TAP_ENDPOINTS: dict[str, dict[str, Any]] = {
     "vizier": {
-        "url": "http://tapvizier.u-strasbg.fr/TAPVizieR/tap",
+        "url": "https://tapvizier.cds.unistra.fr/TAPVizieR/tap",
         "description": "CDS VizieR TAP service",
         "archive": "cds",
         "service_id": "tap_service",

@@ -2222,7 +2222,8 @@ def _sync_with_failover(
                     page_size=page_size,
                     hats_threshold=hats_threshold,
                     max_rows=max_rows,
-                    auth_session=auth_session,
+                    # The credentials are the primary archive's.
+                    auth_session=auth_session if cand.tap_url == src.tap_url else None,
                     progress_cb=progress_cb,
                     stats=stats,
                     endpoint=cand,
@@ -2459,7 +2460,9 @@ def sync_catalogue(
     A TAP table is counted first and refused, before any row is fetched, when
     it has more than ``max_rows`` rows; a larger limit is remembered for later
     syncs of the same table.  Its columns are read in pages ordered by the id
-    column (else RA), which must be unique and non-null.
+    column (else RA), which must be unique and non-null.  ``auth_session``
+    holds the credentials of the source's archive; fallbacks at other services
+    are read without them.
 
     ``workers``, ``page_size``, ``hats_threshold`` and ``max_rows`` must be
     positive integers; ``rate_limit_rps``, ``fresh_after`` and ``min_free_gb`` finite
