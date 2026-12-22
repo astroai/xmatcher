@@ -84,6 +84,8 @@ _MANIFEST_NAME = "sync.json"
 #: 3: the root properties file is ``hats.properties`` (hats 0.12 reads no
 #: other name); trees of layout 2 carry only the legacy ``properties``.
 _HATS_LAYOUT = 3
+#: The same for local files converted into the cache (:func:`_local_tree`).
+_LOCAL_LAYOUT = 5
 #: HATS properties file names, in lookup order: HATS v1.0 first, so a tree
 #: that still carries a legacy v0 ``properties`` is read from its current file.
 PROPERTIES_NAMES = ("hats.properties", "properties")
@@ -2715,6 +2717,26 @@ def locate_mirrored(
     )
 
 
+def _local_tree(src: CatalogueSource) -> tuple[str, Callable[[str], bool]]:
+    """Cache path of a local file's HATS copy, and a test for its outdated siblings.
+
+    The name holds the file (resolved path), its content (size and modification
+    time) and how it is read (coordinate columns, epoch, id column), so a
+    replaced file or another choice of columns is converted again.  A sibling
+    is outdated when it holds the same file with other content.
+    """
+    path = Path(src.path or "").resolve()
+    status = path.stat()
+    reading = (src.ra_column, src.dec_column, src.epoch, src.id_column)
+    file = f"local{_LOCAL_LAYOUT}-{_sha1_str(str(path), 12)}-"
+    content = f"{file}{_sha1_str(f'{status.st_size}/{status.st_mtime_ns}', 12)}-"
+
+    def outdated(sibling: str) -> bool:
+        return sibling.startswith(file) and not sibling.startswith(content)
+
+    return f"{_safe_name(src.name)}/{content}{_sha1_str(repr(reading), 8)}", outdated
+
+
 def ensure_mirrored(
     src: CatalogueSource,
     *,
@@ -2737,7 +2759,7 @@ def ensure_mirrored(
     sync record matches the source, or one of the entry's ``local_paths``)
     is used in place and nothing is written.  Local HATS catalogues are
     returned unchanged; other local inputs (plain parquet/csv/fits) are
-    converted once into the cache as HATS.  ``replica_roots`` forwards to
+    converted into the cache as HATS, once per version of the file.  ``replica_roots`` forwards to
     :func:`sync_catalogue` (best-effort replicated copies for the multi-root
     union reader).
     """
@@ -2756,12 +2778,7 @@ def ensure_mirrored(
             raise CrossMatchError(
                 f"ray-union needs file-backed local inputs; '{src.name}' is an in-memory frame."
             )
-        # "local4-": layout 4 of _write_hats_native (layout 1 put small
-        # frames entirely into pixel 0; layout 2 wrote only the legacy
-        # ``properties``, which hats 0.12 cannot open; layout 3 recorded the
-        # temporary directory name and J2000 whatever the catalogue's name
-        # and epoch). None is reused.
-        rel = f"{_safe_name(src.name)}/local4-{_sha1_str(str(src.path), 8)}"
+        rel, outdated = _local_tree(src)
         cache = open_storage(root)
         if force or not _has_hats_properties(cache, rel):
             frame = io_utils.scan_frame(src.path).collect()
@@ -2777,9 +2794,10 @@ def ensure_mirrored(
                 )
                 _copy_tree_up(cache, tmpdir / "cat", rel)
             finally:
-                import shutil
-
                 shutil.rmtree(tmpdir, ignore_errors=True)
+            for sibling in cache.list(_safe_name(src.name)):
+                if outdated(sibling):
+                    _remove_storage_tree(cache, f"{_safe_name(src.name)}/{sibling}")
             logger.info(
                 "converted local input '%s' to HATS at %s (threshold=%d)",
                 src.name,

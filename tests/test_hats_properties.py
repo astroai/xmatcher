@@ -147,7 +147,6 @@ def test_mirrored_local_catalogue_records_its_name_and_epoch(tmp_path: Path) -> 
     )
     mirrored = mirror.ensure_mirrored(src, cache_root=str(tmp_path / "cache"))
     assert mirrored.path is not None
-    assert "/local4-" in str(mirrored.path)
     props = read_properties(Path(mirrored.path))
     assert props is not None
     assert props["obs_collection"] == "mycat"

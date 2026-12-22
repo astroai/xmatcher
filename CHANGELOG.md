@@ -104,6 +104,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A local file matched through `ray-union` or `ray-anchor` is converted again
+  when its content, coordinate columns, epoch or id column change, and files
+  of the same name in different directories no longer share one cached copy:
+  the old rows were matched silently.
 - `qa-hats` no longer takes columns whose names start with a band letter
   and `m` for magnitudes: VizieR's element reference columns (`r_Mg1`,
   `r_Mn1`, `r_Mo1` in Gaia-ESO) failed layer 5 as text magnitudes. A band

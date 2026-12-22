@@ -963,6 +963,45 @@ def test_ensure_mirrored_local_conversion(tmp_path: Path) -> None:
     assert len(hats_native.list_hats_pixels(Path(root2) / rel2)) == n_parts_first
 
 
+def _local_source(path: Path, **kw) -> CatalogueSource:
+    return CatalogueSource(name="cat", is_local=True, path=path, **kw)
+
+
+def test_ensure_mirrored_converts_a_replaced_file_again(tmp_path: Path) -> None:
+    """The cached copy follows the file: other content is never served from the old tree."""
+    path, cache = tmp_path / "cat.parquet", str(tmp_path / "cache")
+    pl.DataFrame({"id": [1, 2], "ra": [10.0, 11.0], "dec": [1.0, 2.0]}).write_parquet(path)
+    first = mirror.ensure_mirrored(_local_source(path), cache_root=cache)
+    pl.DataFrame({"id": [7, 8], "ra": [50.0, 51.0], "dec": [1.0, 2.0]}).write_parquet(path)
+    second = mirror.ensure_mirrored(_local_source(path), cache_root=cache)
+    assert sorted(mirror_rows(cache, second)["id"]) == [7, 8]
+    # The tree of the replaced content is not kept.
+    assert first.path is not None and not first.path.exists()
+
+
+def test_ensure_mirrored_tells_same_named_files_and_columns_apart(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cache = str(tmp_path / "cache")
+    ids = []
+    for index, directory in enumerate(("a", "b")):
+        (tmp_path / directory).mkdir()
+        monkeypatch.chdir(tmp_path / directory)
+        pl.DataFrame(
+            {"id": [index], "ra": [10.0], "dec": [1.0], "ra2": [200.0], "dec2": [-40.0]}
+        ).write_parquet("cat.parquet")
+        mirrored = mirror.ensure_mirrored(_local_source(Path("cat.parquet")), cache_root=cache)
+        ids += mirror_rows(cache, mirrored)["id"].to_list()
+    assert ids == [0, 1]
+    other = mirror.ensure_mirrored(
+        _local_source(Path("cat.parquet"), ra_column="ra2", dec_column="dec2"), cache_root=cache
+    )
+    assert other.path is not None and mirrored.path is not None
+    pixels = [hats_native.list_hats_pixels(src.path)[0][1] for src in (mirrored, other)]
+    assert pixels[0] != pixels[1]
+    assert mirrored.path.exists()
+
+
 def mirror_rows(cache_root: str, src: CatalogueSource) -> pl.DataFrame:
     root, rel = mirror.locate_mirrored(src, cache_root=cache_root)
     pixels = hats_native.list_hats_pixels(Path(root) / rel)
