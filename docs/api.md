@@ -247,7 +247,8 @@ the contributing catalogues (`"1+2+3"`).
 - The pairwise native HATS path materializes both catalogues for adaptive,
   RING, mixed-order and epoch-aligned cases.
 - HATS union outputs carry non-null `_union_ra` and `_union_dec` routing
-  coordinates taken from the lowest-indexed catalogue in each row; the tree
+  coordinates taken from the lowest-indexed catalogue in each row (at
+  `target_epoch` when one is given); the tree
   metadata declares NESTED ordering and these columns as the spatial
   coordinates. In-memory unions (`crossmatch` with an outer or right join,
   `crossmatch_multi`, `union_match`) written to `.hats` do the same.
@@ -282,8 +283,9 @@ survey do not create rows.
 - The first catalogue is the anchor; every later catalogue is a survey. An
   output HATS path is required, and `lazy=True` raises `CrossMatchError`.
 - The output keeps the anchor's selected columns (its schema, or its
-  `default_columns`). With `target_epoch`, coordinates are propagated and the
-  `hats.properties` file records the epoch in `hats_coordinate_epoch`. The anchor ID column is
+  `default_columns`) with their catalogue values. With `target_epoch`, sources
+  are matched at that epoch and the anchor's position there is added as
+  `ra_epoch` and `dec_epoch`. The anchor ID column is
   renamed to `source_id` by default (`anchor_id_name`, CLI
   `--anchor-id-name`); an anchor without a usable identifier is rejected.
 - Per survey, the output adds `<survey>_sep_arcsec`, `<survey>_sep_second`,

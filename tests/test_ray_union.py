@@ -1280,6 +1280,11 @@ def test_ray_union_target_epoch_and_pm_prior(tmp_path: Path) -> None:
     df = _read_output(out)
     assert df.height == 1
     assert df["_src_cats"][0] == "1+2"
+    # The catalogue keeps its position; the row's is the one it was matched at.
+    assert df["ra"].to_list() == [10.0]
+    assert df["_union_ra"][0] == pytest.approx(10.0 + 1.6 / 3600.0, abs=1e-8)
+    assert "hats_coordinate_epoch=J2016.0" in (out / "hats.properties").read_text()
+    assert not [column for column in df.columns if column.startswith("_xmatcher")]
     # The planner measured the move on the cluster and kept it per partition.
     plan = ray_union.last_plan()
     assert plan is not None

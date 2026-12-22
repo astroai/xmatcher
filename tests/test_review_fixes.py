@@ -152,10 +152,11 @@ def test_pm_warn_uses_the_epochs_after_propagation() -> None:
 # Ray drivers: durability, locking, scheduling, init
 # --------------------------------------------------------------------------- #
 def test_union_tree_records_the_target_epoch(tmp_path: Path) -> None:
-    """C1: positions moved to the target epoch must not advertise the hub's."""
+    """Positions moved to the target epoch must not advertise the hub's, and
+    positions of several epochs advertise none."""
     (tmp_path / "properties").write_text("hats_epoch=J2016.0\nobs_title=legacy\n")
     (tmp_path / "hats.properties").write_text("hats_epoch=J2016.0\nobs_title=Gaia DR3\n")
-    hub = SimpleNamespace(root=str(tmp_path), rel="", name="gaia")
+    hub = SimpleNamespace(root=str(tmp_path), rel="", name="gaia", epoch=None)
     out = tmp_path / "union"
     props = ray_union._union_props(SimpleNamespace(catalogues=[hub], target_epoch=2020.0), out)  # type: ignore[arg-type]
     assert props["hats_coordinate_epoch"] == "J2020.0"
@@ -164,6 +165,9 @@ def test_union_tree_records_the_target_epoch(tmp_path: Path) -> None:
     assert props["obs_collection"] == "union"
     props = ray_union._union_props(SimpleNamespace(catalogues=[hub], target_epoch=None), out)  # type: ignore[arg-type]
     assert props["hats_coordinate_epoch"] == "J2016.0"
+    older = SimpleNamespace(epoch=2000.0)
+    props = ray_union._union_props(SimpleNamespace(catalogues=[hub, older], target_epoch=None), out)  # type: ignore[arg-type]
+    assert "hats_coordinate_epoch" not in props
 
 
 def test_finished_parquet_reads_the_footer_and_never_deletes(tmp_path: Path) -> None:

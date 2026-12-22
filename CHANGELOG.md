@@ -283,6 +283,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   catalogue has is an error.
 - `RAY_ADDRESS=host:port` with nothing listening there fails within 10 s with
   the address and what to set. Ray retried it for minutes without a word.
+- **Breaking:** `ray-anchor` and `ray-union` with a `target_epoch` keep every
+  input column as catalogued. `ray-anchor` adds the anchor's position at the
+  target epoch as `ra_epoch` and `dec_epoch`, and its tree declares the
+  anchor's own epoch: it used to overwrite the anchor's coordinates, which left
+  rows in the wrong HATS partition with a stale `_healpix_29`. `ray-union` has
+  the moved position in `_union_ra` and `_union_dec`, and no longer records the
+  first catalogue's epoch for catalogues of different epochs.
 
 ### Changed
 

@@ -211,7 +211,7 @@ def test_assemble_block_does_not_allocate_unused_null_frame(monkeypatch):
             dtypes={"ra_2": pl.Float64, "dec_2": pl.Float64, "id_2": pl.Int64},
         ),
     ]
-    plan = ray_union.UnionPlan(cats, 1.0, 0.0, 10, "")
+    plan = ray_union.UnionPlan(cats, 1.0, 10, "")
 
     def unexpected_null_frame(*args, **kwargs):
         raise AssertionError("a nonempty partner frame must not allocate null columns")
@@ -221,6 +221,7 @@ def test_assemble_block_does_not_allocate_unused_null_frame(monkeypatch):
         plan,
         0,
         pl.DataFrame({"ra": [10.0], "dec": [0.0], "id": [1]}),
+        (np.array([10.001]), np.array([0.0])),
         {1: pl.DataFrame({"ra_2": [10.0], "dec_2": [0.0], "id_2": [2]})},
         {1: np.array([0])},
         np.array([0.0]),
@@ -228,6 +229,7 @@ def test_assemble_block_does_not_allocate_unused_null_frame(monkeypatch):
         np.array([0]),
     )
     assert result.select("id", "id_2").rows() == [(1, 2)]
+    assert result.select("ra", "_union_ra").rows() == [(10.0, 10.001)]
 
 
 @pytest.mark.parametrize("matcher", ["skyerr", "skyellipse"])
@@ -863,7 +865,7 @@ def test_nonlocal_partition_fingerprint_detects_same_size_edits(tmp_path, monkey
     cat = ray_union.CataloguePlan(
         "remote", "vos:test", "", "ra", "dec", partitions=[ray_union.PartitionPlan(0, 0, "part")]
     )
-    plan = ray_union.UnionPlan([cat], 1.0, 0.0, 10, str(tmp_path / "out"))
+    plan = ray_union.UnionPlan([cat], 1.0, 10, str(tmp_path / "out"))
     monkeypatch.setattr(ray_union, "open_storage", lambda root: Remote())
     first = ray_union._input_fingerprint(plan.catalogues)
     file.write_bytes(b"other")
@@ -1466,10 +1468,7 @@ def test_union_magnitude_prior_reads_a_renamed_column(tmp_path):
         pm_prior=True,
         pm_prior_magnitude_column="g",
     )
-    bright, faint = (
-        ray_union._extract_matcher_err(ray_union._cat_frame(cat, [0], plan), cat, "skyerr")[0]
-        for cat in plan.catalogues
-    )
+    bright, faint = (ray_union._read_pool(plan, cat, [0])[2][0] for cat in plan.catalogues)
     assert bright == pytest.approx(10.0 * faint, rel=0.01)
     assert "g_2" in ray_union._alignment_columns(plan.catalogues[1])
 

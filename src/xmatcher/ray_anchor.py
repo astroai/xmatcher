@@ -3,9 +3,10 @@
 ``engine="ray-anchor"`` treats the first catalogue as the *anchor* (normally
 Gaia DR3) and every later catalogue as a survey.  The output has exactly one
 row per anchor source: the anchor's selected columns are kept and each survey
-contributes its best counterpart plus a small ambiguity block.  Anchor and
-survey coordinates are propagated to ``target_epoch`` when one is requested,
-so the anchor's coordinate columns hold the epoch-adjusted position:
+contributes its best counterpart plus a small ambiguity block.  With a
+``target_epoch`` anchor and survey sources are matched where their proper
+motion puts them at that epoch.  Every input column keeps its value; the
+anchor's position at the target epoch is added as ``ra_epoch``/``dec_epoch``:
 
 ``<survey>_sep_arcsec``
     Separation of the best counterpart, arcsec (null when unmatched).
@@ -57,7 +58,13 @@ import polars as pl
 
 from . import _torchsky, alignment, positions, ray_cluster
 from .exceptions import CrossMatchError
-from .hats_properties import TREE_METADATA, hats_properties, partition_rel, write_hats_metadata
+from .hats_properties import (
+    TREE_METADATA,
+    format_epoch,
+    hats_properties,
+    partition_rel,
+    write_hats_metadata,
+)
 from .ray_union import (
     _GIB,
     _TASK_BASE_BYTES,
@@ -65,6 +72,7 @@ from .ray_union import (
     PartitionPlan,
     _atomic_write_parquet,
     _atomic_write_text,
+    _catalogue_epoch,
     _catalogue_root,
     _catalogue_schema,
     _cell_radii_deg,
@@ -74,6 +82,7 @@ from .ray_union import (
     _input_fingerprint,
     _list_partitions,
     _local_input_roots,
+    _matched_position,
     _moves,
     _output_lock,
     _partition_index,
@@ -104,6 +113,8 @@ DEFAULT_READ_THREADS = 8
 #: Per-row bytes of one survey's output metadata columns (see
 #: :func:`_task_memory_bytes`).
 _META_BYTES_PER_ROW = 40
+#: The anchor's position at the target epoch, RA and Dec, in the output.
+_EPOCH_COLUMNS = ("ra_epoch", "dec_epoch")
 _STATE_NAME = "resume.state"
 
 _LAST_PLAN: AnchorPlan | None = None
@@ -134,6 +145,8 @@ class AnchorPlan:
     candidates: list[dict[str, list[int]]] = field(default_factory=list)
     target_epoch: float | None = None
     anchor_epoch: float | None = None
+    #: Output names of :data:`_EPOCH_COLUMNS`; empty when the anchor does not move.
+    epoch_columns: list[str] = field(default_factory=list)
     matcher: str = "sky"
     require_motion: bool = False
     chunk_memory_gb: float = DEFAULT_CHUNK_MEMORY_GB
@@ -168,6 +181,8 @@ def _task_memory_bytes(
     out_width = _row_bytes(anchor.dtypes) + sum(
         _row_bytes(s.dtypes) + _META_BYTES_PER_ROW for s in surveys
     )
+    if _moves(anchor, target_epoch):
+        out_width += _row_bytes(dict.fromkeys(_EPOCH_COLUMNS, pl.Float64))
     largest = max(
         (
             int(rows) * _pool_row_bytes(survey, target_epoch)
@@ -520,7 +535,14 @@ def build_anchor_plan(
         raise CrossMatchError(f"motion_halo_arcsec must be >= 0, got {motion_halo_arcsec}")
     delta = float(motion_halo_arcsec) / 3600.0
 
-    out_columns = list(anchor_plan.final_cols)
+    epoch_columns: list[str] = []
+    if _moves(anchor_plan, target_epoch):
+        for column in _EPOCH_COLUMNS:
+            while column in names:
+                column = f"{column}_x"
+            names.add(column)
+            epoch_columns.append(column)
+    out_columns = [*anchor_plan.final_cols, *epoch_columns]
     for survey, tag in zip(survey_plans, tags, strict=True):
         out_columns.extend(survey.final_cols)
         out_columns.extend(_survey_meta_columns(tag))
@@ -586,6 +608,7 @@ def build_anchor_plan(
         candidates=candidates,
         target_epoch=float(target_epoch) if target_epoch is not None else None,
         anchor_epoch=anchor.epoch,
+        epoch_columns=epoch_columns,
         matcher=matcher,
         require_motion=require_motion,
         chunk_memory_gb=float(chunk_memory_gb),
@@ -614,6 +637,9 @@ def _read_frame(
     stats: dict[str, Any] | None = None,
 ) -> pl.DataFrame:
     """Read selected columns from the given partitions, rename, and align epochs.
+
+    The catalogue's columns keep their values; where its rows move, their
+    positions at the target epoch are added (:func:`_matched_position`).
 
     With ``invalid`` (a survey read), rows with a non-finite coordinate or
     ``|dec| > 90``, as read or after propagation to the target epoch, are
@@ -670,20 +696,17 @@ def _read_frame(
     # A catalogue without motion metadata cannot move: skip the propagation and
     # its full-size coordinate copies.
     if _moves(cat, plan.target_epoch) and frame.height:
-        before = positions._radec_to_xyz(
-            frame[cat.ra].cast(pl.Float64).to_numpy(), frame[cat.dec].cast(pl.Float64).to_numpy()
-        )
+        before = positions._radec_to_xyz(*_matched_position(frame, cat))
         frame = alignment.align_to_epoch(
             frame,
             _plan_source(cat),
             float(plan.target_epoch),
             require_motion=plan.require_motion,
         )
-        frame = alignment.with_moved_position(frame, _plan_source(cat))
         # Propagation of a row with broken astrometry can leave a non-finite
         # position: it aborts an anchor read and is dropped (and counted) from
         # a survey, exactly like an invalid input coordinate.
-        ok = _valid_coords(frame, cat.ra, cat.dec)
+        ok = _valid_coords(frame, alignment._EPOCH_RA, alignment._EPOCH_DEC)
         if not ok.all():
             if invalid is None:
                 raise CrossMatchError(
@@ -699,9 +722,7 @@ def _read_frame(
             before = before[ok]
             if stats is not None:
                 stats["rows"] = int(frame.height)
-        after = positions._radec_to_xyz(
-            frame[cat.ra].cast(pl.Float64).to_numpy(), frame[cat.dec].cast(pl.Float64).to_numpy()
-        )
+        after = positions._radec_to_xyz(*_matched_position(frame, cat))
         moved = np.linalg.norm(after - before, axis=1)
         moved_deg = positions._chord_to_arcsec(float(moved.max(initial=0.0))) / 3600.0
         # Survey candidates are chosen from the catalogue-epoch tiling with a
@@ -819,10 +840,8 @@ def _match_survey(
         # torchsky gives the two nearest and the count under one inclusive
         # radius rule (sep <= radius), with ties to the lowest survey row.
         catalogs = _torchsky.require("catalogs", "ray-anchor")
-        a_ra = positions._ts_tensor(anchor_frame[plan.anchor.ra].cast(pl.Float64).to_numpy())
-        a_dec = positions._ts_tensor(anchor_frame[plan.anchor.dec].cast(pl.Float64).to_numpy())
-        s_ra = positions._ts_tensor(survey_frame[survey.ra].cast(pl.Float64).to_numpy())
-        s_dec = positions._ts_tensor(survey_frame[survey.dec].cast(pl.Float64).to_numpy())
+        a_ra, a_dec = map(positions._ts_tensor, _matched_position(anchor_frame, plan.anchor))
+        s_ra, s_dec = map(positions._ts_tensor, _matched_position(survey_frame, survey))
         index = catalogs.SkyIndex.build(s_ra, s_dec)
         near = catalogs.match_nearest(
             a_ra, a_dec, s_ra, s_dec, k=2, max_radius_arcsec=radius, index=index
@@ -834,7 +853,7 @@ def _match_survey(
         best_idx = idx[:, 0]
         best_sep = np.where(idx[:, 0] >= 0, sep[:, 0], np.nan)
         second_sep = np.where(idx[:, 1] >= 0, sep[:, 1], np.nan)
-        best_rows = _gather_rows(survey_frame, best_idx)
+        best_rows = _gather_rows(alignment.drop_epoch_columns(survey_frame), best_idx)
 
     meta = pl.DataFrame(
         {
@@ -893,6 +912,11 @@ def run_anchor_partition(plan: AnchorPlan, index: int) -> dict[str, Any]:
         return finish({"index": index, "rows": 0, "rel": _output_rel(part), "invalid": {}})
     _check_anchor_ids(anchor_frame, plan, part)
     output = anchor_frame.select(plan.anchor.final_cols)
+    if plan.epoch_columns:
+        moved = _matched_position(anchor_frame, plan.anchor)
+        output = output.with_columns(
+            pl.Series(name, values) for name, values in zip(plan.epoch_columns, moved, strict=True)
+        )
     invalid: dict[str, dict[int, int]] = {}
     for survey, tag in zip(plan.surveys, plan.survey_tags, strict=True):
         dropped: dict[int, int] = {}
@@ -907,7 +931,7 @@ def run_anchor_partition(plan: AnchorPlan, index: int) -> dict[str, Any]:
         if dropped:
             invalid[tag] = dropped
         match_started = time.perf_counter()
-        block = _match_survey(output, survey_frame, plan, survey, tag)
+        block = _match_survey(anchor_frame, survey_frame, plan, survey, tag)
         del survey_frame
         survey_stats.update(
             invalid=int(sum(dropped.values())),
@@ -1053,17 +1077,17 @@ def _write_metadata(
                 f"{part.rel} has {expected}"
             )
         info_rows.append((part.order, part.pix, count))
-    # The positions written are the anchor's, moved to the target epoch when
-    # one is given; an anchor with no declared epoch records none.
-    epoch = plan.target_epoch if plan.target_epoch is not None else plan.anchor_epoch
+    # The tree is partitioned on the anchor's own positions, at its own epoch.
     props = hats_properties(
         name=out.name,
         ra_column=plan.anchor.ra,
         dec_column=plan.anchor.dec,
-        epoch=epoch,
+        epoch=_catalogue_epoch(plan.anchor),
         survey_id=[plan.anchor_id],
         default_columns=plan.out_columns,
     )
+    if plan.target_epoch is not None:
+        props["xmatcher_target_epoch"] = format_epoch(plan.target_epoch)
     totals = _invalid_totals(invalid or {})
     # Survey rows with non-finite coordinates or |dec| > 90 were dropped
     # before matching; record how many per survey (0 when none).
@@ -1111,7 +1135,8 @@ def _fingerprint(plan: AnchorPlan) -> dict[str, Any]:
     return {
         # 3: n_within/sep_arcsec/sep_second share one inclusive radius rule.
         # 4: partitions carry their dropped-row counts in the footer.
-        "version": 4,
+        # 5: the anchor keeps its catalogue position; ra_epoch/dec_epoch added.
+        "version": 5,
         "anchor": cat_fp(plan.anchor),
         "surveys": [cat_fp(c) for c in plan.surveys],
         "tags": plan.survey_tags,

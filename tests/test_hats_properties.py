@@ -252,7 +252,7 @@ class _RemoteStorage:
 def test_union_reads_a_remote_hub_properties(tmp_path: Path, monkeypatch) -> None:
     files = {"cats/gaia/hats.properties": "hats_coordinate_epoch=J2016.0\nobs_title=Gaia\n"}
     monkeypatch.setattr(ray_union, "open_storage", lambda root: _RemoteStorage(files))
-    hub = SimpleNamespace(root="vos:project/hats", rel="cats/gaia", name="gaia")
+    hub = SimpleNamespace(root="vos:project/hats", rel="cats/gaia", name="gaia", epoch=None)
     plan = SimpleNamespace(catalogues=[hub], target_epoch=None)
     props = ray_union._union_props(plan, tmp_path / "u")  # type: ignore[arg-type]
     assert props["hats_coordinate_epoch"] == "J2016.0"

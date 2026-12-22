@@ -1077,10 +1077,12 @@ Valid zero-row HATS inputs retain their advertised schema. The first nonempty
 input supplies output tiling without changing catalogue order or column suffixes;
 when every input is empty, the output is still a readable zero-row HATS catalogue.
 
-The output uses a coherent NESTED partition tree. Input measurements are
-preserved, and `_union_ra` / `_union_dec` provide non-null routing coordinates
-from the lowest-indexed catalogue member in each output row; these columns are
-additional to input columns and are the output tree's declared spatial columns.
+The output uses a coherent NESTED partition tree. Input columns keep their
+catalogue values, and `_union_ra` / `_union_dec` hold the position each row was
+matched at: that of its member in the lowest-numbered catalogue, moved to
+`target_epoch` when one is given. They are never null and are the output tree's
+declared spatial columns. `hats_coordinate_epoch` is their epoch: the target
+epoch, or the catalogues' own when they all share one.
 The output's order-29 index is computed from those routing coordinates. Any
 input index is kept under a catalogue suffix.
 `_src_cats` records the contributing catalogues and `sep_arcsec` the
@@ -1135,8 +1137,9 @@ options change.
 `engine="ray-anchor"` keeps one row per source in the first catalogue (the
 anchor) and attaches the best counterpart from every later catalogue. Use it
 when Gaia is the master list and no Gaia source may be dropped. The output is
-a HATS tree with the anchor's selected columns preserved, its coordinates at
-`--target-epoch` when one is given, and, for each survey,
+a HATS tree with the anchor's selected columns preserved, its position at
+`--target-epoch` in `ra_epoch` and `dec_epoch` when one is given, and, for each
+survey,
 `<survey>_sep_arcsec`, `<survey>_sep_second`, `<survey>_n_within`,
 `<survey>_crowded`, `<survey>_pm_warn`, and `<survey>_quality`.
 `--anchor-id-name` renames the anchor's ID column (default `source_id`).

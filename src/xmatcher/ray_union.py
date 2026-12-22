@@ -1019,28 +1019,39 @@ def _plan_source(cat: CataloguePlan) -> CatalogueSource:
 def _read_cat(
     cat: CataloguePlan, idxs: Sequence[int], columns: Sequence[str] | None = None
 ) -> pl.DataFrame:
-    """Rows of the given partitions, renamed to final output column names.
+    """Rows of the given partitions, with the catalogue's final columns.
 
-    ``columns`` (final names) limits the read to those columns.
+    ``columns`` (final names) limits the read to those columns.  A column a
+    partition's files lack is null.
     """
     storage = open_storage(cat.root)
     rename = dict(zip(cat.cols, cat.final_cols, strict=True))
     wanted = None if columns is None else set(columns)
     read = None if wanted is None else [orig for orig, final in rename.items() if final in wanted]
-    # 0-row partitions read fine (polars keeps the schema); dropping them
-    # would lose the column names and crash the rename below.
     frames = [storage.read_parquet(cat.partitions[i].rel, columns=read) for i in idxs]
-    frame = (
-        pl.concat(frames, how="diagonal_relaxed")
-        if len(frames) > 1
-        else (frames[0] if frames else pl.DataFrame())
+    frame = pl.concat(frames, how="diagonal_relaxed")
+    present = [orig for orig in rename if orig in frame.columns]
+    frame = frame.select(present).rename({orig: rename[orig] for orig in present})
+    return frame.select(
+        pl.col(col) if col in frame.columns else pl.lit(None, cat.dtypes[col]).alias(col)
+        for col in cat.final_cols
+        if wanted is None or col in wanted
     )
-    present = {orig: final for orig, final in rename.items() if orig in frame.columns}
-    return frame.rename(present) if present else frame
+
+
+def _matched_position(frame: pl.DataFrame, cat: CataloguePlan) -> tuple[np.ndarray, np.ndarray]:
+    """The RA and Dec the rows of ``cat`` are matched at, in degrees.
+
+    Those at the target epoch where the alignment added them; the catalogue's
+    own columns never change.
+    """
+    moved = alignment._EPOCH_RA in frame.columns
+    ra, dec = (alignment._EPOCH_RA, alignment._EPOCH_DEC) if moved else (cat.ra, cat.dec)
+    return frame[ra].cast(pl.Float64).to_numpy(), frame[dec].cast(pl.Float64).to_numpy()
 
 
 def _align(frame: pl.DataFrame, cat: CataloguePlan, plan: UnionPlan) -> pl.DataFrame:
-    """Move ``frame``'s positions to the plan's target epoch, as every task does.
+    """Add ``frame``'s positions at the plan's target epoch, as every task does.
 
     Coordinates are checked before and after: propagation of a row with
     broken astrometry can produce a non-finite position, which must stop the
@@ -1060,20 +1071,10 @@ def _align(frame: pl.DataFrame, cat: CataloguePlan, plan: UnionPlan) -> pl.DataF
         magnitude_column=cat.pm_prior_magnitude_column,
         require_motion=plan.require_motion,
     )
-    frame = alignment.with_moved_position(frame, _plan_source(cat))
-    _check_coords(frame, cat.ra, cat.dec, f"{what} at epoch {target_epoch}")
+    _check_coords(
+        frame, alignment._EPOCH_RA, alignment._EPOCH_DEC, f"{what} at epoch {target_epoch}"
+    )
     return frame
-
-
-def _cat_frame(
-    cat: CataloguePlan, idxs: Sequence[int], plan: UnionPlan | None = None
-) -> pl.DataFrame:
-    """Rows of the given partitions, renamed, checked and (with ``plan``) aligned."""
-    frame = _read_cat(cat, idxs)
-    if plan is None:
-        _check_coords(frame, cat.ra, cat.dec, f"catalogue '{cat.name}'")
-        return frame
-    return _align(frame, cat, plan)
 
 
 def _moves(cat: CataloguePlan, target_epoch: float | None) -> bool:
@@ -1116,12 +1117,8 @@ def _partition_motion_deg(plan: UnionPlan, ci: int, pi: int) -> float:
     if not frame.height:
         return 0.0
     moved = _align(frame, cat, plan)
-    before = positions._radec_to_xyz(
-        frame[cat.ra].cast(pl.Float64).to_numpy(), frame[cat.dec].cast(pl.Float64).to_numpy()
-    )
-    after = positions._radec_to_xyz(
-        moved[cat.ra].cast(pl.Float64).to_numpy(), moved[cat.dec].cast(pl.Float64).to_numpy()
-    )
+    before = positions._radec_to_xyz(*_matched_position(frame, cat))
+    after = positions._radec_to_xyz(*_matched_position(moved, cat))
     chord = float(np.max(np.linalg.norm(after - before, axis=1)))
     return float(positions._chord_to_arcsec(chord)) / 3600.0
 
@@ -1633,6 +1630,7 @@ def _assemble_block(
     plan: UnionPlan,
     centre: int,
     centre_frame: pl.DataFrame,
+    centre_position: tuple[np.ndarray, np.ndarray],
     cat_frames: dict[int, pl.DataFrame],
     cat_sel: dict[int, np.ndarray],
     seps: np.ndarray,
@@ -1643,7 +1641,8 @@ def _assemble_block(
 
     Every catalogue contributes one column block: its rows selected by the
     per-row ids (``-1`` → all-null), or all-null when the catalogue is not
-    part of the row set.
+    part of the row set.  ``_union_ra``/``_union_dec`` hold the position the
+    centre row, the lowest-indexed member, was matched at.
     """
     m = len(seps)
     tables: list[pl.DataFrame] = []
@@ -1658,18 +1657,9 @@ def _assemble_block(
             tables.append(_gather_rows(frame, idx))
     tables.append(pl.Series("sep_arcsec", seps, dtype=pl.Float64).fill_nan(None).to_frame())
     tables.append(pl.Series("_src_cats", srcs, dtype=pl.String).to_frame())
-    return (
-        tables[0]
-        .hstack([column for frame in tables[1:] for column in frame.get_columns()])
-        .with_columns(
-            pl.coalesce([pl.col(cat.ra) for cat in plan.catalogues])
-            .cast(pl.Float64)
-            .alias("_union_ra"),
-            pl.coalesce([pl.col(cat.dec) for cat in plan.catalogues])
-            .cast(pl.Float64)
-            .alias("_union_dec"),
-        )
-    )
+    for name, values in zip(("_union_ra", "_union_dec"), centre_position, strict=True):
+        tables.append(pl.Series(name, values[centre_ids], dtype=pl.Float64).to_frame())
+    return tables[0].hstack([column for frame in tables[1:] for column in frame.get_columns()])
 
 
 def _empty_union(plan: UnionPlan) -> pl.DataFrame:
@@ -1683,16 +1673,24 @@ def _empty_union(plan: UnionPlan) -> pl.DataFrame:
     return pl.DataFrame(schema=schema)
 
 
+def _read_pool(
+    plan: UnionPlan, cat: CataloguePlan, idxs: Sequence[int], columns: Sequence[str] | None = None
+) -> tuple[pl.DataFrame, tuple[np.ndarray, np.ndarray], Any]:
+    """Rows of the given partitions as catalogued, where they are matched, and their errors.
+
+    ``columns`` limits the read to those of :func:`_alignment_columns`.
+    """
+    frame = _align(_read_cat(cat, idxs, columns), cat, plan)
+    errors = _extract_matcher_err(frame, cat, plan.matcher)
+    position = _matched_position(frame, cat)
+    return alignment.drop_epoch_columns(frame), position, errors
+
+
 def _run_chunk(plan: UnionPlan, chunk: ChunkPlan) -> dict[str, Any]:
     """Execute one chunk: rows radiating from its centre partition."""
     centre = plan.catalogues[chunk.center]
-    centre_frame = _cat_frame(centre, [chunk.center_idx], plan)
-    centre_err = _extract_matcher_err(centre_frame, centre, plan.matcher)
-    if centre_frame.columns and set(centre.final_cols).issubset(centre_frame.columns):
-        centre_frame = centre_frame.select(centre.final_cols)
+    centre_frame, (centre_ra, centre_dec), centre_err = _read_pool(plan, centre, [chunk.center_idx])
     n = centre_frame.height
-    centre_ra = centre_frame[centre.ra].to_numpy() if n else np.zeros(0, dtype=float)
-    centre_dec = centre_frame[centre.dec].to_numpy() if n else np.zeros(0, dtype=float)
 
     partner_globals = sorted(chunk.cand_idx)
     cat_frames: dict[int, pl.DataFrame] = {}
@@ -1701,17 +1699,10 @@ def _run_chunk(plan: UnionPlan, chunk: ChunkPlan) -> dict[str, Any]:
     labels: list[int] = []
     for k in partner_globals:
         cat = plan.catalogues[k]
-        frame = _cat_frame(cat, chunk.cand_idx[k], plan)
-        pool_errs.append(_extract_matcher_err(frame, cat, plan.matcher))
-        if frame.columns and set(cat.final_cols).issubset(frame.columns):
-            frame = frame.select(cat.final_cols)
+        frame, position, errors = _read_pool(plan, cat, chunk.cand_idx[k])
         cat_frames[k] = frame
-        pools.append(
-            (
-                frame[cat.ra].to_numpy() if frame.height else np.zeros(0, dtype=float),
-                frame[cat.dec].to_numpy() if frame.height else np.zeros(0, dtype=float),
-            )
-        )
+        pools.append(position)
+        pool_errs.append(errors)
         labels.append(k + 1)
 
     radius = _pair_radius_arcsec(plan, centre_err, pool_errs)
@@ -1765,7 +1756,15 @@ def _run_chunk(plan: UnionPlan, chunk: ChunkPlan) -> dict[str, Any]:
         ambiguous += int((np.unique(centre_ids, return_counts=True)[1] > 1).sum())
         sel_global = {partner_globals[kk]: cat_sel[kk] for kk in range(len(partner_globals))}
         return _assemble_block(
-            plan, chunk.center, centre_frame, cat_frames, sel_global, seps, srcs, centre_ids
+            plan,
+            chunk.center,
+            centre_frame,
+            (centre_ra, centre_dec),
+            cat_frames,
+            sel_global,
+            seps,
+            srcs,
+            centre_ids,
         )
 
     def match_blocks() -> Iterable[pl.DataFrame]:
@@ -1843,10 +1842,7 @@ def _run_rest(plan: UnionPlan, rest: RestPlan) -> dict[str, Any]:
     mate are dropped here.
     """
     cat = plan.catalogues[rest.cat]
-    frame = _cat_frame(cat, [rest.part_idx], plan)
-    centre_err = _extract_matcher_err(frame, cat, plan.matcher)
-    if frame.columns and set(cat.final_cols).issubset(frame.columns):
-        frame = frame.select(cat.final_cols)
+    frame, (ra_full, dec_full), centre_err = _read_pool(plan, cat, [rest.part_idx])
     m = frame.height
     dest_root = Path(plan.out_dir) / "chunks"
     dest_root.mkdir(parents=True, exist_ok=True)
@@ -1856,24 +1852,15 @@ def _run_rest(plan: UnionPlan, rest: RestPlan) -> dict[str, Any]:
         _atomic_write_parquet(_empty_union(plan), dest)
         return {"key": rest.key, "rows": 0, "stats": stats}
 
-    ra_full = frame[cat.ra].to_numpy()
-    dec_full = frame[cat.dec].to_numpy()
-
     partner_globals = sorted(rest.cand_idx)
     pools: list[tuple[np.ndarray, np.ndarray]] = []
     pool_errs: list[Any] = []
     for k in partner_globals:
         other = plan.catalogues[k]
         # Only positions (and their errors) of a partner are needed here.
-        used = _alignment_columns(other)
-        pf = _align(_read_cat(other, rest.cand_idx[k], used), other, plan)
-        pool_errs.append(_extract_matcher_err(pf, other, plan.matcher))
-        pools.append(
-            (
-                pf[other.ra].to_numpy() if pf.height else np.zeros(0, dtype=float),
-                pf[other.dec].to_numpy() if pf.height else np.zeros(0, dtype=float),
-            )
-        )
+        _, position, errors = _read_pool(plan, other, rest.cand_idx[k], _alignment_columns(other))
+        pools.append(position)
+        pool_errs.append(errors)
 
     stats["pool_rows"] = {
         str(k + 1): int(len(pools[kk][0])) for kk, k in enumerate(partner_globals)
@@ -1907,6 +1894,7 @@ def _run_rest(plan: UnionPlan, rest: RestPlan) -> dict[str, Any]:
         plan,
         rest.cat,
         sub,
+        (ra_full[kept_ids], dec_full[kept_ids]),
         {},
         {},
         np.full(sub.height, float("nan"), dtype=float),
@@ -2074,21 +2062,32 @@ def _read_hats_properties(storage: Storage, rel: str) -> dict[str, str]:
     return props
 
 
+def _catalogue_epoch(cat: CataloguePlan) -> float | None:
+    """The epoch of a catalogue's positions: declared, else in its properties."""
+    if cat.epoch is not None:
+        return cat.epoch
+    try:
+        return properties_epoch(_read_hats_properties(open_storage(cat.root), cat.rel))
+    except (OSError, ValueError):  # ValueError: not a Julian year
+        return None
+
+
 def _union_props(plan: UnionPlan, out: Path) -> dict[str, str]:
     """The union tree's properties: its own name and columns, the hub's description.
 
     The hub's properties are read from any storage (``vos:`` included). The
-    coordinate epoch follows the positions actually written: with a target
-    epoch every position was propagated there, so the hub's epoch would make
-    a reader apply the motion again; without one the positions are the
-    hub's.
+    coordinate epoch is the one of ``_union_ra``/``_union_dec``: the target
+    epoch, else the catalogues' when they all share one.
     """
     hub = plan.catalogues[0]
     try:
         hub_props = _read_hats_properties(open_storage(hub.root), hub.rel)
     except OSError:
         hub_props = {}
-    epoch = plan.target_epoch if plan.target_epoch is not None else properties_epoch(hub_props)
+    epoch = plan.target_epoch
+    if epoch is None:
+        epochs = {_catalogue_epoch(cat) for cat in plan.catalogues}
+        epoch = epochs.pop() if len(epochs) == 1 else None
     return hats_properties(
         name=out.name,
         ra_column="_union_ra",
