@@ -18,7 +18,7 @@ import polars as pl
 
 from . import capabilities, io_utils
 from .alignment import _EPOCH_PREFIX, _EPOCH_SIGMA, _validate_sigma, align_to_epoch, epoch_source
-from .exceptions import CrossMatchError
+from .exceptions import CrossMatchError, InputError
 from .matchers import (
     MatchSpec,
     _validate_coordinate_frames,
@@ -182,6 +182,8 @@ def match_to_output(
         raise CrossMatchError(
             f"Bounded-memory output supports .parquet, .csv and .hats only; got '{out.suffix}'."
         )
+    if out.suffix.lower() == ".hats":
+        _require_replaceable_hats(out)
     _validate_semantics(req, src1, src2)
 
     budget = int(req.memory_budget_bytes or 0)
@@ -385,6 +387,18 @@ def match_to_output(
         budget,
     )
     return stats
+
+
+def _require_replaceable_hats(out: Path) -> None:
+    """Refuse a ``.hats`` output path that holds anything but a HATS tree to replace."""
+    if out.is_symlink() or (out.exists() and not out.is_dir()):
+        raise InputError(f"HATS output must be a directory: '{out}'")
+    names = {path.name for path in out.iterdir()} if out.exists() else set()
+    tree = {"dataset", "properties", "hats.properties", "partition_info.csv"}
+    if names and not (names <= tree and io_utils.is_hats_dir(out)):
+        raise InputError(
+            f"HATS output '{out}' contains other files. Choose a fresh output directory."
+        )
 
 
 def _validate_semantics(req: MatchRequest, src1: CatalogueSource, src2: CatalogueSource) -> None:

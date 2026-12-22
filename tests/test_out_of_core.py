@@ -10,7 +10,7 @@ import pytest
 
 from xmatcher import CatalogueSource, CrossMatch, MatchRequest, MatchSpec, SideOverrides
 from xmatcher.cli.match import parse_args
-from xmatcher.exceptions import CrossMatchError
+from xmatcher.exceptions import CrossMatchError, InputError
 
 
 def _catalogues(tmp_path: Path) -> tuple[Path, Path]:
@@ -707,6 +707,37 @@ def test_zones_within_never_misses_a_pair(order, radius_deg):
     assert all(_zones_within(z1, z2, n_ra, radius_deg) for z1, z2 in pairs)
     if order == 4 and radius_deg < 1:
         assert not _zones_within(8 * n_ra, 8 * n_ra + n_ra // 2, n_ra, radius_deg)
+
+
+def test_spill_refuses_a_directory_that_is_not_a_hats_tree(tmp_path, monkeypatch):
+    """The refusal comes before any work, and the user's files stay."""
+    from xmatcher import out_of_core
+
+    left, right = _catalogues(tmp_path)
+    monkeypatch.setattr(out_of_core, "_stage", lambda *a: pytest.fail("the inputs were staged"))
+    out = tmp_path / "results.hats"
+    out.mkdir()
+    (out / "notes.txt").write_text("keep me")
+    with pytest.raises(InputError, match="contains other files"):
+        _spill_directly(left, right, out, 4096)
+    assert [path.name for path in out.iterdir()] == ["notes.txt"]
+    with pytest.raises(CrossMatchError, match=r"\.parquet, \.csv and \.hats only; got '\.txt'"):
+        _spill_directly(left, right, tmp_path / "out.txt", 4096)
+
+
+@pytest.mark.parametrize("stray", [False, True])
+def test_spill_replaces_only_a_hats_tree(tmp_path, stray):
+    left, right = _catalogues(tmp_path)
+    out = tmp_path / "results.hats"
+    _spill_directly(left, right, out, 1 << 20)
+    if stray:
+        (out / "notes.txt").write_text("keep me")
+        with pytest.raises(InputError, match="contains other files"):
+            _spill_directly(left, right, out, 1 << 20)
+        assert (out / "notes.txt").read_text() == "keep me"
+    else:
+        _spill_directly(left, right, out, 1 << 20)
+        assert (out / "dataset").is_dir()
 
 
 @pytest.mark.parametrize("join_type", ["1and2", "1or2"])

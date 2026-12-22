@@ -250,6 +250,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   instead of the product of both row counts, and reads only the sky zones
   within the radius: a sparse 20,000 × 20,000 match ran 1,600 batches, now 1.
   Batches count rows at their size in memory, not compressed on disk.
+- A bounded-memory match with a `.hats` output deleted the files of an
+  existing directory of that name. Like the in-memory writer, it now refuses a
+  directory that holds anything but a HATS tree, before matching starts.
 - `write_candidate_release` defaults to a 1 GiB `memory_budget_bytes` (it was
   64 MiB), and a failed release no longer promises a resume from work it
   deleted.
