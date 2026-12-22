@@ -87,14 +87,16 @@ release directory holds:
 
 Namespaced source IDs distinguish identical native IDs in different releases.
 `candidate_count` is graph degree, not confidence or the number of physical objects.
-`verify_candidate_release` rechecks checksums, counts, endpoint references and
-the release ID, and the documented invariants: `input_release_ids` are sorted
-and unique, every source belongs to one of them, `survey_pairs` are sorted,
+`verify_candidate_release` rechecks checksums, content digests, exact columns,
+counts, endpoint references and the release ID, and the documented invariants:
+both tables are sorted as above without a null or repeated ID, every source has
+valid coordinates, `input_release_ids` are sorted and unique, every source belongs to one of them, `survey_pairs` are sorted,
 unique (smaller, larger) pairs of them, the radius is finite and in
 (0, 648000] arcsec, each pair's source side has the smaller namespace and
 belongs to a declared survey pair, every separation is finite and within the
 radius, `target_epoch` is null or a finite positive Julian year, and every
-row's `evaluation_epoch_jyear` is that target epoch.
+row's `evaluation_epoch_jyear` is that target epoch. Without a target epoch it
+recomputes every separation. Every failure is a `ReleaseError`.
 
 ## Candidate scope and association alternatives
 

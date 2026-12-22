@@ -353,7 +353,7 @@ def test_release_verification_rejects_tampering_and_escaped_paths(tmp_path):
         verify_observation_release(path)
     manifest["sources"][0]["inventory_path"] = "../external.parquet"
     (path / "manifest.json").write_text(json.dumps(manifest))
-    with pytest.raises(ValueError, match="escapes"):
+    with pytest.raises(ValueError, match="inside the release directory"):
         verify_observation_release(path)
 
 

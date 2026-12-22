@@ -1,7 +1,10 @@
 """Sparse candidate releases conserve sources and explicit alternatives."""
 
+import contextlib
+import hashlib
 import json
 import math
+import shutil
 
 import polars as pl
 import pytest
@@ -327,6 +330,7 @@ def _reseal(directory, manifest):
         metadata["sha256"] = file_sha256(directory / name)
         metadata["content"] = table_digest(directory / name, omit=_OUTSIDE_IDENTITY[name])
         metadata["rows"] = pl.read_parquet(directory / name).height
+    manifest["source_count"] = manifest["files"]["sources.parquet"]["rows"]
     manifest["candidate_count"] = manifest["files"]["candidates.parquet"]["rows"]
     manifest["release_id"] = content_id(_SCHEMA, _identity(manifest))
     (directory / "manifest.json").write_text(json.dumps(manifest))
@@ -350,6 +354,140 @@ def three_survey_release(tmp_path):
     assert "score_semantics" not in manifest
     assert manifest["files"]["sources.parquet"]["sha256"].startswith("sha256:")
     return directory, json.loads((directory / "manifest.json").read_text())
+
+
+@pytest.fixture(scope="module")
+def valid_release(tmp_path_factory):
+    ra = [10.0, 50.0, 90.0]
+    sources = [_source("a", ra, [1.0] * 3), _source("b", ra, [1.0001, 1.0002, 1.0])]
+    directory = tmp_path_factory.mktemp("candidates") / "release"
+    manifest = write_candidate_release(directory, sources)
+    assert manifest["candidate_count"] == 3
+    _reseal(directory, manifest)
+    verify_candidate_release(directory)
+    return directory
+
+
+@pytest.mark.parametrize(
+    ("table", "edit", "message"),
+    [
+        ("sources", lambda t: t.reverse(), "sorted by source_id"),
+        ("sources", lambda t: pl.concat([t.head(1), t]), "sorted by source_id"),
+        (
+            "sources",
+            lambda t: pl.concat([t.head(1).with_columns(source_id=pl.lit(None, pl.String)), t]),
+            "sorted by",
+        ),
+        ("sources", lambda t: t.with_columns(native_id=pl.lit(None, pl.String)), "native ID"),
+        ("sources", lambda t: t.with_columns(dec_deg=200.0), "valid coordinates"),
+        ("sources", lambda t: t.with_columns(ra_deg=float("nan")), "valid coordinates"),
+        ("sources", lambda t: t.with_columns(ra_deg=pl.lit(None, pl.Float64)), "coordinates"),
+        (
+            "sources",
+            lambda t: t.with_columns(
+                ra_deg=pl.col("ra_deg") + 1e-6 * pl.col("release_namespace").str.contains("/a/")
+            ),
+            "sep_arcsec differs",
+        ),
+        ("sources", lambda t: t.drop("epoch_jyear"), "must have the columns"),
+        ("sources", lambda t: t.with_columns(pl.col("dec_deg").cast(pl.Float32)), "columns"),
+        ("sources", lambda t: t.with_columns(candidate_count=pl.lit(9, pl.UInt64)), "count"),
+        ("candidates", lambda t: t.reverse(), "sorted by"),
+        ("candidates", lambda t: pl.concat([t.head(1), t]), "sorted by"),
+        ("candidates", lambda t: t.with_columns(score=1.0), "must have the columns"),
+        ("candidates", lambda t: t.select(reversed(t.columns)), "must have the columns"),
+        ("candidates", lambda t: t.with_columns(sep_arcsec=0.0), "sep_arcsec differs"),
+        ("candidates", lambda t: t.with_columns(candidate_id=pl.lit("z")), "unknown candidate"),
+    ],
+)
+def test_candidate_verification_rejects_invalid_tables(
+    tmp_path, valid_release, table, edit, message
+):
+    """Every edit is resealed: hashes and identity match, the tables are wrong."""
+    from xmatcher.releases.release_io import ReleaseError
+
+    directory = tmp_path / "release"
+    shutil.copytree(valid_release, directory)
+    manifest = json.loads((directory / "manifest.json").read_text())
+    path = directory / f"{table}.parquet"
+    edit(pl.read_parquet(path)).write_parquet(path)
+    _reseal(directory, manifest)
+    with pytest.raises(ReleaseError, match=message):
+        verify_candidate_release(directory)
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda m: m.update(files=None),
+        lambda m: m.update(files=[]),
+        lambda m: m["files"].update({"sources.parquet": None}),
+        lambda m: m["files"]["sources.parquet"].pop("sha256"),
+        lambda m: m["files"]["sources.parquet"].update(rows="three"),
+        lambda m: m["files"]["sources.parquet"].update(extra=1),
+        lambda m: m.pop("parameters"),
+        lambda m: m.update(parameters=None),
+        lambda m: m.update(input_release_ids={"a": 1}),
+        lambda m: m.update(association_state="accepted"),
+        lambda m: m.update(provenance=[1]),
+        lambda m: m.update(source_count=float("nan")),
+        lambda m: m.update(schema_version="xmatch.candidates.release.v1"),
+    ],
+)
+def test_candidate_verification_names_a_malformed_manifest(three_survey_release, edit):
+    from xmatcher.releases.candidates import _SCHEMA, _identity
+    from xmatcher.releases.release_io import ReleaseError, content_id
+
+    directory, manifest = three_survey_release
+    edit(manifest)
+    # Keep the ID right where the edit leaves one to compute.
+    with contextlib.suppress(AttributeError, KeyError, ValueError):
+        manifest["release_id"] = content_id(_SCHEMA, _identity(manifest))
+    (directory / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(ReleaseError):
+        verify_candidate_release(directory)
+
+
+def test_candidate_verification_names_missing_and_unreadable_files(three_survey_release):
+    from xmatcher.releases.release_io import ReleaseError
+
+    directory, manifest = three_survey_release
+    path = directory / "candidates.parquet"
+    path.write_bytes(b"not parquet")
+    manifest["files"]["candidates.parquet"]["sha256"] = (
+        f"sha256:{hashlib.sha256(b'not parquet').hexdigest()}"
+    )
+    (directory / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(ReleaseError, match="cannot read candidates.parquet"):
+        verify_candidate_release(directory)
+    path.unlink()
+    with pytest.raises(ReleaseError, match="cannot read candidates.parquet"):
+        verify_candidate_release(directory)
+    for text in ("{", "\x00", "[]"):
+        (directory / "manifest.json").write_text(text)
+        with pytest.raises(ReleaseError, match="manifest|unsupported"):
+            verify_candidate_release(directory)
+    (directory / "manifest.json").unlink()
+    with pytest.raises(ReleaseError, match="cannot read the candidate release manifest"):
+        verify_candidate_release(directory)
+
+
+def test_recomputed_separations_hold_anywhere_on_the_sky(tmp_path):
+    """The tolerance covers the seam, both poles, wide and tiny separations."""
+    import numpy as np
+
+    rng = np.random.default_rng(4)
+    ra = np.concatenate([[359.9999999, 0.0, 180.0, 12.0], rng.uniform(0, 360, 200)])
+    dec = np.concatenate([[0.0, 90.0, -90.0, 45.0], np.degrees(np.arcsin(rng.uniform(-1, 1, 200)))])
+    near = _source(
+        "b", (ra + rng.normal(0, 1e-7, ra.size)).tolist(), np.clip(dec, -90, 90).tolist()
+    )
+    for index, radius in enumerate((1.0, 180 * 3600.0)):
+        sources = [_source("a", ra.tolist(), dec.tolist()), near]
+        # The writer verifies what it wrote.
+        manifest = write_candidate_release(tmp_path / f"{index}", sources, radius_arcsec=radius)
+        assert manifest["candidate_count"] >= ra.size
+    assert manifest["candidate_count"] == ra.size**2
 
 
 def test_candidate_identity_leaves_out_separations_and_file_bytes(three_survey_release):
@@ -377,7 +515,7 @@ def test_candidate_release_rejects_reversed_namespace_order(three_survey_release
         pl.col("source_namespace").alias("candidate_namespace"),
         "sep_arcsec",
         "evaluation_epoch_jyear",
-    ).write_parquet(directory / "candidates.parquet")
+    ).sort("source_id", "candidate_id").write_parquet(directory / "candidates.parquet")
     _reseal(directory, manifest)
     with pytest.raises(ValueError, match="sort before"):
         verify_candidate_release(directory)

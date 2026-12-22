@@ -263,6 +263,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Release writers check the provenance, metadata and mappings of every source
   before they start: a date in the provenance failed after all the matching.
   `radius_arcsec=3` and `3.0` give the same `release_id`.
+- `verify_observation_release` and `verify_candidate_release` reject repeated or
+  null IDs, impossible coordinates, unsorted candidate tables, missing or extra
+  columns, wrong separations and photometry of unknown sources, and name what is
+  wrong with a malformed manifest instead of raising `KeyError` or `TypeError`.
+  An observation release with an impossible coordinate is not written, and a NaN
+  coordinate counts as missing.
 - `write_candidate_release` defaults to a 1 GiB `memory_budget_bytes` (it was
   64 MiB), and a failed release no longer promises a resume from work it
   deleted.

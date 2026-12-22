@@ -366,6 +366,90 @@ def _hash_values(digest: Any, values: Any) -> None:
         digest.update(numbers.astype(f"<{code}").tobytes())
 
 
+def read_manifest(root: Path, schema_version: str, keys: Collection[str], what: str) -> dict:
+    """The ``manifest.json`` of a release with this schema and exactly these fields."""
+
+    def refuse(constant: str) -> None:
+        raise ValueError(f"{constant} is not JSON")
+
+    path = root / "manifest.json"
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"), parse_constant=refuse)
+    except (OSError, ValueError) as exc:
+        raise ReleaseError(f"cannot read the {what} manifest {path}: {exc}") from exc
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != schema_version:
+        raise ReleaseError(f"unsupported {what} schema")
+    if set(manifest) != set(keys):
+        raise ReleaseError(f"{what} manifest fields must be {sorted(keys)}")
+    return manifest
+
+
+def verify_table(
+    path: Path,
+    name: str,
+    columns: Mapping[str, Any],
+    *,
+    rows: object,
+    content: object,
+    sha256: object,
+    omit: Collection[str] = (),
+) -> None:
+    """Check a Parquet file's bytes, exact columns, row count and content digest."""
+    from pyarrow import ArrowException
+
+    try:
+        if file_sha256(path) != sha256:
+            raise ReleaseError(f"checksum mismatch for {name}")
+        table = pl.scan_parquet(path)
+        schema = table.collect_schema()
+        if list(schema) != list(columns) or any(
+            schema[column] != dtype for column, dtype in columns.items()
+        ):
+            raise ReleaseError(
+                f"{name} must have the columns {', '.join(columns)} with their documented "
+                f"types; got {dict(schema)}"
+            )
+        if table.select(pl.len()).collect(engine="streaming").item() != rows:
+            raise ReleaseError(f"row count mismatch for {name}")
+        if table_digest(path, omit=omit) != content:
+            raise ReleaseError(f"content digest mismatch for {name}")
+    except (OSError, pl.exceptions.PolarsError, ArrowException) as exc:
+        raise ReleaseError(f"cannot read {name}: {exc}") from exc
+
+
+def strictly_sorted(path: Path, keys: list[str]) -> bool:
+    """Whether the rows' ``keys`` strictly increase: sorted, never null, never repeated."""
+    import pyarrow.parquet as pq
+
+    first, rest = pl.col(keys[0]), keys[1:]
+    increases = first > first.shift(1)
+    same = first == first.shift(1)
+    for name in rest:
+        increases |= same & (pl.col(name) > pl.col(name).shift(1))
+        same &= pl.col(name) == pl.col(name).shift(1)
+    previous = None
+    with pq.ParquetFile(path) as table:
+        for batch in table.iter_batches(batch_size=_BLOCK_ROWS, columns=keys):
+            rows = pl.DataFrame(pl.from_arrow(batch)).select(keys)
+            if any(rows.null_count().row(0)):
+                return False
+            rows = rows if previous is None else pl.concat([previous, rows])
+            if not rows.select(increases.slice(1).all()).item():
+                return False
+            previous = rows.tail(1)
+    return True
+
+
+def off_sky() -> pl.Expr:
+    """Whether ``ra_deg``/``dec_deg`` is no sky position; null when that is unknown."""
+    return ~pl.col("ra_deg").is_finite() | ~pl.col("dec_deg").is_between(-90, 90)
+
+
+def count_rows(frame: pl.LazyFrame, condition: pl.Expr) -> int:
+    """The number of rows where ``condition`` holds or is null."""
+    return frame.select(condition.fill_null(True).sum()).collect(engine="streaming").item()
+
+
 def write_durable(path: Path, data: bytes) -> None:
     """Create ``path`` (never overwrite) with ``data`` and fsync it."""
     with path.open("xb") as handle:

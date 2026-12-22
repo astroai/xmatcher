@@ -27,29 +27,31 @@ from .release_io import (
     ReleaseError,
     canonical_json,
     content_id,
+    count_rows,
     file_sha256,
     json_object,
+    off_sky,
     publish_directory,
+    read_manifest,
+    strictly_sorted,
     table_digest,
+    verify_table,
     write_durable,
 )
 
 # v2: prefixed file checksums, no score semantics (pairs carry no score), and
 # verified namespace-order, epoch and survey-pair invariants.
 _SCHEMA = "xmatch.candidates.release.v2"
-# The source inventory columns that sources.parquet keeps (with candidate_count).
-_INVENTORY_COLUMNS = (
-    "source_id",
-    "release_namespace",
-    "native_id",
-    "native_id_type",
-    "ra_deg",
-    "dec_deg",
-    "epoch_jyear",
-)
-# A separation's last bits come from the platform's trigonometry, so the
-# identity leaves the column out and verification recomputes it.
-_OUTSIDE_IDENTITY = {"sources.parquet": (), "candidates.parquet": ("sep_arcsec",)}
+# The columns of sources.parquet: those kept of the source inventory, and the degree.
+_INVENTORY_SCHEMA = {
+    "source_id": pl.String,
+    "release_namespace": pl.String,
+    "native_id": pl.String,
+    "native_id_type": pl.String,
+    "ra_deg": pl.Float64,
+    "dec_deg": pl.Float64,
+    "epoch_jyear": pl.Float64,
+}
 _PAIR_SCHEMA = {
     "source_id": pl.String,
     "candidate_id": pl.String,
@@ -58,6 +60,14 @@ _PAIR_SCHEMA = {
     "sep_arcsec": pl.Float64,
     "evaluation_epoch_jyear": pl.Float64,
 }
+_TABLES = {
+    "sources.parquet": {**_INVENTORY_SCHEMA, "candidate_count": pl.UInt64},
+    "candidates.parquet": _PAIR_SCHEMA,
+}
+# A separation's last bits come from the platform's trigonometry, so the
+# identity leaves the column out and verification recomputes it.
+_OUTSIDE_IDENTITY = {"sources.parquet": (), "candidates.parquet": ("sep_arcsec",)}
+_SEPARATION_TOLERANCE_ARCSEC = 1e-6
 
 
 def write_candidate_release(
@@ -133,21 +143,11 @@ def write_candidate_release(
         inventories = []
         for index, (namespace, source) in enumerate(ordered):
             inventory = source_inventory(source)
-            invalid = (
-                inventory.select(
-                    (
-                        pl.col("ra_deg").is_null()
-                        | ~pl.col("ra_deg").is_finite()
-                        | pl.col("dec_deg").is_null()
-                        | ~pl.col("dec_deg").is_finite()
-                        | ~pl.col("dec_deg").is_between(-90, 90)
-                    ).sum()
+            if invalid := count_rows(inventory, off_sky()):
+                raise ReleaseError(
+                    f"{namespace} has {invalid:,} sources without valid coordinates (a finite "
+                    "right ascension and a declination within 90 degrees): remove them first"
                 )
-                .collect(engine="streaming")
-                .item()
-            )
-            if invalid:
-                raise ReleaseError(f"{namespace} contains invalid coordinates")
             motion_fields = {
                 "pm_ra_column": source.pm_ra_column,
                 "pm_dec_column": source.pm_dec_column,
@@ -161,7 +161,7 @@ def write_candidate_release(
             # inventory; the match input and sources.parquet both read it.
             hashed = scratch / f"inventory-{index}.parquet"
             inventory.select(
-                *_INVENTORY_COLUMNS,
+                *_INVENTORY_SCHEMA,
                 *[
                     pl.col("native").struct.field(name).alias(motion_aliases[key])
                     for key, name in motion_fields.items()
@@ -169,7 +169,7 @@ def write_candidate_release(
                 ],
             ).sink_parquet(hashed, engine="streaming")
             validate_source_inventory(hashed)
-            inventories.append(pl.scan_parquet(hashed).select(_INVENTORY_COLUMNS))
+            inventories.append(pl.scan_parquet(hashed).select(*_INVENTORY_SCHEMA))
             path = scratch / f"input-{index}.parquet"
             pl.scan_parquet(hashed).select(
                 "source_id",
@@ -351,53 +351,73 @@ def _verified_parameters(manifest: dict) -> tuple[float, float | None, list[tupl
     return float(radius), epoch, pairs
 
 
+def _separation_arcsec(ra1: str, dec1: str, ra2: str, dec2: str) -> pl.Expr:
+    """Great-circle separation of two positions in degrees (Vincenty's formula)."""
+    delta = (pl.col(ra2) - pl.col(ra1)).radians()
+    lat1, lat2 = pl.col(dec1).radians(), pl.col(dec2).radians()
+    east = lat2.cos() * delta.sin()
+    north = lat1.cos() * lat2.sin() - lat1.sin() * lat2.cos() * delta.cos()
+    along = lat1.sin() * lat2.sin() + lat1.cos() * lat2.cos() * delta.cos()
+    return pl.arctan2((east**2 + north**2).sqrt(), along).degrees() * 3600.0
+
+
 def verify_candidate_release(directory: str | Path) -> dict:
     """Verify a candidate release's payload and its documented invariants.
 
-    Checks the file hashes and row counts, the content identity, the
-    parameters (finite radius, a null or finite positive target epoch, survey
-    pairs drawn from the input namespaces), endpoint referential integrity,
-    that every pair's source side has the lexicographically smaller namespace
-    and belongs to a declared survey pair, and that every row's
-    ``evaluation_epoch_jyear`` is the release's target epoch.
+    Checks the file checksums, exact columns, row counts and content digests,
+    the content identity, the parameters (finite radius, a null or finite
+    positive target epoch, survey pairs drawn from the input namespaces), that
+    both tables are sorted without null or repeated IDs, source coordinates,
+    endpoint referential integrity, that every pair's source side has the
+    lexicographically smaller namespace and belongs to a declared survey pair,
+    and that every row's ``evaluation_epoch_jyear`` is the release's target
+    epoch. Without a target epoch every separation is recomputed. Raises
+    :class:`~xmatcher.releases.release_io.ReleaseError`.
     """
     root = Path(directory)
-    manifest = json.loads((root / "manifest.json").read_text())
-    if not isinstance(manifest, dict) or manifest.get("schema_version") != _SCHEMA:
-        raise ReleaseError("unsupported candidate release schema")
-    if set(manifest) != _MANIFEST_KEYS:
-        raise ReleaseError(f"candidate release manifest fields must be {sorted(_MANIFEST_KEYS)}")
-    if set(manifest["files"]) != {"sources.parquet", "candidates.parquet"}:
-        raise ReleaseError("unexpected candidate release files")
-    for name, metadata in manifest["files"].items():
-        if file_sha256(root / name) != metadata["sha256"]:
-            raise ReleaseError(f"checksum mismatch for {name}")
-        if table_digest(root / name, omit=_OUTSIDE_IDENTITY[name]) != metadata["content"]:
-            raise ReleaseError(f"content digest mismatch for {name}")
-        if (
-            pl.scan_parquet(root / name).select(pl.len()).collect(engine="streaming").item()
-            != metadata["rows"]
-        ):
-            raise ReleaseError(f"row count mismatch for {name}")
+    manifest = read_manifest(root, _SCHEMA, _MANIFEST_KEYS, "candidate release")
+    files = manifest["files"]
+    if (
+        not isinstance(files, dict)
+        or set(files) != set(_TABLES)
+        or any(
+            not isinstance(entry, dict) or set(entry) != {"content", "rows", "sha256"}
+            for entry in files.values()
+        )
+    ):
+        raise ReleaseError(
+            f"candidate release files must be {sorted(_TABLES)}, each with content, rows and sha256"
+        )
+    for name, columns in _TABLES.items():
+        verify_table(root / name, name, columns, omit=_OUTSIDE_IDENTITY[name], **files[name])
     if manifest["release_id"] != content_id(_SCHEMA, _identity(manifest)):
         raise ReleaseError("candidate release manifest identity mismatch")
     if (
-        manifest["source_count"] != manifest["files"]["sources.parquet"]["rows"]
-        or manifest["candidate_count"] != manifest["files"]["candidates.parquet"]["rows"]
+        manifest["source_count"] != files["sources.parquet"]["rows"]
+        or manifest["candidate_count"] != files["candidates.parquet"]["rows"]
     ):
         raise ReleaseError("candidate release summary count mismatch")
+    if manifest["association_state"] != "unevaluated_candidates":
+        raise ReleaseError("association_state must be 'unevaluated_candidates'")
+    if not isinstance(manifest["provenance"], dict):
+        raise ReleaseError("provenance must be an object")
     radius, target_epoch, survey_pairs = _verified_parameters(manifest)
+    if not strictly_sorted(root / "sources.parquet", ["source_id"]):
+        raise ReleaseError("sources.parquet must be sorted by source_id, each present once")
+    if not strictly_sorted(root / "candidates.parquet", ["source_id", "candidate_id"]):
+        raise ReleaseError(
+            "candidates.parquet must be sorted by (source_id, candidate_id), each pair present once"
+        )
     sources, pairs = (
         pl.scan_parquet(root / "sources.parquet"),
         pl.scan_parquet(root / "candidates.parquet"),
     )
-    if (
-        sources.filter(~pl.col("release_namespace").is_in(manifest["input_release_ids"]))
-        .select(pl.len())
-        .collect(engine="streaming")
-        .item()
-    ):
+    if count_rows(sources, pl.col("native_id").is_null() | pl.col("native_id_type").is_null()):
+        raise ReleaseError("candidate release source has no native ID")
+    if count_rows(sources, ~pl.col("release_namespace").is_in(manifest["input_release_ids"])):
         raise ReleaseError("candidate release source outside input_release_ids")
+    if count_rows(sources, off_sky()):
+        raise ReleaseError("candidate release source without valid coordinates")
     endpoints = pl.concat(
         [pairs.select("source_id"), pairs.select(pl.col("candidate_id").alias("source_id"))]
     )
@@ -409,13 +429,20 @@ def verify_candidate_release(directory: str | Path) -> dict:
     ):
         raise ReleaseError("unknown candidate release endpoint")
     joined = pairs.join(
-        sources.select("source_id", pl.col("release_namespace").alias("_actual_source")),
+        sources.select(
+            "source_id",
+            pl.col("release_namespace").alias("_actual_source"),
+            pl.col("ra_deg").alias("_source_ra"),
+            pl.col("dec_deg").alias("_source_dec"),
+        ),
         on="source_id",
         how="left",
     ).join(
         sources.select(
             pl.col("source_id").alias("candidate_id"),
             pl.col("release_namespace").alias("_actual_candidate"),
+            pl.col("ra_deg").alias("_candidate_ra"),
+            pl.col("dec_deg").alias("_candidate_dec"),
         ),
         on="candidate_id",
         how="left",
@@ -441,6 +468,13 @@ def verify_candidate_release(directory: str | Path) -> dict:
     )
     if invalid:
         raise ReleaseError("invalid candidate separation or endpoint namespace")
+    if target_epoch is None:
+        expected = _separation_arcsec(
+            "_source_ra", "_source_dec", "_candidate_ra", "_candidate_dec"
+        )
+        difference = (pl.col("sep_arcsec") - expected).abs()
+        if count_rows(joined, difference > _SEPARATION_TOLERANCE_ARCSEC):
+            raise ReleaseError("sep_arcsec differs from the separation of the source positions")
     if (
         pairs.select((pl.col("source_namespace") >= pl.col("candidate_namespace")).any())
         .collect(engine="streaming")
@@ -465,12 +499,6 @@ def verify_candidate_release(directory: str | Path) -> dict:
     wrong_epoch = epoch.is_not_null() if target_epoch is None else epoch.ne_missing(target_epoch)
     if pairs.select(wrong_epoch.any()).collect(engine="streaming").item():
         raise ReleaseError("evaluation_epoch_jyear differs from the release target_epoch")
-    if (
-        pairs.select(pl.struct("source_id", "candidate_id").is_duplicated().any())
-        .collect(engine="streaming")
-        .item()
-    ):
-        raise ReleaseError("duplicate candidate endpoint pair")
     counts = endpoints.group_by("source_id").agg(pl.len().cast(pl.UInt64).alias("_actual_count"))
     invalid_count = (
         sources.join(counts, on="source_id", how="left")
