@@ -17,13 +17,13 @@ from pathlib import Path
 
 import polars as pl
 
-from .exceptions import CrossMatchError
-from .io_utils import FrameLike, to_lazy
-from .matchers import MatchSpec
-from .out_of_core import match_to_output
+from ..exceptions import CrossMatchError
+from ..io_utils import FrameLike, to_lazy
+from ..matchers import MatchSpec
+from ..out_of_core import match_to_output
+from ..request import MatchRequest
+from ..sources import CatalogueSource
 from .release_io import canonical_json, content_id, file_sha256, publish_directory, write_durable
-from .request import MatchRequest
-from .sources import CatalogueSource
 
 # v2: prefixed file checksums, no score semantics (pairs carry no score), and
 # verified namespace-order, epoch and survey-pair invariants.

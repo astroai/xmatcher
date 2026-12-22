@@ -303,6 +303,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   is unchanged, and `CrossMatch.close()` closes its resolver's sessions. The
   `sync`, `list`, `describe`, `discover`, `search`, `adopt`, `project-hats`,
   `export-hats`, `completion` and `doctor` commands load only a resolver.
+- **Breaking:** the release modules are the subpackage `xmatcher.releases`:
+  `xmatcher.releases.observations`, `.candidates`, `.association` and
+  `.release_io` (they were `xmatcher.observations` and so on). Their eleven
+  names, such as `write_candidate_release` and `source_inventory`, are no
+  longer exported from `xmatcher`: import them from their module.
+  [docs/releases.md](docs/releases.md) says what each publishes.
 - HATS works with hats 0.12 and later: the `hats`, `hats-ray` and `all`
   extras and the Pixi environment require `hats>=0.12`, with no upper bound.
   The HATS writer (`ray-union`, `ray-anchor`, `write_hats`, mirrored

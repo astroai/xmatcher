@@ -31,17 +31,6 @@ _EXPORTS = {
     "SideOverrides": "request",
     "fill_missing_motion": "motion",
     "epoch_candidates": "epoch_window",
-    "source_inventory": "observations",
-    "namespaced_source_id": "observations",
-    "normalize_photometry": "observations",
-    "normalize_property_evidence": "observations",
-    "required_observation_columns": "observations",
-    "validate_source_inventory": "observations",
-    "write_observation_release": "observations",
-    "verify_observation_release": "observations",
-    "write_candidate_release": "candidates",
-    "verify_candidate_release": "candidates",
-    "normalize_candidate_hypotheses": "candidates",
     "CrossMatchError": "exceptions",
     "ConfigError": "exceptions",
     "ReadOnlyRootError": "exceptions",
@@ -78,17 +67,6 @@ __all__ = [
     "SideOverrides",
     "fill_missing_motion",
     "epoch_candidates",
-    "source_inventory",
-    "namespaced_source_id",
-    "normalize_photometry",
-    "normalize_property_evidence",
-    "required_observation_columns",
-    "validate_source_inventory",
-    "write_observation_release",
-    "verify_observation_release",
-    "write_candidate_release",
-    "verify_candidate_release",
-    "normalize_candidate_hypotheses",
     "CrossMatchError",
     "ConfigError",
     "ReadOnlyRootError",
@@ -132,11 +110,6 @@ def __dir__() -> list[str]:
 
 
 if TYPE_CHECKING:
-    from .candidates import (
-        normalize_candidate_hypotheses,
-        verify_candidate_release,
-        write_candidate_release,
-    )
     from .crossmatch import CrossMatch
     from .epoch_window import epoch_candidates
     from .exceptions import (
@@ -162,16 +135,6 @@ if TYPE_CHECKING:
     )
     from .matchers import MatchSpec
     from .motion import fill_missing_motion
-    from .observations import (
-        namespaced_source_id,
-        normalize_photometry,
-        normalize_property_evidence,
-        required_observation_columns,
-        source_inventory,
-        validate_source_inventory,
-        verify_observation_release,
-        write_observation_release,
-    )
     from .repair_hats import (
         deduplicate_hats_tree,
         fix_acl_public,

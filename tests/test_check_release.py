@@ -187,7 +187,7 @@ def test_sdist_accepts_declared_sources_and_generated_metadata(tmp_path):
 
 def test_wheel_integrity_checks_still_run_under_python_optimized_mode(tmp_path):
     path = _wheel_path(tmp_path)
-    _wheel(path, corrupt=f"{_project()['name']}/association.py")
+    _wheel(path, corrupt=f"{_project()['name']}/releases/association.py")
 
     result = subprocess.run(
         [

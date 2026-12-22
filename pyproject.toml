@@ -105,7 +105,8 @@ ignore-words-list = "aas,anc,fof,hav,nd,ned"
 skip = "*.ipynb,pyproject.toml,*.json,pixi.lock,paper/*.cls"
 
 [tool.setuptools.package-data]
-"xmatcher" = ["*.yaml", "fixtures/*.json"]
+"xmatcher" = ["*.yaml"]
+"xmatcher.releases" = ["fixtures/*.json"]
 
 [tool.pytest.ini_options]
 # Register custom markers so pytest doesn't emit "unknown marker" warnings.

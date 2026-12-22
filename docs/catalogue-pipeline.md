@@ -1,5 +1,7 @@
 # Source-preserving catalogue and latent-model pipeline
 
+Part of [Publishing releases](releases.md).
+
 The catalogue foundation publishes measurements and sparse candidate pairs.
 Source association, scientific acceptance, and property-label selection remain
 explicit. An outer union preserves observations; it does not prove their identity.
@@ -14,7 +16,9 @@ flux, uncertainties, limit conventions, times, methods, and raw property evidenc
 products; matching defaults are not a complete observation selection.
 
 ```python
-from xmatcher import CatalogueResolver, write_observation_release, write_candidate_release
+from xmatcher import CatalogueResolver
+from xmatcher.releases.candidates import write_candidate_release
+from xmatcher.releases.observations import write_observation_release
 
 resolver = CatalogueResolver()
 sources = [
@@ -118,7 +122,7 @@ validates declared frames instead of comparing incompatible coordinates.
 
 ```python
 import polars as pl
-from xmatcher import normalize_candidate_hypotheses
+from xmatcher.releases.candidates import normalize_candidate_hypotheses
 
 sources = pl.scan_parquet("releases/candidates-1/sources.parquet")
 pairs = pl.scan_parquet("releases/candidates-1/candidates.parquet")

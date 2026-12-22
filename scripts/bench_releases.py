@@ -40,7 +40,7 @@ import numpy as np
 import polars as pl
 
 from xmatcher import CatalogueResolver
-from xmatcher.association import (
+from xmatcher.releases.association import (
     AssociationDecision,
     AssociationProvenance,
     AssociationRecord,
@@ -52,8 +52,8 @@ from xmatcher.association import (
     write_association_component_release,
     write_association_release,
 )
-from xmatcher.candidates import write_candidate_release
-from xmatcher.observations import (
+from xmatcher.releases.candidates import write_candidate_release
+from xmatcher.releases.observations import (
     normalize_photometry,
     source_inventory,
     verify_observation_release,

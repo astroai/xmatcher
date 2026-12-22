@@ -1,6 +1,8 @@
 # Source and measurement releases
 
-`xmatcher.observations` builds lazy, source-preserving measurement tables. It
+Part of [Publishing releases](releases.md).
+
+`xmatcher.releases.observations` builds lazy, source-preserving measurement tables. It
 records supplied conventions and upstream evidence; it does not choose physical
 counterparts, adopt conflicting properties, or infer limits from missing data.
 
@@ -16,7 +18,7 @@ as authoritative IDs.
 ```python
 import polars as pl
 from xmatcher import CatalogueResolver
-from xmatcher.observations import (
+from xmatcher.releases.observations import (
     normalize_photometry,
     normalize_property_evidence,
     source_inventory,

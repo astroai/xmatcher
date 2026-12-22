@@ -20,7 +20,7 @@ import polars as pl
 import pytest
 
 from xmatcher import CatalogueResolver
-from xmatcher.association import (
+from xmatcher.releases.association import (
     AssociationComponentMember,
     AssociationDecision,
     AssociationMemberEquivalence,
@@ -34,8 +34,8 @@ from xmatcher.association import (
     write_association_member_equivalence_release,
     write_association_release,
 )
-from xmatcher.candidates import write_candidate_release
-from xmatcher.observations import write_observation_release
+from xmatcher.releases.candidates import write_candidate_release
+from xmatcher.releases.observations import write_observation_release
 from xmatcher.sources import CatalogueSource
 
 # The Parquet writer whose bytes the literal file checksums below pin.

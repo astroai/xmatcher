@@ -15,7 +15,8 @@ from typing import Any
 
 import polars as pl
 
-from .astro_utils import epoch_jyear_expr
+from ..astro_utils import epoch_jyear_expr
+from ..sources import CatalogueSource
 from .release_io import (
     DistinctKeys,
     canonical_json,
@@ -26,7 +27,6 @@ from .release_io import (
     sha256_hex,
     write_durable,
 )
-from .sources import CatalogueSource
 
 # Persisted v1 wire names stay fixed across the package rename to preserve IDs.
 # v2 releases are content-addressed (v1 took a caller-chosen release_id).
@@ -635,7 +635,7 @@ def validate_source_inventory(path: str | Path) -> None:
 
     The column is read in Arrow batches; up to two million IDs are checked in
     memory, and larger inventories are hash-partitioned into temporary spill
-    files beside ``path`` (see :class:`~xmatcher.release_io.DistinctKeys`).
+    files beside ``path`` (see :class:`~xmatcher.releases.release_io.DistinctKeys`).
     """
     import pyarrow.parquet as pq
 

@@ -6,7 +6,7 @@ import math
 import polars as pl
 import pytest
 
-from xmatcher.candidates import (
+from xmatcher.releases.candidates import (
     normalize_candidate_hypotheses,
     verify_candidate_release,
     write_candidate_release,
@@ -320,8 +320,8 @@ def test_candidate_release_leaves_no_lock_after_a_failed_build(tmp_path):
 
 def _reseal(directory, manifest):
     """Re-record file hashes and the content identity after an edit."""
-    from xmatcher.candidates import _SCHEMA, _identity
-    from xmatcher.release_io import content_id, file_sha256
+    from xmatcher.releases.candidates import _SCHEMA, _identity
+    from xmatcher.releases.release_io import content_id, file_sha256
 
     for name, metadata in manifest["files"].items():
         metadata["sha256"] = file_sha256(directory / name)
@@ -483,7 +483,7 @@ def test_candidate_validation_failure_does_not_publish(tmp_path, monkeypatch):
     def reject(_):
         raise ValueError("invalid proposed release")
 
-    monkeypatch.setattr("xmatcher.candidates.verify_candidate_release", reject)
+    monkeypatch.setattr("xmatcher.releases.candidates.verify_candidate_release", reject)
     with pytest.raises(ValueError, match="invalid proposed release"):
         write_candidate_release(tmp_path / "release", [_source("one", [0.0], [0.0])])
     assert not (tmp_path / "release").exists()
@@ -545,7 +545,7 @@ def test_target_epoch_spill_rejects_missing_motion_instead_of_assuming_stationar
 
 def test_candidate_release_hashes_each_source_id_once(tmp_path, monkeypatch):
     # Before: the match input and sources.parquet each hashed every ID again.
-    import xmatcher.observations as observations
+    import xmatcher.releases.observations as observations
 
     hashed: list[int] = []
     original = observations.sha256_hex

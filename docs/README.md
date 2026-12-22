@@ -63,8 +63,10 @@ flowchart LR
   CANFAR or other cluster, authenticate, get software onto the workers, check
   them before the first task, and pace their tasks.
 
-## Data contracts
+## Publishing releases (advanced)
 
+- [Overview](releases.md): what `xmatcher.releases` publishes, and which guide
+  to read.
 - [Association contract v1](association-v1.md): the normative layout and
   identity rules of `xmatch.association.v1` releases.
 - [Source and measurement releases](observations.md): measurement ledgers,

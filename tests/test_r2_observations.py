@@ -9,7 +9,7 @@ import polars as pl
 import pytest
 
 from xmatcher import CatalogueResolver
-from xmatcher.observations import (
+from xmatcher.releases.observations import (
     _digest,
     namespaced_source_id,
     normalize_photometry,
@@ -136,7 +136,7 @@ def test_release_verification_detects_shard_tampering(tmp_path) -> None:
 
 
 def _count_hashed(monkeypatch) -> list[int]:
-    import xmatcher.observations as observations
+    import xmatcher.releases.observations as observations
 
     hashed: list[int] = []
     original = observations.sha256_hex
@@ -190,8 +190,8 @@ def test_text_ids_with_python_whitespace_are_refused() -> None:
 
 
 def test_inventory_validation_spills_and_still_finds_repeats(tmp_path, monkeypatch) -> None:
-    from xmatcher import release_io
-    from xmatcher.observations import validate_source_inventory
+    from xmatcher.releases import release_io
+    from xmatcher.releases.observations import validate_source_inventory
 
     path = tmp_path / "inventory.parquet"
     ids = [f"xmatch.source.v1:{index:064x}" for index in range(5000)]

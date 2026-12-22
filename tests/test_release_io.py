@@ -9,7 +9,7 @@ import os
 import polars as pl
 import pytest
 
-from xmatcher.release_io import content_id, file_sha256, is_sha256_hex, publish_directory
+from xmatcher.releases.release_io import content_id, file_sha256, is_sha256_hex, publish_directory
 from xmatcher.sources import CatalogueSource
 
 _HEX = "0123456789abcdef" * 4
@@ -34,7 +34,7 @@ def test_sha256_hex_is_strict(text, valid):
 
 @pytest.mark.parametrize("bad", [_HEX[:-3] + "a_a", _HEX.upper(), " " + _HEX[1:]])
 def test_association_digests_reject_non_hex_spellings(bad):
-    from xmatcher.association import (
+    from xmatcher.releases.association import (
         ASSOCIATION_RELEASE_SCHEMA_VERSION,
         _content_id,
         _sha256,
@@ -124,7 +124,7 @@ def _observation_source() -> CatalogueSource:
 
 
 def test_observation_release_identity_is_derived_from_content(tmp_path):
-    from xmatcher.observations import (
+    from xmatcher.releases.observations import (
         OBSERVATION_RELEASE_SCHEMA_VERSION,
         verify_observation_release,
         write_observation_release,
@@ -149,7 +149,7 @@ def test_observation_release_identity_is_derived_from_content(tmp_path):
 
 
 def test_observation_release_detects_rerecorded_checksums(tmp_path):
-    from xmatcher.observations import verify_observation_release, write_observation_release
+    from xmatcher.releases.observations import verify_observation_release, write_observation_release
 
     target = tmp_path / "release"
     manifest = write_observation_release(target, [_observation_source()], provenance={})
@@ -175,7 +175,7 @@ def test_observation_release_detects_rerecorded_checksums(tmp_path):
 @pytest.mark.parametrize(("bucket_rows", "fanout"), [(1 << 21, 64), (40, 4), (5, 2)])
 @pytest.mark.parametrize("repeat", [None, "k517", "k3"])
 def test_distinct_keys_find_a_repeat_held_or_spilled(tmp_path, bucket_rows, fanout, repeat):
-    from xmatcher.release_io import DistinctKeys
+    from xmatcher.releases.release_io import DistinctKeys
 
     with DistinctKeys(tmp_path, bucket_rows=bucket_rows, fanout=fanout) as keys:
         for start in range(0, 1000, 100):
@@ -190,7 +190,7 @@ def test_distinct_keys_find_a_repeat_held_or_spilled(tmp_path, bucket_rows, fano
 
 
 def test_distinct_keys_end_on_one_key_repeated_beyond_the_bucket(tmp_path):
-    from xmatcher.release_io import DistinctKeys
+    from xmatcher.releases.release_io import DistinctKeys
 
     with DistinctKeys(tmp_path, bucket_rows=3, fanout=2) as keys:
         for _ in range(20):
@@ -200,7 +200,7 @@ def test_distinct_keys_end_on_one_key_repeated_beyond_the_bucket(tmp_path):
 
 
 def test_json_text_spells_identifiers_like_json_dumps():
-    from xmatcher.release_io import json_text
+    from xmatcher.releases.release_io import json_text
 
     values = ["abc", 'q"x', "x\\y", "é", "中文", "tab\tid", "a b", "~!", "e\U0001f600", "nul\x00"]
     assert json_text(pl.Series(values), "id").to_list() == [json.dumps(v) for v in values]
@@ -215,9 +215,26 @@ def test_json_text_spells_identifiers_like_json_dumps():
 def test_sha256_hex_hashes_utf8_bytes():
     import hashlib
 
-    from xmatcher.release_io import sha256_hex
+    from xmatcher.releases.release_io import sha256_hex
 
     values = ["", "a", "é", '["x","y"]']
     assert sha256_hex(pl.Series(values)).to_list() == [
         hashlib.sha256(value.encode()).hexdigest() for value in values
     ]
+
+
+def test_release_modules_live_only_in_their_subpackage():
+    import importlib
+
+    import xmatcher
+
+    for module, name in (
+        ("observations", "write_observation_release"),
+        ("candidates", "write_candidate_release"),
+        ("association", "write_association_release"),
+        ("release_io", "publish_directory"),
+    ):
+        assert hasattr(importlib.import_module(f"xmatcher.releases.{module}"), name)
+        assert name not in xmatcher.__all__ and not hasattr(xmatcher, name)
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module(f"xmatcher.{module}")
