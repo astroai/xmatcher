@@ -41,15 +41,20 @@ from .astro_utils import (
 )
 from .exceptions import CrossMatchError, InputError, OptionError
 from .matchers import (
-    _RIGHT_SUFFIX,
-    PMATCH_COLUMN,
     _validate_coordinate_frames,
     id_join,
     match_columns,
     sky_match,
 )
-from .request import MatchRequest, MatchSpec, check_match_params
+from .request import MatchRequest, MatchSpec, _parse_columns, check_match_params
 from .resolver import CatalogueResolver, FrameInput
+from .results import (
+    PMATCH_COLUMN,
+    RIGHT_SUFFIX,
+    filter_pairs,
+    pair_columns,
+    result_names,
+)
 from .side_options import SIDE_SOURCE_OPTIONS
 from .sources import CatalogueSource, is_remote_hats_uri
 
@@ -338,24 +343,6 @@ def _merge_cones(
     return pl.concat(kept, how="vertical_relaxed")
 
 
-def _mark_member(lf: pl.LazyFrame, ra_column: str, k: int) -> pl.LazyFrame:
-    """Append catalogue ``k`` to ``_src_cats`` on the rows it contributed to.
-
-    Inputs have finite positions, so a row holds catalogue ``k`` exactly when
-    that catalogue's RA column is not null.
-    """
-    present = pl.col(ra_column).is_not_null()
-    tags = pl.col("_src_cats")
-    return lf.with_columns(
-        pl.when(present & tags.is_not_null())
-        .then(tags + f"+{k}")
-        .when(present)
-        .then(pl.lit(str(k)))
-        .otherwise(tags)
-        .alias("_src_cats")
-    )
-
-
 # Joins that keep rows without a catalogue-1 match, whose catalogue-1
 # position is therefore null.
 _JOINS_WITH_RIGHT_ONLY_ROWS = capabilities.FULL_OUTER_JOINS | {"all2", "2not1"}
@@ -412,40 +399,52 @@ def _is_hats_output(output_file: str | Path) -> bool:
     return Path(str(output_file).rstrip("/")).suffix.lower() == ".hats"
 
 
-def _joined_column_name(
-    schema_names: set[str],
-    original: str,
-    suffix: str,
-    added: set[str] | None = None,
-) -> str | None:
-    """Resolve a right-hand catalogue's column name inside a chained result.
+def _source_columns(src: CatalogueSource) -> list[str]:
+    """The columns of a local catalogue or HATS tree."""
+    if src.is_local:
+        return src.columns()
+    from .hats_export import scan_hats  # noqa: PLC0415
 
-    ``_rename_right`` suffixes *only* the columns that collide with the
-    accumulator's, so a survey whose coordinate columns are named differently
-    from the first catalogue's keeps its own name (``RAJ2000``, ``ra_icrs``,
-    …).  Chained matching has to look up the name the result actually carries
-    instead of assuming ``f"{first_catalogue_name}{suffix}"``.
+    return scan_hats(src).collect_schema().names()
 
-    ``added`` (the names the last match step contributed) is the unambiguous
-    source when the pre-step schema is known; otherwise the suffixed name is
-    preferred and the plain name is the fallback.
-    """
-    suffixed = f"{original}{suffix}"
-    repeated = f"{suffixed}{suffix}"
-    if added:
-        if original in added:
-            return original
-        candidates = [name for name in added if name == suffixed or name.startswith(repeated)]
-        if candidates:
-            return min(candidates, key=len)
-    if suffixed in schema_names:
-        return suffixed
-    repeated_names = sorted(name for name in schema_names if name.startswith(repeated))
-    if repeated_names:
-        return repeated_names[0]
-    if original in schema_names:
-        return original
-    return None
+
+def _regions_around(
+    src: CatalogueSource, spec: MatchSpec, around: Iterable[CatalogueSource]
+) -> list[tuple[float, float, float]]:
+    """The cones of ``src`` a match with the sources ``around`` can reach."""
+    regions: list[tuple[float, float, float]] = []
+    names = []
+    for local in around:
+        names.append(local.name)
+        ra_column, dec_column = _position_columns(local)
+        if local.is_local:
+            rows = local.lazy()
+        else:
+            from .hats_export import scan_hats  # noqa: PLC0415
+
+            rows = scan_hats(local)
+        ra, dec = (
+            np.asarray(values, dtype=float) for values in coord_arrays(rows, ra_column, dec_column)
+        )
+        placed = np.isfinite(ra) & np.isfinite(dec)
+        if not placed.any():
+            continue
+        # radius_arcsec caps every matcher's pair separation (skyerr and
+        # skyellipse included); epoch matching adds how far rows can move.
+        halo = spec.radius_arcsec
+        if spec.target_epoch is not None or spec.pairwise_epochs:
+            halo += _motion_halo_arcsec(src, local, rows, spec)
+        regions += _remote_regions(ra[placed], dec[placed], halo)
+    if not regions:
+        raise CrossMatchError(
+            f"Downloading remote catalogue '{src.name}' needs a region: "
+            + (
+                f"'{', '.join(names)}' has no rows with a position."
+                if names
+                else "give ra, dec and radius_deg."
+            )
+        )
+    return regions
 
 
 def _angsep_deg(ra1: float, dec1: float, ra2: float, dec2: float) -> float:
@@ -935,45 +934,16 @@ class CrossMatch:
             sources, target_epoch=req.spec.target_epoch, id_join=req.id_join
         )
 
-        first_src = sources[0]
         n_total = len(sources)
-
-        # Ensure first source is local.
-        if not first_src.is_local and first_src.access_method in ("tap", "cds_xmatch"):
-            downloaded = self._download_remote(first_src, req, prefix="1", progress_cb=progress_cb)
-            first_src = first_src.with_frame(downloaded.lazy())
-            sources[0] = first_src
-        elif first_src.access_method == "hats" and not first_src.is_local:
-            from . import hats_native
-
-            first_src = first_src.with_frame(hats_native.load_hats_all(first_src).lazy())
-            sources[0] = first_src
-
-        # Download or load remaining sources.
-        for i, src in enumerate(sources):
-            if i == 0:
-                continue
-            if src.access_method == "hats" and not src.is_local:
-                from . import hats_native
-
-                sources[i] = src.with_frame(hats_native.load_hats_all(src).lazy())
-                continue
-            if src.is_local:
-                continue
-            downloaded = self._download_remote(
-                src,
-                req,
-                prefix=str(i + 1),
-                region_from=first_src.lazy(),
-                local=first_src,
-                progress_cb=progress_cb,
-            )
-            sources[i] = src.with_frame(downloaded.lazy())
+        # A bundle can chain through any catalogue: remote rows near any of them count.
+        sources = self._local_sources(
+            sources, req, around_all=True, load_hats=True, progress_cb=progress_cb
+        )
 
         frames = [s.lazy().collect() for s in sources]
         orig_cols = [list(f.columns) for f in frames]
         if req.spec.target_epoch is not None:
-            from .alignment import align_to_epoch
+            from .alignment import align_to_epoch, epoch_source
 
             frames = [
                 align_to_epoch(
@@ -987,8 +957,11 @@ class CrossMatch:
                 )
                 for frame, source in zip(frames, sources, strict=True)
             ]
+            matched_sources = [epoch_source(source) for source in sources]
+        else:
+            matched_sources = sources
 
-        for frame, source in zip(frames, sources, strict=True):
+        for frame, source in zip(frames, matched_sources, strict=True):
             require_finite_coordinates(
                 frame[source.ra_column or "ra"].to_numpy(),
                 frame[source.dec_column or "dec"].to_numpy(),
@@ -1021,8 +994,8 @@ class CrossMatch:
                     l_idx, r_idx, _ = ray_zone_match(
                         frames[i],
                         frames[j],
-                        sources[i],
-                        sources[j],
+                        matched_sources[i],
+                        matched_sources[j],
                         replace(req.spec, find="all"),
                     )
                 else:
@@ -1031,8 +1004,8 @@ class CrossMatch:
                     l_idx, r_idx, _ = _matchers._local_match(
                         frames[i],
                         frames[j],
-                        sources[i],
-                        sources[j],
+                        matched_sources[i],
+                        matched_sources[j],
                         replace(req.spec, find="all"),
                     )
                 edge_from.append(offsets[i] + np.asarray(l_idx, dtype=np.int64))
@@ -1158,7 +1131,7 @@ class CrossMatch:
                 ra_column=p_ra_col,
                 dec_column=p_dec_col,
                 hats_threshold=hats_threshold,
-                epoch=req.spec.target_epoch,
+                epoch=sources[0].epoch,
             )
             return None
         return result
@@ -1644,167 +1617,75 @@ class CrossMatch:
             sources, target_epoch=req.spec.target_epoch, id_join=req.id_join
         )
 
-        first_src = sources[0]
-        n_total = len(sources)
-
-        # Ensure first source is local.
-        if not first_src.is_local and first_src.access_method in ("tap", "cds_xmatch"):
-            downloaded = self._download_remote(first_src, req, prefix="1", progress_cb=progress_cb)
-            first_src = first_src.with_frame(downloaded.lazy())
-            sources[0] = first_src
-
-        hats_threshold = params.pop("hats_threshold", 100_000)
-
-        # Download remote sources beyond the first two.
-        for i, src in enumerate(sources):
-            if src.is_local or src.access_method == "hats":
-                continue
-            if i <= 1:
-                continue
-            downloaded = self._download_remote(
-                src,
-                req,
-                prefix=str(i + 1),
-                region_from=first_src.lazy(),
-                local=first_src,
-                progress_cb=progress_cb,
-            )
-            sources[i] = src.with_frame(downloaded.lazy())
-
-        first_ra, first_dec = _position_columns(first_src)
-
-        # First pair.
-        accum_lf = self._dispatch(sources[0], sources[1], req, progress_cb=progress_cb)
-        pair_cols = set(accum_lf.collect_schema().names())
-        # The result-side names of catalogue 2's coordinate columns: only
-        # suffixes when they collide with catalogue 1's names.
-        kept_cols = set(sources[0].columns()) if sources[0].is_local else set()
-        pair_added = (pair_cols - kept_cols) if kept_cols else None
-        second_ra, second_dec = _position_columns(sources[1])
-        prev_ra = _joined_column_name(pair_cols, second_ra, "_2", pair_added)
-        prev_dec = _joined_column_name(pair_cols, second_dec, "_2", pair_added)
-        if prev_ra is None or prev_dec is None:
-            if union_match:
-                raise CrossMatchError(
-                    f"Could not locate catalogue '{sources[1].name}' coordinate columns "
-                    "in the match result; name them with ra_column_2/dec_column_2."
-                )
-            logger.debug(
-                "catalogue '%s' coordinate columns not found in the pair result; "
-                "later steps will not re-position its rows",
-                sources[1].name,
-            )
-        # Later catalogues' result-side positions: a HATS output of an outer
-        # join partitions on the first non-null one per row.
-        union_positions: list[tuple[str, str]] = []
-        if prev_ra is not None and prev_dec is not None:
-            union_positions.append((prev_ra, prev_dec))
-        if union_match:
-            accum_lf = accum_lf.with_columns(pl.lit(None, dtype=pl.String).alias("_src_cats"))
-            accum_lf = _mark_member(accum_lf, first_ra, 1)
-            accum_lf = _mark_member(accum_lf, prev_ra, 2)
-
-        # Remaining catalogues.
-        for i in range(2, n_total):
-            right_src = sources[i]
-            suffix = f"_{i + 1}"
-
-            # Coalesce spatial columns for unmatched rows.  ``prev_ra``/``prev_dec``
-            # are the result-side names of the catalogue added by the previous
-            # step, whatever they happen to be called.
-            accum_cols = set(accum_lf.collect_schema().names())
-            if i == 2:
-                ra_candidates = [first_ra, prev_ra]
-                dec_candidates = [first_dec, prev_dec]
-            else:
-                ra_candidates = ["_accum_ra", prev_ra]
-                dec_candidates = ["_accum_dec", prev_dec]
-
-            ra_present = [c for c in ra_candidates if c and c in accum_cols]
-            dec_present = [c for c in dec_candidates if c and c in accum_cols]
-            if ra_present:
-                accum_lf = accum_lf.with_columns(
-                    pl.coalesce([pl.col(c) for c in ra_present]).alias("_accum_ra")
-                )
-            if dec_present:
-                accum_lf = accum_lf.with_columns(
-                    pl.coalesce([pl.col(c) for c in dec_present]).alias("_accum_dec")
-                )
-
-            # The accumulator is an in-memory frame, even when catalogue 1 was a
-            # HATS tree: a HATS step must match it, not re-read catalogue 1.
-            accum_src = replace(
-                first_src,
-                ra_column="_accum_ra",
-                dec_column="_accum_dec",
-                # Every member position was already aligned on entry to the
-                # accumulator: it stands at the target epoch.  Original
-                # epoch/PM fields are input measurements.
-                epoch=req.spec.target_epoch
-                if req.spec.target_epoch is not None
-                else first_src.epoch,
-                epoch_column=None if req.spec.target_epoch is not None else first_src.epoch_column,
-                pm_ra_column=None,
-                pm_dec_column=None,
-                access_method=None,
-                is_local=True,
-                path=None,
-                _frame=accum_lf,
-            )
-            # columns_1/columns_2 project catalogues 1 and 2, already in the
-            # accumulator; later steps read the accumulator and catalogue i whole.
-            step_req = replace(
-                req,
-                side1=replace(req.side1, columns=None),
-                side2=replace(req.side2, columns=None),
-            )
-            if req.id_join:
-                step_req = replace(step_req, id_column_2=right_src.id_column)
-            accum_lf = self._dispatch(
-                accum_src, right_src, step_req, right_suffix=suffix, progress_cb=progress_cb
-            )
-
-            step_cols = set(accum_lf.collect_schema().names())
-            step_added = step_cols - accum_cols
-            right_ra, right_dec = _position_columns(right_src)
-            rN_ra_in_result = _joined_column_name(step_cols, right_ra, suffix, step_added)
-            rN_dec_in_result = _joined_column_name(step_cols, right_dec, suffix, step_added)
-            if rN_ra_in_result is None or rN_dec_in_result is None:
-                if union_match:
-                    raise CrossMatchError(
-                        f"Could not locate catalogue '{right_src.name}' coordinate columns "
-                        "in the match result; name them with ra_column_<n>/dec_column_<n> "
-                        "for that catalogue."
-                    )
-                logger.debug(
-                    "catalogue '%s' coordinate columns not found in the result; "
-                    "later steps will not re-position its rows",
-                    right_src.name,
-                )
-            else:
-                union_positions.append((rN_ra_in_result, rN_dec_in_result))
-
-            if union_match:
-                accum_lf = _mark_member(accum_lf, rN_ra_in_result, i + 1)
-
-            prev_ra, prev_dec = rN_ra_in_result, rN_dec_in_result
-
+        columns = [
+            _parse_columns(params.get(f"columns_{i}"), f"columns_{i}")
+            for i in range(1, len(sources) + 1)
+        ]
+        keep_all = union_match or req.spec.join_type in capabilities.FULL_OUTER_JOINS
+        sources = self._local_sources(
+            sources, req, columns=columns, around_all=keep_all, progress_cb=progress_cb
+        )
+        result, positions = self._chain(sources, req, params, members=union_match)
         if output_file:
             io_utils.write_frame(
-                accum_lf,
+                result,
                 output_file,
-                ra_column=first_ra,
-                dec_column=first_dec,
-                hats_threshold=hats_threshold,
-                epoch=req.spec.target_epoch,
-                fallback_positions=(
-                    union_positions
-                    if union_match or req.spec.join_type in _JOINS_WITH_RIGHT_ONLY_ROWS
-                    else ()
-                ),
+                ra_column=_position_columns(sources[0])[0],
+                dec_column=_position_columns(sources[0])[1],
+                hats_threshold=params.get("hats_threshold", 100_000),
+                epoch=None if keep_all else sources[0].epoch,
+                fallback_positions=positions if keep_all else (),
             )
             return None
-        return accum_lf if lazy else accum_lf.collect()
+        return result.lazy() if lazy else result
+
+    def _chain(
+        self,
+        sources: list[CatalogueSource],
+        req: MatchRequest,
+        params: dict[str, Any],
+        *,
+        members: bool,
+    ) -> tuple[pl.DataFrame, list[tuple[str, str]]]:
+        """Match catalogue 1 against each later one in turn (:mod:`xmatcher.chain`).
+
+        Returns the rows, and the coordinate columns of the later catalogues.
+        With three or more catalogues ``filter_expr`` selects rows of the
+        final result, whose columns it can all name.
+        """
+        from .chain import AccumulatedRows  # noqa: PLC0415
+
+        filter_expr = req.spec.filter_expr if len(sources) > 2 else None
+        spec = replace(req.spec, filter_expr=None) if filter_expr else req.spec
+        first = sources[0]
+        if first.access_method == "hats" and not first.is_local:
+            from .hats_native import load_hats_all  # noqa: PLC0415
+
+            ra, dec = _position_columns(first)
+            first = replace(
+                first.with_frame(load_hats_all(first).lazy()), ra_column=ra, dec_column=dec
+            )
+        id_column = (req.id_column_1 or first.id_column) if req.id_join else None
+        rows = AccumulatedRows(first.lazy().collect(), first, spec, id_column=id_column)
+        for k, src in enumerate(sources[1:], start=2):
+            if not src.is_local:
+                ra, dec = _position_columns(src)
+                src = replace(src, ra_column=ra, dec_column=dec)
+            step = replace(
+                req,
+                spec=spec,
+                side1=replace(req.side1, columns=None),
+                side2=replace(req.side2, columns=None),
+                id_column_1=id_column,
+                id_column_2=params.get(f"id_column_{k}") or src.id_column,
+            )
+            right = rows.next(src)
+            result = self._match(rows.source, right, step, right_suffix=f"_{k}").collect()
+            rows.join(result, src, _source_columns(src), last=k == len(sources))
+        result = rows.finished(members_column="_src_cats" if members else None)
+        if filter_expr:
+            result = result[filter_pairs(result, filter_expr)]
+        return result, rows.coordinates
 
     def nway_match(
         self,
@@ -1965,33 +1846,20 @@ class CrossMatch:
         pm_prior = bool(params.get("pm_prior", False))
         pm_prior_magnitude_column = params.get("pm_prior_magnitude_column")
         _validate_coordinate_frames(sources, target_epoch=target_epoch)
-        for i, src in enumerate(sources):
-            if not src.is_local:
-                if src.access_method in ("tap", "cds_xmatch"):
-                    req = MatchRequest._from_checked_params(
-                        catalogues[0],
-                        catalogues[0],  # dummy cat1/cat2
-                        ra=params.get("ra"),
-                        dec=params.get("dec"),
-                        radius_deg=params.get("radius_deg"),
-                        radius_arcsec=radius_arcsec,
-                        target_epoch=target_epoch,
-                        probabilistic=True,
-                    )
-                    downloaded = self._download_remote(
-                        src, req, prefix=str(i + 1), progress_cb=progress_cb
-                    )
-                    src = src.with_frame(downloaded.lazy())
-                elif src.access_method == "hats":
-                    from . import hats_native
-
-                    src = src.with_frame(hats_native.load_hats_all(src).lazy())
-                else:
-                    raise CrossMatchError(
-                        f"Catalogue {i + 1} ('{src.name}') is not local; "
-                        f"N-way association requires local or downloadable catalogues."
-                    )
-            sources[i] = src
+        req = MatchRequest._from_checked_params(
+            catalogues[0],
+            catalogues[1],
+            ra=params.get("ra"),
+            dec=params.get("dec"),
+            radius_deg=params.get("radius_deg"),
+            radius_arcsec=radius_arcsec,
+            target_epoch=target_epoch,
+            probabilistic=True,
+        )
+        sources = self._local_sources(
+            sources, req, load_hats=True, progress_cb=progress_cb, purpose="N-way association"
+        )
+        catalogue_epoch, positions = sources[0].epoch, _position_columns(sources[0])
 
         frames = [s.lazy().collect() for s in sources]
 
@@ -2009,6 +1877,7 @@ class CrossMatch:
                 )
                 for frame, source in zip(frames, sources, strict=True)
             ]
+            sources = [_alignment.epoch_source(source) for source in sources]
 
         for frame, source in zip(frames, sources, strict=True):
             require_finite_coordinates(
@@ -2054,10 +1923,10 @@ class CrossMatch:
             io_utils.write_frame(
                 result,
                 output_file,
-                ra_column=sources[0].ra_column or "ra",
-                dec_column=sources[0].dec_column or "dec",
+                ra_column=positions[0],
+                dec_column=positions[1],
                 hats_threshold=hats_threshold,
-                epoch=None if target_epoch is None else float(target_epoch),
+                epoch=catalogue_epoch,
             )
             return None
         return result
@@ -2103,32 +1972,37 @@ class CrossMatch:
         elif req.memory_budget_bytes is not None:
             capabilities.require("non-local", capabilities.request_features(req))
 
-        result_lf = self._dispatch(src1, src2, req, progress_cb=progress_cb)
-
-        if req.output_file:
-            ra1, dec1 = _position_columns(src1)
-            fallback: list[tuple[str, str]] = []
+        result_lf = self._service_side(src1, src2, req)
+        fallback: list[tuple[str, str]] = []
+        if result_lf is None:
+            src1, src2 = self._local_sources(
+                [src1, src2],
+                req,
+                columns=[req.side1.columns, req.side2.columns],
+                progress_cb=progress_cb,
+            )
+            result_lf = self._match(src1, src2, req)
             if (
-                _is_hats_output(req.output_file)
+                req.output_file
+                and _is_hats_output(req.output_file)
                 and req.spec.join_type in _JOINS_WITH_RIGHT_ONLY_ROWS
             ):
-                # Rows found only in catalogue 2 have a null catalogue-1
-                # position; partition those on catalogue 2's.
-                names = set(result_lf.collect_schema().names())
-                ra2_src, dec2_src = _position_columns(src2)
-                added = names - set(src1.columns()) if src1.is_local else None
-                ra2 = _joined_column_name(names, ra2_src, "_2", added)
-                dec2 = _joined_column_name(names, dec2_src, "_2", added)
-                if ra2 is not None and dec2 is not None and (ra2, dec2) != (ra1, dec1):
-                    fallback.append((ra2, dec2))
+                # Rows found only in catalogue 2 are placed by its position.
+                _, names = result_names(
+                    _source_columns(src1), _source_columns(src2), pair_columns(req.spec)
+                )
+                ra2, dec2 = (names.get(name, name) for name in _position_columns(src2))
+                fallback.append((ra2, dec2))
+        if req.output_file:
+            ra1, dec1 = _position_columns(src2 if req.spec.join_type == "2not1" else src1)
             io_utils.write_frame(
                 result_lf,
                 req.output_file,
                 ra_column=ra1,
                 dec_column=dec1,
                 hats_threshold=hats_threshold,
-                fallback_positions=fallback,
-                epoch=req.spec.target_epoch,
+                fallback_positions=() if req.spec.join_type == "2not1" else fallback,
+                epoch=None if fallback else src1.epoch,
             )
             return None
         return result_lf if req.lazy else result_lf.collect()
@@ -2149,7 +2023,8 @@ class CrossMatch:
             if spill_required(req, src1, src2):
                 return "spill"
         hats = (src1.access_method == "hats", src2.access_method == "hats")
-        if any(hats) and not req.id_join:
+        tables = any(src.access_method in ("tap", "cds_xmatch") for src in (src1, src2))
+        if any(hats) and not (req.id_join or tables):
             return "hats-native"
         # An id join scans HATS inputs as local frames.
         local1, local2 = src1.is_local or hats[0], src2.is_local or hats[1]
@@ -2163,93 +2038,148 @@ class CrossMatch:
         return "tap-self-join" if _tap_self_join(src1, src2, req) else "download"
 
     # ----------------------------------------------------------------- dispatch
-    def _dispatch(
+    def _local_sources(
         self,
-        src1: CatalogueSource,
-        src2: CatalogueSource,
+        sources: list[CatalogueSource],
         req: MatchRequest,
         *,
-        right_suffix: str = _RIGHT_SUFFIX,
+        columns: list[list[str] | None] | None = None,
+        around_all: bool = False,
+        load_hats: bool = False,
+        purpose: str = "matching",
         progress_cb: Callable[[str], None] | None = None,
-    ) -> pl.LazyFrame:
+    ) -> list[CatalogueSource]:
+        """``sources`` as local frames (with only ``columns``) or local HATS trees.
+
+        A remote table is downloaded over ``req.ra``/``dec``/``radius_deg``,
+        or around the local catalogues: catalogue 1 when it is local, and
+        every local one with ``around_all`` (a union keeps the sources near
+        any of them). HATS trees stay trees, matched pixel by pixel, unless
+        ``load_hats`` or an ID join needs their rows.
+        """
+        columns = columns or [None] * len(sources)
+        local = [src for src in sources if src.is_local or src.access_method == "hats"]
+        around = local if around_all or sources[0] not in local else local[:1]
+        out = []
+        for side, (src, names) in enumerate(zip(sources, columns, strict=True), start=1):
+            keep: tuple[str, ...] = ()
+            if req.id_join:
+                key = {1: req.id_column_1, 2: req.id_column_2}.get(side) or src.id_column
+                keep = (key,) if key else ()
+            if src.is_local:
+                rows = _project(src.lazy(), src, names, req.spec, side=min(side, 2) - 1, keep=keep)
+                src = src.with_frame(rows)
+            elif src.access_method == "hats":
+                capabilities.require("hats-input", {"columns": bool(names)})
+                if req.id_join:
+                    from .hats_export import scan_hats  # noqa: PLC0415
+
+                    src = replace(src.with_frame(scan_hats(src)), access_method=None)
+                elif load_hats:
+                    from .hats_native import load_hats_all  # noqa: PLC0415
+
+                    ra, dec = _position_columns(src)
+                    src = replace(
+                        src.with_frame(load_hats_all(src).lazy()),
+                        access_method=None,
+                        ra_column=ra,
+                        dec_column=dec,
+                    )
+            elif src.access_method in ("tap", "cds_xmatch"):
+                downloaded = self._download_remote(
+                    src, req, side=side, columns=names, around=around, progress_cb=progress_cb
+                )
+                src = src.with_frame(downloaded.lazy())
+            else:
+                raise CrossMatchError(
+                    f"Catalogue {side} ('{src.name}') is not local; {purpose} needs local or "
+                    "downloadable catalogues."
+                )
+            out.append(src)
+        return out
+
+    def _service_side(
+        self, src1: CatalogueSource, src2: CatalogueSource, req: MatchRequest
+    ) -> pl.LazyFrame | None:
+        """The match run by the remote service, or ``None`` when the rows must be downloaded.
+
+        CDS XMatch matches a local catalogue with a VizieR table, and one TAP
+        service joins two of its tables. An explicit engine, or a request the
+        service cannot honour, downloads the rows instead.
+        """
         _validate_coordinate_frames(
             [src1, src2],
             target_epoch=req.spec.target_epoch,
             id_join=req.id_join,
             pairwise_epochs=req.spec.pairwise_epochs,
         )
-        if req.id_join and (src1.access_method == "hats" or src2.access_method == "hats"):
-            from .hats_export import scan_hats
+        if src1.is_local != src2.is_local:
+            local, remote = (src1, src2) if src1.is_local else (src2, src1)
+            if remote.access_method == "cds_xmatch" and _service_side_match(
+                req, "cds-server", report=True
+            ):
+                from .remote_cds import cds_xmatch_local_remote
 
-            if src1.access_method == "hats":
-                src1 = replace(src1.with_frame(scan_hats(src1)), access_method=None)
-            if src2.access_method == "hats":
-                src2 = replace(src2.with_frame(scan_hats(src2)), access_method=None)
-        if src1.access_method == "hats" or src2.access_method == "hats":
+                return cds_xmatch_local_remote(
+                    local, remote, local.lazy(), req.spec, local_first=src1.is_local
+                ).lazy()
+        elif _tap_self_join(src1, src2, req, report=True):
+            from .remote_tap import tap_self_join
+
+            auth_session = self.catalogues.auth_config.get_auth_session(src1.archive)
+            return tap_self_join(src1, src2, req.spec, auth_session=auth_session).lazy()
+        return None
+
+    def _match(
+        self,
+        src1: CatalogueSource,
+        src2: CatalogueSource,
+        req: MatchRequest,
+        *,
+        right_suffix: str = RIGHT_SUFFIX,
+    ) -> pl.LazyFrame:
+        """Match two catalogues of :meth:`_local_sources`."""
+        _validate_coordinate_frames(
+            [src1, src2],
+            target_epoch=req.spec.target_epoch,
+            id_join=req.id_join,
+            pairwise_epochs=req.spec.pairwise_epochs,
+        )
+        if req.id_join:
+            id1, id2 = req.id_column_1 or src1.id_column, req.id_column_2 or src2.id_column
+            if not id1 or not id2:
+                side, src = (1, src1) if not id1 else (2, src2)
+                raise InputError(
+                    f"The ID column of '{src.name}' is unknown: set id_column_{side}.",
+                    source=src.name,
+                )
+            return id_join(
+                src1.lazy(),
+                src2.lazy(),
+                id1,
+                id2,
+                req.spec.join_type,
+                right_suffix,
+                filter_expr=req.spec.filter_expr,
+                names=(src1.name, src2.name),
+            )
+        if "hats" in (src1.access_method, src2.access_method):
             from . import hats_native
 
-            capabilities.require(
-                "hats-input", {"columns": bool(req.side1.columns or req.side2.columns)}
-            )
-            lf1 = src1.lazy() if src1.is_local else None
-            lf2 = src2.lazy() if src2.is_local else None
             return hats_native.hats_native_crossmatch(
                 src1,
                 src2,
                 req.spec,
                 engine=req.engine,
-                local_lf1=lf1,
-                local_lf2=lf2,
+                local_lf1=src1.lazy() if src1.is_local else None,
+                local_lf2=src2.lazy() if src2.is_local else None,
                 right_suffix=right_suffix,
             ).lazy()
-
-        if src1.is_local and src2.is_local:
-            return self._local_match(
-                src1, src2, src1.lazy(), src2.lazy(), req, right_suffix=right_suffix
-            )
-
-        if src1.is_local != src2.is_local:
-            return self._local_vs_remote(src1, src2, req, progress_cb=progress_cb)
-
-        return self._remote_vs_remote(src1, src2, req, progress_cb=progress_cb)
-
-    def _id_columns(self, src1: CatalogueSource, src2: CatalogueSource, req: MatchRequest):
-        if not req.id_join:
-            return None
-        id1 = req.id_column_1 or src1.id_column
-        id2 = req.id_column_2 or src2.id_column
-        if not id1 or not id2:
-            raise CrossMatchError(
-                "ID join requested but id columns are unknown. Provide id_column_1 and id_column_2."
-            )
-        return id1, id2
-
-    def _local_match(
-        self,
-        src1: CatalogueSource,
-        src2: CatalogueSource,
-        lf1: pl.LazyFrame,
-        lf2: pl.LazyFrame,
-        req: MatchRequest,
-        *,
-        right_suffix: str = _RIGHT_SUFFIX,
-    ) -> pl.LazyFrame:
-        _validate_coordinate_frames(
-            [src1, src2],
-            target_epoch=req.spec.target_epoch,
-            id_join=req.id_join,
-            pairwise_epochs=req.spec.pairwise_epochs,
-        )
-        ids = self._id_columns(src1, src2, req)
-        lf1 = _project(lf1, src1, req.side1.columns, req.spec, side=0, keep=ids[:1] if ids else ())
-        lf2 = _project(lf2, src2, req.side2.columns, req.spec, side=1, keep=ids[1:] if ids else ())
-        if ids:
-            return id_join(lf1, lf2, ids[0], ids[1], req.spec.join_type, suffix=right_suffix)
         return sky_match(
             src1,
             src2,
-            lf1,
-            lf2,
+            src1.lazy(),
+            src2.lazy(),
             req.spec,
             engine=req.engine,
             stilts_cmd_base=self.stilts_cmd_base,
@@ -2258,100 +2188,28 @@ class CrossMatch:
             right_suffix=right_suffix,
         )
 
-    def _local_vs_remote(
-        self,
-        src1: CatalogueSource,
-        src2: CatalogueSource,
-        req: MatchRequest,
-        *,
-        progress_cb: Callable[[str], None] | None = None,
-    ) -> pl.LazyFrame:
-        local, remote = (src1, src2) if src1.is_local else (src2, src1)
-        local_lf = local.lazy()
-        remote_prefix = "2" if src1.is_local else "1"
-
-        # The server-side join is an optimisation: an explicit local engine,
-        # or a request it cannot honour, downloads the rows instead.
-        if remote.access_method == "cds_xmatch" and _service_side_match(
-            req, "cds-server", report=True
-        ):
-            from .remote_cds import cds_xmatch_local_remote
-
-            result = cds_xmatch_local_remote(
-                local, remote, local_lf, req.spec, local_first=src1.is_local
-            )
-            return result.lazy()
-
-        remote_lf = self._download_remote(
-            remote,
-            req,
-            prefix=remote_prefix,
-            region_from=local_lf,
-            local=local,
-            progress_cb=progress_cb,
-        ).lazy()
-        downloaded = remote.with_frame(remote_lf)
-        new1 = src1 if src1.is_local else downloaded
-        new2 = downloaded if src1.is_local else src2
-        return self._local_match(new1, new2, new1.lazy(), new2.lazy(), req)
-
-    def _remote_vs_remote(
-        self,
-        src1: CatalogueSource,
-        src2: CatalogueSource,
-        req: MatchRequest,
-        *,
-        progress_cb: Callable[[str], None] | None = None,
-    ) -> pl.LazyFrame:
-        if _tap_self_join(src1, src2, req, report=True):
-            from .remote_tap import tap_self_join
-
-            auth_session = self.catalogues.auth_config.get_auth_session(src1.archive)
-            return tap_self_join(src1, src2, req.spec, auth_session=auth_session).lazy()
-
-        lf1 = self._download_remote(src1, req, prefix="1", progress_cb=progress_cb).lazy()
-        lf2 = self._download_remote(src2, req, prefix="2", progress_cb=progress_cb).lazy()
-        new1 = src1.with_frame(lf1)
-        new2 = src2.with_frame(lf2)
-        return self._local_match(new1, new2, lf1, lf2, req)
-
     def _download_remote(
         self,
         src: CatalogueSource,
         req: MatchRequest,
         *,
-        prefix: str,
-        region_from=None,
-        local=None,
+        side: int,
+        columns: list[str] | None = None,
+        around: Iterable[CatalogueSource] = (),
         progress_cb: Callable[[str], None] | None = None,
     ) -> pl.DataFrame:
-        """Download what a match against ``src`` needs from its remote service.
+        """Download what a match against ``src``, catalogue ``side``, needs.
 
-        The region is ``req.ra``/``dec``/``radius_deg``, or, with
-        ``region_from`` (the local catalogue), cones around its sources plus
-        the match radius (:func:`_remote_regions`), each row kept once.
+        The region is ``req.ra``/``dec``/``radius_deg``, or cones around the
+        local catalogues ``around`` plus the match radius
+        (:func:`_remote_regions`), each row kept once.
         """
         explicit = (req.ra, req.dec, req.radius_deg)
         regions: list[tuple[float, float, float]]
         if None not in explicit:
             regions = [(float(req.ra), float(req.dec), float(req.radius_deg))]  # type: ignore[arg-type]
-        elif region_from is not None and local is not None and local.ra_column and local.dec_column:
-            ra_arr, dec_arr = coord_arrays(region_from, local.ra_column, local.dec_column)
-            if ra_arr.size == 0:
-                raise CrossMatchError(f"The local catalogue '{local.name}' has no rows.")
-            # radius_arcsec caps every matcher's pair separation (skyerr and
-            # skyellipse included); epoch matching adds how far rows can move.
-            halo = req.spec.radius_arcsec
-            if req.spec.target_epoch is not None or req.spec.pairwise_epochs:
-                halo += _motion_halo_arcsec(src, local, region_from, req.spec)
-            regions = _remote_regions(
-                np.asarray(ra_arr, dtype=float), np.asarray(dec_arr, dtype=float), halo
-            )
         else:
-            raise CrossMatchError(
-                f"Downloading remote catalogue '{src.name}' needs a region "
-                f"(provide ra/dec and radius_deg)."
-            )
+            regions = _regions_around(src, req.spec, around)
         for ra, dec, radius_deg in regions:
             require_finite_coordinates([ra], [dec], label="remote region")
             if not np.isfinite(radius_deg) or not 0.0 < radius_deg <= 180.0:
@@ -2359,16 +2217,11 @@ class CrossMatch:
         if src.access_method not in ("tap", "cds_xmatch", "hats"):
             raise CrossMatchError(f"Cannot download from access method '{src.access_method}'.")
 
-        columns = (
-            req.side1.columns if prefix == "1" else req.side2.columns if prefix == "2" else None
-        )
         # A projection keeps every column the match reads; with no requested
         # or default projection, SELECT * already includes them.
         projection = columns if columns is not None else src.default_columns
         if projection is not None:
-            from .matchers import match_columns
-
-            required = list(match_columns(src, req.spec, side=0 if prefix == "1" else 1))
+            required = list(match_columns(src, req.spec, side=min(side, 2) - 1))
             if req.id_join and src.id_column:
                 required.append(src.id_column)
             if src.astrometric_covariance_columns and (

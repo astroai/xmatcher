@@ -16,10 +16,10 @@ import numpy as np
 import polars as pl
 
 from . import _torchsky
-from .alignment import _EPOCH_SIGMA, _PM_DRIFT_COLUMN, _PROPAGATED_COV_PREFIX
+from .alignment import drop_epoch_columns
 from .exceptions import CrossMatchError
-from .matchers import LOG_LR_COLUMN, PMATCH_COLUMN, SEP_COLUMN
 from .positions import _pos_covariance, _pos_sigma_arcsec, _ts_tensor
+from .results import LOG_LR_COLUMN, PMATCH_COLUMN, SEP_COLUMN, result_names
 from .scoring import _lr_photometric_term
 from .sources import CatalogueSource
 
@@ -325,8 +325,7 @@ def build_nway_frame(
             f"find must be one of {sorted(_NWAY_FIND_MODES)} for N-way association, got {find!r}"
         )
     n_cats = len(frames)
-    prefixes = (_PM_DRIFT_COLUMN, _PROPAGATED_COV_PREFIX, _EPOCH_SIGMA)
-    frames = [f.drop([c for c in f.columns if c.startswith(prefixes)]) for f in frames]
+    frames = [drop_epoch_columns(frame) for frame in frames]
     mem = assoc.members
     keep = (mem[:, 1:] >= 0).any(axis=1)
     if find == "best":
@@ -355,7 +354,10 @@ def build_nway_frame(
 
     row_key = "__xmatcher_nway_row"
     parts: list[pl.DataFrame] = []
-    seen_columns: set[str] = set()
+    added = [f"{SEP_COLUMN}_{c + 1}" for c in range(1, n_cats)]
+    added += [score_column, LOG_LR_COLUMN, NWAY_P_ANY_COLUMN, NWAY_BEST_COLUMN]
+    names, _ = result_names(frames[0].columns, [], added)
+    seen_columns: set[str] = set(added)
     for i, frame in enumerate(frames):
         indexed = frame.with_row_index(row_key).with_columns(pl.col(row_key).cast(pl.Int64))
         part = (
@@ -364,20 +366,14 @@ def build_nway_frame(
             .drop(row_key)
         )
         if i:
-            renames = {}
-            for column in part.columns:
-                name = column
-                while name in seen_columns:
-                    name += f"_{i + 1}"
-                seen_columns.add(name)
-                renames[column] = name
-            part = part.rename(renames)
+            _, names = result_names(seen_columns, part.columns, (), f"_{i + 1}")
+        part = part.rename(names)
         seen_columns.update(part.columns)
         parts.append(part)
     result = parts[0].hstack([s for part in parts[1:] for s in part.get_columns()])
     extra_columns = [
-        pl.Series(f"{SEP_COLUMN}_{c + 1}", sep[:, c - 1], dtype=pl.Float64).fill_nan(None)
-        for c in range(1, n_cats)
+        pl.Series(name, sep[:, i], dtype=pl.Float64).fill_nan(None)
+        for i, name in enumerate(added[: n_cats - 1])
     ]
     extra_columns += [
         pl.Series(score_column, post, dtype=pl.Float64).fill_nan(None),

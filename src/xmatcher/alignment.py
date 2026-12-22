@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import math
+from dataclasses import replace
 from typing import overload
 
 import numpy as np
@@ -23,15 +24,28 @@ from .sources import ASTROMETRIC_COVARIANCE_KEYS, CatalogueSource, position_erro
 
 logger = logging.getLogger(__name__)
 
-_PROPAGATED_COV_EE = "_propagated_cov_ee_arcsec2"
-_PROPAGATED_COV_NN = "_propagated_cov_nn_arcsec2"
-_PROPAGATED_COV_EN = "_propagated_cov_en_arcsec2"
-_PROPAGATED_COV_PREFIX = "_propagated_cov_"
-_EPOCH_SIGMA = "_xmatcher_spill_epoch_sigma"
-_PM_DRIFT_COLUMN = "_pm_drift_arcsec"
+# The columns the alignment adds. The catalogue's own columns keep their values.
+_EPOCH_PREFIX = "_xmatcher_epoch_"
+_EPOCH_RA = f"{_EPOCH_PREFIX}ra"
+_EPOCH_DEC = f"{_EPOCH_PREFIX}dec"
+_EPOCH_SIGMA = f"{_EPOCH_PREFIX}sigma"
+_PM_DRIFT_COLUMN = f"{_EPOCH_PREFIX}drift_arcsec"
+_PROPAGATED_COV_EE = f"{_EPOCH_PREFIX}cov_ee_arcsec2"
+_PROPAGATED_COV_NN = f"{_EPOCH_PREFIX}cov_nn_arcsec2"
+_PROPAGATED_COV_EN = f"{_EPOCH_PREFIX}cov_en_arcsec2"
 _PROPAGATED_COLUMNS = (_PROPAGATED_COV_EE, _PROPAGATED_COV_NN, _PROPAGATED_COV_EN)
-# Rows aligned by ``align_to_epoch`` carry their epoch here while they are moved.
-_ALIGN_EPOCH = "_xmatcher_align_epoch"
+# Each row's own epoch, while its position is moved.
+_ALIGN_EPOCH = f"{_EPOCH_PREFIX}own"
+
+
+def drop_epoch_columns(frame: pl.DataFrame) -> pl.DataFrame:
+    """``frame`` without the columns :func:`align_to_epoch` adds."""
+    return frame.drop([name for name in frame.columns if name.startswith(_EPOCH_PREFIX)])
+
+
+def epoch_source(src: CatalogueSource) -> CatalogueSource:
+    """``src`` with its position in the columns :func:`align_to_epoch` adds."""
+    return replace(src, ra_column=_EPOCH_RA, dec_column=_EPOCH_DEC)
 
 
 # --------------------------------------------------------------------------- #
@@ -467,7 +481,9 @@ def align_to_epoch(
     ``ray-union`` and ``ray-anchor`` all move positions here, so they agree
     row for row.  Its epochs and motions are checked in one pass first.  A
     ``DataFrame`` is moved at once; a ``LazyFrame`` stays lazy and streams,
-    each batch moved in turn.  Row order, schema and identity are kept.
+    each batch moved in turn.  Row order and the catalogue's columns are kept:
+    the moved position is added in ``_EPOCH_RA``/``_EPOCH_DEC``, which
+    :func:`epoch_source` names as the position to match on.
 
     A row with finite proper motion and an epoch moves (in 6D where parallax
     and radial velocity are complete).  A row of a dated catalogue without an
@@ -507,7 +523,10 @@ def align_to_epoch(
     assert src.ra_column and src.dec_column
     strict = matcher == "skyerr"
     eager = isinstance(frame, pl.DataFrame)
-    lf = frame.lazy().with_columns(pl.col(src.ra_column, src.dec_column).cast(pl.Float64))
+    lf = frame.lazy().with_columns(
+        pl.col(src.ra_column).cast(pl.Float64).alias(_EPOCH_RA),
+        pl.col(src.dec_column).cast(pl.Float64).alias(_EPOCH_DEC),
+    )
     if strict:
         lf = lf.with_columns(_sigma_expr(src, _EPOCH_SIGMA))
     has_motion = bool(src.pm_ra_column and src.pm_dec_column)
@@ -610,7 +629,9 @@ def align_to_epoch(
     def align(batch: pl.DataFrame) -> pl.DataFrame:
         epochs = batch[_ALIGN_EPOCH].to_numpy().astype(float)
         dated_rows = np.isfinite(epochs)
-        away_rows = dated_rows & (epochs != target)
+        ra = batch[_EPOCH_RA].to_numpy().copy()
+        dec = batch[_EPOCH_DEC].to_numpy().copy()
+        away_rows = dated_rows & (epochs != target) & np.isfinite(ra) & np.isfinite(dec)
         if has_motion:
             assert src.pm_ra_column and src.pm_dec_column
             moving_rows = away_rows & (
@@ -620,8 +641,6 @@ def align_to_epoch(
         else:
             moving_rows = np.zeros(batch.height, dtype=bool)
         drift_rows = away_rows & ~moving_rows if pm_prior else np.zeros(batch.height, bool)
-        ra = batch[src.ra_column].to_numpy().copy()
-        dec = batch[src.dec_column].to_numpy().copy()
         sigma = batch[_EPOCH_SIGMA].to_numpy().astype(float).copy() if strict else None
         cov = np.full((batch.height, 2, 2), np.nan) if transported else None
         if moving_rows.any():
@@ -643,7 +662,7 @@ def align_to_epoch(
                 sigma[moving_rows] = _epoch_sigma(moved_cov, src)
             elif cov is not None and moved_cov is not None:
                 cov[moving_rows] = moved_cov
-        columns = [pl.Series(src.ra_column, ra), pl.Series(src.dec_column, dec)]
+        columns = [pl.Series(_EPOCH_RA, ra), pl.Series(_EPOCH_DEC, dec)]
         if drift_rows.any() or (drifting and not strict):
             drift = np.zeros(batch.height)
             drift[drift_rows] = _pm_drift_arcsec(

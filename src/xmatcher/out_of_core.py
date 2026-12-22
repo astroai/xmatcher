@@ -17,11 +17,10 @@ import numpy as np
 import polars as pl
 
 from . import capabilities, io_utils
-from .alignment import _EPOCH_SIGMA, _validate_sigma, align_to_epoch
+from .alignment import _EPOCH_PREFIX, _EPOCH_SIGMA, _validate_sigma, align_to_epoch, epoch_source
 from .exceptions import CrossMatchError
 from .matchers import (
     MatchSpec,
-    _right_column_renames,
     _validate_coordinate_frames,
     match_columns,
     require_error_columns,
@@ -29,6 +28,7 @@ from .matchers import (
 )
 from .positions import _pos_sigma_values
 from .request import MatchRequest, SideOverrides
+from .results import result_names
 from .sources import CatalogueSource
 
 logger = logging.getLogger(__name__)
@@ -41,6 +41,8 @@ _LEFT_SIGMA = f"{_INTERNAL_PREFIX}left_sigma"
 _RIGHT_SIGMA = f"{_INTERNAL_PREFIX}right_sigma"
 _RANK = f"{_INTERNAL_PREFIX}rank"
 _RESULT_GROUP = f"{_INTERNAL_PREFIX}result_group"
+# The zone of the rows without a position: never matched, kept by outer joins.
+_NO_POSITION = -1
 _SUPPORTED_INPUT_SUFFIXES = {".csv", ".parquet"}
 _SUPPORTED_OUTPUT_SUFFIXES = {".csv", ".parquet", ".hats"}
 _MIN_BUDGET = 1024
@@ -241,6 +243,9 @@ def match_to_output(
         candidates_dir.mkdir(exist_ok=True)
 
         effective_spec, left_lf, right_lf, max_halo_arcsec = _prepare_inputs(req, src1, src2)
+        catalogue1, catalogue2 = src1, src2
+        if effective_spec.target_epoch is not None:
+            src1, src2 = epoch_source(src1), epoch_source(src2)
         left_count = left_lf.select(pl.len()).collect(engine="streaming").item()
         right_count = right_lf.select(pl.len()).collect(engine="streaming").item()
         report("Bounded-memory match: partitioning the inputs")
@@ -258,8 +263,10 @@ def match_to_output(
                 _checkpointed(target.with_name(f"{target.name}.done"), stage)
 
         if left_count and right_count:
-            left_zones = _zone_paths(left_dir)
-            right_zones = _zone_paths(right_dir)
+            left_zones, right_zones = (
+                {zone: path for zone, path in _zone_paths(side).items() if zone != _NO_POSITION}
+                for side in (left_dir, right_dir)
+            )
             rows = _estimate_candidates(
                 left_zones, right_zones, src1, src2, effective_spec, n_ra, max_halo_arcsec, budget
             )
@@ -350,8 +357,8 @@ def match_to_output(
                 out,
                 left_lf,
                 right_lf,
-                src1,
-                src2,
+                catalogue1,
+                catalogue2,
                 req,
                 right_suffix,
                 hats_threshold,
@@ -506,28 +513,36 @@ def _with_sigma(
 
 
 def _validate_coordinates(lf: pl.LazyFrame, src: CatalogueSource) -> None:
-    assert src.ra_column and src.dec_column
-    ra = pl.col(src.ra_column).cast(pl.Float64)
-    dec = pl.col(src.dec_column).cast(pl.Float64)
-    invalid = (
-        lf.select(
-            (
-                ra.is_null()
-                | dec.is_null()
-                | ~ra.is_finite()
-                | ~dec.is_finite()
-                | (dec < -90.0)
-                | (dec > 90.0)
-            ).sum()
-        )
+    """Reject invalid coordinates, and report the rows that have none (as ``sky_match``)."""
+    ra, dec = _coordinates(src)
+    placed = ra.is_not_null() & dec.is_not_null()
+    invalid = placed & (~ra.is_finite() | ~dec.is_finite() | (dec.abs() > 90.0))
+    rows, missing, bad = (
+        lf.select(pl.len(), (~placed).sum().alias("missing"), invalid.sum().alias("bad"))
         .collect(engine="streaming")
-        .item()
+        .row(0)
     )
-    if invalid:
+    if bad:
         raise CrossMatchError(
-            f"'{src.name}' contains {invalid} invalid RA/Dec row(s); coordinates must be "
+            f"'{src.name}' contains {bad} invalid RA/Dec row(s); coordinates must be "
             "finite and declination must lie in [-90, 90] degrees."
         )
+    if missing:
+        logger.warning(
+            "'%s': %d of %d rows have no position and are left unmatched.",
+            src.name,
+            missing,
+            rows,
+        )
+
+
+def _coordinates(src: CatalogueSource) -> tuple[pl.Expr, pl.Expr]:
+    """RA and Dec in degrees; null where the row has none."""
+    assert src.ra_column and src.dec_column
+    return (
+        pl.col(src.ra_column).cast(pl.Float64).fill_nan(None),
+        pl.col(src.dec_column).cast(pl.Float64).fill_nan(None),
+    )
 
 
 def _stage(
@@ -538,22 +553,13 @@ def _stage(
     n_dec: int,
     n_ra: int,
 ) -> None:
-    assert src.ra_column and src.dec_column
+    ra, dec = _coordinates(src)
     dec_width = 180.0 / n_dec
     ra_width = 360.0 / n_ra
-    dec_bin = (
-        ((pl.col(src.dec_column).cast(pl.Float64) + 90.0) / dec_width)
-        .floor()
-        .clip(0, n_dec - 1)
-        .cast(pl.Int64)
-    )
-    ra_bin = (
-        ((pl.col(src.ra_column).cast(pl.Float64) % 360.0) / ra_width)
-        .floor()
-        .clip(0, n_ra - 1)
-        .cast(pl.Int64)
-    )
-    staged = lf.with_row_index(row_column).with_columns((dec_bin * n_ra + ra_bin).alias(_ZONE))
+    dec_bin = ((dec + 90.0) / dec_width).floor().clip(0, n_dec - 1).cast(pl.Int64)
+    ra_bin = ((ra % 360.0) / ra_width).floor().clip(0, n_ra - 1).cast(pl.Int64)
+    zone = (dec_bin * n_ra + ra_bin).fill_null(_NO_POSITION)
+    staged = lf.with_row_index(row_column).with_columns(zone.alias(_ZONE))
     staged.sink_parquet(
         pl.PartitionBy(target, key=_ZONE, include_key=True),
         mkdir=True,
@@ -864,13 +870,15 @@ def _write_empty_candidate(
     empty.with_columns(pl.lit(None, dtype=pl.Float64).alias(_RANK)).write_parquet(output)
 
 
-def _right_renames(
+def _result_names(
     left_lf: pl.LazyFrame, right_lf: pl.LazyFrame, right_suffix: str
-) -> dict[str, str]:
-    """The names of the right columns in the result, where they collide with the left's."""
-    left_columns = set(left_lf.collect_schema().names()) | {_LEFT_ROW, _ZONE}
-    right_columns = set(right_lf.collect_schema().names()) | {_RIGHT_ROW, _ZONE}
-    return _right_column_renames(left_columns, right_columns, right_suffix)
+) -> tuple[dict[str, str], dict[str, str]]:
+    """The left and right columns renamed in the result."""
+    return result_names(
+        [*left_lf.collect_schema().names(), _LEFT_ROW, _ZONE],
+        [*right_lf.collect_schema().names(), _RIGHT_ROW, _ZONE],
+        right_suffix=right_suffix,
+    )
 
 
 def _write_hats(
@@ -891,7 +899,7 @@ def _write_hats(
     assert src1.ra_column and src1.dec_column and src2.ra_column and src2.dec_column
     ra, dec = src1.ra_column, src1.dec_column
     if req.spec.join_type in {"1or2", "all"}:
-        rename = _right_renames(left_lf, right_lf, right_suffix)
+        _, rename = _result_names(left_lf, right_lf, right_suffix)
         fallback = [
             (
                 rename.get(src2.ra_column, src2.ra_column),
@@ -929,8 +937,8 @@ def _canonical_pairs(lf: pl.LazyFrame, spec: MatchSpec) -> pl.LazyFrame:
 
 
 def _public_result(lf: pl.LazyFrame) -> pl.LazyFrame:
-    internal = [name for name in lf.collect_schema().names() if name.startswith(_INTERNAL_PREFIX)]
-    return lf.drop(internal)
+    internal = (_INTERNAL_PREFIX, _EPOCH_PREFIX)
+    return lf.drop([name for name in lf.collect_schema().names() if name.startswith(internal)])
 
 
 def _outer_result(
@@ -951,13 +959,10 @@ def _outer_result(
     _stage_matched_ids(matched, left_ids_dir, _LEFT_ROW, _ZONE)
     _stage_matched_ids(matched, right_ids_dir, _RIGHT_ROW, right_zone)
 
-    left_only_dir = root / "left-only"
-    right_only_dir = root / "right-only"
-    left_only_dir.mkdir()
-    right_only_dir.mkdir()
-    _write_unmatched(left_dir, left_ids_dir, left_only_dir, _LEFT_ROW)
-
-    right_rename = _right_renames(left_lf, right_lf, right_suffix)
+    left_only_dir = _fresh(root / "left-only")
+    right_only_dir = _fresh(root / "right-only")
+    left_rename, right_rename = _result_names(left_lf, right_lf, right_suffix)
+    _write_unmatched(left_dir, left_ids_dir, left_only_dir, _LEFT_ROW, rename=left_rename)
     _write_unmatched(
         right_dir,
         right_ids_dir,
@@ -971,6 +976,7 @@ def _outer_result(
         left_lf.with_row_index(_LEFT_ROW)
         .with_columns(pl.lit(None, dtype=pl.Int64).alias(_ZONE))
         .head(0)
+        .rename(left_rename)
     )
     empty_right = (
         right_lf.with_row_index(_RIGHT_ROW)
@@ -1000,13 +1006,20 @@ def _outer_result(
     return _public_result(result.sort([_RESULT_GROUP, _LEFT_ROW, _RIGHT_ROW]))
 
 
+def _fresh(directory: Path) -> Path:
+    """An empty directory: an interrupted run may have left a partial one."""
+    shutil.rmtree(directory, ignore_errors=True)
+    directory.mkdir()
+    return directory
+
+
 def _stage_matched_ids(
     matched: pl.LazyFrame,
     target: Path,
     row_column: str,
     zone_column: str,
 ) -> None:
-    target.mkdir()
+    _fresh(target)
     matched.select(row_column, zone_column).sink_parquet(
         pl.PartitionBy(target, key=zone_column, include_key=True),
         mkdir=True,

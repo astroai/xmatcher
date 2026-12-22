@@ -48,13 +48,11 @@ import polars as pl
 
 from . import _torchsky, capabilities
 from .alignment import (
-    _EPOCH_SIGMA,
-    _PM_DRIFT_COLUMN,
-    _PROPAGATED_COV_PREFIX,
     _report_missing_motion,
     _row_epochs_jyear,
     _space_motion_rows,
     align_to_epoch,
+    epoch_source,
 )
 from .astro_utils import (
     validate_epoch_unit,
@@ -70,6 +68,16 @@ from .positions import (
     _pos_sigma_arcsec,
     _radec_to_xyz,
     _SkySearch,
+)
+from .results import (
+    LOG_LR_COLUMN,
+    PMATCH_COLUMN,
+    RIGHT_SUFFIX,
+    SCORE_COLUMNS,
+    SEP_COLUMN,
+    build_result,
+    pair_columns,
+    result_names,
 )
 from .scoring import (
     _AUF_BACKGROUND_FACTOR,
@@ -88,18 +96,10 @@ from .sources import (
 
 logger = logging.getLogger(__name__)
 
-SEP_COLUMN = "sep_arcsec"
-PMATCH_COLUMN = "p_match"
-# Natural log of the likelihood ratio (matcher="lr" and N-way association).
-LOG_LR_COLUMN = "log_lr"
-_RIGHT_SUFFIX = "_2"
-
-# Accepted match-criteria vocabularies.  Validated up front so a typo fails
-# loudly: an unknown ``join_type`` used to fall through :func:`_build_result`
-# to an empty frame, i.e. a silently empty crossmatch result.
+# Accepted match-criteria vocabularies, validated up front.
 _MATCHER_KINDS = frozenset({"sky", "skyerr", "skyellipse", "lr", "ml", "xgb", "auf", "macauff"})
 # Matchers that rank candidates by a score column of their own.
-_SCORING_MATCHERS = frozenset({"lr", "ml", "xgb", "auf", "macauff"})
+_SCORING_MATCHERS = frozenset(SCORE_COLUMNS)
 _JOIN_TYPES = frozenset({"1and2", "1or2", "all", "all1", "all2", "1not2", "2not1"})
 _FIND_MODES = frozenset({"best", "all", "unique", "mutual"})
 # Modes that keep at most one pair per source on each side: the engines and
@@ -317,112 +317,6 @@ def _validate_coordinate_frames(
         raise CrossMatchError("Target-epoch propagation requires ICRS coordinates")
     if pairwise_epochs and frames != {"icrs"}:
         raise CrossMatchError("Pairwise-epoch propagation requires ICRS coordinates")
-
-
-def _gather(df: pl.DataFrame, idx: np.ndarray) -> pl.DataFrame:
-    """Return ``df`` rows indexed by *idx* via polars' Arrow-backed path."""
-    if len(idx) == 0:
-        return df.clear()
-    return df.gather(np.asarray(idx, dtype=np.int64))
-
-
-def _rename_right(right: pl.DataFrame, left_cols, suffix: str = _RIGHT_SUFFIX) -> pl.DataFrame:
-    """Suffix right-hand columns that collide with the left frame.
-
-    The suffix is applied again when it is already taken by a left column, so
-    re-matching an earlier match output (which already carries ``ra_2``) does
-    not create a duplicate ``ra_2``.
-    """
-    rename = _right_column_renames(left_cols, right.columns, suffix)
-    return right.rename(rename) if rename else right
-
-
-def _right_column_renames(
-    left_columns: Iterable[str], right_columns: Iterable[str], suffix: str
-) -> dict[str, str]:
-    """Plan unique right names, including collisions caused by suffixing."""
-    taken = set(left_columns)
-    right = set(right_columns)
-    if taken.isdisjoint(right):
-        return {}
-    rename: dict[str, str] = {}
-    for column in sorted(right):
-        candidate = column
-        while candidate in taken:
-            candidate += suffix
-        if candidate != column:
-            rename[column] = candidate
-        taken.add(candidate)
-    return rename
-
-
-def _build_result(
-    left: pl.DataFrame,
-    right: pl.DataFrame,
-    left_idx: np.ndarray,
-    right_idx: np.ndarray,
-    seps: np.ndarray,
-    spec: MatchSpec,
-    p_match: np.ndarray | None = None,
-    right_suffix: str = _RIGHT_SUFFIX,
-    lr: np.ndarray | None = None,
-    reliability: np.ndarray | None = None,
-    ml_score: np.ndarray | None = None,
-    xgb_score: np.ndarray | None = None,
-    auf_prob: np.ndarray | None = None,
-    macauff_prob: np.ndarray | None = None,
-    extra_columns: dict[str, np.ndarray] | None = None,
-) -> pl.DataFrame:
-    # Sanitise before renaming so matched and unmatched rows share a schema.
-    prefixes = (_PM_DRIFT_COLUMN, _PROPAGATED_COV_PREFIX, _EPOCH_SIGMA)
-    left = left.drop([c for c in left.columns if c.startswith(prefixes)])
-    right = right.drop([c for c in right.columns if c.startswith(prefixes)])
-    right_renamed = _rename_right(right, left.columns, suffix=right_suffix)
-
-    matched = _gather(left, left_idx).hstack(_gather(right_renamed, right_idx))
-    # The pair columns of this match. In a multi-catalogue chain the left side
-    # (the accumulator) already carries the previous step's: each holds the
-    # latest step's value, so the previous ones are dropped.
-    pair: dict[str, pl.Series] = {SEP_COLUMN: pl.Series(SEP_COLUMN, np.asarray(seps, dtype=float))}
-    scores = {
-        PMATCH_COLUMN: p_match,
-        LOG_LR_COLUMN: lr,
-        "reliability": reliability,
-        "ml_score": ml_score,
-        "xgb_score": xgb_score,
-        "auf_prob": auf_prob,
-        "macauff_prob": macauff_prob,
-    }
-    for name, values in scores.items():
-        if values is not None and values.size == matched.height:
-            series = pl.Series(name, np.asarray(values, dtype=float))
-            pair[name] = series.fill_nan(None) if name in ("ml_score", "xgb_score") else series
-    for name, values in (extra_columns or {}).items():
-        column = pl.Series(name, np.asarray(values))
-        pair[name] = column.fill_nan(None) if column.dtype.is_float() else column
-    matched = matched.drop([name for name in pair if name in matched.columns])
-    matched = matched.hstack(list(pair.values()))
-
-    jt = spec.join_type
-    parts = []
-    if jt in ("1and2", "all1", "all2", "1or2", "all"):
-        parts.append(matched)
-
-    if jt in ("all1", "1or2", "all", "1not2"):
-        mask = np.ones(left.height, dtype=bool)
-        mask[np.asarray(left_idx, dtype=np.int64)] = False
-        parts.append(left.filter(pl.Series(mask)))
-
-    if jt in ("all2", "1or2", "all", "2not1"):
-        mask = np.ones(right.height, dtype=bool)
-        mask[np.asarray(right_idx, dtype=np.int64)] = False
-        parts.append(right_renamed.filter(pl.Series(mask)))
-
-    if not parts:
-        return matched.clear()
-    if len(parts) == 1:
-        return parts[0]
-    return pl.concat(parts, how="diagonal_relaxed")
 
 
 # --------------------------------------------------------------------------- #
@@ -985,11 +879,6 @@ def _pair_order(
     return order
 
 
-def _pair_score(*scores: np.ndarray | None) -> np.ndarray | None:
-    """The scoring matcher's per-pair score (the first one present), if any."""
-    return next((values for values in scores if values is not None), None)
-
-
 def _one_to_one(
     left_idx: np.ndarray,
     right_idx: np.ndarray,
@@ -1114,34 +1003,6 @@ def _unique_rank(
                 tuple(values[right_idx] for values in cov_r),
             )
     return np.asarray(seps, dtype=float)
-
-
-def _apply_match_filter(
-    left: pl.DataFrame,
-    right: pl.DataFrame,
-    left_idx: np.ndarray,
-    right_idx: np.ndarray,
-    filter_expr: str,
-    right_suffix: str,
-) -> np.ndarray:
-    """Return surviving pair positions after a polars SQL WHERE clause."""
-    matched_left = _gather(left, left_idx)
-    right_renamed = _rename_right(right, left.columns, suffix=right_suffix)
-    matched_right = _gather(right_renamed, right_idx)
-    tmp = matched_left.hstack(matched_right)
-    row_id = "_row_id"
-    while row_id in tmp.columns:
-        row_id += "_"
-    tmp = tmp.with_row_index(name=row_id)
-    try:
-        ctx = pl.SQLContext(tmp=tmp)
-        filtered = ctx.execute(f"SELECT {row_id} FROM tmp WHERE {filter_expr}").collect()
-        keep_indices = filtered[row_id].to_numpy()
-    except Exception as exc:
-        raise CrossMatchError(f"Invalid filter_expr {filter_expr!r}: {exc}") from exc
-    if keep_indices.size < left_idx.size:
-        logger.info("Filter expression kept %d/%d matched pairs.", keep_indices.size, left_idx.size)
-    return keep_indices
 
 
 # --------------------------------------------------------------------------- #
@@ -1817,6 +1678,7 @@ _ENGINE_LABELS = {
     "fast": "fast (torchsky)",
     "torchsky": "torchsky",
     "ray": "ray (distributed)",
+    "stilts": "STILTS",
 }
 
 
@@ -1855,7 +1717,7 @@ def sky_match(
     stilts_cmd_base: str | None = None,
     java_opts: str | None = None,
     tmpdir: str | None = None,
-    right_suffix: str = _RIGHT_SUFFIX,
+    right_suffix: str = RIGHT_SUFFIX,
     _tree_workers: int = -1,
     _rank_column: str | None = None,
 ) -> pl.LazyFrame:
@@ -1893,8 +1755,6 @@ def sky_match(
         _ml_classifier(spec.matcher)
     require_error_columns(spec, left_src, right_src)
 
-    from . import stilts
-
     # ``find="unique"`` and ``"mutual"`` are global over the admitted pairs:
     # every engine and scorer runs with ``find="all"`` and the pairs are
     # reduced one-to-one after scoring, before ``filter_expr`` (as for ``best``).
@@ -1909,11 +1769,7 @@ def sky_match(
     if chosen in capabilities.PATHS:
         capabilities.require(chosen, capabilities.spec_features(engine_spec))
 
-    # --- proper motion propagation (common to all engines) -----------------
     if spec.target_epoch is not None:
-        target_epoch = float(spec.target_epoch)
-        if not math.isfinite(target_epoch) or target_epoch <= 0:
-            raise CrossMatchError("target_epoch must be finite and positive (Julian year)")
         for src in (left_src, right_src):
             if validate_observer(src.observer) == "earth":
                 logger.info(
@@ -1921,238 +1777,145 @@ def sky_match(
                     "pairwise_epochs, not at one target_epoch.",
                     src.name,
                 )
-        left_lf, right_lf = (
-            align_to_epoch(
-                lf.collect(),
-                src,
-                target_epoch,
-                matcher=spec.matcher,
-                pm_prior=spec.pm_prior,
-                magnitude_column=spec.pm_prior_magnitude_column,
-                require_motion=spec.require_motion,
-            ).lazy()
-            for lf, src in ((left_lf, left_src), (right_lf, right_src))
-        )
 
-    def _collect_side(lf: pl.LazyFrame, src: CatalogueSource, side: str) -> pl.DataFrame:
-        """Materialise one side and validate coordinates before engine dispatch."""
-        from .astro_utils import require_finite_coordinates
+    left_all, right_all = left_lf.collect(), right_lf.collect()
+    left, left_rows, left_src = _positioned(left_all, left_src, spec)
+    right, right_rows, right_src = _positioned(right_all, right_src, spec)
 
-        frame = lf.collect()
-        if src.ra_column in frame.columns and src.dec_column in frame.columns and frame.height:
-            require_finite_coordinates(
-                frame[src.ra_column].cast(pl.Float64).to_numpy(),
-                frame[src.dec_column].cast(pl.Float64).to_numpy(),
-                label=f"catalogue '{src.name}' ({side} side)",
-            )
-        return frame
-
-    stilts_pairs: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
-    if chosen == "stilts":
-        # Coordinate errors are input errors, not engine-fallback conditions.
-        left = _collect_side(left_lf, left_src, "left")
-        right = _collect_side(right_lf, right_src, "right")
-        # STILTS ranks skyerr candidates by its own error-scaled criterion
-        # before the radius cut, so its best can be out of radius while an
-        # in-radius candidate exists: reduce its admitted pairs here instead.
-        reduce_here = one_to_one or best_here or (spec.matcher == "skyerr" and spec.find == "best")
-        try:
-            if not reduce_here:
-                return stilts.stilts_sky_match(
-                    left_src,
-                    right_src,
-                    left,
-                    right,
-                    engine_spec,
-                    stilts_cmd_base=stilts_cmd_base,
-                    java_opts=java_opts,
-                    tmpdir=tmpdir,
-                    right_suffix=right_suffix,
-                ).lazy()
-            # STILTS supplies the admitted pairs and the reduction below runs
-            # as for every other engine, with the same ranks and tie-breaks.
-            stilts_pairs = _stilts_candidate_pairs(
-                left,
-                right,
-                left_src,
-                right_src,
-                engine_spec,
-                stilts_cmd_base=stilts_cmd_base,
-                java_opts=java_opts,
-                tmpdir=tmpdir,
-            )
-        except CrossMatchError:
-            raise
-        except Exception as exc:
-            raise CrossMatchError(f"engine='stilts' failed: {exc}") from exc
-
+    # --- candidate pairs ---------------------------------------------------
     if spec.matcher == "lr":
         # torchsky's association searches with each pair's own gate; an
         # engine search would be discarded.
-        left = _collect_side(left_lf, left_src, "left")
-        right = _collect_side(right_lf, right_src, "right")
         l_idx = r_idx = np.zeros(0, dtype=np.int64)
         seps = np.zeros(0, dtype=float)
-    elif stilts_pairs is not None:
-        l_idx, r_idx, seps = stilts_pairs
-        logger.info("STILTS sky match: %d admitted pairs.", len(l_idx))
-        if spec.find == "best" and not best_here:
+    elif chosen == "stilts":
+        from . import stilts
+
+        l_idx, r_idx, seps = stilts.stilts_pairs(
+            left_src,
+            right_src,
+            left,
+            right,
+            engine_spec,
+            stilts_cmd_base=stilts_cmd_base,
+            java_opts=java_opts,
+            tmpdir=tmpdir,
+        )
+        if engine_spec.find == "best":
             rank = _unique_rank(left, right, left_src, right_src, l_idx, r_idx, seps, spec, None)
             l_idx, r_idx, seps, _ = _pick_best_per_primary(l_idx, r_idx, seps, -rank)
     elif chosen not in _ENGINE_LABELS:
         raise CrossMatchError(f"Unknown engine '{chosen}'.")
+    elif spec.pairwise_epochs:
+        l_idx, r_idx, seps = _pairwise_epoch_pairs(
+            left,
+            right,
+            left_src,
+            right_src,
+            engine_spec,
+            lambda lf, rf, search: _engine_pairs(
+                chosen, lf, rf, left_src, right_src, search, tree_workers=_tree_workers
+            ),
+        )
     else:
-        left = _collect_side(left_lf, left_src, "left")
-        right = _collect_side(right_lf, right_src, "right")
-        if spec.pairwise_epochs:
-            l_idx, r_idx, seps = _pairwise_epoch_pairs(
-                left,
-                right,
-                left_src,
-                right_src,
-                engine_spec,
-                lambda lf, rf, search: _engine_pairs(
-                    chosen, lf, rf, left_src, right_src, search, tree_workers=_tree_workers
-                ),
-            )
-        else:
-            l_idx, r_idx, seps = _engine_pairs(
-                chosen, left, right, left_src, right_src, engine_spec, tree_workers=_tree_workers
-            )
-        logger.info("%s sky match: %d matched pairs.", _ENGINE_LABELS[chosen], len(l_idx))
+        l_idx, r_idx, seps = _engine_pairs(
+            chosen, left, right, left_src, right_src, engine_spec, tree_workers=_tree_workers
+        )
+    if spec.matcher != "lr":
+        logger.info("%s: %d matched pairs.", _ENGINE_LABELS[chosen], len(l_idx))
 
-    # --- Likelihood Ratio scoring (post-engine) ----------------------------
-    lr_arr: np.ndarray | None = None
-    reliability_arr: np.ndarray | None = None
+    # --- scores ------------------------------------------------------------
+    sides = (left, right, left_src, right_src)
+    scores: dict[str, np.ndarray] = {}
     if spec.matcher == "lr":
-        l_idx, r_idx, seps, lr_arr, reliability_arr = _likelihood_ratio_scoring(
-            left, right, left_src, right_src, engine_spec
-        )
-
-    # --- classifier scoring (post-engine) ---------------------------------
-    ml_score_arr: np.ndarray | None = None
-    xgb_score_arr: np.ndarray | None = None
-    if spec.matcher in ("ml", "xgb"):
-        l_idx, r_idx, seps, classifier_score = _ml_score(
-            left, right, left_src, right_src, l_idx, r_idx, seps, engine_spec
-        )
-        if spec.matcher == "ml":
-            ml_score_arr = classifier_score
-        else:
-            xgb_score_arr = classifier_score
-
-    # --- AUF match probability scoring (post-engine) ----------------------
-    auf_prob_arr: np.ndarray | None = None
-    if spec.matcher == "auf":
-        l_idx, r_idx, seps, auf_prob_arr = _auf_score(
-            left,
-            right,
-            left_src,
-            right_src,
-            l_idx,
-            r_idx,
-            seps,
-            engine_spec,
-        )
-
-    # --- macauff scoring (post-engine) -----------------------------------
-    macauff_prob_arr: np.ndarray | None = None
-    if spec.matcher == "macauff":
-        l_idx, r_idx, seps, macauff_prob_arr = _macauff_score(
-            left,
-            right,
-            left_src,
-            right_src,
-            l_idx,
-            r_idx,
-            seps,
-            engine_spec,
-        )
-
-    diagnostics: dict[str, np.ndarray] = {}
+        l_idx, r_idx, seps, log_lr, reliability = _likelihood_ratio_scoring(*sides, engine_spec)
+        scores = {"reliability": reliability, LOG_LR_COLUMN: log_lr}
+    elif spec.matcher in _SCORING_MATCHERS:
+        scorer = {"auf": _auf_score, "macauff": _macauff_score}.get(spec.matcher, _ml_score)
+        l_idx, r_idx, seps, score = scorer(*sides, l_idx, r_idx, seps, engine_spec)
+        scores = {SCORE_COLUMNS[spec.matcher][0]: score}
+    pair: dict[str, np.ndarray] = {SEP_COLUMN: np.asarray(seps, dtype=float), **scores}
     if spec.diagnostics:
-        diagnostics = _match_diagnostics(left, right, left_src, right_src, l_idx, r_idx, seps, spec)
+        pair |= _match_diagnostics(*sides, l_idx, r_idx, seps, spec)
+
+    def rank_pairs() -> np.ndarray:
+        score = pair[SCORE_COLUMNS[spec.matcher][0]] if scores else None
+        return _unique_rank(*sides, l_idx, r_idx, pair[SEP_COLUMN], spec, score)
 
     # --- reduction over the admitted pairs (find="unique", "mutual", or
-    # "best" with diagnostics) ---------------------------------------------
-    if (one_to_one or best_here) and l_idx.size > 0:
-        score = _pair_score(
-            reliability_arr, ml_score_arr, xgb_score_arr, auf_prob_arr, macauff_prob_arr
-        )
-        rank = _unique_rank(left, right, left_src, right_src, l_idx, r_idx, seps, spec, score)
+    # "best" with diagnostics) ----------------------------------------------
+    if (one_to_one or best_here) and l_idx.size:
+        rank = rank_pairs()
         if best_here:
             order = np.lexsort((r_idx, seps, rank, l_idx))
             keep = np.sort(order[_first_occurrence_indices(l_idx[order])])
         else:
             keep = _one_to_one(l_idx, r_idx, seps, rank, mutual=spec.find == "mutual")
-        logger.info("find=%r kept %d/%d admitted pairs.", spec.find, keep.size, l_idx.size)
-        l_idx, r_idx, seps = l_idx[keep], r_idx[keep], seps[keep]
-        diagnostics = {name: values[keep] for name, values in diagnostics.items()}
-        lr_arr, reliability_arr, ml_score_arr, xgb_score_arr, auf_prob_arr, macauff_prob_arr = (
-            values[keep] if values is not None else None
-            for values in (
-                lr_arr,
-                reliability_arr,
-                ml_score_arr,
-                xgb_score_arr,
-                auf_prob_arr,
-                macauff_prob_arr,
-            )
-        )
+        logger.info("find=%r kept %d of %d admitted pairs.", spec.find, keep.size, l_idx.size)
+        l_idx, r_idx = l_idx[keep], r_idx[keep]
+        pair = {name: values[keep] for name, values in pair.items()}
 
-    # --- post-match boolean filter ----------------------------------------
-    if spec.filter_expr and l_idx.size > 0:
-        keep = _apply_match_filter(
-            left,
-            right,
-            l_idx,
-            r_idx,
-            spec.filter_expr,
-            right_suffix,
-        )
-        l_idx, r_idx, seps = l_idx[keep], r_idx[keep], seps[keep]
-        diagnostics = {name: values[keep] for name, values in diagnostics.items()}
-        lr_arr, reliability_arr, ml_score_arr, xgb_score_arr, auf_prob_arr, macauff_prob_arr = (
-            values[keep] if values is not None else None
-            for values in (
-                lr_arr,
-                reliability_arr,
-                ml_score_arr,
-                xgb_score_arr,
-                auf_prob_arr,
-                macauff_prob_arr,
-            )
-        )
-
-    p_match = _bayesian_qualify(left, right, l_idx, r_idx, seps, left_src, right_src, spec)
-    extra_columns: dict[str, np.ndarray] | None = dict(diagnostics) if diagnostics else None
+    p_match = _bayesian_qualify(left, right, l_idx, r_idx, pair[SEP_COLUMN], *sides[2:], spec)
+    if p_match is not None:
+        pair[PMATCH_COLUMN] = p_match
+    pair = {name: pair[name] for name in pair_columns(spec)}
     if _rank_column is not None:
-        score = _pair_score(
-            reliability_arr, ml_score_arr, xgb_score_arr, auf_prob_arr, macauff_prob_arr
-        )
-        extra_columns = {
-            **(extra_columns or {}),
-            _rank_column: _unique_rank(
-                left, right, left_src, right_src, l_idx, r_idx, seps, spec, score
-            ),
-        }
-    return _build_result(
-        left,
-        right,
-        l_idx,
-        r_idx,
-        seps,
-        spec,
-        p_match=p_match,
-        right_suffix=right_suffix,
-        lr=lr_arr,
-        reliability=reliability_arr,
-        ml_score=ml_score_arr,
-        xgb_score=xgb_score_arr,
-        auf_prob=auf_prob_arr,
-        macauff_prob=macauff_prob_arr,
-        extra_columns=extra_columns,
+        pair[_rank_column] = rank_pairs()
+    return build_result(
+        left_all, right_all, left_rows[l_idx], right_rows[r_idx], pair, spec, right_suffix
     ).lazy()
+
+
+def _positioned(
+    frame: pl.DataFrame, src: CatalogueSource, spec: MatchSpec
+) -> tuple[pl.DataFrame, np.ndarray, CatalogueSource]:
+    """The rows of ``frame`` that have a position, moved to ``spec.target_epoch``.
+
+    Returns those rows, their row numbers in ``frame``, and the source naming
+    the position to match on. A row with a null or NaN coordinate has nowhere
+    to be matched: it is set aside (a warning) and counts as unmatched. An
+    infinite coordinate or a declination beyond the poles is an error.
+    """
+    from .astro_utils import require_finite_coordinates
+
+    assert src.ra_column and src.dec_column
+    try:
+        positions = frame.select(
+            pl.col(src.ra_column).cast(pl.Float64).alias("ra"),
+            pl.col(src.dec_column).cast(pl.Float64).alias("dec"),
+        ).fill_nan(None)
+    except pl.exceptions.PolarsError as exc:
+        raise InputError(
+            f"The coordinates of '{src.name}' ({src.ra_column}, {src.dec_column}) are not "
+            "numbers in decimal degrees; convert sexagesimal text first, e.g. with "
+            "astropy.coordinates.SkyCoord.",
+            source=src.name,
+        ) from exc
+    present = positions["ra"].is_not_null() & positions["dec"].is_not_null()
+    rows = np.flatnonzero(present.to_numpy())
+    if rows.size < frame.height:
+        logger.warning(
+            "'%s': %d of %d rows have no position and are left unmatched.",
+            src.name,
+            frame.height - rows.size,
+            frame.height,
+        )
+        frame, positions = frame.filter(present), positions.filter(present)
+    require_finite_coordinates(
+        positions["ra"].to_numpy(), positions["dec"].to_numpy(), label=f"catalogue '{src.name}'"
+    )
+    if spec.target_epoch is None:
+        return frame, rows, src
+    moved = align_to_epoch(
+        frame,
+        src,
+        float(spec.target_epoch),
+        matcher=spec.matcher,
+        pm_prior=spec.pm_prior,
+        magnitude_column=spec.pm_prior_magnitude_column,
+        require_motion=spec.require_motion,
+    )
+    return moved, rows, epoch_source(src)
 
 
 def _match_diagnostics(
@@ -2218,61 +1981,81 @@ def _match_diagnostics(
     }
 
 
-_JOIN_HOW = {
-    "1and2": "inner",
-    "1or2": "full",
-    "all": "full",
-    "all1": "left",
-    "all2": "right",
-    "1not2": "anti",
-    "2not1": "anti",  # handled by swapping operands
-}
-
-
 def id_join(
     left_lf: pl.LazyFrame,
     right_lf: pl.LazyFrame,
     id_left: str,
     id_right: str,
     join_type: str = "1and2",
-    suffix: str = _RIGHT_SUFFIX,
-) -> pl.LazyFrame:
-    """Relational id join between two catalogues using polars."""
-    how = _JOIN_HOW.get(join_type, "inner")
-    if join_type == "2not1":
-        return right_lf.join(left_lf, left_on=id_right, right_on=id_left, how="anti", suffix=suffix)
-    return left_lf.join(right_lf, left_on=id_left, right_on=id_right, how=how, suffix=suffix)
-
-
-def _stilts_candidate_pairs(
-    left: pl.DataFrame,
-    right: pl.DataFrame,
-    left_src: CatalogueSource,
-    right_src: CatalogueSource,
-    spec: MatchSpec,
+    suffix: str = RIGHT_SUFFIX,
     *,
-    stilts_cmd_base: str | None = None,
-    java_opts: str | None = None,
-    tmpdir: str | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """STILTS's admitted pairs (``find=all``, inner join): row indices and separations."""
-    from . import stilts
+    filter_expr: str | None = None,
+    names: tuple[str, str] = ("catalogue 1", "catalogue 2"),
+) -> pl.LazyFrame:
+    """Join two catalogues on equal IDs: every pair of rows with the same ID.
 
-    if left.height == 0 or right.height == 0:
-        return np.array([], dtype=np.int64), np.array([], dtype=np.int64), np.array([], float)
-    left_row, right_row = "_xmatcher_stilts_row_1", "_xmatcher_stilts_row_2"
-    result = stilts.stilts_sky_match(
-        left_src,
-        right_src,
-        left.with_columns(pl.int_range(pl.len(), dtype=pl.Int64).alias(left_row)),
-        right.with_columns(pl.int_range(pl.len(), dtype=pl.Int64).alias(right_row)),
-        dataclasses.replace(spec, find="all", join_type="1and2"),
-        stilts_cmd_base=stilts_cmd_base,
-        java_opts=java_opts,
-        tmpdir=tmpdir,
+    Rows and columns are laid out as in a positional match (matched pairs in
+    catalogue-1 order, then the rows without a counterpart that ``join_type``
+    keeps), but there is no pair column, and the ID appears once, under
+    ``id_left``, whichever catalogue a row comes from. A null ID matches
+    nothing. ``filter_expr`` keeps the pairs that satisfy it.
+    """
+    left_schema, right_schema = left_lf.collect_schema(), right_lf.collect_schema()
+    for lf_schema, column, name in (
+        (left_schema, id_left, names[0]),
+        (right_schema, id_right, names[1]),
+    ):
+        if column not in lf_schema:
+            raise InputError(
+                f"'{name}' has no ID column '{column}'; its columns are "
+                f"{', '.join(lf_schema.names())}",
+                source=name,
+            )
+    left_type, right_type = left_schema[id_left], right_schema[id_right]
+    if left_type != right_type:
+        if not (left_type.is_integer() and right_type.is_integer()):
+            raise InputError(
+                f"The IDs cannot be compared: '{names[0]}' has {left_type} in '{id_left}' and "
+                f"'{names[1]}' has {right_type} in '{id_right}'. Convert one of them.",
+                source=names[1],
+            )
+        left_lf = left_lf.with_columns(pl.col(id_left).cast(pl.Int64))
+        right_lf = right_lf.with_columns(pl.col(id_right).cast(pl.Int64))
+    if join_type == "1not2" and not filter_expr:
+        return left_lf.join(
+            right_lf, left_on=id_left, right_on=id_right, how="anti", maintain_order="left"
+        )
+    if join_type == "2not1" and not filter_expr:
+        return right_lf.join(
+            left_lf, left_on=id_right, right_on=id_left, how="anti", maintain_order="left"
+        )
+    left_row, right_row = "_xmatcher_id_row_1", "_xmatcher_id_row_2"
+    left, right = left_lf.with_row_index(left_row), right_lf.with_row_index(right_row)
+    _, renames = result_names(
+        left_schema.names(), [c for c in right_schema.names() if c != id_right], (), suffix
     )
-    return (
-        result[left_row].to_numpy().astype(np.int64),
-        result[right_row].to_numpy().astype(np.int64),
-        result[SEP_COLUMN].to_numpy().astype(float),
-    )
+    named = right.rename({**renames, id_right: id_left})
+    pairs = left.join(named, on=id_left, how="inner", maintain_order="left_right")
+    if filter_expr:
+        try:
+            pairs = pl.SQLContext(pairs=pairs).execute(f"SELECT * FROM pairs WHERE {filter_expr}")
+            pairs.collect_schema()
+        except (pl.exceptions.PolarsError, TypeError, ValueError) as exc:
+            raise OptionError(
+                f"filter_expr {filter_expr!r} cannot be applied: {str(exc).splitlines()[0]}"
+            ) from exc
+
+    def others(rows: pl.LazyFrame, row: str) -> pl.LazyFrame:
+        return rows.join(pairs.select(row).unique(), on=row, how="anti", maintain_order="left")
+
+    if join_type == "1not2":
+        return others(left, left_row).drop(left_row)
+    if join_type == "2not1":
+        return others(right, right_row).drop(right_row)
+    parts = [pairs]
+    if join_type in ("all1", "1or2", "all"):
+        parts.append(others(left, left_row))
+    if join_type in ("all2", "1or2", "all"):
+        parts.append(others(named, right_row))
+    result = parts[0] if len(parts) == 1 else pl.concat(parts, how="diagonal")
+    return result.drop(left_row, right_row)

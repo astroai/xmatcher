@@ -10,7 +10,8 @@ import polars as pl
 from . import capabilities
 from .exceptions import CrossMatchError, TapError
 from .io_utils import astropy_table_to_polars
-from .matchers import _RIGHT_SUFFIX, SEP_COLUMN, MatchSpec
+from .matchers import MatchSpec
+from .results import SEP_COLUMN, result_names
 from .sources import CatalogueSource
 from .tap import execute_tap_query, get_tap_service
 
@@ -217,17 +218,10 @@ def tap_self_join(
     b_table_q = _table_ref(src2.access_identifier, tap_url=src2.tap_url)
     # Same schema as the local engines: left names unchanged, right-hand
     # collisions suffixed, separation in ``sep_arcsec``.
-    taken = set(list1)
-    names2 = []
-    for column in list2:
-        name = column
-        while name in taken:
-            name += _RIGHT_SUFFIX
-        taken.add(name)
-        names2.append(name)
-    cols1 = ", ".join(f"a.{_quote_id(c)} AS {_quote_alias(c)}" for c in list1)
-    cols2 = ", ".join(
-        f"b.{_quote_id(c)} AS {_quote_alias(name)}" for c, name in zip(list2, names2, strict=True)
+    names1, names2 = result_names(list1, list2)
+    cols1, cols2 = (
+        ", ".join(f"{table}.{_quote_id(c)} AS {_quote_alias(names.get(c, c))}" for c in columns)
+        for table, columns, names in (("a", list1, names1), ("b", list2, names2))
     )
     sep_col_q = _quote_alias(SEP_COLUMN)
     query = (

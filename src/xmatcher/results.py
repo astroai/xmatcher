@@ -1,0 +1,177 @@
+"""The rows and columns of a match result, the same for every engine.
+
+A result holds catalogue 1's columns, then catalogue 2's, then the pair columns
+of the match: ``sep_arcsec``, the matcher's score, ``p_match`` and the
+diagnostics (:func:`pair_columns`). Input values are never changed, and names
+stay unique (:func:`result_names`):
+
+* a pair column always has its own name, so a catalogue-1 column of that name
+  (an earlier result matched again) takes the suffix ``_1``;
+* a catalogue-2 column whose name is taken takes the right suffix (``_2``).
+
+A row without a counterpart has null pair columns.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Iterable, Mapping
+from typing import TYPE_CHECKING
+
+import numpy as np
+import polars as pl
+
+from .alignment import drop_epoch_columns
+from .exceptions import OptionError
+
+if TYPE_CHECKING:
+    from .matchers import MatchSpec
+
+logger = logging.getLogger(__name__)
+
+SEP_COLUMN = "sep_arcsec"
+PMATCH_COLUMN = "p_match"
+# Natural log of the likelihood ratio (matcher="lr" and N-way association).
+LOG_LR_COLUMN = "log_lr"
+LEFT_SUFFIX = "_1"
+RIGHT_SUFFIX = "_2"
+
+# The score columns of each scoring matcher; the first one ranks its pairs.
+SCORE_COLUMNS: Mapping[str, tuple[str, ...]] = {
+    "lr": ("reliability", LOG_LR_COLUMN),
+    "ml": ("ml_score",),
+    "xgb": ("xgb_score",),
+    "auf": ("auf_prob",),
+    "macauff": ("macauff_prob",),
+}
+DIAGNOSTIC_COLUMNS = ("n_within", "second_sep_arcsec", "shared_right_count", "chance_match_prob")
+
+
+def pair_columns(spec: MatchSpec) -> tuple[str, ...]:
+    """The pair columns a match with ``spec`` adds, in their output order."""
+    return (
+        SEP_COLUMN,
+        *((PMATCH_COLUMN,) if spec.probabilistic or spec.prior_columns else ()),
+        *SCORE_COLUMNS.get(spec.matcher, ()),
+        *(DIAGNOSTIC_COLUMNS if spec.diagnostics else ()),
+    )
+
+
+def _free_name(name: str, suffix: str, taken: set[str]) -> str:
+    while name in taken:
+        name += suffix
+    return name
+
+
+def result_names(
+    left_columns: Iterable[str],
+    right_columns: Iterable[str],
+    pair: Iterable[str] = (SEP_COLUMN,),
+    right_suffix: str = RIGHT_SUFFIX,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """The left and right columns to rename in a result, as ``{column: name}``.
+
+    Names are unique whatever the inputs hold: matching an earlier result,
+    which already carries ``ra_2``, gives ``ra_2_2``.
+    """
+    left, right = list(left_columns), set(right_columns)
+    reserved = set(pair)
+    taken = set(left) | reserved
+    left_names = {}
+    for column in left:
+        if column in reserved:
+            left_names[column] = _free_name(column, LEFT_SUFFIX, taken | right)
+            taken.add(left_names[column])
+    right_names = {}
+    if not taken.isdisjoint(right):
+        for column in sorted(right):
+            name = _free_name(column, right_suffix, taken)
+            if name != column:
+                right_names[column] = name
+            taken.add(name)
+    return left_names, right_names
+
+
+def filter_pairs(pairs: pl.DataFrame, filter_expr: str) -> np.ndarray:
+    """Row numbers of ``pairs`` that satisfy ``filter_expr``, a SQL ``WHERE`` condition.
+
+    ``pairs`` has the result's columns, the pair columns included.
+    """
+    row = _free_name("_row", "_", set(pairs.columns))
+    try:
+        kept = (
+            pl.SQLContext(pairs=pairs.with_row_index(row))
+            .execute(f"SELECT {row} FROM pairs WHERE {filter_expr}")
+            .collect()[row]
+            .to_numpy()
+        )
+    except (pl.exceptions.PolarsError, TypeError, ValueError) as exc:
+        raise OptionError(
+            f"filter_expr {filter_expr!r} cannot be applied: {str(exc).splitlines()[0]}. "
+            f"The columns are: {', '.join(pairs.columns)}"
+        ) from exc
+    logger.info("filter_expr kept %d of %d matched pairs.", kept.size, pairs.height)
+    return np.sort(kept)
+
+
+def _rows(frame: pl.DataFrame, index: np.ndarray) -> pl.DataFrame:
+    if len(index) == 0:
+        return frame.clear()
+    return frame.gather(np.asarray(index, dtype=np.int64))
+
+
+def _others(frame: pl.DataFrame, index: np.ndarray) -> pl.DataFrame:
+    """The rows of ``frame`` not in ``index``, in their order."""
+    mask = np.ones(frame.height, dtype=bool)
+    mask[np.asarray(index, dtype=np.int64)] = False
+    return frame.filter(pl.Series(mask))
+
+
+def build_result(
+    left: pl.DataFrame,
+    right: pl.DataFrame,
+    left_index: np.ndarray,
+    right_index: np.ndarray,
+    pair: Mapping[str, np.ndarray],
+    spec: MatchSpec,
+    right_suffix: str = RIGHT_SUFFIX,
+) -> pl.DataFrame:
+    """The result of the pairs ``(left_index, right_index)``: filtered, then joined.
+
+    ``pair`` holds the pair columns. ``spec.filter_expr`` keeps the pairs that
+    satisfy it, and ``spec.join_type`` decides which rows without a pair are
+    added. ``1not2`` and ``2not1`` return one catalogue's rows, unrenamed.
+    """
+    left, right = drop_epoch_columns(left), drop_epoch_columns(right)
+    join = spec.join_type
+    left_names, right_names = result_names(left.columns, right.columns, pair, right_suffix)
+
+    def matched() -> pl.DataFrame:
+        columns = []
+        for name, values in pair.items():
+            column = pl.Series(name, np.asarray(values))
+            columns.append(column.fill_nan(None) if column.dtype.is_float() else column)
+        return (
+            _rows(left, left_index)
+            .rename(left_names)
+            .hstack(_rows(right, right_index).rename(right_names))
+            .hstack(columns)
+        )
+
+    one_sided = join in ("1not2", "2not1")
+    pairs = None if one_sided and not spec.filter_expr else matched()
+    if spec.filter_expr and pairs is not None and pairs.height:
+        kept = filter_pairs(pairs, spec.filter_expr)
+        pairs = pairs[kept]
+        left_index, right_index = left_index[kept], right_index[kept]
+    if join == "1not2":
+        return _others(left, left_index)
+    if join == "2not1":
+        return _others(right, right_index)
+    assert pairs is not None
+    parts = [pairs]
+    if join in ("all1", "1or2", "all"):
+        parts.append(_others(left, left_index).rename(left_names))
+    if join in ("all2", "1or2", "all"):
+        parts.append(_others(right, right_index).rename(right_names))
+    return parts[0] if len(parts) == 1 else pl.concat(parts, how="diagonal_relaxed")

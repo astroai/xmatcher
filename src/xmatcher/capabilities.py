@@ -155,14 +155,8 @@ PATHS: dict[str, Path] = {
             "raise",
             {
                 "matcher": _only({"sky", "skyerr"}, "tmatch2 has no elliptical or scoring matcher"),
-                "epoch_uncertainty": _off(
-                    "tmatch2 reads the declared errors, not epoch-propagated covariances"
-                ),
                 "pairwise_epochs": _off("tmatch2 does not move rows per pair"),
                 "extra_distance_cols": _off("tmatch2 has no extra distance terms"),
-                "prior_columns": _off("tmatch2 has no priors"),
-                "probabilistic": _off("tmatch2 has no probabilistic scoring"),
-                "filter_expr": _off("the STILTS backend applies no filter"),
             },
         ),
         Path(
@@ -274,10 +268,9 @@ PATHS: dict[str, Path] = {
             "raise",
             {
                 "pairwise_epochs": _off("each step matches an accumulated row, not one pair"),
-                "diagnostics": _off("each step matches an accumulated row, not one pair"),
-                "epoch_errors": _off(
-                    "the accumulated row does not carry per-member propagated "
-                    "uncertainties; use ray-union for an uncertainty-aware union"
+                "join_type": _only(
+                    {"1and2", "all1", "1not2", "1or2", "all"},
+                    "each later catalogue is matched against the rows kept so far",
                 ),
                 "memory_budget": _off(
                     "the chain has no spill; a two-catalogue crossmatch or union_match "

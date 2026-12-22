@@ -10,7 +10,8 @@ import polars as pl
 from . import capabilities
 from .exceptions import CrossMatchError
 from .io_utils import astropy_table_to_polars
-from .matchers import _RIGHT_SUFFIX, SEP_COLUMN, MatchSpec
+from .matchers import MatchSpec
+from .results import SEP_COLUMN, result_names
 from .sources import CatalogueSource
 from .tap import DEFAULT_QUERY_TIMEOUT_S, READ_TIMEOUT_S, call_with_retry, deadline
 
@@ -164,12 +165,13 @@ def cds_xmatch_local_remote(
     # Join remote match columns back onto the full local rows via the surrogate id.
     matched = matched.with_columns(pl.col(key_col).cast(local[key_col].dtype))
     remote_only = matched.drop([c for c in (ra_col, dec_col) if c in matched.columns])
-    # Same schema as the local engines: CDS reports the separation as angDist.
-    remote_only = remote_only.rename({"angDist": SEP_COLUMN}, strict=False)
     left, right = (local, remote_only) if local_first else (remote_only, local)
-    joined = left.join(
-        right, on=key_col, how="inner", suffix=_RIGHT_SUFFIX, maintain_order="left"
-    ).drop(key_col)
-    if SEP_COLUMN in joined.columns:
-        joined = joined.select(pl.exclude(SEP_COLUMN), pl.col(SEP_COLUMN))
-    return joined
+    # Same schema as the local engines: CDS reports the separation as angDist.
+    own = {key_col, "angDist"}
+    left_names, right_names = result_names(
+        [c for c in left.columns if c not in own], [c for c in right.columns if c not in own]
+    )
+    joined = left.rename(left_names).join(
+        right.rename(right_names), on=key_col, how="inner", maintain_order="left"
+    )
+    return joined.select(pl.exclude(key_col, "angDist"), pl.col("angDist").alias(SEP_COLUMN))

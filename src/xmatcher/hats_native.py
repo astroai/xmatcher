@@ -34,17 +34,17 @@ import numpy as np
 import polars as pl
 
 from . import _torchsky, capabilities
-from .alignment import align_to_epoch
+from .alignment import align_to_epoch, drop_epoch_columns, epoch_source
 from .exceptions import CrossMatchError
 from .matchers import (
     _ONE_TO_ONE_FIND_MODES,
     MatchSpec,
     _require_declared_columns,
-    _right_column_renames,
     match_columns,
     require_error_columns,
     sky_match,
 )
+from .results import filter_pairs, pair_columns, result_names
 from .sources import CatalogueSource, is_remote_hats_uri
 
 logger = logging.getLogger(__name__)
@@ -311,14 +311,7 @@ def _unique_over_pixels(
     )
     kept = pairs[keep]
     if spec.filter_expr and kept.height:
-        try:
-            kept = (
-                pl.SQLContext(tmp=kept)
-                .execute(f"SELECT * FROM tmp WHERE {spec.filter_expr}")
-                .collect()
-            )
-        except Exception as exc:
-            raise CrossMatchError(f"Invalid filter_expr {spec.filter_expr!r}: {exc}") from exc
+        kept = kept[filter_pairs(kept, spec.filter_expr)]
     order = [_LPIX, _LROW]
     if join_type == "1and2":
         return kept.sort(order)
@@ -425,6 +418,11 @@ def _aligned(
         return align()
 
 
+def _moved_source(src: CatalogueSource, spec: MatchSpec) -> CatalogueSource:
+    """The source of rows :func:`_aligned` moved."""
+    return src if spec.target_epoch is None else epoch_source(src)
+
+
 def _alignment_columns(
     names: Sequence[str], src: CatalogueSource, spec: MatchSpec, *, side: int
 ) -> list[str]:
@@ -470,7 +468,6 @@ def _pixel_halos(
     ]
     ra, dec = src.ra_column or "ra", src.dec_column or "dec"
     pix, file_column = "__xm_halo_pix", "__xm_halo_file"
-    ra0, dec0 = "__xm_halo_ra", "__xm_halo_dec"
     columns = _alignment_columns(_pixel_schema(root, pixels).names(), src, spec, side=side)
     if files:
         lf = (
@@ -480,8 +477,6 @@ def _pixel_halos(
                 pl.col(file_column)
                 .replace_strict(dict((file, i) for i, file in files), return_dtype=pl.Int64)
                 .alias(pix),
-                pl.col(ra).cast(pl.Float64).alias(ra0),
-                pl.col(dec).cast(pl.Float64).alias(dec0),
             )
             .drop(file_column)
         )
@@ -498,11 +493,15 @@ def _pixel_halos(
     )
     if not files or not (src.pm_ra_column and src.pm_dec_column):
         return halos  # nothing moves
+    moved_src = epoch_source(src)
     moved = (
         aligned.select(
             pix,
             _moved_arcsec(
-                pl.col(ra0), pl.col(dec0), pl.col(ra).cast(pl.Float64), pl.col(dec)
+                pl.col(ra).cast(pl.Float64),
+                pl.col(dec).cast(pl.Float64),
+                pl.col(moved_src.ra_column),
+                pl.col(moved_src.dec_column),
             ).alias("moved"),
         )
         .group_by(pix)
@@ -600,6 +599,9 @@ class _PixelPlan:
 
     src1: CatalogueSource
     src2: CatalogueSource
+    moved1: CatalogueSource
+    moved2: CatalogueSource
+    """The sources of the rows once moved: they name the moved positions."""
     spec: MatchSpec
     """The request: the tasks move their rows to its ``target_epoch``."""
     task_spec: MatchSpec
@@ -639,8 +641,8 @@ def _match_pixel(
     if plan.pair_ids:
         left = _with_row_ids(left, pix_id, _LPIX, _LROW)
     return _match_frames(
-        plan.src1,
-        plan.src2,
+        plan.moved1,
+        plan.moved2,
         _aligned(left, plan.src1, plan.spec),
         right,
         plan.task_spec,
@@ -763,33 +765,35 @@ def _unmatched_right(
     shards: dict[int, pl.DataFrame],
     left_columns: Sequence[str],
 ) -> pl.DataFrame:
-    """The right rows in no pair, moved and named as the in-memory match writes them."""
-    from .alignment import _EPOCH_SIGMA, _PM_DRIFT_COLUMN, _PROPAGATED_COV_PREFIX  # noqa: PLC0415
-
+    """The right rows in no pair, named as the in-memory match names them."""
     ids = (
         matched.filter(pl.col(_RROW).is_not_null()).select(_RPIX, _RROW).unique()
         if _RROW in matched.columns
         else pl.DataFrame(schema={_RPIX: pl.Int64, _RROW: pl.Int64})
     )
     if plan.right_hats:
-        frames = [_right_pixels_frame(plan, [])]
+        frames = [pl.DataFrame(schema=plan.right_schema)]
         for j, (_, _, path) in enumerate(right_pixels):
             frame = _load_pixel_path(path)
             if frame.height == 0:
                 continue
             frame = _with_row_ids(frame, j, _RPIX, _RROW).join(
-                ids.filter(pl.col(_RPIX) == j), on=[_RPIX, _RROW], how="anti"
+                ids.filter(pl.col(_RPIX) == j),
+                on=[_RPIX, _RROW],
+                how="anti",
+                maintain_order="left",
             )
-            frames.append(_aligned(frame, plan.src2, plan.spec))
+            frames.append(frame.drop(_RPIX, _RROW))
         rows = pl.concat(frames, how="diagonal_relaxed")
     else:
         rows = _merge_shards(list(shards.values()), plan.right_schema).join(
             ids, on=[_RPIX, _RROW], how="anti", maintain_order="left"
         )
-    # As _build_result: the alignment's columns go, the right columns are renamed.
-    internal = (_PM_DRIFT_COLUMN, _PROPAGATED_COV_PREFIX, _EPOCH_SIGMA)
-    rows = rows.drop([_RPIX, _RROW, *(c for c in rows.columns if c.startswith(internal))])
-    return rows.rename(_right_column_renames(left_columns, rows.columns, plan.right_suffix))
+        rows = drop_epoch_columns(rows.drop(_RPIX, _RROW))
+    if plan.spec.join_type == "2not1":
+        return rows
+    _, names = result_names(left_columns, rows.columns, pair_columns(plan.spec), plan.right_suffix)
+    return rows.rename(names)
 
 
 def _global_reason(spec: MatchSpec, left_root: Path | None, right_root: Path | None) -> str | None:
@@ -939,21 +943,25 @@ def _partitioned(
         assert right_lf is not None
         # A local right catalogue is moved here, once, and sharded by its
         # moved positions: it needs no halo.
-        right_all = right_lf.collect() if left_pixels else right_lf.limit(0).collect()
+        # Without a left pixel only a join that keeps right rows reads them.
+        right_all = (right_lf if left_pixels or right_rows else right_lf.limit(0)).collect()
         if pair_ids:
             right_all = _with_row_ids(right_all, -1, _RPIX, _RROW)
         right_all = _aligned(right_all, src2, spec, quiet=False)
+        src2_moved = _moved_source(src2, spec)
         right_schema = right_all.schema
         right_halo = 0.0
         shard_order = min(order for order, _, _ in left_pixels) if left_pixels else 0
-        shards = _shard_right(right_all, src2, shard_order)
+        shards = _shard_right(right_all, src2_moved, shard_order)
         cells = _Cells([(shard_order, pix, pix) for pix in shards])
-        base = _right_cells(right_all, src2, {order for order, _, _ in left_pixels})
+        base = _right_cells(right_all, src2_moved, {order for order, _, _ in left_pixels})
         del right_all  # the shards hold the rows now
 
     plan = _PixelPlan(
         src1,
         src2,
+        _moved_source(src1, spec),
+        _moved_source(src2, spec),
         spec,
         task_spec,
         right_suffix,
@@ -1007,7 +1015,12 @@ def _partitioned(
     frame = pl.concat(results, how="diagonal_relaxed")
     left_columns = [*left_schema.names(), _LPIX, _LROW]
     if unique:
-        frame = _unique_over_pixels(frame, spec, task_join, left_columns)
+        names, _ = result_names(left_columns, [], pair_columns(spec))
+        frame = _unique_over_pixels(
+            frame, spec, task_join, [names.get(name, name) for name in left_columns]
+        )
+        if spec.join_type == "1not2":
+            frame = frame.rename({name: column for column, name in names.items()}, strict=False)
     if right_rows:
         rest = _unmatched_right(plan, frame, right_pixels, shards, left_columns)
         frame = (
