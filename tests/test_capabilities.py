@@ -94,7 +94,9 @@ def test_ray_anchor_writes_a_left_join(tmp_path, monkeypatch):
         raise CrossMatchError("validated")
 
     monkeypatch.setattr(rc, "check_target", validated)
-    cats = ["anchor.parquet", "survey.parquet"]
+    cats = [str(tmp_path / name) for name in ("anchor.parquet", "survey.parquet")]
+    for path in cats:
+        pl.DataFrame({"id": [1], "ra": [10.0], "dec": [0.0]}).write_parquet(path)
     out = tmp_path / "out.hats"
     for params in ({}, {"join_type": "all1"}):
         with pytest.raises(CrossMatchError, match="validated"):

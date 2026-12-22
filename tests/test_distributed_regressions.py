@@ -1465,14 +1465,41 @@ def test_ray_engines_check_columns_before_mirroring(
     paths = []
     for name in "abc":
         paths.append(tmp_path / f"{name}.parquet")
-        pl.DataFrame({"id": [1], "ra": [10.0], "dec": [0.0]}).write_parquet(paths[-1])
+        frame = pl.DataFrame({"id": [1], "ra": [10.0], "dec": [0.0], "pmra": [1.0], "pmdec": [1.0]})
+        frame.write_parquet(paths[-1])
+    options = {"pm_ra_column_1": "pmra", "pm_dec_column_1": "pmdec", **options}
     out = tmp_path / "out.hats"
     with pytest.raises(InputError, match=message + ".*Its columns are: id, ra, dec"):
         CrossMatch().crossmatch_multi(
-            paths, output_file=out, engine=engine, target_epoch=2000.0, epoch_1=2016.0,
-            pm_prior=engine == "ray-union", **options
-        )  # fmt: skip
+            paths,
+            output_file=out,
+            engine=engine,
+            target_epoch=2000.0,
+            epoch_1=2016.0,
+            **options,
+        )
     assert not out.exists()
+
+
+@pytest.mark.parametrize("engine", ["ray-union", "ray-anchor"])
+def test_ray_engines_refuse_an_output_that_cannot_be_a_hats_directory(tmp_path, engine):
+    """They made a directory of any name, ``out.parquet`` included."""
+    from xmatcher import CrossMatch
+    from xmatcher.exceptions import OptionError
+
+    source = tmp_path / "a.parquet"
+    pl.DataFrame({"id": [1], "ra": [10.0], "dec": [0.0]}).write_parquet(source)
+    for name in ("out.parquet", "out.FITS", "out.csv.gz"):
+        with pytest.raises(OptionError, match="writes a HATS directory, not a"):
+            CrossMatch().crossmatch_multi(
+                [source, source], output_file=tmp_path / name, engine=engine
+            )
+        assert not (tmp_path / name).exists()
+    occupied = tmp_path / "out.hats"
+    occupied.write_text("mine")
+    with pytest.raises(InputError, match="is a file"):
+        CrossMatch().crossmatch_multi([source, source], output_file=occupied, engine=engine)
+    assert occupied.read_text() == "mine"
 
 
 def test_ray_union_checks_what_each_input_offers_before_mirroring(tmp_path, monkeypatch):

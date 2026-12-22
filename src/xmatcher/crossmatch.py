@@ -137,6 +137,21 @@ def _ray_union_takes(
     )
 
 
+def _check_ray_output(output_file: str | Path, engine: str) -> None:
+    """Refuse an output that cannot be the HATS directory ``engine`` writes."""
+    suffix = io_utils.file_suffix(output_file)
+    if suffix != ".hats" and suffix in io_utils.SUPPORTED_SUFFIXES:
+        raise OptionError(
+            f"engine='{engine}' writes a HATS directory, not a {suffix} file: name the output "
+            "'<name>.hats', then turn it into one file with `xmatcher convert`."
+        )
+    if not str(output_file).startswith("vos:") and Path(output_file).is_file():
+        raise InputError(
+            f"Output '{output_file}' is a file, and engine='{engine}' writes a HATS directory: "
+            "choose another output."
+        )
+
+
 def _check_ray_inputs(
     sources: list[CatalogueSource],
     engine: str,
@@ -1206,6 +1221,7 @@ class CrossMatch:
         """
         if output_file is None:
             raise OptionError("engine='ray-union' requires an output file (-o/--output .hats).")
+        _check_ray_output(output_file, "ray-union")
         features = _multi_features(catalogues, params, find="all", join_type="1or2")
         capabilities.require("ray-union", features)
         matcher = features["matcher"]
@@ -1441,6 +1457,7 @@ class CrossMatch:
             )
         if len(catalogues) < 2:
             raise OptionError("engine='ray-anchor' needs an anchor and at least one survey.")
+        _check_ray_output(output_file, "ray-anchor")
         features = _multi_features(catalogues, params, find="best", join_type="all1")
         capabilities.require("ray-anchor", features)
         matcher = features["matcher"]

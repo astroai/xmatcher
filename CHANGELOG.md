@@ -440,6 +440,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A `ray-union` or `ray-anchor` task that no worker can hold is reported with
   advice that can help: on machines smaller than the 2 GiB worker allowance,
   splitting the inputs is no longer suggested.
+- `ray-union` and `ray-anchor` refuse an output named as a single file
+  (`out.parquet`, `out.fits`) instead of making a directory of that name, and
+  one that is an existing file.
 
 ### Changed
 
