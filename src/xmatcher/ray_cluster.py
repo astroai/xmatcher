@@ -15,7 +15,7 @@ the HATS-native Ray path:
   it connects, and the driver's environment is restored afterwards; a
   missing or refused token, or another Ray or Python on the cluster, is
   reported as such.  :func:`check_target` makes the checks that need no
-  connection, so a caller can run them before long preparatory work.
+  Ray connection, so a caller can run them before long preparatory work.
 * **Software** (:func:`compose_runtime_env`): the driver's own ``xmatcher``
   package ships to every node as a Ray ``py_modules`` package, uploaded
   through Ray itself, so no node needs a shared filesystem for xmatcher's
@@ -411,18 +411,47 @@ def import_ray(engine: str) -> Any:
         ) from exc
 
 
+#: Seconds a cluster's head has to accept a connection.
+_ANSWER_S = 10.0
+
+
+def _require_answer(target: ClusterTarget, engine: str) -> None:
+    """Raise when nothing listens at a ``host:port`` address.
+
+    ``ray.init`` retries such an address for many minutes.  Ray Client
+    (``ray://``) gives up by itself, and ``auto`` names no host.
+    """
+    host, _, port = target.address.rpartition(":")
+    if not target.remote or target.client or not (host and port.isdigit()):
+        return
+    try:
+        socket.create_connection((host.strip("[]"), int(port)), timeout=_ANSWER_S).close()
+    except (OSError, OverflowError) as exc:
+        raise RayInitError(
+            f"engine='{engine}': nothing answers at {target.describe()} ({exc}). Start the "
+            "cluster or correct RAY_ADDRESS; RAY_ADDRESS=local runs on a private cluster on "
+            "this machine.",
+            target=target,
+        ) from exc
+
+
+def _checked_target(engine: str) -> tuple[ClusterTarget, Path | None]:
+    target = resolve_target()
+    token = use_ray_token(target)
+    _require_answer(target, engine)
+    return target, token
+
+
 def check_target(engine: str) -> ClusterTarget:
     """The checks :func:`connect` makes before it connects, without connecting.
 
     Ray must be importable, the cluster :func:`resolve_target` names must
-    look alive, and its token must exist.  A caller with long preparatory
-    work (mirroring inputs, planning) runs this first, so these problems are
-    reported before that work rather than after it.
+    look alive and answer, and its token must exist.  A caller with long
+    preparatory work (mirroring inputs, planning) runs this first, so these
+    problems are reported before that work rather than after it.
     """
     import_ray(engine)
-    target = resolve_target()
-    use_ray_token(target)
-    return target
+    return _checked_target(engine)[0]
 
 
 def _is_auth_failure(exc: BaseException) -> bool:
@@ -704,8 +733,7 @@ def connect(ray: Any, *, engine: str, settings: RaySettings | None = None) -> Ra
     settings = settings or RaySettings.from_env()
     if ray.is_initialized():
         return RaySession(ClusterTarget("", "caller"), settings, owns=False)
-    target = resolve_target()
-    token = use_ray_token(target)
+    target, token = _checked_target(engine)
     kwargs: dict[str, Any] = {
         "address": target.address,
         "ignore_reinit_error": True,

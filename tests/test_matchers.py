@@ -1365,10 +1365,12 @@ def test_ray_engine_failed_address_raises_and_preserves_environment(monkeypatch)
     """A named cluster that cannot be joined is an error, never a local fallback."""
     import os
 
+    from xmatcher import ray_cluster
     from xmatcher.exceptions import CrossMatchError
 
     ray = pytest.importorskip("ray")
     monkeypatch.setenv("RAY_ADDRESS", "head.example:6379")
+    monkeypatch.setattr(ray_cluster, "_require_answer", lambda *args: None)
     monkeypatch.setattr(ray, "is_initialized", lambda: False)
     calls = []
 

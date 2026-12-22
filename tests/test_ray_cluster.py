@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import socket
 import time
 from pathlib import Path
 from typing import Any
@@ -277,6 +278,24 @@ def test_check_target_reports_problems_without_connecting(monkeypatch, tmp_path)
     monkeypatch.setitem(__import__("sys").modules, "ray", None)
     with pytest.raises(CrossMatchError, match=r"needs Ray: install xmatcher with the 'ray' extra"):
         ray_cluster.check_target("ray-union")
+
+
+def test_an_address_nothing_listens_at_fails_before_ray_retries_it(monkeypatch) -> None:
+    """ray.init keeps retrying a dead ``host:port`` for minutes."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]  # bound, never listening
+        monkeypatch.setenv("RAY_ADDRESS", f"127.0.0.1:{port}")
+        fake = FakeRay()
+        message = rf"nothing answers at .*RAY_ADDRESS=127.0.0.1:{port}.*RAY_ADDRESS=local"
+        with pytest.raises(ray_cluster.RayInitError, match=message) as err:
+            ray_cluster.connect(fake, engine="ray-union")
+        assert err.value.target.remote
+        assert fake.init_kwargs is None
+        with pytest.raises(CrossMatchError, match=message):
+            ray_cluster.check_target("ray-union")
+        probe.listen(1)
+        assert ray_cluster.check_target("ray-union").address == f"127.0.0.1:{port}"
 
 
 def test_missing_token_is_reported_before_connecting(monkeypatch, tmp_path) -> None:

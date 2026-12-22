@@ -26,7 +26,8 @@ The driver joins the first of these that is set:
 
 A cluster the driver cannot join (unreachable, another Ray or Python, a
 refused token) is an error for every Ray engine, whatever `--fallback-policy`
-says. A distributed run never becomes a local one without you asking for it.
+says. An address given as `host:port` must accept a connection within 10 s.
+A distributed run never becomes a local one without you asking for it.
 `--fallback-policy warn` only lets `engine="ray"` run on one machine when a
 private local cluster cannot start.
 

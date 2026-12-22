@@ -224,6 +224,7 @@ def test_named_cluster_failure_is_fatal_and_cleaned_up(monkeypatch) -> None:
     """R18/M5: no local fallback for a named cluster; the half-start is shut down."""
     calls: list[str] = []
     monkeypatch.setenv("RAY_ADDRESS", "head:6379")
+    monkeypatch.setattr(ray_cluster, "_require_answer", lambda *args: None)
     with pytest.raises(CrossMatchError, match="RAY_ADDRESS=head:6379"):
         ray_cluster.connect(_failing_ray(calls), engine="ray-union")
     assert calls == ["init:head:6379", "shutdown"]

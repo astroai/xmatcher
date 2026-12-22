@@ -281,6 +281,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ray-union` with `pm_prior_magnitude_column` ignored the magnitude of every
   catalogue but the first when both had a column of that name. A name no
   catalogue has is an error.
+- `RAY_ADDRESS=host:port` with nothing listening there fails within 10 s with
+  the address and what to set. Ray retried it for minutes without a word.
 
 ### Changed
 

@@ -1290,7 +1290,7 @@ def test_strict_ray_preserves_failed_explicit_address(monkeypatch, tmp_path, bac
 
     import ray
 
-    from xmatcher import ray_engine
+    from xmatcher import ray_cluster, ray_engine
     from xmatcher.sources import CatalogueSource
 
     address = "unreachable-test-address:6379"
@@ -1301,6 +1301,7 @@ def test_strict_ray_preserves_failed_explicit_address(monkeypatch, tmp_path, bac
         raise ConnectionError("unreachable")
 
     monkeypatch.setenv("RAY_ADDRESS", address)
+    monkeypatch.setattr(ray_cluster, "_require_answer", lambda *args: None)
     monkeypatch.setattr(ray, "is_initialized", lambda: False)
     monkeypatch.setattr(ray, "init", init)
     frame = pl.DataFrame({"id": [1], "ra": [10.0], "dec": [0.0]})
