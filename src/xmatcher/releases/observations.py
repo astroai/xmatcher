@@ -262,7 +262,9 @@ def _mapping(
         raise ReleaseError(f"unknown measurement mapping fields: {sorted(unknown)}")
     for name in required:
         _text(raw.get(name), name)
-    result = dict(raw)
+    # The mapping is hashed into the measurement IDs: what means the same must
+    # be the same there (5 and 5.0, or an unset field and a missing one).
+    result = {name: value for name, value in raw.items() if value is not None}
     for name in (
         "observation_time",
         "zeropoint_jy",
@@ -278,6 +280,15 @@ def _mapping(
                 or not math.isfinite(value)
             ):
                 raise ReleaseError(f"{name} must be finite")
+            result[name] = float(value)
+    missing = result.get("missing_values", [])
+    if not isinstance(missing, list) or any(
+        isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item)
+        for item in missing
+    ):
+        raise ReleaseError("missing_values must be a list of finite numeric sentinels")
+    if missing:
+        result["missing_values"] = [float(item) for item in missing]
     if result.get("zeropoint_jy") is not None and result["zeropoint_jy"] <= 0:
         raise ReleaseError("zeropoint_jy must be positive")
     if result.get("limit_sigma") is not None and result["limit_sigma"] <= 0:
@@ -377,11 +388,6 @@ def _photometry(source: CatalogueSource, schema: pl.Schema, key: str) -> list[li
         seen.add(mapping_id)
         value = _column(schema, mapping["value_column"])
         missing = mapping.get("missing_values", [])
-        if not isinstance(missing, list) or any(
-            isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item)
-            for item in missing
-        ):
-            raise ReleaseError("missing_values must be a list of finite numeric sentinels")
         raw_error = _column(schema, mapping.get("error_column"))
         error_kind = mapping.get("error_kind", "sigma")
         if error_kind not in ("sigma", "variance", "inverse_variance"):

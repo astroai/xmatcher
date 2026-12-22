@@ -17,6 +17,7 @@ Top-level operations:
 * :meth:`CrossMatch.crossmatch_request` — typed entry point for new code.
 """
 
+import functools
 import importlib.util
 import logging
 import math
@@ -67,6 +68,7 @@ from .results import (
     result_names,
 )
 from .sources import CatalogueSource, is_remote_hats_uri
+from .tap import run_queries
 
 logger = logging.getLogger(__name__)
 
@@ -284,6 +286,7 @@ def _unhonoured_params(params: dict[str, Any], honoured: frozenset[str]) -> list
 # of nearby local sources, when they cover less than half the single cone.
 _SHARD_ABOVE_DEG = 1.0
 _MAX_REMOTE_CONES = 32
+_REMOTE_CONES_AT_ONCE = 4  # queries of one download the archive runs side by side
 # Each shard keeps the rows within its radius minus _CONE_PAD_DEG, and its
 # radius exceeds what its sources need by twice that, so a row on the server's
 # cone boundary is never the only copy of a row a match needs.
@@ -2474,39 +2477,53 @@ class CrossMatch:
                 "Downloading '%s' in %d cones around the local sources.", src.name, len(regions)
             )
         auth_session = self._auth_session(src)
-        parts = []
-        for ra, dec, radius_deg in regions:
-            part = _try_mirrored_cone(src, columns, ra, dec, radius_deg)
-            if part is None and src.access_method == "hats":
-                raise CrossMatchError(
-                    f"The remote HATS catalogue '{src.name}' has no usable local copy: "
-                    f"store one with `xmatcher sync {src.name}`, or match it in place "
-                    "with --engine ray-union."
-                )
-            if part is None and src.access_method == "tap":
+        several = len(regions) > 1
+
+        def query(ra: float, dec: float, radius_deg: float) -> pl.DataFrame:
+            status = None if several else progress_cb  # with several, their count is shown
+            if src.access_method == "tap":
                 from .remote_tap import download_from_tap
 
-                part = download_from_tap(
+                return download_from_tap(
                     src,
                     ra=ra,
                     dec=dec,
                     radius_deg=radius_deg,
                     columns=columns,
                     auth_session=auth_session,
-                    progress_cb=progress_cb,
+                    progress_cb=status,
                 )
-            elif part is None:
-                from .remote_cds import download_from_cds
+            from .remote_cds import download_from_cds
 
-                part = download_from_cds(
-                    src,
-                    ra=ra,
-                    dec=dec,
-                    radius_arcsec=radius_deg * 3600.0,
-                    columns=columns,
-                    progress_cb=progress_cb,
-                )
-            parts.append(part)
+            return download_from_cds(
+                src,
+                ra=ra,
+                dec=dec,
+                radius_arcsec=radius_deg * 3600.0,
+                columns=columns,
+                progress_cb=status,
+            )
+
+        found = [_try_mirrored_cone(src, columns, *region) for region in regions]
+        wanted = [i for i, part in enumerate(found) if part is None]
+        if wanted and src.access_method == "hats":
+            raise CrossMatchError(
+                f"The remote HATS catalogue '{src.name}' has no usable local copy: "
+                f"store one with `xmatcher sync {src.name}`, or match it in place "
+                "with --engine ray-union."
+            )
+
+        def done(count: int) -> None:
+            if several and progress_cb is not None:
+                progress_cb(f"{count} of {len(wanted)} regions downloaded")
+
+        downloads = run_queries(
+            [functools.partial(query, *regions[i]) for i in wanted],
+            at_once=_REMOTE_CONES_AT_ONCE,
+            done=done,
+        )
+        by_region = dict(zip(wanted, downloads, strict=True))
+        parts = [by_region[i] if part is None else part for i, part in enumerate(found)]
         downloaded = parts[0] if len(parts) == 1 else _merge_cones(parts, src, regions)
         moves = req.spec.target_epoch is not None or req.spec.pairwise_epochs
         if moves and None in explicit:

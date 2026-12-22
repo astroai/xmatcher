@@ -1,5 +1,7 @@
 """TAP ownership checks use the real PyVO client over the local UWS protocol."""
 
+import functools
+import time
 from unittest.mock import patch
 
 import pytest
@@ -187,6 +189,48 @@ def test_a_server_that_accepts_no_connection_is_given_up_soon(monkeypatch, caplo
     assert caught.value.host == "127.0.0.1"
     assert len(sleeps) == tap.CONNECT_ATTEMPTS - 1
     assert "127.0.0.1 accepts no connection; trying again (attempt 2 of 2)." in caplog.text
+
+
+def test_queries_run_side_by_side_after_the_first_and_keep_their_order():
+    import threading
+
+    together = threading.Barrier(3, timeout=20)  # passes only when three run at once
+    done = []
+
+    def query(i):
+        if i:
+            together.wait()
+        return i
+
+    queries = [functools.partial(query, i) for i in range(7)]
+    assert tap.run_queries(queries, at_once=3, done=done.append) == list(range(7))
+    assert done == [1, 2, 3, 4, 5, 6, 7]
+    assert tap.run_queries([], at_once=3) == []
+
+
+def test_a_failed_query_stops_the_others_and_deletes_their_jobs():
+    """The others are left running at the service otherwise, for hours."""
+    server = FakeTAPServer(make_rows(3))
+    try:
+        service = pyvo.dal.TAPService(server.url)
+        ask = "SELECT TOP 3 id FROM t ORDER BY id"
+
+        def endless():
+            return tap.execute_tap_query(service, ask)
+
+        def failing():
+            while len(server.jobs) < 2:
+                time.sleep(0.01)
+            raise TapError("no such column")
+
+        with (
+            patch.object(pyvo.dal.AsyncTAPJob, "phase", property(lambda job: "EXECUTING")),
+            pytest.raises(TapError, match="no such column"),
+        ):
+            tap.run_queries([lambda: None, endless, endless, failing], at_once=3)
+        assert server.jobs == {}
+    finally:
+        server.shutdown()
 
 
 def test_only_a_failed_connection_makes_a_server_unreachable():

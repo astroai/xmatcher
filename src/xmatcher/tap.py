@@ -19,10 +19,10 @@ import threading
 import time
 import urllib.parse
 from collections import OrderedDict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import ContextVar
 from typing import Any
-from urllib.parse import urlsplit
 
 from .exceptions import ArchiveUnreachableError, TapError
 from .http_retry import BACKOFF_CAP_S, DEFAULT_DELAY_S, backoff_sleep, retry_after_seconds
@@ -48,6 +48,8 @@ _POLL_INTERVAL_MAX_S = 5.0
 
 # Absolute ``time.monotonic()`` deadline of the query running in this context.
 _deadline: ContextVar[float | None] = ContextVar("xmatcher_tap_deadline", default=None)
+# Set when a query of the same :func:`run_queries` call failed: the others stop.
+_stop: ContextVar[threading.Event | None] = ContextVar("xmatcher_tap_stop", default=None)
 
 
 @contextlib.contextmanager
@@ -117,7 +119,7 @@ def unreachable_host(exc: BaseException | None) -> str | None:
             reason = getattr(exc.args[0] if exc.args else None, "reason", None)
             if isinstance(exc, requests.ConnectTimeout) or isinstance(reason, NewConnectionError):
                 url = exc.request.url if exc.request is not None else None
-                return urlsplit(str(url or "")).hostname or "the archive"
+                return urllib.parse.urlsplit(str(url or "")).hostname or "the archive"
         exc = exc.__cause__ or exc.__context__
     return None
 
@@ -191,7 +193,9 @@ def _adapter_class() -> type:
                         proxies=proxies,
                     )
                 except (requests.ConnectionError, requests.Timeout) as exc:
-                    if not _retry_failure(exc, attempt, urlsplit(request.url).hostname or ""):
+                    if not _retry_failure(
+                        exc, attempt, urllib.parse.urlsplit(request.url).hostname or ""
+                    ):
                         raise
                     delay = DEFAULT_DELAY_S
                 else:
@@ -308,9 +312,11 @@ def _poll_job(job: Any, progress_cb: Callable[[str], None] | None, *, end: float
     Replaces pyvo's blocking ``job.wait()`` so backend code can report
     state transitions ("queued" → "running") to the user.  The poll interval
     grows from 0.5 s to 5 s.  Raises :class:`TapError` when the job is still
-    running at the ``time.monotonic()`` deadline ``end``.
+    running at the ``time.monotonic()`` deadline ``end``, or when another query
+    of the same :func:`run_queries` failed.
     """
     interval = _POLL_INTERVAL_S
+    stop = _stop.get()
     while (phase := job.phase) not in ("COMPLETED", "ERROR", "ABORTED"):
         if progress_cb is not None:
             try:
@@ -320,8 +326,51 @@ def _poll_job(job: Any, progress_cb: Callable[[str], None] | None, *, end: float
         left = end - time.monotonic()
         if left <= 0:
             raise TapError(f"TAP job still {phase} at the query deadline; abandoned.")
-        time.sleep(min(interval, left))
+        if stop is None:
+            time.sleep(min(interval, left))
+        elif stop.wait(min(interval, left)):
+            raise TapError("TAP job abandoned: another query of the same download failed.")
         interval = min(interval * 1.5, _POLL_INTERVAL_MAX_S)
+
+
+def run_queries[T](
+    queries: Sequence[Callable[[], T]],
+    *,
+    at_once: int,
+    done: Callable[[int], None] | None = None,
+) -> list[T]:
+    """The results of ``queries``, in their order, ``at_once`` running side by side.
+
+    The first runs alone, so that what is wrong with all of them (a server
+    that is down, a missing column) is found and reported once.  A failure or
+    an interrupt stops the others, whose jobs are deleted.  ``done`` is called
+    with the number of finished queries.
+    """
+    if not queries:
+        return []
+    first = queries[0]()
+    if done is not None:
+        done(1)
+    if len(queries) == 1:
+        return [first]
+    stop = threading.Event()
+
+    def run(query: Callable[[], T]) -> T:
+        _stop.set(stop)
+        return query()
+
+    with ThreadPoolExecutor(max_workers=at_once) as pool:
+        futures = [pool.submit(run, query) for query in queries[1:]]
+        try:
+            for count, future in enumerate(as_completed(futures), start=2):
+                future.result()
+                if done is not None:
+                    done(count)
+        except BaseException:
+            stop.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+    return [first, *(future.result() for future in futures)]
 
 
 def _job_failure(job: Any) -> str:

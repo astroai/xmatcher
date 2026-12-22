@@ -154,8 +154,8 @@ When one input is local and the other is a remote TAP or CDS catalogue,
 locally. The region is one cone enclosing the local catalogue plus the match
 radius; when that cone is wider than 1° and up to 32 cones around groups of
 local sources cover less than half its area, each group is downloaded
-separately and every remote row is kept once. A sparse all-sky target list
-therefore no longer downloads the whole sky. If the remote catalogue has been
+separately, four at a time, and every remote row is kept once. A sparse all-sky
+target list therefore no longer downloads the whole sky. If the remote catalogue has been
 mirrored with `xmatcher sync` and the mirror holds every requested column, the
 cones are read from the mirror instead. A remote HATS catalogue without a
 local copy is an error that names `xmatcher sync` and `--engine ray-union`.

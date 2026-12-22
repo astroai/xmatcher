@@ -529,3 +529,17 @@ def test_same_frame_spherical_geometry_does_not_require_icrs():
     source = _source({"id": [1], "ra": [10.0], "dec": [20.0]}, frame="galactic")
     request = MatchRequest(source.lazy(), source.lazy(), engine="fast")
     assert CrossMatch()._match(source, source, request).collect().height == 1
+
+
+def test_equal_photometry_settings_give_equal_measurement_ids():
+    """5 and 5.0 hash differently in JSON, and so did an unset field and a missing one."""
+    from xmatcher.releases.observations import normalize_photometry
+
+    def ids(**settings):
+        band = {"passband": "survey:g", "value_column": "f", "unit": "uJy", **settings}
+        source = _source({"id": [1], "f": [5.0]}, photometry=[band])
+        return normalize_photometry(source).collect()["measurement_id"].to_list()
+
+    whole = ids(limit_sigma=5, missing_values=[-999], status_column=None)
+    assert whole == ids(limit_sigma=5.0, missing_values=[-999.0])
+    assert whole != ids(limit_sigma=3, missing_values=[-999])

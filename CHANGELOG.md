@@ -112,7 +112,8 @@ Releases (`xmatcher.releases`):
 - `require_motion` (`--require-motion`) refuses a catalogue or row that cannot
   be moved to the `target_epoch`.
 - A local catalogue matched with a remote one downloads up to 32 cones around
-  groups of its sources, when that is less than half of one enclosing cone.
+  groups of its sources, four at a time, when that is less than half of one
+  enclosing cone.
 - Remote matches with positional errors, a `target_epoch` or `pairwise_epochs`
   work out the region to download.
 - The bounded-memory path reports its progress, resumes an interrupted match

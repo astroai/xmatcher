@@ -152,11 +152,11 @@ _OBSERVATION_FIRST_IDS = {
 }
 _OBSERVATION_CONTENT = {
     "release_id": "xmatch.observations.release.v2:"
-    "21e4f8951519faa35d5ee66ec3f7a6ad769d62e33ec06d9a80ed45dbaa113ace",
+    "c204a83d52d9d7130cf864853f7399e1028c5a6020adf946cbda96988d93bae5",
     "source-0000/inventory.parquet": "xmatch.table.v1:"
     "02545179a69d3b30fa99834e72d9b019830f10f12e812fb7df89b76f8cfd72d6",
     "source-0000/photometry.parquet": "xmatch.table.v1:"
-    "998dec16599eed2b8f2717c2ac667cd0751e4683b8f237d87fb77e850c9cc111",
+    "ebbbf973b5b6459e435801a029e4982f011c245099ac2fa864f3ac17decdf2fd",
     "source-0000/evidence.parquet": "xmatch.table.v1:"
     "b5a4d49f690eca2b981a60af675abfc044894fdd67bae9b8e5409a37105209d9",
     "source-0001/inventory.parquet": "xmatch.table.v1:"
