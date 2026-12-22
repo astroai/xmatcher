@@ -690,7 +690,7 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
         dest="task_memory_scale",
         type=float,
         help=more(
-            "engine=ray-anchor: reserve this multiple of each task's estimated peak "
+            "engine=ray-union and ray-anchor: reserve this multiple of each task's estimated peak "
             "memory as Ray memory (default 1.0; 0 schedules by CPU only)."
         ),
     )

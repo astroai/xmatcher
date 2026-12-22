@@ -480,15 +480,20 @@ def test_anchor_cone_scales_with_the_anchor_partition() -> None:
     assert abs(halo - 600.0 / 3600.0) < 1e-12
 
 
-def test_anchor_target_epoch_gets_a_motion_halo(survey_tree: Path) -> None:
+@pytest.mark.parametrize(("target", "limit"), [(None, 0.0), (2016.0, 300.0), (1950.0, 792.0)])
+def test_anchor_halo_covers_the_fastest_stars_over_the_baseline(
+    survey_tree: Path, target: float | None, limit: float
+) -> None:
+    """Barnard's star moves 10.4 arcsec a year: a Gaia anchor matched with
+    1950 plates holds it, and the run must not take it for a wrong unit."""
     anchor = _source(
         "anchor", survey_tree / "anchor", epoch=2016.0, pm_ra_column="pmra", pm_dec_column="pmdec"
     )
-    survey = _source("a", survey_tree / "a", id_column="sid", epoch=2016.0)
+    survey = _source("a", survey_tree / "a", id_column="sid", epoch=2000.0)
     plan = build_anchor_plan(
-        anchor, [survey], sep_arcsec=1.5, out_dir=str(survey_tree / "out"), target_epoch=2016.0
+        anchor, [survey], sep_arcsec=1.5, out_dir=str(survey_tree / "out"), target_epoch=target
     )
-    assert plan.delta_deg == pytest.approx(600.0 / 3600.0)
+    assert plan.delta_deg == pytest.approx(2.0 * limit / 3600.0)
 
 
 # --------------------------------------------------------------------------- #
@@ -721,7 +726,8 @@ def test_partition_rows_come_from_footers_on_any_storage(tmp_path: Path) -> None
 # task memory model, concurrent reads, no-op propagation
 # --------------------------------------------------------------------------- #
 def test_task_memory_estimate_tracks_the_largest_survey(mixed_order_trees: Path) -> None:
-    from xmatcher.ray_anchor import _TASK_BASE_BYTES, _task_memory_bytes
+    from xmatcher.ray_anchor import _task_memory_bytes
+    from xmatcher.ray_cluster import TASK_BASE_BYTES
 
     root = mixed_order_trees
     plan = build_anchor_plan(
@@ -734,7 +740,7 @@ def test_task_memory_estimate_tracks_the_largest_survey(mixed_order_trees: Path)
         out_dir=str(root / "out"),
     )
     assert len(plan.task_memory) == len(plan.anchor.partitions)
-    assert all(m > _TASK_BASE_BYTES for m in plan.task_memory)
+    assert all(m > TASK_BASE_BYTES for m in plan.task_memory)
     small = _task_memory_bytes(plan.anchor, 10, plan.surveys, [10, 10], None)
     big = _task_memory_bytes(plan.anchor, 10, plan.surveys, [10, 10_000_000], None)
     assert big - small > 10_000_000 * 24  # >= coordinates + id per survey row
@@ -784,7 +790,7 @@ def test_anchor_row_guard_counts_one_survey_at_a_time(tmp_path: Path) -> None:
 def test_anchor_memory_guard_reads_the_column_types(tmp_path: Path) -> None:
     """A wide schema needs far more than a fixed 96 bytes per row: the guard
     compares the dtype estimate (without the process baseline) in GiB."""
-    from xmatcher.ray_anchor import _TASK_BASE_BYTES
+    from xmatcher.ray_cluster import TASK_BASE_BYTES
 
     wide = pl.DataFrame(
         {"ra": [10.0], "dec": [5.0], "sid": [1]} | {f"c{i}": [float(i)] for i in range(500)}
@@ -793,7 +799,7 @@ def test_anchor_memory_guard_reads_the_column_types(tmp_path: Path) -> None:
     _write_cat(tmp_path / "s", wide)
     args = (_source("anchor", tmp_path / "anchor"), [_source("s", tmp_path / "s", id_column="sid")])
     plan = build_anchor_plan(*args, sep_arcsec=1.0, out_dir=str(tmp_path / "out"))
-    data = plan.task_memory[0] - _TASK_BASE_BYTES
+    data = plan.task_memory[0] - TASK_BASE_BYTES
     assert data > 2 * 96 * 50  # far above 96 B/row for the rows held
     build_anchor_plan(
         *args, sep_arcsec=1.0, out_dir=str(tmp_path / "out"), chunk_memory_gb=data / 1024**3

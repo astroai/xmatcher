@@ -1123,7 +1123,8 @@ Tuning options: `--task-rows` (target rows per Ray chunk, default 2,000,000),
 `--chunk-memory-gb` (largest estimated task memory, from the column types, default 8.0),
 `--retries` (driver-level reruns after a failure; finished chunks are skipped),
 and `--no-sync` (require existing mirrors instead of syncing). Each task
-reserves its estimate plus a 2 GiB worker baseline as Ray `memory`; a run
+reserves its estimate plus a 2 GiB worker baseline as Ray `memory`, times
+`--task-memory-scale` (default 1.0; `0` reserves nothing); a run
 whose largest reservation no worker can hold stops before any task starts.
 `resume.state` records per-task wall time and peak memory (`task_stats`) and a
 final summary (`qa`: rows by `_src_cats`, matched rows, and how many sources

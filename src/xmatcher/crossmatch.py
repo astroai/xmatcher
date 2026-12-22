@@ -1378,6 +1378,7 @@ class CrossMatch:
                     pm_prior=bool(params.get("pm_prior", False)),
                     pm_prior_magnitude_column=params.get("pm_prior_magnitude_column"),
                     require_motion=bool(params.get("require_motion")),
+                    task_memory_scale=params.get("task_memory_scale"),
                 )
                 self.last_ray_union_plan = ray_union.last_plan()  # for tests / doctor
                 if vos_out:

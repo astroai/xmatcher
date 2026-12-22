@@ -102,11 +102,10 @@ _OUTSIDE_COUNT_ORDER = 8
 #: allowance of a task's memory estimate (see :func:`_block_rows`).  A denser
 #: block is split, never refused, so this sizes memory, not correctness.
 _BLOCK_ROWS_PER_CENTRE = 4
-#: Task memory model shared by the Ray engines: the worker process baseline,
-#: the per-row cost of a sky index and match arrays, and the per-row cost of
-#: propagating a catalogue that moves.  Calibrated on the Gaia-master pilots
-#: of ray-anchor.
-_TASK_BASE_BYTES = 2 * 1024**3
+#: Task memory model shared by the Ray engines, on top of
+#: ``ray_cluster.TASK_BASE_BYTES``: the per-row cost of a sky index and match
+#: arrays, and the per-row cost of propagating a catalogue that moves.
+#: Calibrated on the Gaia-master pilots of ray-anchor.
 _INDEX_BYTES_PER_ROW = 40
 _MOTION_BYTES_PER_ROW = 56
 #: Fixed union output columns: sep_arcsec, _src_cats, _union_ra/_union_dec, _healpix_29.
@@ -1416,9 +1415,17 @@ def _rest_memory_bytes(
     return int(total)
 
 
-def _task_reservation(memory_bytes: int) -> int:
-    """Ray ``memory`` reserved for a task: the worker baseline plus its data."""
-    return int(_TASK_BASE_BYTES + memory_bytes)
+def _task_reservation(memory_bytes: int, scale: float) -> int:
+    """Ray ``memory`` for a task: ``scale`` x the worker baseline plus its data."""
+    return int((ray_cluster.TASK_BASE_BYTES + memory_bytes) * scale)
+
+
+def _memory_scale(value: float | None) -> float:
+    """The ``task_memory_scale`` option of the Ray engines, checked."""
+    scale = 1.0 if value is None else float(value)
+    if not math.isfinite(scale) or scale < 0:
+        raise OptionError(f"task_memory_scale must be >= 0, got {value}")
+    return scale
 
 
 class BlockOverflow(CrossMatchError):
@@ -2459,10 +2466,12 @@ def ray_union_match(
     pm_prior: bool = False,
     pm_prior_magnitude_column: str | None = None,
     require_motion: bool = False,
+    task_memory_scale: float | None = None,
 ) -> None:
     """Distributed N-way full-outer join over mirrored HATS catalogues.
 
-    Writes the joined HATS catalogue at ``output_file`` (a directory).  The
+    Each task reserves ``task_memory_scale`` x its estimated peak memory (0
+    reserves none).  Writes the joined HATS catalogue at ``output_file`` (a directory).  The
     per-chunk parquets under ``<out>/chunks/`` are the resume points: reruns
     skip chunks whose file already exists.  The plan's parameters and inputs
     are recorded in ``resume.state``; rerunning with different parameters
@@ -2474,6 +2483,7 @@ def ray_union_match(
     under ``task_stats`` in ``resume.state``.
     """
     matchers._validate_coordinate_frames(list(sources), target_epoch=target_epoch)
+    memory_scale = _memory_scale(task_memory_scale)
     out = Path(str(output_file)).absolute()  # workers run in another directory
     for source in sources:
         root, rel = _catalogue_root(source, cache_root)
@@ -2513,6 +2523,7 @@ def ray_union_match(
                 pm_prior=pm_prior,
                 pm_prior_magnitude_column=pm_prior_magnitude_column,
                 require_motion=require_motion,
+                memory_scale=memory_scale,
             )
         finally:
             if session.owns:
@@ -2537,6 +2548,7 @@ def _run_union(
     pm_prior: bool,
     pm_prior_magnitude_column: str | None,
     require_motion: bool,
+    memory_scale: float,
 ) -> None:
     """Plan, run and assemble a union on a joined, checked Ray cluster."""
     global _LAST_PLAN  # noqa: PLW0603 - inspectable by tests / doctor
@@ -2640,9 +2652,13 @@ def _run_union(
     plan_ref = ray_cluster.put(ray, plan, session=session, engine="ray-union", what="union plan")
     chunk_fn = _chunk_task_factory()
     rest_fn = _rest_task_factory()
+
     # Each task reserves its own estimate (the worker baseline plus its data),
     # so Ray packs small tasks densely and never more large ones onto a node
     # than its memory holds; a task no worker can hold stops the run here.
+    def reserved(task: ChunkPlan | RestPlan) -> int:
+        return _task_reservation(task.memory_bytes, memory_scale)
+
     todo: list[tuple[Any, ChunkPlan | RestPlan]] = [
         (chunk_fn, chunk)
         for chunk in plan.chunks
@@ -2656,7 +2672,7 @@ def _run_union(
     ray_cluster.require_memory_fit(
         ray,
         session.target,
-        {task.key: _task_reservation(task.memory_bytes) for _, task in todo},
+        {task.key: reserved(task) for _, task in todo},
         engine="ray-union",
     )
     total = len(todo)
@@ -2700,7 +2716,7 @@ def _run_union(
         # Ray retries a task whose worker dies; a task's error propagates.
         lambda item: (
             item[0]
-            .options(memory=_task_reservation(item[1].memory_bytes))
+            .options(memory=reserved(item[1]) or None)
             .remote(plan_ref, item[1], session.expected)
         ),
         finished,
@@ -2708,7 +2724,7 @@ def _run_union(
         label="ray-union",
         request_of=lambda item: {
             "CPU": 1.0,
-            "memory": float(_task_reservation(item[1].memory_bytes)),
+            "memory": float(reserved(item[1])),
         },
         target=session.target,
     )

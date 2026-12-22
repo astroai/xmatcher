@@ -109,24 +109,6 @@ def test_anchor_tree_metadata_omits_partition_bookkeeping(anchor_run) -> None:
     )
 
 
-def test_anchor_fingerprint_covers_the_motion_halo(tmp_path: Path) -> None:
-    """M2: a different halo selects different candidates, so it must not resume."""
-    anchor = _cat(tmp_path / "anchor", pl.DataFrame({"id": [1], "ra": [10.0], "dec": [0.0]}))
-    survey = _cat(tmp_path / "a", pl.DataFrame({"sid": [1], "ra": [10.0], "dec": [0.0]}))
-
-    def fingerprint(halo: float) -> dict:
-        plan = ray_anchor.build_anchor_plan(
-            _src("anchor", anchor),
-            [_src("a", survey, id_column="sid")],
-            sep_arcsec=1.0,
-            out_dir=str(tmp_path / "out"),
-            motion_halo_arcsec=halo,
-        )
-        return ray_anchor._fingerprint(plan)
-
-    assert fingerprint(10.0) != fingerprint(20.0)
-
-
 def test_pm_warn_uses_the_epochs_after_propagation() -> None:
     """R11: a survey propagated to the target epoch has no baseline left."""
     anchor = SimpleNamespace(

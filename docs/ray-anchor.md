@@ -93,9 +93,8 @@ consumer needs the conditions separately.
 For each anchor partition, the plan selects the survey partitions whose own
 cells overlap a cone around the anchor cell's centre. The cone radius is that
 anchor cell's centre-to-boundary radius plus the match radius plus a motion
-halo (0 without `target_epoch`; 600″ with one, split between anchor and survey
-motion; a larger propagated move is an error). The cone depends only on the
-anchor partition, so a survey with order-0 partitions no longer widens every
+halo (0 without `target_epoch`; see [below](#epochs-and-proper-motion)). The
+cone depends only on the anchor partition, so a survey with order-0 partitions no longer widens every
 task to the whole sky: at order 2 the cone is about 10° plus the radius.
 
 Survey rows with a non-finite coordinate or `|dec| > 90` are dropped before
@@ -128,15 +127,15 @@ reproducible run, set `--target-epoch` to the anchor epoch (2016.0 for Gaia
 DR3) and use `--fallback-policy error`.
 
 Each anchor cone reads survey candidates out to the cell radius plus the match
-radius plus a motion halo (`motion_halo_arcsec`, 600 arcsec by default with
-`--target-epoch`, 0 without). The anchor and survey motions may each use half
-of it: if propagation moves a source further than 0.5 × the halo, the run
+radius plus, with `--target-epoch`, a motion halo. The halo lets the anchor and
+a survey source each move by 300 arcsec, or by 12 arcsec (more than any known
+star) for each year between the target epoch and the catalogue's, if that is
+larger. If propagation moves a source further, the run
 stops with an error that names the catalogue, rather than missing pairs the
 partition plan never read. Coordinates are checked again after propagation:
 an anchor row left non-finite stops the run, and a survey row is dropped and
 counted with the survey's other invalid rows. This usually indicates wrong proper-motion columns
-or units. The halo is part of the resume fingerprint, so changing it recomputes
-finished partitions.
+or units.
 
 `pm_warn` compares the epochs the positions are actually at: the target epoch
 for a catalogue that was propagated, else its configured epoch (for the anchor,

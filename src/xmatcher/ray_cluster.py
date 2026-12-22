@@ -78,6 +78,8 @@ _DEFAULT_HEARTBEAT_TIMEOUT_S = 120.0
 _CLUSTER_NAME_RE = re.compile(r"^[a-z][a-z0-9]{0,19}$")
 #: canfar-lab workers advertise this fraction of a pool's RAM as Ray memory.
 _POOL_HEAP_FRACTION = 0.65
+#: Memory a Ray task reserves for its worker process, besides its data.
+TASK_BASE_BYTES = 2 * 1024**3
 _GIB = 1024**3
 #: How long one ``ray.wait`` blocks before the loop checks for a stall.
 _WAIT_S = 5.0
@@ -1119,12 +1121,18 @@ def require_memory_fit(
     if cap <= 0 or need <= cap:
         return
     where = target.describe() if target is not None else "the Ray cluster"
+    smaller = (
+        "make the task smaller (narrow wide inputs with `xmatcher project-hats` or split them "
+        "into smaller HATS partitions), "
+        if cap > TASK_BASE_BYTES
+        else ""
+    )
     raise CrossMatchError(
         f"engine='{engine}': task {name} reserves {need / _GIB:.1f} GiB of memory, more than "
-        f"any worker of {where} offers ({cap / _GIB:.1f} GiB). Give the cluster bigger "
-        "workers, or make the task smaller: narrow wide inputs with `xmatcher project-hats` "
-        "or split them into smaller HATS partitions (ray-anchor: --task-memory-scale scales "
-        "its reservations)."
+        f"any worker of {where} offers ({cap / _GIB:.1f} GiB), of which "
+        f"{TASK_BASE_BYTES / _GIB:.0f} GiB is the allowance for a worker process. Give the "
+        f"cluster bigger workers, {smaller}or reserve less with --task-memory-scale "
+        "(0 reserves nothing)."
     )
 
 

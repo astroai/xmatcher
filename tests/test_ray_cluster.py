@@ -741,6 +741,17 @@ def test_a_reservation_no_worker_can_hold_stops_the_run() -> None:
         ray_cluster.require_memory_fit(fake, None, {"small": 2 * GIB, "big": 40 * GIB}, engine="x")
 
 
+def test_a_worker_below_the_baseline_is_not_told_to_split_its_inputs() -> None:
+    """No input is small enough for it: only its size or the reservation helps."""
+    small = FakeRay(nodes=[_node("a", cpu=2, memory=1.7 * GIB)])
+    with pytest.raises(CrossMatchError, match="--task-memory-scale") as error:
+        ray_cluster.require_memory_fit(small, None, {"t": 2 * GIB}, engine="x")
+    assert "project-hats" not in str(error.value)
+    large = FakeRay(nodes=[_node("a", cpu=2, memory=8 * GIB)])
+    with pytest.raises(CrossMatchError, match="project-hats"):
+        ray_cluster.require_memory_fit(large, None, {"t": 9 * GIB}, engine="x")
+
+
 def test_reservations_fit_a_pool_the_autoscaler_can_start() -> None:
     cluster_dir = _cluster("c1")
     (cluster_dir / "cluster.json").write_text(

@@ -1448,8 +1448,22 @@ def test_union_reserves_each_tasks_own_estimate(tmp_path: Path, monkeypatch) -> 
     assert plan is not None
     planned: list[Any] = [*plan.chunks, *plan.rest]
     tasks = {t.key: t for t in planned}
-    assert seen == {k: float(ray_union._TASK_BASE_BYTES + t.memory_bytes) for k, t in tasks.items()}
+    assert seen == {
+        k: float(ray_cluster.TASK_BASE_BYTES + t.memory_bytes) for k, t in tasks.items()
+    }
     assert len(set(seen.values())) > 1  # sized per task
+
+    full = dict(seen)
+    for name, scale in (("o2", 0.5), ("o3", 0.0)):
+        seen.clear()
+        with pytest.raises(RuntimeError, match="captured"):
+            ray_union.ray_union_match(
+                sources,
+                sep_arcsec=1.0,
+                output_file=str(tmp_path / name),
+                task_memory_scale=scale,
+            )
+        assert seen == {key: int(memory * scale) for key, memory in full.items()}
 
     monkeypatch.setattr(ray_cluster, "largest_worker_memory", lambda ray, target: 1024**3)
     seen.clear()

@@ -101,6 +101,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `xmatcher --help-all`) shows every option.
 - `convert --epoch JYEAR`, `qa-hats --column-kind COL=KIND` and the
   `qa-hats --gaia-*` thresholds (one flag per `GaiaChecks` field).
+- `ray-union` reads `task_memory_scale` (`--task-memory-scale`), as
+  `ray-anchor` does.
 
 ### Fixed
 
@@ -295,6 +297,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   so a small deep catalogue matched with a full-sky one wrote almost one file
   per row.
 - `ray-union` keeps input columns named `_hub` and `_out`.
+- `ray-anchor` at a `target_epoch` far from a catalogue's epoch no longer stops
+  at the fastest stars: a source may move 12 arcsec a year, at least 300. The
+  error for a larger move names no option that cannot be set.
+- A `ray-union` or `ray-anchor` task that no worker can hold is reported with
+  advice that can help: on machines smaller than the 2 GiB worker allowance,
+  splitting the inputs is no longer suggested.
 
 ### Changed
 

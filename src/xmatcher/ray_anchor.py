@@ -67,7 +67,6 @@ from .hats_properties import (
 )
 from .ray_union import (
     _GIB,
-    _TASK_BASE_BYTES,
     CataloguePlan,
     PartitionPlan,
     _atomic_write_parquet,
@@ -83,6 +82,7 @@ from .ray_union import (
     _list_partitions,
     _local_input_roots,
     _matched_position,
+    _memory_scale,
     _moves,
     _output_lock,
     _partition_index,
@@ -105,9 +105,11 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_TASK_ROWS = 2_000_000
 DEFAULT_CHUNK_MEMORY_GB = 8.0
-#: Candidate halo added to each anchor cone when coordinates are propagated
-#: to a target epoch: the anchor and survey motions may each use half of it.
-DEFAULT_MOTION_HALO_ARCSEC = 600.0
+#: How far a source of either catalogue may move to a target epoch: at least
+#: ``_MIN_MOTION_ARCSEC``, and ``_MAX_MOTION_ARCSEC_YR`` (above every known star's
+#: proper motion) times the years from the catalogue's epoch.
+_MIN_MOTION_ARCSEC = 300.0
+_MAX_MOTION_ARCSEC_YR = 12.0
 #: Partition files read concurrently within one task (I/O latency bound).
 DEFAULT_READ_THREADS = 8
 #: Per-row bytes of one survey's output metadata columns (see
@@ -190,7 +192,7 @@ def _task_memory_bytes(
         ),
         default=0,
     )
-    return int(_TASK_BASE_BYTES + anchor_rows * out_width + largest)
+    return int(ray_cluster.TASK_BASE_BYTES + anchor_rows * out_width + largest)
 
 
 def parse_anchor_partitions(
@@ -440,6 +442,17 @@ def _candidate_partitions(
     return sorted(seen)
 
 
+def _motion_halo_arcsec(catalogues: Sequence[CataloguePlan], target_epoch: float | None) -> float:
+    """How much further apart a pair within the radius may be at the catalogue epochs.
+
+    Twice the largest move allowed to either source; 0 without a target epoch.
+    """
+    if target_epoch is None:
+        return 0.0
+    years = [abs(target_epoch - cat.epoch) for cat in catalogues if cat.epoch is not None]
+    return 2.0 * max(_MIN_MOTION_ARCSEC, _MAX_MOTION_ARCSEC_YR * max(years, default=0.0))
+
+
 def build_anchor_plan(
     anchor: CatalogueSource,
     surveys: Sequence[CatalogueSource],
@@ -453,7 +466,6 @@ def build_anchor_plan(
     anchor_id_name: str = "source_id",
     matcher: str = "sky",
     require_motion: bool = False,
-    motion_halo_arcsec: float | None = None,
     anchor_partitions: str | Sequence[str] | Sequence[tuple[int, int]] | None = None,
     read_threads: int = DEFAULT_READ_THREADS,
 ) -> AnchorPlan:
@@ -461,10 +473,9 @@ def build_anchor_plan(
 
     Each anchor partition reads only the survey partitions whose cells overlap
     its own cone: the partition's centre-to-boundary radius plus
-    ``sep_arcsec`` plus a motion halo (``motion_halo_arcsec``; default
-    :data:`DEFAULT_MOTION_HALO_ARCSEC` with ``target_epoch``, else 0).  The
-    plan therefore scales with the anchor partition, not with the coarsest
-    partition of any input.
+    ``sep_arcsec`` plus, with a ``target_epoch``, the motion halo of
+    :func:`_motion_halo_arcsec`.  The plan therefore scales with the anchor
+    partition, not with the coarsest partition of any input.
 
     ``anchor_partitions`` (``ORDER/PIX`` tokens or pairs) keeps only those
     anchor partitions; naming one the anchor tree does not have is an error.
@@ -529,11 +540,7 @@ def build_anchor_plan(
         for number, (source, tag) in enumerate(zip(surveys, tags, strict=True), start=2)
     ]
 
-    if motion_halo_arcsec is None:
-        motion_halo_arcsec = DEFAULT_MOTION_HALO_ARCSEC if target_epoch is not None else 0.0
-    if not math.isfinite(motion_halo_arcsec) or motion_halo_arcsec < 0:
-        raise CrossMatchError(f"motion_halo_arcsec must be >= 0, got {motion_halo_arcsec}")
-    delta = float(motion_halo_arcsec) / 3600.0
+    delta = _motion_halo_arcsec([anchor_plan, *survey_plans], target_epoch) / 3600.0
 
     epoch_columns: list[str] = []
     if _moves(anchor_plan, target_epoch):
@@ -587,7 +594,7 @@ def build_anchor_plan(
                 f"rows and the largest survey's candidates), above --task-rows={task_rows}; "
                 "raise --task-rows or re-tile the input with smaller partitions (xmatcher convert --hats-split-rows)"
             )
-        data = memory - _TASK_BASE_BYTES
+        data = memory - ray_cluster.TASK_BASE_BYTES
         if data > chunk_memory_gb * _GIB:
             raise CrossMatchError(
                 f"anchor partition {part.rel} needs ~{data / _GIB:,.2f} GiB for its rows "
@@ -735,8 +742,8 @@ def _read_frame(
             raise CrossMatchError(
                 f"catalogue '{cat.name}': propagation to epoch {plan.target_epoch} moves a "
                 f"source by {moved_deg * 3600.0:.1f} arcsec, beyond the "
-                f"{limit_deg * 3600.0:.1f} arcsec candidate halo; check its proper-motion "
-                "columns and units, raise motion_halo_arcsec, or match at the catalogue epoch"
+                f"{limit_deg * 3600.0:.1f} arcsec searched for a catalogue of its epoch; check "
+                "its proper-motion columns and units, and that its epoch is declared"
             )
     return frame
 
@@ -1175,7 +1182,6 @@ def ray_anchor_match(
     anchor_id_name: str = "source_id",
     matcher: str = "sky",
     require_motion: bool = False,
-    motion_halo_arcsec: float | None = None,
     anchor_partitions: str | Sequence[str] | Sequence[tuple[int, int]] | None = None,
     read_threads: int | None = None,
     task_memory_scale: float | None = None,
@@ -1196,9 +1202,7 @@ def ray_anchor_match(
     a cluster it cannot use is reported before the planning reads any footer.
     Without Ray installed the partitions run serially in this process.
     """
-    scale = 1.0 if task_memory_scale is None else float(task_memory_scale)
-    if not math.isfinite(scale) or scale < 0:
-        raise CrossMatchError(f"task_memory_scale must be >= 0, got {task_memory_scale}")
+    scale = _memory_scale(task_memory_scale)
     out = Path(str(output_file)).absolute()  # workers run in another directory
     out.mkdir(parents=True, exist_ok=True)
     with _output_lock(out, "ray-anchor"):
@@ -1240,7 +1244,6 @@ def ray_anchor_match(
                 anchor_id_name=anchor_id_name,
                 matcher=matcher,
                 require_motion=require_motion,
-                motion_halo_arcsec=motion_halo_arcsec,
                 anchor_partitions=anchor_partitions,
                 read_threads=int(read_threads or DEFAULT_READ_THREADS),
             )
@@ -1423,7 +1426,6 @@ def _run_anchor(
 
 
 __all__ = [
-    "DEFAULT_MOTION_HALO_ARCSEC",
     "AnchorPlan",
     "anchor_cone_radius_deg",
     "build_anchor_plan",

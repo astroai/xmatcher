@@ -87,7 +87,7 @@ def test_anchor_refuses_motion_beyond_the_candidate_halo(tmp_path) -> None:
     plan, _ = _plan(1.0)
     plan.delta_deg = 1.0 / 60.0  # halo = (1" + 60") / 2
     plan.target_epoch = 2017.0
-    with pytest.raises(CrossMatchError, match="candidate halo"):
+    with pytest.raises(CrossMatchError, match="arcsec searched"):
         ray_anchor._read_frame(cat, [0], plan)
     plan.target_epoch = 2016.5  # 25" < 30.5"
     assert ray_anchor._read_frame(cat, [0], plan).height == 2

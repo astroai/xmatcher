@@ -156,6 +156,8 @@ peak memory (`-v`) and keeps them under `task_stats` in `resume.state`.
 baseline plus the task's own estimate, computed while planning from its row
 counts and column types (see [Gaia-anchored masters](ray-anchor.md#resume-and-scheduling)
 and the `ray-union` section of the [user guide](usage.md#distributed-full-sky-union-ray-union)).
+`--task-memory-scale` multiplies it (`0` reserves nothing); small jobs on a
+laptop use far less than the baseline.
 Small tasks therefore share a node, and a node never takes more large ones
 than its memory holds. A reservation is never lowered to fit a node. When the
 largest one exceeds the memory of every running worker and of every pool the
