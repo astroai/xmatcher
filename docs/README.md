@@ -76,25 +76,25 @@ flowchart LR
 
 ## Release notes and reports
 
-- [0.7.3](archive/release-0.7.3.md): one-to-one matching, pairwise epochs
+- [0.7.3](https://github.com/astroai/xmatcher/blob/main/docs/archive/release-0.7.3.md): one-to-one matching, pairwise epochs
   with annual parallax, HATS checks and repair, Gaia DR4, the CANFAR Ray
   cluster.
-- [0.7.2](archive/release-0.7.2.md) for HATS matching, union reliability,
+- [0.7.2](https://github.com/astroai/xmatcher/blob/main/docs/archive/release-0.7.2.md) for HATS matching, union reliability,
   and resume performance.
-- [0.7.1](archive/release-0.7.1.md) for the CLI, shared HATS setup, and
+- [0.7.1](https://github.com/astroai/xmatcher/blob/main/docs/archive/release-0.7.1.md) for the CLI, shared HATS setup, and
   distributed matching fixes.
-- [0.7.0](archive/release-0.7.0.md): torchsky matching engine, catalogue
+- [0.7.0](https://github.com/astroai/xmatcher/blob/main/docs/archive/release-0.7.0.md): torchsky matching engine, catalogue
   conversion, release audit.
-- [0.6.0](archive/release-0.6.0.md): named catalogues, HATS over S3 and Hugging
+- [0.6.0](https://github.com/astroai/xmatcher/blob/main/docs/archive/release-0.6.0.md): named catalogues, HATS over S3 and Hugging
   Face, Gaia-anchored masters.
-- [0.5.1](archive/release-0.5.1.md): rename from `xmatch` to `xmatcher`.
-- [0.5.0](archive/release-0.5.0.md): first release.
-- [In-depth audit and proposal, 2026-12-21](archive/audit-2026-12-21.md): merged PR
+- [0.5.1](https://github.com/astroai/xmatcher/blob/main/docs/archive/release-0.5.1.md): rename from `xmatch` to `xmatcher`.
+- [0.5.0](https://github.com/astroai/xmatcher/blob/main/docs/archive/release-0.5.0.md): first release.
+- [In-depth audit and proposal, 2026-12-21](https://github.com/astroai/xmatcher/blob/main/docs/archive/audit-2026-12-21.md): merged PR
   review, findings across science, UI, performance, match QA and Ray, and the
   torchsky migration plan.
-- [Documentation and CLI audit, 2026-10-21](archive/audit-2026-10-21.md)
-- [0.5.0 release audit, 2026-10-06](archive/release-audit-2026-10-06.md)
-- [Pull requests of the retired personal repository, 2026](archive/personal-repo-pull-requests-2026.md):
+- [Documentation and CLI audit, 2026-10-21](https://github.com/astroai/xmatcher/blob/main/docs/archive/audit-2026-10-21.md)
+- [0.5.0 release audit, 2026-10-06](https://github.com/astroai/xmatcher/blob/main/docs/archive/release-audit-2026-10-06.md)
+- [Pull requests of the retired personal repository, 2026](https://github.com/astroai/xmatcher/blob/main/docs/archive/personal-repo-pull-requests-2026.md):
   the descriptions of the 0.7.0, one-to-one/pairwise-epoch and 0.7.3 pull requests.
 
 The full history is in the [changelog](../CHANGELOG.md).

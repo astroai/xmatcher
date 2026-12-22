@@ -3,6 +3,5 @@ include .gitignore .pre-commit-config.yaml
 include .github/workflows/ci.yml
 include tests/*.py tests/inputs/*.csv
 include docs/*.md docs/*.csv docs/*.png
-include docs/archive/*.md docs/archive/*.csv docs/archive/*.png
 include scripts/*.py scripts/*.sh scripts/git-hooks/pre-push
 include scripts/canfar/*.py

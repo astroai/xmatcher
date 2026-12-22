@@ -19,6 +19,7 @@ from xmatcher import CatalogueResolver
 
 ROOT = Path(__file__).resolve().parents[1]
 CURRENT_DOCS = [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))]
+REPOSITORY = "https://github.com/astroai/xmatcher/blob/main/"
 HISTORICAL_GLOBS = ("release-*", "audit-*")
 
 
@@ -91,12 +92,23 @@ def test_relative_markdown_links_resolve(path: Path):
     broken: list[str] = []
     for match in re.finditer(r"\[[^\]]*\]\(([^)\s]+)\)", text):
         href = match.group(1)
-        if href.startswith(("http://", "https://", "mailto:")):
+        # An absolute link to the repository's main branch names a file here.
+        here = href.startswith(REPOSITORY)
+        if href.startswith(("http://", "https://", "mailto:")) and not here:
             continue
-        target, _, anchor = href.partition("#")
-        resolved = (path.parent / target).resolve() if target else path
+        target, _, anchor = href.removeprefix(REPOSITORY).partition("#")
+        if target.startswith("docs/archive/") and not (ROOT / "docs/archive").is_dir():
+            continue  # a source archive leaves the old release notes out
+        base = ROOT if here else path.parent
+        resolved = (base / target).resolve() if target else path
         if not resolved.exists():
             broken.append(href)
         elif anchor and resolved.suffix == ".md" and anchor not in _anchors(resolved):
             broken.append(f"{href} (missing anchor)")
     assert not broken, f"broken links in {path.relative_to(ROOT)}: {broken}"
+
+
+def test_readme_links_are_absolute():
+    """PyPI shows the README, where a relative link leads nowhere."""
+    hrefs = re.findall(r"\]\(([^)\s]+)\)", (ROOT / "README.md").read_text())
+    assert [href for href in hrefs if not href.startswith(("https://", "#"))] == []

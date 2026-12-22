@@ -16,12 +16,16 @@ authors = [
 keywords = ["astronomy", "crossmatch", "catalogue", "hats", "healpix", "polars", "tap"]
 classifiers = [
     "Development Status :: 4 - Beta",
+    "Environment :: Console",
     "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Astronomy",
+    "Typing :: Typed",
 ]
 
 dependencies = [
@@ -105,7 +109,7 @@ ignore-words-list = "aas,anc,fof,hav,nd,ned"
 skip = "*.ipynb,pyproject.toml,*.json,pixi.lock,paper/*.cls"
 
 [tool.setuptools.package-data]
-"xmatcher" = ["*.yaml"]
+"xmatcher" = ["*.yaml", "py.typed"]
 "xmatcher.releases" = ["fixtures/*.json"]
 
 [tool.pytest.ini_options]

@@ -3,7 +3,7 @@
 [![PyPI version](https://img.shields.io/pypi/v/xmatcher.svg?color=blue)](https://pypi.org/project/xmatcher/)
 [![Python](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
 [![CI](https://github.com/astroai/xmatcher/actions/workflows/ci.yml/badge.svg)](https://github.com/astroai/xmatcher/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/astroai/xmatcher/blob/main/LICENSE)
 
 `xmatcher` cross-matches astronomical catalogues: local files, remote archives
 and HATS trees, from two catalogues on a laptop to full-sky multi-survey unions
@@ -43,7 +43,7 @@ pip install "xmatcher[all]"     # plus HATS, Ray, VizieR/CDS and ML backends
 ```
 
 Python 3.12 or later. torchsky ships wheels for Linux x86_64 and macOS 14+ on
-Apple silicon. See the [installation guide](docs/install.md) for the optional
+Apple silicon. See the [installation guide](https://github.com/astroai/xmatcher/blob/main/docs/install.md) for the optional
 extras, the Pixi developer environment and platform notes.
 
 ## Quickstart
@@ -90,7 +90,7 @@ print(matches.select("id", "wid", "sep_arcsec"))
 
 `crossmatch` returns a Polars DataFrame. The same call takes `matcher=`,
 `engine=`, `join_type=`, `target_epoch=` and the other options of the command
-line; see the [API reference](docs/api.md).
+line; see the [API reference](https://github.com/astroai/xmatcher/blob/main/docs/api.md).
 
 ## Engines
 
@@ -104,29 +104,29 @@ line; see the [API reference](docs/api.md).
 | `ray-union` | Ray cluster, HATS inputs | Full outer join of many surveys |
 | `ray-anchor` | Ray cluster, HATS inputs | One row per anchor source (normally Gaia) with each survey's best counterpart |
 
-The [user guide](docs/usage.md) explains how to choose between them.
+The [user guide](https://github.com/astroai/xmatcher/blob/main/docs/usage.md) explains how to choose between them.
 
 ## Documentation
 
 | Guide | Contents |
 |---|---|
-| [Installation](docs/install.md) | pip, extras, Pixi environment, platforms |
-| [User guide](docs/usage.md) | Formats, remote archives, mirroring, matcher cookbook, joins, execution paths |
-| [CLI reference](docs/cli.md) | Every subcommand and option |
-| [Python API](docs/api.md) | `CrossMatch`, request objects, I/O helpers, exceptions |
-| [Algorithms](docs/algorithms.md) | Geometry, error models, likelihood ratios, Bayesian and N-way association, Friends-of-Friends |
-| [Catalogue naming](docs/naming.md) | Catalogue names, aliases and explicit identifiers |
-| [HATS sources](docs/hats-sources.md) | Registry lookups, verified remote trees, mirroring |
-| [Gaia-anchored masters](docs/ray-anchor.md) | The `ray-anchor` engine and its output schema |
-| [Running on a Ray cluster](docs/ray-cluster.md) | Joining a CANFAR or other Ray cluster, the token, worker software, preflight checks, task pacing |
-| [Documentation index](docs/README.md) | All guides, data contracts and release notes |
+| [Installation](https://github.com/astroai/xmatcher/blob/main/docs/install.md) | pip, extras, Pixi environment, platforms |
+| [User guide](https://github.com/astroai/xmatcher/blob/main/docs/usage.md) | Formats, remote archives, mirroring, matcher cookbook, joins, execution paths |
+| [CLI reference](https://github.com/astroai/xmatcher/blob/main/docs/cli.md) | Every subcommand and option |
+| [Python API](https://github.com/astroai/xmatcher/blob/main/docs/api.md) | `CrossMatch`, request objects, I/O helpers, exceptions |
+| [Algorithms](https://github.com/astroai/xmatcher/blob/main/docs/algorithms.md) | Geometry, error models, likelihood ratios, Bayesian and N-way association, Friends-of-Friends |
+| [Catalogue naming](https://github.com/astroai/xmatcher/blob/main/docs/naming.md) | Catalogue names, aliases and explicit identifiers |
+| [HATS sources](https://github.com/astroai/xmatcher/blob/main/docs/hats-sources.md) | Registry lookups, verified remote trees, mirroring |
+| [Gaia-anchored masters](https://github.com/astroai/xmatcher/blob/main/docs/ray-anchor.md) | The `ray-anchor` engine and its output schema |
+| [Running on a Ray cluster](https://github.com/astroai/xmatcher/blob/main/docs/ray-cluster.md) | Joining a CANFAR or other Ray cluster, the token, worker software, preflight checks, task pacing |
+| [Documentation index](https://github.com/astroai/xmatcher/blob/main/docs/README.md) | All guides, data contracts and release notes |
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the development environment, tests
+See [CONTRIBUTING.md](https://github.com/astroai/xmatcher/blob/main/CONTRIBUTING.md) for the development environment, tests
 and pull-request conventions. Changes are listed in the
-[changelog](CHANGELOG.md).
+[changelog](https://github.com/astroai/xmatcher/blob/main/CHANGELOG.md).
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/astroai/xmatcher/blob/main/LICENSE).

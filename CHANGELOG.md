@@ -319,6 +319,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   is unchanged, and `CrossMatch.close()` closes its resolver's sessions. The
   `sync`, `list`, `describe`, `discover`, `search`, `adopt`, `project-hats`,
   `export-hats`, `completion` and `doctor` commands load only a resolver.
+- The package ships `py.typed`, so type checkers read its annotations. The
+  source archive leaves out `docs/archive`, and the README's links also work on
+  PyPI.
+- `check_release.py --tag` requires `xmatcher.__version__`, a dated changelog
+  section of that version and an empty `[Unreleased]`; it passed without them.
 - **Breaking:** the release modules are the subpackage `xmatcher.releases`:
   `xmatcher.releases.observations`, `.candidates`, `.association` and
   `.release_io` (they were `xmatcher.observations` and so on). Their eleven
