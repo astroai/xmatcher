@@ -134,7 +134,9 @@ def _python_blocks() -> list[tuple[str, str]]:
 
 def _documented_object(name: str) -> object | None:
     """The public function, class or ``CrossMatch``/``CatalogueResolver`` method ``name``."""
-    owners = (xmatcher.CrossMatch, xmatcher, xmatcher.CatalogueResolver)
+    if name in xmatcher.__all__:  # an imported submodule is an attribute too
+        return getattr(xmatcher, name)
+    owners = (xmatcher.CrossMatch, xmatcher.CatalogueResolver)
     return next((getattr(owner, name) for owner in owners if hasattr(owner, name)), None)
 
 

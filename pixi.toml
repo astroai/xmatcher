@@ -8,7 +8,7 @@ platforms = [{ name = "osx-arm64-macos-14-0", platform = "osx-arm64", macos = "1
 lint = "ruff check ."
 format = "ruff format ."
 preflight-push = "ruff check . && ruff format --check . && mypy src/xmatcher tests scripts && python -m compileall -q src/xmatcher tests scripts"
-ci-local = { cmd = "python -m pytest -m 'not slow and not bench' -q --strict-markers", depends-on = ["preflight-push"] }
+ci-local = { cmd = "python -m pytest -m 'not slow and not bench' -q -rs --strict-markers", depends-on = ["preflight-push"] }
 install-git-hooks = "bash scripts/install-git-hooks.sh"
 # Correctness-checked engine timings (scripts/bench_engines.py --help); the
 # smoke run is the CI configuration.

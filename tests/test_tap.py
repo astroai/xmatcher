@@ -140,6 +140,12 @@ def test_retrying_adapter_retries_rate_limits_with_a_timeout(monkeypatch):
     assert seen == [(tap.CONNECT_TIMEOUT_S, tap.READ_TIMEOUT_S)] * 3
     assert sleeps == [0.0, 1.0]
 
+    # PyVO's 10 s for the status of a job is too short for a busy archive.
+    answers[:] = [_FakeResponse(200)]
+    seen.clear()
+    adapter.send(request, timeout=10)
+    assert seen == [(tap.CONNECT_TIMEOUT_S, tap.MIN_READ_TIMEOUT_S)]
+
     # The query deadline caps each request timeout and stops a retry it cannot wait for.
     answers[:] = [_FakeResponse(503, {"Retry-After": "120"}), _FakeResponse(200)]
     seen.clear()

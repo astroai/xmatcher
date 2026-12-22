@@ -32,6 +32,9 @@ logger = logging.getLogger(__name__)
 #: Connect / read timeout of one HTTP request (seconds) when the client sets none.
 CONNECT_TIMEOUT_S = 15.0
 READ_TIMEOUT_S = 300.0
+#: Shortest read timeout, whatever the client asks: PyVO gives a job's status
+#: request 10 s, and a busy archive takes longer.
+MIN_READ_TIMEOUT_S = 60.0
 #: Attempts per HTTP request (rate limits, transient 5xx, dropped connections).
 HTTP_ATTEMPTS = 5
 #: Attempts to connect to a server that accepts no connection.
@@ -85,15 +88,12 @@ def _remaining() -> float | None:
 
 
 def _request_timeout(timeout: Any) -> Any:
-    """The caller's timeout, or the defaults, never past the query deadline."""
-    if timeout is None:
-        timeout = (CONNECT_TIMEOUT_S, READ_TIMEOUT_S)
+    """``(connect, read)`` seconds: the caller's or the defaults, never past the deadline."""
+    connect, read = timeout if isinstance(timeout, tuple) else (None, timeout)
+    connect = CONNECT_TIMEOUT_S if connect is None else connect
+    read = READ_TIMEOUT_S if read is None else max(read, MIN_READ_TIMEOUT_S)
     left = _remaining()
-    if left is None:
-        return timeout
-    if isinstance(timeout, tuple):
-        return tuple(left if t is None else min(t, left) for t in timeout)
-    return min(timeout, left)
+    return (connect, read) if left is None else (min(connect, left), min(read, left))
 
 
 def _sleep_before_retry(delay: float, attempt: int) -> None:
