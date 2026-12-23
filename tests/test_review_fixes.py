@@ -193,7 +193,7 @@ def test_memory_fit_ignores_nodes_without_cpus() -> None:
             {"Alive": False, "Resources": {"CPU": 8.0, "memory": 50.0 * 1024**3}},
         ]
     )
-    assert ray_cluster.largest_worker_memory(fake, None) == 10 * 1024**3
+    assert ray_cluster.largest_worker_memory(fake) == 10 * 1024**3
 
 
 def _failing_ray(calls: list[str]) -> SimpleNamespace:

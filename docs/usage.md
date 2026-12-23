@@ -1102,10 +1102,9 @@ a temporary directory and an interrupted match starts over.
 
 ### Ray pairwise matching
 
-All Ray engines join a cluster the same way: `RAY_ADDRESS`, else the active
-CANFAR cluster, else a private local cluster. See
-[Running on a Ray cluster](ray-cluster.md) for discovery, the token, worker
-software, preflight checks and task pacing.
+All Ray engines join a cluster the same way: the one `RAY_ADDRESS` names, else
+a private local cluster. See [Running on a Ray cluster](ray-cluster.md) for the
+address, the token, worker software, preflight checks and task pacing.
 
 `engine="ray"` groups both inputs by HEALPix pixel (order 5) and runs one Ray
 task per pixel group; a pixel with more than 200,000 left rows is split into
@@ -1225,8 +1224,9 @@ Tuning options: `--task-rows` (target rows per Ray chunk, default 2,000,000),
 types, default 8.0), `--retries` (driver-level reruns after a failure; finished
 chunks are skipped), and `--no-sync` (require existing mirrors instead of
 syncing). Each task reserves its estimate plus a 2 GiB worker baseline as Ray
-`memory`, times `--task-memory-scale` (default 1.0; `0` reserves nothing); a
-run whose largest reservation no worker can hold stops before any task starts.
+`memory`, times `--task-memory-scale` (default 1.0; `0` reserves nothing). When
+no running worker can hold the largest reservation, a run on this machine stops
+before any task starts; on a remote cluster it logs a warning and goes on.
 `resume.state` records per-task wall time and peak memory (`task_stats`) and a
 final summary (`qa`: rows by `_src_cats`, matched rows, and how many sources
 have several rows, `ambiguous_centre_rows`).

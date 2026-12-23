@@ -50,18 +50,18 @@ from repair_hats import (
 from xmatcher.exceptions import CrossMatchError
 from xmatcher.hats_qa import qa_hats
 
-# Exact survey coordinate epochs (from pensus/config/full-union-v1.yaml) and native IDs.
+# Survey coordinate epochs, as in xmatcher.yaml where the registry has the survey, and native IDs.
 SURVEY_METADATA_UPGRADES: dict[str, dict[str, Any]] = {
     # 10 legacy properties-only trees (write hats.properties without touching properties)
     "2mass/psc": {"epoch": 2000.0, "id_cols": ["designation"]},
     "allwise/catalog": {"epoch": 2010.5, "id_cols": ["source_id"]},
     "erosita/erass3": {"epoch": 2021.0},
     "gaia/dr3": {"epoch": 2016.0, "id_cols": ["source_id"]},
-    "hsc/pdr3/forced_g": {"epoch": 2018.0, "id_cols": ["id"]},
-    "hsc/pdr3/forced_r": {"epoch": 2018.0, "id_cols": ["id"]},
-    "hsc/pdr3/forced_i": {"epoch": 2018.0, "id_cols": ["id"]},
-    "hsc/pdr3/forced_z": {"epoch": 2018.0, "id_cols": ["id"]},
-    "hsc/pdr3/forced_y": {"epoch": 2018.0, "id_cols": ["id"]},
+    "hsc/pdr3/forced_g": {"epoch": 2017.7, "id_cols": ["id"]},
+    "hsc/pdr3/forced_r": {"epoch": 2017.7, "id_cols": ["id"]},
+    "hsc/pdr3/forced_i": {"epoch": 2017.7, "id_cols": ["id"]},
+    "hsc/pdr3/forced_z": {"epoch": 2017.7, "id_cols": ["id"]},
+    "hsc/pdr3/forced_y": {"epoch": 2017.7, "id_cols": ["id"]},
     "skymapper/dr4": {"epoch": 2016.0, "id_cols": ["object_id"]},
     # Additional trees missing hats_coordinate_epoch and/or _common_metadata/_metadata
     "gaia/dr3_xp_continuous": {
@@ -71,7 +71,7 @@ SURVEY_METADATA_UPGRADES: dict[str, dict[str, Any]] = {
     },
     "atlas/dr5": {"epoch": 2015.0},
     "clauds": {"epoch": 2018.0},
-    "delve/dr3_gold": {"epoch": 2020.0, "id_cols": ["COADD_OBJECT_ID"]},
+    "delve/dr3_gold": {"epoch": 2018.2, "id_cols": ["COADD_OBJECT_ID"]},
     "des/y6_gold": {"epoch": 2016.0, "id_cols": ["COADD_OBJECT_ID"]},
     "euclid/dr1/mer_catalogue_wide_survey/euclid_dr1_reformatted_catalogs_mer_catalogue_wide_survey-hats": {
         "epoch": 2024.0,
@@ -85,26 +85,26 @@ SURVEY_METADATA_UPGRADES: dict[str, dict[str, Any]] = {
         "epoch": 2024.0,
         "id_cols": ["object_id"],
     },
-    "hsc/pdr3/forced_nb0387": {"epoch": 2018.0, "id_cols": ["id"]},
-    "hsc/pdr3/forced_nb0816": {"epoch": 2018.0, "id_cols": ["id"]},
-    "hsc/pdr3/forced_nb0921": {"epoch": 2018.0, "id_cols": ["id"]},
-    "hsc/pdr3/forced_nb1010": {"epoch": 2018.0, "id_cols": ["id"]},
+    "hsc/pdr3/forced_nb0387": {"epoch": 2017.3, "id_cols": ["id"]},
+    "hsc/pdr3/forced_nb0816": {"epoch": 2017.3, "id_cols": ["id"]},
+    "hsc/pdr3/forced_nb0921": {"epoch": 2017.3, "id_cols": ["id"]},
+    "hsc/pdr3/forced_nb1010": {"epoch": 2017.3, "id_cols": ["id"]},
     "hubble/hsc_v4": {"epoch": 2010.0, "id_cols": ["MatchID"]},
     "kids/dr5": {"epoch": 2017.0},
-    "legacysurvey/dr11": {"epoch": 2019.0, "id_cols": ["RELEASE", "BRICKID", "OBJID"]},
+    "legacysurvey/dr11": {"epoch": 2016.0, "id_cols": ["RELEASE", "BRICKID", "OBJID"]},
     "lotss/dr3": {"epoch": 2019.0, "id_cols": ["Source_Name"]},
     "sdss/photoprimary_dr13": {"epoch": 2005.0, "id_cols": ["id"]},
-    "splus/dr4": {"epoch": 2020.0, "id_cols": ["id"]},
-    "uhs/dr3": {"epoch": 2015.0, "id_cols": ["sourceid"]},
-    "ukidss/dr11_las": {"epoch": 2009.0, "id_cols": ["sourceid"]},
-    "ukidss/dr11_gcs": {"epoch": 2009.0, "id_cols": ["sourceid"]},
+    "splus/dr4": {"epoch": 2019.1, "id_cols": ["id"]},
+    "uhs/dr3": {"epoch": 2017.6, "id_cols": ["sourceid"]},
+    "ukidss/dr11_las": {"epoch": 2008.9, "id_cols": ["sourceid"]},
+    "ukidss/dr11_gcs": {"epoch": 2009.3, "id_cols": ["sourceid"]},
     "ukidss/dr11_dxs": {"epoch": 2009.0, "id_cols": ["sourceid"]},
     "ukidss/dr11_uds": {"epoch": 2009.0, "id_cols": ["sourceid"]},
     "vhs/dr7": {"epoch": 2014.0, "id_cols": ["sourceid"]},
     "video/dr6": {"epoch": 2014.0, "id_cols": ["sourceid"]},
-    "viking/dr5": {"epoch": 2014.0, "id_cols": ["sourceid"]},
+    "viking/dr5": {"epoch": 2013.5, "id_cols": ["sourceid"]},
     "vmc/dr7": {"epoch": 2014.0, "id_cols": ["sourceid"]},
-    "vvvx/dr1": {"epoch": 2015.0, "id_cols": ["sourceid"]},
+    "vvvx/dr1": {"epoch": 2017.2, "id_cols": ["sourceid"]},
 }
 
 ACL_PUBLIC_TARGETS: tuple[str, ...] = (

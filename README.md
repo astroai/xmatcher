@@ -176,7 +176,7 @@ explains how to choose between them.
 | [Catalogue naming](https://github.com/astroai/xmatcher/blob/main/docs/naming.md) | Catalogue names, aliases and explicit identifiers |
 | [HATS sources](https://github.com/astroai/xmatcher/blob/main/docs/hats-sources.md) | Registry lookups, verified remote trees, mirroring |
 | [Gaia-anchored masters](https://github.com/astroai/xmatcher/blob/main/docs/ray-anchor.md) | The `ray-anchor` engine and its output schema |
-| [Running on a Ray cluster](https://github.com/astroai/xmatcher/blob/main/docs/ray-cluster.md) | Joining a CANFAR or other Ray cluster, the token, worker software, preflight checks, task pacing |
+| [Running on a Ray cluster](https://github.com/astroai/xmatcher/blob/main/docs/ray-cluster.md) | Joining a Ray cluster, the token, worker software, preflight checks, task pacing |
 | [Documentation index](https://github.com/astroai/xmatcher/blob/main/docs/README.md) | All guides, data contracts and release notes |
 
 ## Contributing

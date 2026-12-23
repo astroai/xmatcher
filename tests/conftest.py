@@ -39,23 +39,22 @@ def _isolate_storage_configuration(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
 def _isolate_ray_cluster(
     monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
 ) -> Iterator[None]:
-    """Keep the Ray engines off the user's CANFAR cluster and real Ray token.
+    """Keep the Ray engines off the user's Ray cluster and real Ray token.
 
-    Discovery reads ``~/.canfar/lab/ray`` and the token ``~/.ray/auth_token``;
-    without this a developer with a running cluster would send test tasks to
-    it.  Ray's own token cache is left alone: tests never join a real
-    remote cluster.
+    The cluster comes from ``RAY_ADDRESS`` and the token from
+    ``~/.ray/auth_token``; without this a developer who set them would send
+    test tasks to that cluster.  Ray's own token cache is left alone: tests
+    never join a real remote cluster.
     """
     from xmatcher import ray_cluster
 
     home = tmp_path_factory.mktemp("ray-cluster")
     token = home / "ray-auth-token"
     token.write_text("test-token")
-    monkeypatch.setattr(ray_cluster, "canfar_ray_home", lambda: home / "canfar-lab-ray")
     monkeypatch.setattr(ray_cluster, "ray_token_path", lambda environ=None: token)
     monkeypatch.setattr(ray_cluster, "_reset_ray_token_cache", lambda: None)
     isolated = (
-        "CANFAR_RAY_JOBS_ADDRESS",
+        "RAY_ADDRESS",
         "RAY_AUTH_TOKEN",
         "RAY_AUTH_TOKEN_PATH",
         ray_cluster.MAX_IN_FLIGHT_ENV,

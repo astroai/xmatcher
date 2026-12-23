@@ -243,14 +243,13 @@ partition files are read concurrently and concatenated in partition order. A
 survey without proper-motion metadata is not propagated (it cannot move), so
 `--target-epoch` costs nothing for it.
 
-Before it plans, the driver joins the cluster named by `RAY_ADDRESS`, or else
-the active CANFAR cluster, and otherwise starts a private local cluster; a
-cluster it cannot join stops the run. It reuses a Ray session already initialised in
+Before it plans, the driver joins the cluster named by `RAY_ADDRESS`, or
+else starts a private local cluster; a cluster it cannot join stops the run. It reuses a Ray session already initialised in
 the same process. If Ray is not installed (it is in the `ray` and `hats-ray`
 extras), the same partition loop runs serially. The cache and output must be
 visible to every worker, and a preflight checks that, and the workers'
 software, before the first task. [Running on a Ray cluster](ray-cluster.md)
-covers discovery, the token, worker software and task pacing.
+covers the address, the token, worker software and task pacing.
 
 ## Local HATS products
 

@@ -592,7 +592,8 @@ catalogues:
     ra_column: "RAJ2000"
     dec_column: "DEJ2000"
     id_column: "ID"
-    epoch: 2018.0
+    # epoch: mean of 59 fields, from the motion of Gaia stars; fields differ by 1.2 yr (1 sigma)
+    epoch: 2019.1
     default_columns: ["ID", "RAJ2000", "DEJ2000", "umag", "e_umag", "gmag", "e_gmag", "rmag", "e_rmag", "imag", "e_imag", "zmag", "e_zmag"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.1
@@ -620,7 +621,8 @@ catalogues:
     ra_column: "ra"
     dec_column: "dec"
     id_column: "object_id"
-    epoch: 2015.0
+    # epoch: mean of 34 fields, from the motion of Gaia stars; fields differ by 1.6 yr (1 sigma)
+    epoch: 2017.7
     estimated_size: 'huge'
 
   uhs_dr3_hats:
@@ -632,7 +634,8 @@ catalogues:
     ra_column: "ra"
     dec_column: "dec"
     id_column: "source_id"
-    epoch: 2015.0
+    # epoch: mean of 59 fields, from the motion of Gaia stars; fields differ by 0.6 yr (1 sigma)
+    epoch: 2017.6
     estimated_size: 'huge'
 
   splus_dr5_hats:
@@ -770,7 +773,8 @@ catalogues:
     estimated_size: 'huge'
     ra_column: "RA"
     dec_column: "DEC"
-    epoch: 2017.0
+    # epoch: that of the sources in Gaia, listed at its 2016.0 positions; not measured for the others
+    epoch: 2016.0
     default_columns: ["RELEASE", "BRICKID", "OBJID", "TYPE", "RA", "DEC", "EBV", "PHOTSYS", "MASKBITS", "FITBITS", "REF_CAT", "REF_ID", "FLUX_G", "FLUX_R", "FLUX_I", "FLUX_Z", "FLUX_W1", "FLUX_W2", "FLUX_W3", "FLUX_W4", "FLUX_IVAR_G", "FLUX_IVAR_R", "FLUX_IVAR_I", "FLUX_IVAR_Z", "FLUX_IVAR_W1", "FLUX_IVAR_W2", "FLUX_IVAR_W3", "FLUX_IVAR_W4", "NOBS_G", "NOBS_R", "NOBS_I", "NOBS_Z"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.1
@@ -794,7 +798,6 @@ catalogues:
     default_pos_error_arcsec: 0.1
 
   delve_dr3_gold:
-    # epoch: approximate; no per-row epoch column
     description: "DELVE DR3 Gold (QA soft-fail: a few out-of-range coordinates)"
     archive: hats
     service_id: hats_service
@@ -806,14 +809,14 @@ catalogues:
     ra_column: "RA"
     dec_column: "DEC"
     id_column: "COADD_OBJECT_ID"
-    epoch: 2018.0
+    # epoch: mean of 36 fields, from the motion of Gaia stars; fields differ by 1.8 yr (1 sigma)
+    epoch: 2018.2
     default_columns: ["COADD_OBJECT_ID", "RA", "DEC", "FLAGS_GOLD", "FLAGS_FOOTPRINT", "FLAGS_FOREGROUND", "EXT_MASH", "EXT_XGB", "EBV_SFD98", "WAVG_MAG_PSF_G", "WAVG_MAG_PSF_R", "WAVG_MAG_PSF_I", "WAVG_MAG_PSF_Z", "WAVG_MAGERR_PSF_G", "WAVG_MAGERR_PSF_R", "WAVG_MAGERR_PSF_I", "WAVG_MAGERR_PSF_Z", "BDF_MAG_G_CORRECTED", "BDF_MAG_R_CORRECTED", "BDF_MAG_I_CORRECTED", "BDF_MAG_Z_CORRECTED", "BDF_MAG_ERR_G", "BDF_MAG_ERR_R", "BDF_MAG_ERR_I", "BDF_MAG_ERR_Z"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.1
 
   uhs_dr3:
     # hats_nrows/obs_collection deliberately not pinned while the tree is rebuilt (dr3_cephwrap swap)
-    # epoch: approximate; no per-row epoch column
     description: "UKIRT Hemisphere Survey DR3 (being rebuilt with RA wrapped into [0,360); not pinned)"
     archive: hats
     service_id: hats_service
@@ -823,13 +826,13 @@ catalogues:
     ra_column: "ra"
     dec_column: "dec"
     id_column: "sourceid"
-    epoch: 2014.0
+    # epoch: mean of 59 fields, from the motion of Gaia stars; fields differ by 0.6 yr (1 sigma)
+    epoch: 2017.6
     default_columns: ["sourceid", "ra", "dec", "mergedclass", "priorsec", "japermag3", "japermag3err", "hapermag3", "hapermag3err", "kapermag3", "kapermag3err"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.3
 
   ukidss_dr11_las:
-    # epoch: approximate (2005-2012)
     description: "UKIDSS DR11 Large Area Survey lasSource (WSA, seamless)"
     archive: hats
     service_id: hats_service
@@ -841,13 +844,13 @@ catalogues:
     ra_column: "ra"
     dec_column: "dec"
     id_column: "sourceid"
-    epoch: 2008.0
+    # epoch: mean of 60 fields, from the motion of Gaia stars; fields differ by 1.0 yr (1 sigma)
+    epoch: 2008.9
     default_columns: ["sourceid", "ra", "dec", "mergedclass", "priorsec", "yapermag3", "yapermag3err", "japermag3", "japermag3err", "hapermag3", "hapermag3err", "kapermag3", "kapermag3err"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.3
 
   ukidss_dr11_gcs:
-    # epoch: approximate (2005-2012)
     description: "UKIDSS DR11 Galactic Clusters Survey gcsSource (WSA, seamless)"
     archive: hats
     service_id: hats_service
@@ -859,13 +862,13 @@ catalogues:
     ra_column: "ra"
     dec_column: "dec"
     id_column: "sourceid"
-    epoch: 2008.0
+    # epoch: mean of 59 fields, from the motion of Gaia stars; fields differ by 1.9 yr (1 sigma)
+    epoch: 2009.3
     default_columns: ["sourceid", "ra", "dec", "mergedclass", "priorsec", "zapermag3", "zapermag3err", "yapermag3", "yapermag3err", "japermag3", "japermag3err", "hapermag3", "hapermag3err", "kapermag3", "kapermag3err"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.3
 
   viking_dr5:
-    # epoch: approximate (2009-2018)
     description: "VISTA VIKING DR5 vikingSource (VSA, seamless)"
     archive: hats
     service_id: hats_service
@@ -877,13 +880,13 @@ catalogues:
     ra_column: "ra"
     dec_column: "dec"
     id_column: "sourceid"
-    epoch: 2013.0
+    # epoch: mean of 52 fields, from the motion of Gaia stars; fields differ by 1.7 yr (1 sigma)
+    epoch: 2013.5
     default_columns: ["sourceid", "ra", "dec", "mergedclass", "priorsec", "zapermag3", "zapermag3err", "yapermag3", "yapermag3err", "japermag3", "japermag3err", "hapermag3", "hapermag3err", "ksapermag3", "ksapermag3err"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.3
 
   vvvx_dr1:
-    # epoch: approximate (2010-2023)
     description: "VISTA VVVX DR1 vvvxSource (VSA, priOrSec seamless)"
     archive: hats
     service_id: hats_service
@@ -895,7 +898,8 @@ catalogues:
     ra_column: "ra"
     dec_column: "dec"
     id_column: "sourceid"
-    epoch: 2017.0
+    # epoch: mean of 59 fields, from the motion of Gaia stars; fields differ by 0.4 yr (1 sigma)
+    epoch: 2017.2
     default_columns: ["sourceid", "ra", "dec", "mergedclass", "priorsec", "japermag3", "japermag3err", "hapermag3", "hapermag3err", "ksapermag3", "ksapermag3err"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.3
@@ -938,7 +942,6 @@ catalogues:
     default_pos_error_arcsec: 3.0
 
   splus_dr4_dual:
-    # epoch: approximate; no per-row epoch column
     description: "S-PLUS DR4 dual-mode photometry (NOIRLab Data Lab splus_dr4.dual)"
     archive: hats
     service_id: hats_service
@@ -950,7 +953,8 @@ catalogues:
     ra_column: "ra"
     dec_column: "dec"
     id_column: "id"
-    epoch: 2018.0
+    # epoch: mean of 59 fields, from the motion of Gaia stars; fields differ by 1.2 yr (1 sigma)
+    epoch: 2019.1
     default_columns: ["id", "ra", "dec", "field", "class_star", "u_auto", "e_u_auto", "g_auto", "e_g_auto", "r_auto", "e_r_auto", "i_auto", "e_i_auto", "z_auto", "e_z_auto", "j0378_auto", "e_j0378_auto", "j0395_auto", "e_j0395_auto", "j0410_auto", "e_j0410_auto", "j0430_auto", "e_j0430_auto", "j0515_auto", "e_j0515_auto", "j0660_auto", "e_j0660_auto", "j0861_auto", "e_j0861_auto"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.1
@@ -1038,7 +1042,7 @@ catalogues:
   hsc_pdr3_forced_g:
     # HSC exists only as five per-band forced trees; match each band separately or join on `id`
     # unverified: coord_ra/coord_dec assumed in degrees (properties declare them as the HATS coordinates)
-    # instFlux units unverified (pipeline counts/nJy); epoch approximate
+    # instFlux units unverified (pipeline counts/nJy)
     description: "HSC-SSP PDR3 forced photometry, g band (one of five per-band trees)"
     archive: hats
     service_id: hats_service
@@ -1050,7 +1054,8 @@ catalogues:
     ra_column: "coord_ra"
     dec_column: "coord_dec"
     id_column: "id"
-    epoch: 2016.0
+    # epoch: mean of 34 fields, from the motion of Gaia stars; fields differ by 1.6 yr (1 sigma)
+    epoch: 2017.7
     default_columns: ["id", "coord_ra", "coord_dec", "parent", "deblend_nChild", "base_PsfFlux_instFlux", "base_PsfFlux_instFluxErr", "modelfit_CModel_instFlux", "modelfit_CModel_instFluxErr", "base_ClassificationExtendedness_value"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.05
@@ -1058,7 +1063,7 @@ catalogues:
   hsc_pdr3_forced_r:
     # HSC exists only as five per-band forced trees; match each band separately or join on `id`
     # unverified: coord_ra/coord_dec assumed in degrees (properties declare them as the HATS coordinates)
-    # instFlux units unverified (pipeline counts/nJy); epoch approximate
+    # instFlux units unverified (pipeline counts/nJy)
     description: "HSC-SSP PDR3 forced photometry, r band (one of five per-band trees)"
     archive: hats
     service_id: hats_service
@@ -1070,7 +1075,8 @@ catalogues:
     ra_column: "coord_ra"
     dec_column: "coord_dec"
     id_column: "id"
-    epoch: 2016.0
+    # epoch: mean of 34 fields, from the motion of Gaia stars; fields differ by 1.6 yr (1 sigma)
+    epoch: 2017.7
     default_columns: ["id", "coord_ra", "coord_dec", "parent", "deblend_nChild", "base_PsfFlux_instFlux", "base_PsfFlux_instFluxErr", "modelfit_CModel_instFlux", "modelfit_CModel_instFluxErr", "base_ClassificationExtendedness_value"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.05
@@ -1078,7 +1084,7 @@ catalogues:
   hsc_pdr3_forced_i:
     # HSC exists only as five per-band forced trees; match each band separately or join on `id`
     # unverified: coord_ra/coord_dec assumed in degrees (properties declare them as the HATS coordinates)
-    # instFlux units unverified (pipeline counts/nJy); epoch approximate
+    # instFlux units unverified (pipeline counts/nJy)
     description: "HSC-SSP PDR3 forced photometry, i band (one of five per-band trees)"
     archive: hats
     service_id: hats_service
@@ -1090,7 +1096,8 @@ catalogues:
     ra_column: "coord_ra"
     dec_column: "coord_dec"
     id_column: "id"
-    epoch: 2016.0
+    # epoch: mean of 34 fields, from the motion of Gaia stars; fields differ by 1.6 yr (1 sigma)
+    epoch: 2017.7
     default_columns: ["id", "coord_ra", "coord_dec", "parent", "deblend_nChild", "base_PsfFlux_instFlux", "base_PsfFlux_instFluxErr", "modelfit_CModel_instFlux", "modelfit_CModel_instFluxErr", "base_ClassificationExtendedness_value"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.05
@@ -1098,7 +1105,7 @@ catalogues:
   hsc_pdr3_forced_z:
     # HSC exists only as five per-band forced trees; match each band separately or join on `id`
     # unverified: coord_ra/coord_dec assumed in degrees (properties declare them as the HATS coordinates)
-    # instFlux units unverified (pipeline counts/nJy); epoch approximate
+    # instFlux units unverified (pipeline counts/nJy)
     # probe could not confirm every data partition (listing truncated)
     description: "HSC-SSP PDR3 forced photometry, z band (one of five per-band trees)"
     archive: hats
@@ -1111,7 +1118,8 @@ catalogues:
     ra_column: "coord_ra"
     dec_column: "coord_dec"
     id_column: "id"
-    epoch: 2016.0
+    # epoch: mean of 34 fields, from the motion of Gaia stars; fields differ by 1.6 yr (1 sigma)
+    epoch: 2017.7
     default_columns: ["id", "coord_ra", "coord_dec", "parent", "deblend_nChild", "base_PsfFlux_instFlux", "base_PsfFlux_instFluxErr", "modelfit_CModel_instFlux", "modelfit_CModel_instFluxErr", "base_ClassificationExtendedness_value"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.05
@@ -1119,7 +1127,7 @@ catalogues:
   hsc_pdr3_forced_y:
     # HSC exists only as five per-band forced trees; match each band separately or join on `id`
     # unverified: coord_ra/coord_dec assumed in degrees (properties declare them as the HATS coordinates)
-    # instFlux units unverified (pipeline counts/nJy); epoch approximate
+    # instFlux units unverified (pipeline counts/nJy)
     description: "HSC-SSP PDR3 forced photometry, y band (one of five per-band trees)"
     archive: hats
     service_id: hats_service
@@ -1131,7 +1139,8 @@ catalogues:
     ra_column: "coord_ra"
     dec_column: "coord_dec"
     id_column: "id"
-    epoch: 2016.0
+    # epoch: mean of 34 fields, from the motion of Gaia stars; fields differ by 1.6 yr (1 sigma)
+    epoch: 2017.7
     default_columns: ["id", "coord_ra", "coord_dec", "parent", "deblend_nChild", "base_PsfFlux_instFlux", "base_PsfFlux_instFluxErr", "modelfit_CModel_instFlux", "modelfit_CModel_instFluxErr", "base_ClassificationExtendedness_value"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.05
@@ -1554,7 +1563,8 @@ catalogues:
     release: "dr11"
     access_identifier: "ls_dr11.tractor"
     table_name: "ls_dr11.tractor"
-    epoch: 2015.0
+    # epoch: that of the sources in Gaia, listed at its 2016.0 positions; not measured for the others
+    epoch: 2016.0
     estimated_size: 'huge'
     ra_column: "ra"
     dec_column: "dec"
@@ -1569,7 +1579,8 @@ catalogues:
     release: "dr11plus"
     access_identifier: "ukidss_dr11plus.lassource"
     table_name: "ukidss_dr11plus.lassource"
-    epoch: 2008.0  # approximate (2005-2012), as ukidss_dr11_las
+    # epoch: mean of 60 fields, from the motion of Gaia stars; fields differ by 1.0 yr (1 sigma)
+    epoch: 2008.9
     estimated_size: 'large' # ~88 million
     ra_column: "ra"
     dec_column: "dec"
@@ -1603,7 +1614,8 @@ catalogues:
     release: "dr3"
     access_identifier: "delve_dr3.coadd_objects"
     table_name: "delve_dr3.coadd_objects"
-    epoch: 2018.0  # approximate, as delve_dr3_gold
+    # epoch: mean of 36 fields, from the motion of Gaia stars; fields differ by 1.8 yr (1 sigma)
+    epoch: 2018.2
     estimated_size: 'huge'
     ra_column: "ra"
     dec_column: "dec"
@@ -1633,7 +1645,8 @@ catalogues:
     release: "dr4"
     access_identifier: "splus_dr4.psf"
     table_name: "splus_dr4.psf"
-    epoch: 2018.0
+    # epoch: mean of 59 fields, from the motion of Gaia stars; fields differ by 1.2 yr (1 sigma)
+    epoch: 2019.1
     estimated_size: 'large'
     ra_column: "ra"
     dec_column: "dec"
