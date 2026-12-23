@@ -288,8 +288,8 @@ for a pairwise match; `sequential`, `fof`, `nway`, `ray-union` or
 location, coordinate and id columns, frame, epoch), the columns the match
 reads and their role, the kept columns, the row count (from Parquet, FITS or
 HATS metadata; a CSV is counted) and the file size with the projected bytes
-read. It also reports the output path, format, whether it exists and the
-output schema. The schema comes from running the same match on empty copies
+read. It also reports the output path, format, whether it exists (`null` for a
+`vos:` output, which is not looked up) and the output schema. The schema comes from running the same match on empty copies
 of the local inputs, so it is the schema the run writes. It is `null`, with
 `columns_note` giving the reason, for remote or HATS inputs and for the
 distributed engines.

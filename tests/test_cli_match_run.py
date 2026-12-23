@@ -9,6 +9,7 @@ import polars as pl
 import pytest
 
 from xmatcher.cli import main
+from xmatcher.hats_export import scan_hats
 
 
 @pytest.fixture
@@ -45,28 +46,45 @@ def test_plan_resolves_the_inputs_and_matches_nothing(inputs, tmp_path, capsys):
 
 
 @pytest.mark.parametrize(
-    ("n", "extra"),
+    ("n", "extra", "suffix"),
     [
-        (3, []),
-        (3, ["--union"]),
-        (3, ["--fof"]),
-        (2, ["--keep-rows", "all-from-1", "--matches", "all"]),
-        (2, ["--match-method", "auf"]),
-        (2, ["--diagnostics"]),
+        (3, [], "parquet"),
+        (3, ["--union"], "parquet"),
+        (3, ["--union"], "hats"),
+        (3, ["--fof"], "parquet"),
+        (2, ["--keep-rows", "all-from-1", "--matches", "all"], "parquet"),
+        (2, ["--keep-rows", "all-from-1"], "hats"),
+        (2, ["--keep-rows", "all-sources"], "hats"),
+        (2, ["--match-method", "auf"], "parquet"),
+        (2, ["--diagnostics"], "parquet"),
     ],
 )
-def test_plan_schema_is_the_written_schema(inputs, tmp_path, n, extra):
+def test_plan_schema_is_the_written_schema(inputs, tmp_path, n, extra, suffix):
     argv = ["match", *inputs[:n], *(_THIRD if n == 3 else []), "-r", "2", *extra]
     plan_file = tmp_path / "plan.json"
-    out = tmp_path / "out.parquet"
+    out = tmp_path / f"out.{suffix}"
     assert main([*argv, "-o", str(out), "--plan", "--summary-json", str(plan_file)]) == 0
+    assert not out.exists()
     plan = json.loads(plan_file.read_text())
     assert main([*argv, "-o", str(out), "-q"]) == 0
-    written = [{"name": k, "dtype": str(v)} for k, v in pl.read_parquet(out).schema.items()]
+    scan = scan_hats if suffix == "hats" else pl.scan_parquet
+    schema = scan(out).collect_schema()
+    assert ("_union_ra" in schema) == (suffix == "hats" and extra[-1] != "all-from-1")
+    written = [{"name": k, "dtype": str(v)} for k, v in schema.items()]
     assert plan["output"]["columns"] == written
     assert [item["rows"] for item in plan["inputs"]] == [3, 2, 1][:n]
     assert plan["inputs"][-1]["ra_column"] == ("RAdeg" if n == 3 else "ra")
     assert plan["output"]["exists"] is False
+
+
+@pytest.mark.parametrize("option", ["--columns-1", "--extra-distance-columns"])
+def test_plan_refuses_a_missing_column_as_the_run_does(inputs, capsys, option):
+    argv = ["match", *inputs[:2], option, "nope" if option == "--columns-1" else "nope:0.5"]
+    assert main(argv) == 1
+    refusal = capsys.readouterr().err
+    assert "nope" in refusal and option in refusal
+    assert main([*argv, "--plan"]) == 1
+    assert capsys.readouterr().err == refusal
 
 
 def test_plan_reports_remote_inputs_without_downloading(inputs, monkeypatch, capsys):
