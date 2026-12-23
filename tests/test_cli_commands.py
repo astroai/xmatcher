@@ -545,12 +545,12 @@ def test_a_password_in_an_endpoint_is_not_shown(resolver, monkeypatch, capsys):
     for module in (cli, resolver_module):
         monkeypatch.setattr(module, "get_table_schema", lambda url, table, **_: _schema(table))
     url = "https://me:secret@example.org/tap"
+    cone = ["--cone-ra-deg", "1", "--cone-dec-deg", "1", "--cone-radius-deg", "0.1"]
     for argv in (
         ["discover", url],
         ["discover", url, "--json"],
         ["adopt", url, "s.t", "--dry-run"],
-        ["match", "s.t", "s.t", "--endpoint", url, "-r", "1", "--plan"],
-        ["match", "s.t", "s.t", "--endpoint", url, "-r", "1", "--plan", "--summary-json", "-"],
+        ["match", "s.t", "s.t", "--endpoint", url, *cone, "--plan", "--summary-json", "-"],
     ):
         main(argv)
         captured = capsys.readouterr()
