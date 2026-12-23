@@ -442,6 +442,27 @@ def test_adopt_hats_uses_the_bundled_archive_when_the_configuration_has_none(
     assert CatalogueResolver().resolve_name("me") == "mine"
 
 
+def test_qa_match_prints_valid_json_and_reports_an_interrupt(tmp_path, monkeypatch, capsys):
+    import xmatcher.match_qa as match_qa
+
+    path = tmp_path / "matches.parquet"
+    pl.DataFrame({"sep_arcsec": [math.nan, 1.0]}).write_parquet(path)
+    assert main(["qa-match", str(path), "--json"]) == 1
+
+    def refuse(name):
+        raise AssertionError(f"{name} is not JSON")
+
+    summary = json.loads(capsys.readouterr().out, parse_constant=refuse)
+    assert summary["median_sep_arcsec"] is None and summary["max_sep_arcsec"] == 1.0
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(match_qa, "summarize_match", interrupted)
+    assert main(["qa-match", str(path)]) == 130
+    assert capsys.readouterr().err.strip() == "Interrupted."
+
+
 def test_adopt_rejects_an_unknown_endpoint(resolver, capsys):
     assert cli.handle_adopt(resolver, "nowhere", "t", Console(enabled=False)) == 1
     assert "Unknown TAP endpoint 'nowhere'" in capsys.readouterr().err

@@ -665,7 +665,8 @@ counted once; a result with matched pairs only cannot tell, and has none. For a
 match run with `--diagnostics` it adds `crowded_fraction` (pairs whose source
 had several candidates), `shared_counterpart_fraction` (pairs whose counterpart
 several sources admitted), `likely_chance_fraction` (`chance_match_prob` above
-0.05) and the median `chance_match_prob`.
+0.05) and the median `chance_match_prob`. A statistic that is not finite is
+`null` in the `--json` report.
 
 | Check | FAIL or WARN when |
 |---|---|
