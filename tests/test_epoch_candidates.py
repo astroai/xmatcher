@@ -10,13 +10,13 @@ import numpy as np
 import polars as pl
 import pytest
 import torch
+import torchsky.catalogs as torchsky_catalogs
+import torchsky.wcs as torchsky_wcs
 
 from xmatcher import epoch_candidates
 from xmatcher.epoch_window import closest_approach
 from xmatcher.exceptions import CrossMatchError, InputError
 
-torchsky_catalogs = pytest.importorskip("torchsky.catalogs")
-torchsky_wcs = pytest.importorskip("torchsky.wcs")
 T = 2017.5
 
 
@@ -277,7 +277,8 @@ def test_errors_are_explicit(sky, tmp_path):
         epoch_candidates(meas, bare, max_pm_mas_yr=20000, **kw)
     # a static reference needs no motion bound; an explicit epoch replaces the property
     static = epoch_candidates(meas, bare, pm=None, reference_epoch=2016.0, **kw)
-    assert static.is_empty() or static["epoch_closest"].is_between(1990, 2025).all()
+    assert not static.is_empty()
+    assert static["epoch_closest"].is_between(1990, 2025).all()
 
 
 def test_the_package_name_is_the_function_whatever_is_imported_first():

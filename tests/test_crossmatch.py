@@ -435,8 +435,8 @@ def test_suggest_empty_for_unrelated_input(resolver):
 
 def test_suggest_lowercases_argument(resolver):
     """Catalogues are stored lowercase; the helper should too."""
-    assert "gaia" in resolver.suggest("GAIAESA") or "gaia_esa" in resolver.suggest("GAIAESA")
-    assert "gaia" in resolver.suggest("GaiaEsa") or "gaia_esa" in resolver.suggest("GaiaEsa")
+    assert "gaia" in resolver.suggest("GAIAESA")
+    assert resolver.suggest("GAIAESA") == resolver.suggest("GaiaEsa") == resolver.suggest("gaiaesa")
 
 
 def test_suggest_preserves_original_case_with_mixed_case_pool():
@@ -576,9 +576,7 @@ def test_crossmatch_multi_preserves_first_ra_dec(cm, three_frames):
     """The first catalogue's RA/Dec column names survive un-renamed through the chain."""
     a, b, c = three_frames
     out = cm.crossmatch_multi([a, b, c], radius_arcsec=1.0)
-    # First catalogue's RA/Dec are preserved
-    assert "ra" in out.columns
-    assert "dec" in out.columns
+    assert out.select("ra", "dec").row(0) == a.select("ra", "dec").row(0)
 
 
 # ----------------------------------------------------------- remote-first multi
@@ -961,7 +959,7 @@ def test_fof_match_preserves_primary_columns(fof_frames):
     assert "ra" in out.columns
     assert "dec" in out.columns
     # Cat-2/3 columns should have suffixes when colliding
-    assert "id_2" in out.columns or "id" in out.columns
+    assert {"id_2", "id_3"} <= set(out.columns)
 
 
 def test_fof_match_column_averaging_and_strings():

@@ -215,7 +215,6 @@ def test_epoch_covariance_physical_path_takes_the_radial_velocity_as_exact(monke
 
 
 def test_epoch_covariance_matches_real_torchsky_zero_motion_jacobian():
-    pytest.importorskip("torchsky.wcs")
     frame = _covariance_frame()
     result = align_to_epoch(
         frame.lazy(), _covariance_source(frame), 2010.0, match_method="scaled-positional-errors"

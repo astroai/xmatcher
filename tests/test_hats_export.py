@@ -121,7 +121,8 @@ def test_export_hats_drops_healpix29_unless_kept(tmp_path: Path) -> None:
 
 
 def test_export_hats_fits_is_standard_table_with_nulls(tmp_path: Path) -> None:
-    torchfits_table = pytest.importorskip("torchfits.table")
+    import torchfits.table as torchfits_table
+
     frame = pl.DataFrame(
         {
             "id": [1, 2, 3],

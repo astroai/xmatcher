@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import math
 import threading
-import time
 from pathlib import Path
 
 import polars as pl
@@ -464,25 +463,25 @@ def test_search_reports_failed_endpoints_and_bounds_the_wait(resolver, monkeypat
         {"broken": {"tap_service": {"access_url": "https://broken/tap"}}},
     )
     release = threading.Event()
-    timeouts = []
+    timeouts, late = [], []
 
     def fake_discover(url, name_filter=None, auth_session=None, timeout_seconds=None):
         timeouts.append(timeout_seconds)
         if url == "https://slow/tap":
-            release.wait(5)
+            release.wait(30)
+            late.append(url)
         if url == "https://broken/tap":
             raise RuntimeError("HTTP 500 from broken")
         return pl.DataFrame({"schema_name": ["s"], "table_name": ["gaia"], "description": [""]})
 
     monkeypatch.setattr(cli, "discover_tables", fake_discover)
-    started = time.monotonic()
     try:
         rc = cli.handle_search(
             resolver, "gaia", Console(enabled=False), as_json=True, timeout_s=0.3
         )
+        assert late == []  # the command did not wait for the slow endpoint
     finally:
         release.set()
-    assert time.monotonic() - started < 3.0
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     by_name = {entry["name"]: entry for entry in payload["endpoints"]}

@@ -11,8 +11,6 @@ import pytest
 from xmatcher import CrossMatch
 from xmatcher.exceptions import CrossMatchError
 
-pytest.importorskip("torchsky.catalogs")
-
 _ERRORS = {f"{k}_{i}": "err" for i in (1, 2, 3) for k in ("ra_err_column", "dec_err_column")}
 
 

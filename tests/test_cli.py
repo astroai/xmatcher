@@ -754,7 +754,7 @@ def test_progress_enabled_emits_animated_frames(capfd):
     assert "downloading gaia" in err
     assert "phase: running 42 rows" in err
     # The trailing clean-up write is also expected.
-    assert err.rstrip("\r\033[K") in err or err.endswith("\r\033[K") or "\r\033[K" in err
+    assert err.endswith("\r\033[K")
 
 
 def test_progress_update_replaces_status(capfd):
@@ -924,9 +924,10 @@ def test_cli_completion_falls_back_to_default_catalogues_when_config_missing(mon
     assert "_xmatcher_catalogues=" in out
     assert "gaia" in out
     assert "complete -F _xmatcher xmatcher" in out
-    assert (
-        "Couldn't load config" in err or "fallback" in err.lower()
-    )  # ----------------------------------------------------------- doctor
+    assert "Couldn't load config" in err
+
+
+# ----------------------------------------------------------- doctor
 
 
 def test_cli_doctor_help_lists_options(capsys):
@@ -946,8 +947,7 @@ def test_cli_doctor_identical_returns_zero(tmp_path, capsys):
     rc = main(["doctor", "--config", _write_doctor_fixture(tmp_path, _BUNDLED_TEXT)])
     assert rc == 0
     out = capsys.readouterr().out
-    assert "matches baseline" in out or "drift" not in out.lower()
-    assert "[ OUTDATED FIELDS ]" in out
+    assert "[ OUTDATED FIELDS ] — none." in out
 
 
 def test_cli_doctor_default_columns_drift_returns_one(tmp_path, capsys):
@@ -962,7 +962,7 @@ def test_cli_doctor_default_columns_drift_returns_one(tmp_path, capsys):
     assert rc == 1
     out = capsys.readouterr().out
     assert "default_columns" in out
-    assert "user has extra" in out or "bundled added" in out
+    assert "bundled added" in out
 
 
 def test_cli_doctor_raid_dec_rename_returns_one(tmp_path, capsys):
@@ -1057,7 +1057,7 @@ def test_cli_doctor_informational_does_not_flip_exit(tmp_path, capsys):
     rc = main(["doctor", "--config", _write_doctor_fixture(tmp_path, body)])
     assert rc == 0
     out = capsys.readouterr().out
-    assert "description" in out or "INFORMATIONAL" in out
+    assert "user:    'Gaia via CDS (custom description)'" in out
 
 
 def test_cli_doctor_no_color_strips_ansi(tmp_path, monkeypatch, capsys):
