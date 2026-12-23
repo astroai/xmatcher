@@ -1093,7 +1093,8 @@ the largest move of the partition's rows and of any right row: one streaming
 pass over each HATS tree measures these motion halos (and reports rows that
 cannot move, once); a local right catalogue is moved first and sharded by its
 moved positions. Each task moves its rows to the target epoch and matches them
-as the in-memory engines do, so the result is the global match's, row for row.
+as the in-memory engines do, so the result has the global match's rows. Left
+rows without a counterpart follow the pairs of their partition.
 
 Every join type and `matches` mode runs as partition tasks: `unique` and
 `mutual` reduce the pairs of every partition on the driver, and the outer
