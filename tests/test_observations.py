@@ -543,3 +543,39 @@ def test_equal_photometry_settings_give_equal_measurement_ids():
     whole = ids(limit_sigma=5, missing_values=[-999], status_column=None)
     assert whole == ids(limit_sigma=5.0, missing_values=[-999.0])
     assert whole != ids(limit_sigma=3, missing_values=[-999])
+
+
+def test_dates_are_not_read_as_numbers():
+    """The cast gave microseconds since 1970 under time_format "mjd"."""
+    import datetime
+
+    from xmatcher.releases.observations import normalize_photometry, source_inventory
+
+    data = {"id": [1], "f": [1.0], "t": [datetime.datetime(2020, 1, 1)]}
+    band = {
+        "passband": "g",
+        "value_column": "f",
+        "unit": "Jy",
+        "observation_time_column": "t",
+        "time_format": "mjd",
+        "time_scale": "utc",
+    }
+    with pytest.raises(ValueError, match="'t' has type Datetime"):
+        normalize_photometry(_source(data, photometry=[band]))
+    with pytest.raises(ValueError, match="'t' has type Datetime"):
+        source_inventory(_source(data, epoch_column="t"))
+
+
+def test_inventory_refuses_coordinates_declared_in_other_units():
+    from astropy import units as u
+    from astropy.table import Table
+
+    from xmatcher.exceptions import InputError
+    from xmatcher.releases.observations import source_inventory
+
+    table = Table({"id": [1], "ra": [10.0] * u.hourangle, "dec": [0.0] * u.deg})
+    source = CatalogueResolver().resolve_source(
+        table, {"id_column": "id", "release_namespace": "pilot:dr1"}
+    )
+    with pytest.raises(InputError, match="'ra' .* hourangle; xmatcher reads it in deg"):
+        source_inventory(source)

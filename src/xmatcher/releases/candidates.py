@@ -90,7 +90,7 @@ def write_candidate_release(
     on rows whose reference epoch differs. Raw positions remain in the source
     inventory. No probability or adopted physical identity is manufactured.
     """
-    from .observations import source_inventory, validate_source_inventory
+    from .observations import check_epochs, source_inventory, validate_source_inventory
 
     output = Path(directory)
     if not sources or any(not source.is_local for source in sources):
@@ -170,7 +170,8 @@ def write_candidate_release(
                 ],
             ).sink_parquet(hashed, engine="streaming")
             validate_source_inventory(hashed)
-            inventories.append(pl.scan_parquet(hashed).select(*_INVENTORY_SCHEMA))
+            check_epochs(source, hashed)
+            inventories.append(scan_table(hashed).select(*_INVENTORY_SCHEMA))
             path = scratch / f"input-{index}.parquet"
             scan_table(hashed).select(
                 "source_id",

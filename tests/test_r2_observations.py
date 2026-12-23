@@ -341,3 +341,20 @@ def test_release_path_with_brackets_is_not_a_pattern(tmp_path) -> None:
     target = tmp_path / "field[1]" / "release"
     manifest = write_observation_release(target, [source], provenance={})
     assert verify_observation_release(target) == manifest
+
+
+def test_release_refuses_epochs_that_are_no_julian_years(tmp_path) -> None:
+    from xmatcher.exceptions import CrossMatchError
+
+    frame = pl.DataFrame({"id": [1, 2, 3], "epoch": [57000.0, None, 57001.0]})
+    source = _source(frame, epoch_column="epoch")
+    with pytest.raises(CrossMatchError, match='2 epochs outside .* epoch_unit="mjd"'):
+        write_observation_release(tmp_path / "release", [source], provenance={})
+    source.epoch_unit = "mjd"
+    write_observation_release(tmp_path / "release", [source], provenance={})
+    epochs = pl.read_parquet(tmp_path / "release/source-0000/inventory.parquet")["epoch_jyear"]
+    assert epochs.to_list() == [
+        pytest.approx(2014.937, abs=1e-3),
+        None,
+        pytest.approx(2014.94, abs=1e-3),
+    ]

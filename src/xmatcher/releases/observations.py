@@ -16,7 +16,8 @@ from typing import Any
 
 import polars as pl
 
-from ..astro_utils import epoch_jyear_expr
+from ..astro_utils import JYEAR_PLAUSIBLE_RANGE, epoch_jyear_expr, implausible_epochs_error
+from ..inputs import check_units
 from ..sources import CatalogueSource
 from .release_io import (
     DistinctKeys,
@@ -154,9 +155,10 @@ def _source_ids(release_namespace: str, values: pl.Series) -> pl.Series:
 
 
 def _native(source: CatalogueSource) -> tuple[pl.LazyFrame, pl.Schema]:
-    """The source rows and schema, with a valid namespace and native ID column."""
+    """The source rows and schema, with a valid namespace, native ID column and units."""
     _text(source.release_namespace, "release_namespace")
     _text(source.id_column, "id_column")
+    check_units(source)
     frame = source.lazy()
     schema = frame.collect_schema()
     if source.id_column not in schema:
@@ -192,7 +194,22 @@ def _column(
         return pl.lit(None, dtype=dtype)
     if name not in schema:
         raise ReleaseError(f"mapped column {name!r} is missing")
+    if dtype == pl.Float64 and schema[name].is_temporal():
+        # The cast would give the count of days or microseconds since 1970.
+        raise ReleaseError(
+            f"mapped column {name!r} has type {schema[name]}; convert it to numbers first, dates to "
+            "Julian years, JD or MJD"
+        )
     return pl.col(name).cast(dtype)
+
+
+def _epoch(source: CatalogueSource, schema: pl.Schema) -> pl.Expr:
+    """Each row's reference epoch: its own, or the catalogue's where it has none."""
+    declared = pl.lit(source.epoch, dtype=pl.Float64)
+    if not source.epoch_column:
+        return declared
+    own = epoch_jyear_expr(_column(schema, source.epoch_column), source.epoch_unit)
+    return pl.when(own.is_finite()).then(own).otherwise(declared)
 
 
 def _inventory(
@@ -205,11 +222,7 @@ def _inventory(
         pl.lit(str(schema[source.id_column])).alias("native_id_type"),
         _column(schema, source.ra_column).fill_nan(None).alias("ra_deg"),
         _column(schema, source.dec_column).fill_nan(None).alias("dec_deg"),
-        (
-            epoch_jyear_expr(_column(schema, source.epoch_column), source.epoch_unit)
-            if source.epoch_column
-            else pl.lit(source.epoch, dtype=pl.Float64)
-        ).alias("epoch_jyear"),
+        _epoch(source, schema).alias("epoch_jyear"),
         native.alias("native"),
     ]
 
@@ -681,6 +694,21 @@ def _check_positions(inventory: Path, namespace: str) -> None:
         )
 
 
+def check_epochs(source: CatalogueSource, inventory: Path) -> None:
+    """Refuse epochs that are no plausible Julian years, such as an MJD read as one."""
+    epoch = pl.col("epoch_jyear")
+    outside = epoch.filter(~epoch.is_between(*JYEAR_PLAUSIBLE_RANGE))
+    count, median = (
+        scan_table(inventory)
+        .select(outside.len().alias("count"), outside.median().alias("median"))
+        .collect(engine="streaming")
+        .row(0)
+    )
+    if count:
+        unit = source.epoch_unit if source.epoch_column else "jyear"
+        raise implausible_epochs_error(str(source.release_namespace), unit, count, median)
+
+
 def _write_source_shards(source: CatalogueSource, shard: Path) -> dict[str, Path]:
     """Write one source's inventory, photometry and evidence shards.
 
@@ -708,6 +736,7 @@ def _write_source_shards(source: CatalogueSource, shard: Path) -> dict[str, Path
     pl.collect_all(sinks, engine="streaming")
     validate_source_inventory(paths["inventory"])
     _check_positions(paths["inventory"], str(source.release_namespace))
+    check_epochs(source, paths["inventory"])
     if photometry or evidence:
         base = scan_table(measured)
         _concat(base, photometry, _PHOTOMETRY_SCHEMA).sink_parquet(
