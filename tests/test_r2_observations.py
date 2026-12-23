@@ -332,3 +332,107 @@ def test_verification_leaves_a_read_only_release_alone(two_source_release, monke
 
     monkeypatch.setattr(release_io.DistinctKeys, "__init__", spill)
     verify_observation_release(two_source_release)
+
+
+def test_verification_counts_the_rows_of_each_source(tmp_path) -> None:
+    from xmatcher.releases.release_io import ReleaseError
+
+    frame = pl.DataFrame({"id": [1, 2], "g": [1.0, 2.0], "r": [3.0, 4.0]})
+    target = tmp_path / "release"
+    write_observation_release(target, [_source(frame, photometry=_BANDS[:2])], provenance={})
+    path = target / "source-0000" / "photometry.parquet"
+    rows = pl.read_parquet(path)
+    # Three rows of one source and one of the other: the total and the IDs fit.
+    moved = [rows["source_id"][0]] * 3 + [rows["source_id"][1]]
+    rows.with_columns(source_id=pl.Series(moved)).write_parquet(path)
+    _sealed(target)
+    with pytest.raises(ReleaseError, match="one photometry row per source and mapping"):
+        verify_observation_release(target)
+
+
+def test_release_path_with_brackets_is_not_a_pattern(tmp_path) -> None:
+    source = _source(
+        pl.DataFrame({"id": [1], "g": [1.0]}), photometry=_BANDS[:1], property_evidence=_EVIDENCE
+    )
+    target = tmp_path / "field[1]" / "release"
+    manifest = write_observation_release(target, [source], provenance={})
+    assert verify_observation_release(target) == manifest
+
+
+def test_optional_text_settings_are_recorded_as_text(tmp_path) -> None:
+    """``method: 5`` made an integer column, which verification refused."""
+    source = _source(
+        pl.DataFrame({"id": [1], "g": [1.0]}),
+        photometry=[{**_BANDS[0], "method": 5}],
+        property_evidence=[{**_EVIDENCE[0], "reference_frame": 1, "doppler_convention": 2}],
+    )
+    target = tmp_path / "release"
+    manifest = write_observation_release(target, [source], provenance={})
+    assert verify_observation_release(target) == manifest
+    assert normalize_photometry(source).collect()["measurement_method"].to_list() == ["5"]
+
+
+def test_release_refuses_epochs_that_are_no_julian_years(tmp_path) -> None:
+    from xmatcher.exceptions import CrossMatchError
+
+    frame = pl.DataFrame({"id": [1, 2, 3], "epoch": [57000.0, None, 57001.0]})
+    source = _source(frame, epoch_column="epoch")
+    with pytest.raises(CrossMatchError, match='2 epochs outside .* epoch_unit="mjd"'):
+        write_observation_release(tmp_path / "release", [source], provenance={})
+    source.epoch_unit = "mjd"
+    write_observation_release(tmp_path / "release", [source], provenance={})
+    epochs = pl.read_parquet(tmp_path / "release/source-0000/inventory.parquet")["epoch_jyear"]
+    assert epochs.to_list() == [
+        pytest.approx(2014.937, abs=1e-3),
+        None,
+        pytest.approx(2014.94, abs=1e-3),
+    ]
+
+
+def test_mappings_that_mean_the_same_give_the_same_release(tmp_path) -> None:
+    """``limit_sigma: 5`` or ``5.0``, a field unset or ``None``: one release identity."""
+    frame = pl.DataFrame({"id": [1], "g": [1.0]})
+    same = (
+        {**_BANDS[0], "limit_sigma": 5, "missing_values": [-99]},
+        {**_BANDS[0], "limit_sigma": 5.0, "missing_values": [-99.0], "method": None},
+    )
+    manifests = [
+        write_observation_release(
+            tmp_path / f"release-{index}", [_source(frame, photometry=[mapping])], provenance={}
+        )
+        for index, mapping in enumerate(same)
+    ]
+    assert manifests[0]["release_id"] == manifests[1]["release_id"]
+    assert manifests[0]["sources"][0]["photometry"] == manifests[1]["sources"][0]["photometry"]
+
+
+def test_nested_evidence_is_valid_json(tmp_path) -> None:
+    import datetime as dt
+
+    frame = pl.DataFrame(
+        {
+            "id": [1, 2, 3],
+            "samples": [[0.5, float("nan")], [float("inf")], None],
+            "nights": [[dt.date(2026, 1, 2)], [], None],
+        }
+    )
+    evidence = [{**_EVIDENCE[0], "value_column": name} for name in ("samples", "nights")]
+    values = normalize_property_evidence(_source(frame, property_evidence=evidence)).collect()
+
+    def refuse(name: str) -> None:
+        raise ValueError(f"{name} is not JSON")
+
+    decoded = [
+        value and json.loads(value, parse_constant=refuse) for value in values["native_value"]
+    ]
+    assert decoded == [[0.5, None], [None], None, ["2026-01-02"], [], None]
+
+
+def test_releases_are_written_and_read_under_the_home_directory(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    source = _source(pl.DataFrame({"id": [1], "g": [1.0]}), photometry=_BANDS[:1])
+    manifest = write_observation_release("~/release", [source], provenance={})
+    assert (tmp_path / "release" / "manifest.json").is_file()
+    assert not (tmp_path / "~").exists()
+    assert verify_observation_release("~/release") == manifest

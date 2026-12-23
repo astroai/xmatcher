@@ -146,9 +146,9 @@ dangling parents, association/parent lineage mismatches, duplicate membership,
 components of a different association release, members whose input release is
 absent from the association provenance, nondeterministic component ordering,
 and overwrite.
-Verification rejects byte-level tampering. It streams the file but retains one
-global membership set so it can prove that every namespaced member belongs to
-at most one component.
+Verification rejects byte-level tampering and a member of more than one
+component. It streams the file; the memory of the uniqueness check is
+[bounded](#deterministic-construction-and-release-deltas).
 
 ## Intentional input-release namespace changes
 
@@ -265,4 +265,6 @@ member-equivalence crosswalk: zero-degree current or parent components are
 Many-to-many changes emit both merge and split events. Publication rejects
 declared lineage that differs from exact membership overlap. Verification
 checks row IDs, ordering, counts, and byte checksums; when both endpoint
-directories are supplied it also recomputes the full classification.
+directories are supplied it also recomputes the full classification, with
+the `member_equivalence_directory` the deltas were made with. A crosswalk
+without both endpoints is refused, because it would not be read.

@@ -9,6 +9,7 @@ import shutil
 import polars as pl
 import pytest
 
+from xmatcher.exceptions import CrossMatchError
 from xmatcher.releases.candidates import (
     normalize_candidate_hypotheses,
     verify_candidate_release,
@@ -716,3 +717,83 @@ def test_candidate_release_hashes_each_source_id_once(tmp_path, monkeypatch):
     manifest = write_candidate_release(tmp_path / "release", sources, radius_arcsec=1.0)
     assert manifest["source_count"] == 80
     assert sum(hashed) == 80
+
+
+def test_candidates_refuse_columns_declared_in_other_units(tmp_path):
+    """The match reads renamed columns, so it could not see the units itself."""
+    from astropy import units as u
+    from astropy.table import Table
+
+    from xmatcher import CatalogueResolver
+    from xmatcher.exceptions import InputError
+
+    def source(namespace, ra_unit, pm_unit):
+        table = Table(
+            {
+                "id": [1],
+                "ra": [10.0] * ra_unit,
+                "dec": [0.0] * u.deg,
+                "pmra": [1.0] * pm_unit,
+                "pmdec": [0.0] * pm_unit,
+            }
+        )
+        metadata = {"id_column": "id", "release_namespace": namespace, "epoch": 2000.0}
+        motion = {"pm_ra_column": "pmra", "pm_dec_column": "pmdec"}
+        return CatalogueResolver().resolve_source(table, {**metadata, **motion})
+
+    good = source("dr1", u.deg, u.mas / u.yr)
+    for bad, message in (
+        (source("dr2", u.hourangle, u.mas / u.yr), "'ra' .* hourangle"),
+        (source("dr2", u.deg, u.arcsec / u.yr), "'pmra' .* arcsec / yr"),
+    ):
+        with pytest.raises(InputError, match=message):
+            write_candidate_release(tmp_path / "release", [good, bad], target_epoch=2010.0)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_candidate_inventory_holds_the_epoch_each_row_is_moved_from(tmp_path):
+    nan = float("nan")
+    moving = _source("a", [1.0, 2.0, 3.0], [0.0] * 3, epoch=2000.0)
+    moving._frame = moving.lazy().with_columns(
+        epoch=pl.Series([2005.0, None, nan]), pmra=pl.lit(1000.0), pmdec=pl.lit(0.0)
+    )
+    moving.epoch_column, moving.pm_ra_column, moving.pm_dec_column = "epoch", "pmra", "pmdec"
+    fixed = _source("b", [1 + 5 / 3600, 2 + 10 / 3600, 3 + 10 / 3600], [0.0] * 3, epoch=2010.0)
+    directory = tmp_path / "release"
+    manifest = write_candidate_release(
+        directory, [moving, fixed], radius_arcsec=0.01, target_epoch=2010.0
+    )
+    assert manifest["candidate_count"] == 3
+    rows = pl.read_parquet(directory / "sources.parquet").sort("release_namespace", "native_id")
+    assert rows["epoch_jyear"].to_list() == [2005.0, 2000.0, 2000.0, 2010.0, 2010.0, 2010.0]
+    # An MJD read as a Julian year is refused also when nothing is moved.
+    moving._frame = moving.lazy().with_columns(epoch=57000.0)
+    with pytest.raises(CrossMatchError, match='epoch_unit="mjd"'):
+        write_candidate_release(tmp_path / "other", [moving, fixed])
+
+
+def test_hypotheses_keep_integer_ids_and_refuse_a_null_namespace():
+    pairs = pl.DataFrame({"source_id": [1], "candidate_id": [7], "log_weight": [0.0]})
+    result = normalize_candidate_hypotheses(
+        pl.DataFrame({"source_id": [1, 2]}), pairs, candidate_namespace="targets/v1"
+    ).collect()
+    assert result.select("source_id", "candidate_id", "probability").rows() == [
+        (1, None, 0.5),
+        (1, 7, 0.5),
+        (2, None, 1.0),
+    ]
+    # Source "lost" had no row in the result: neither a counterpart nor no-match.
+    inventory = pl.DataFrame(
+        {"source_id": ["s", "lost", "c"], "release_namespace": ["source/v1", None, "target/v1"]}
+    )
+    named = pl.DataFrame(
+        {
+            "source_id": ["s"],
+            "candidate_id": ["c"],
+            "source_namespace": ["source/v1"],
+            "candidate_namespace": ["target/v1"],
+            "log_weight": [0.0],
+        }
+    )
+    with pytest.raises(ValueError, match="release_namespace must not be null"):
+        normalize_candidate_hypotheses(inventory, named, candidate_namespace="target/v1")

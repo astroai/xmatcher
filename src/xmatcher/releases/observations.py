@@ -16,7 +16,8 @@ from typing import Any
 
 import polars as pl
 
-from ..astro_utils import epoch_jyear_expr
+from ..astro_utils import JYEAR_PLAUSIBLE_RANGE, epoch_jyear_expr, implausible_epochs_error
+from ..inputs import check_units
 from ..sources import CatalogueSource
 from .release_io import (
     DistinctKeys,
@@ -29,6 +30,7 @@ from .release_io import (
     off_sky,
     publish_directory,
     read_manifest,
+    scan_table,
     sha256_hex,
     table_digest,
     verify_table,
@@ -153,9 +155,10 @@ def _source_ids(release_namespace: str, values: pl.Series) -> pl.Series:
 
 
 def _native(source: CatalogueSource) -> tuple[pl.LazyFrame, pl.Schema]:
-    """The source rows and schema, with a valid namespace and native ID column."""
+    """The source rows and schema, with a valid namespace, native ID column and units."""
     _text(source.release_namespace, "release_namespace")
     _text(source.id_column, "id_column")
+    check_units(source)
     frame = source.lazy()
     schema = frame.collect_schema()
     if source.id_column not in schema:
@@ -191,7 +194,22 @@ def _column(
         return pl.lit(None, dtype=dtype)
     if name not in schema:
         raise ReleaseError(f"mapped column {name!r} is missing")
+    if dtype == pl.Float64 and schema[name].is_temporal():
+        # The cast would give the count of days or microseconds since 1970.
+        raise ReleaseError(
+            f"mapped column {name!r} has type {schema[name]}; convert it to numbers first, dates to "
+            "Julian years, JD or MJD"
+        )
     return pl.col(name).cast(dtype)
+
+
+def _epoch(source: CatalogueSource, schema: pl.Schema) -> pl.Expr:
+    """Each row's reference epoch: its own, or the catalogue's where it has none."""
+    declared = pl.lit(source.epoch, dtype=pl.Float64)
+    if not source.epoch_column:
+        return declared
+    own = epoch_jyear_expr(_column(schema, source.epoch_column), source.epoch_unit)
+    return pl.when(own.is_finite()).then(own).otherwise(declared)
 
 
 def _inventory(
@@ -204,11 +222,7 @@ def _inventory(
         pl.lit(str(schema[source.id_column])).alias("native_id_type"),
         _column(schema, source.ra_column).fill_nan(None).alias("ra_deg"),
         _column(schema, source.dec_column).fill_nan(None).alias("dec_deg"),
-        (
-            epoch_jyear_expr(_column(schema, source.epoch_column), source.epoch_unit)
-            if source.epoch_column
-            else pl.lit(source.epoch, dtype=pl.Float64)
-        ).alias("epoch_jyear"),
+        _epoch(source, schema).alias("epoch_jyear"),
         native.alias("native"),
     ]
 
@@ -301,7 +315,82 @@ def _mapping(
     ):
         _text(result.get("time_format"), "time_format")
         _text(result.get("time_scale"), "time_scale")
+    if "observation_time_column" in result and "observation_time" in result:
+        raise ReleaseError("set observation_time_column or observation_time, not both")
     return result
+
+
+_PHOTOMETRY_FIELDS = {
+    "passband",
+    "passband_version",
+    "passband_uri",
+    "value_column",
+    "error_column",
+    "error_kind",
+    "unit",
+    "method",
+    "calibration_id",
+    "zeropoint_jy",
+    "flux_scale_jy",
+    "missing_values",
+    "status_column",
+    "status_char_index",
+    "status_values",
+    "quality_column",
+    "observation_time_column",
+    "observation_time",
+    "time_format",
+    "time_scale",
+    "limit_sigma",
+    "limit_confidence",
+    "limit_convention",
+}
+_EVIDENCE_FIELDS = {
+    "property",
+    "value_column",
+    "error_column",
+    "unit",
+    "category",
+    "method",
+    "quality_column",
+    "reference_frame",
+    "doppler_convention",
+    "observation_time_column",
+    "observation_time",
+    "time_format",
+    "time_scale",
+    "model_id",
+    "input_features",
+    "association_id_column",
+    "upstream_evidence_id_column",
+}
+
+
+def _photometry_mappings(source: CatalogueSource) -> list[dict[str, Any]]:
+    """The checked photometry mappings, as the measurement IDs hash them."""
+    required = ("passband", "value_column", "unit")
+    return [_mapping(raw, _PHOTOMETRY_FIELDS, required) for raw in source.photometry]
+
+
+def _evidence_mappings(source: CatalogueSource) -> list[dict[str, Any]]:
+    """The checked property evidence mappings, as the evidence IDs hash them."""
+    required = ("property", "value_column", "category", "method")
+    return [_mapping(raw, _EVIDENCE_FIELDS, required) for raw in source.property_evidence]
+
+
+def _json_value(value: Any) -> str:
+    """A nested value as JSON, which has no NaN or infinity (null) and no dates (ISO text)."""
+
+    def plain(item: Any) -> Any:
+        if isinstance(item, float):
+            return item if math.isfinite(item) else None
+        if isinstance(item, Mapping):
+            return {name: plain(part) for name, part in item.items()}
+        if isinstance(item, (list, pl.Series)):
+            return [plain(part) for part in item]
+        return item
+
+    return json.dumps(plain(value), default=str)
 
 
 def _time(schema: pl.Schema, mapping: Mapping[str, Any]) -> pl.Expr:
@@ -353,33 +442,7 @@ def _photometry(source: CatalogueSource, schema: pl.Schema, key: str) -> list[li
     """One validated select per photometry mapping, reading the source ID from ``key``."""
     rows = []
     seen = set()
-    allowed = {
-        "passband",
-        "passband_version",
-        "passband_uri",
-        "value_column",
-        "error_column",
-        "error_kind",
-        "unit",
-        "method",
-        "calibration_id",
-        "zeropoint_jy",
-        "flux_scale_jy",
-        "missing_values",
-        "status_column",
-        "status_char_index",
-        "status_values",
-        "quality_column",
-        "observation_time_column",
-        "observation_time",
-        "time_format",
-        "time_scale",
-        "limit_sigma",
-        "limit_confidence",
-        "limit_convention",
-    }
-    for raw in source.photometry:
-        mapping = _mapping(raw, allowed, ("passband", "value_column", "unit"))
+    for mapping in _photometry_mappings(source):
         mapping_id = _digest(mapping)
         if mapping_id in seen:
             raise ReleaseError(
@@ -416,6 +479,8 @@ def _photometry(source: CatalogueSource, schema: pl.Schema, key: str) -> list[li
             or not mapping.get("status_column")
         ):
             raise ReleaseError("status_char_index requires a zero-based index and status_column")
+        if mapping.get("status_values") and not mapping.get("status_column"):
+            raise ReleaseError("status_values requires the status_column it describes")
         if mapping.get("status_column"):
             status_values = mapping.get("status_values")
             if (
@@ -439,9 +504,13 @@ def _photometry(source: CatalogueSource, schema: pl.Schema, key: str) -> list[li
                 .otherwise(pl.lit("invalid"))
             )
         if missing:
-            # The measurement expression is Float64. Polars requires the
-            # membership values to have the same type.
-            is_missing = value.is_in([float(item) for item in missing])
+            # A Float32 column holds the Float32 nearest to the sentinel, so
+            # -99.99 is compared as the column spells it.
+            sentinels = pl.Series(missing, dtype=pl.Float64)
+            native_type = schema[mapping["value_column"]]
+            if native_type.is_float():
+                sentinels = sentinels.cast(native_type).cast(pl.Float64)
+            is_missing = value.is_in(sentinels.to_list())
             status = pl.when(is_missing).then(pl.lit("missing")).otherwise(status)
         status = (
             pl.when(status.is_in(["measured", "upper_limit"]) & ~valid_value)
@@ -463,6 +532,10 @@ def _photometry(source: CatalogueSource, schema: pl.Schema, key: str) -> list[li
                 )
             _text(mapping.get("calibration_id"), "calibration_id")
             factor = scale
+        if mapping.get("zeropoint_jy") is not None and unit != "Vegamag":
+            raise ReleaseError(
+                f"zeropoint_jy is the zero point of Vegamag values; the unit here is {unit!r}"
+            )
         zero = 3631.0 if unit == "ABmag" else mapping.get("zeropoint_jy")
         magnitude = unit in {"ABmag", "Vegamag"} and zero is not None
         if factor is not None:
@@ -539,7 +612,7 @@ def _photometry(source: CatalogueSource, schema: pl.Schema, key: str) -> list[li
                 .cast(pl.Float64)
                 .alias("upper_limit_jy"),
                 status.alias("status"),
-                pl.lit(mapping.get("method", "unknown")).alias("measurement_method"),
+                _nullable_text(mapping.get("method", "unknown")).alias("measurement_method"),
                 _nullable_text(mapping.get("calibration_id")).alias("calibration_id"),
                 _time(schema, mapping).alias("observation_time"),
                 _nullable_text(mapping.get("time_format")).alias("time_format"),
@@ -570,27 +643,7 @@ def _evidence(source: CatalogueSource, schema: pl.Schema, key: str) -> list[list
     """One validated select per evidence mapping, reading the source ID from ``key``."""
     rows = []
     seen = set()
-    allowed = {
-        "property",
-        "value_column",
-        "error_column",
-        "unit",
-        "category",
-        "method",
-        "quality_column",
-        "reference_frame",
-        "doppler_convention",
-        "observation_time_column",
-        "observation_time",
-        "time_format",
-        "time_scale",
-        "model_id",
-        "input_features",
-        "association_id_column",
-        "upstream_evidence_id_column",
-    }
-    for raw in source.property_evidence:
-        mapping = _mapping(raw, allowed, ("property", "value_column", "category", "method"))
+    for mapping in _evidence_mappings(source):
         mapping_id = _digest(mapping)
         if mapping_id in seen:
             raise ReleaseError("duplicate property evidence mapping")
@@ -604,12 +657,10 @@ def _evidence(source: CatalogueSource, schema: pl.Schema, key: str) -> list[list
             raise ReleaseError(f"mapped column {value_column!r} is missing")
         dtype = schema[value_column]
         if dtype.is_nested():
-            native_value = pl.col(value_column).map_elements(
-                lambda value: json.dumps(
-                    value.to_list() if isinstance(value, pl.Series) else value
-                ),
-                return_dtype=pl.String,
-            )
+            nested = pl.col(value_column)
+            if isinstance(dtype, pl.Array):
+                nested = nested.arr.to_list()  # map_elements passes an array as a bare handle
+            native_value = nested.map_elements(_json_value, return_dtype=pl.String)
         else:
             native_value = _column(schema, value_column, pl.String)
         rows.append(
@@ -625,8 +676,10 @@ def _evidence(source: CatalogueSource, schema: pl.Schema, key: str) -> list[list
                 pl.lit(mapping["category"]).alias("category"),
                 pl.lit(mapping["method"]).alias("method"),
                 _column(schema, mapping.get("quality_column"), pl.String).alias("quality"),
-                pl.lit(mapping.get("reference_frame", "unknown")).alias("reference_frame"),
-                pl.lit(mapping.get("doppler_convention", "unknown")).alias("doppler_convention"),
+                _nullable_text(mapping.get("reference_frame", "unknown")).alias("reference_frame"),
+                _nullable_text(mapping.get("doppler_convention", "unknown")).alias(
+                    "doppler_convention"
+                ),
                 _time(schema, mapping).alias("observation_time"),
                 _nullable_text(mapping.get("time_format")).alias("time_format"),
                 _nullable_text(mapping.get("time_scale")).alias("time_scale"),
@@ -652,7 +705,8 @@ def validate_source_inventory(path: str | Path) -> None:
     memory, and larger inventories are hash-partitioned into temporary spill
     files beside ``path`` (see :class:`~xmatcher.releases.release_io.DistinctKeys`).
     """
-    _check_ids(Path(path), "source_id", Path(path).parent)
+    path = Path(path).expanduser()
+    _check_ids(path, "source_id", path.parent)
 
 
 def _check_ids(path: Path, column: str, scratch: Path) -> None:
@@ -672,12 +726,27 @@ def _check_ids(path: Path, column: str, scratch: Path) -> None:
 
 def _check_positions(inventory: Path, namespace: str) -> None:
     """Refuse a source whose coordinates are given but are no sky position."""
-    off = count_rows(pl.scan_parquet(inventory), off_sky().fill_null(False))
+    off = count_rows(scan_table(inventory), off_sky().fill_null(False))
     if off:
         raise ReleaseError(
             f"{namespace} has {off:,} sources with impossible coordinates: right ascension must be "
             "finite and declination within 90 degrees"
         )
+
+
+def check_epochs(source: CatalogueSource, inventory: Path) -> None:
+    """Refuse epochs that are no plausible Julian years, such as an MJD read as one."""
+    epoch = pl.col("epoch_jyear")
+    outside = epoch.filter(~epoch.is_between(*JYEAR_PLAUSIBLE_RANGE))
+    count, median = (
+        scan_table(inventory)
+        .select(outside.len().alias("count"), outside.median().alias("median"))
+        .collect(engine="streaming")
+        .row(0)
+    )
+    if count:
+        unit = source.epoch_unit if source.epoch_column else "jyear"
+        raise implausible_epochs_error(str(source.release_namespace), unit, count, median)
 
 
 def _write_source_shards(source: CatalogueSource, shard: Path) -> dict[str, Path]:
@@ -707,8 +776,9 @@ def _write_source_shards(source: CatalogueSource, shard: Path) -> dict[str, Path
     pl.collect_all(sinks, engine="streaming")
     validate_source_inventory(paths["inventory"])
     _check_positions(paths["inventory"], str(source.release_namespace))
+    check_epochs(source, paths["inventory"])
     if photometry or evidence:
-        base = pl.scan_parquet(measured)
+        base = scan_table(measured)
         _concat(base, photometry, _PHOTOMETRY_SCHEMA).sink_parquet(
             paths["photometry"], engine="streaming"
         )
@@ -755,8 +825,8 @@ def _manifest_entry(source: CatalogueSource) -> dict[str, Any]:
         "release_namespace": source.release_namespace,
         "release_metadata": source.release_metadata,
         "source_metadata": metadata,
-        "photometry": source.photometry,
-        "property_evidence": source.property_evidence,
+        "photometry": _photometry_mappings(source),
+        "property_evidence": _evidence_mappings(source),
     }
     entry = json_object(entry, f"the metadata of source {source.release_namespace!r}")
     _photometry(source, schema, "source_id")
@@ -799,7 +869,7 @@ def write_observation_release(
             shard = temporary / f"source-{index:04d}"
             shard.mkdir()
             for kind, destination in _write_source_shards(source, shard).items():
-                count = pl.scan_parquet(destination).select(pl.len()).collect().item()
+                count = scan_table(destination).select(pl.len()).collect().item()
                 entry[f"{kind}_path"] = str(destination.relative_to(temporary))
                 entry[f"{kind}_count"] = count
                 entry[f"{kind}_content"] = table_digest(destination)
@@ -862,7 +932,7 @@ def verify_observation_release(path: str | Path) -> dict[str, Any]:
     per mapping of each source and no other. Raises
     :class:`~xmatcher.releases.release_io.ReleaseError`.
     """
-    root = Path(path).resolve()
+    root = Path(path).expanduser().resolve()
     manifest = read_manifest(
         root, OBSERVATION_RELEASE_SCHEMA_VERSION, _MANIFEST_KEYS, "observation release"
     )
@@ -904,7 +974,7 @@ def _verify_source(shard: Path, source: dict[str, Any]) -> None:
     namespace, count = source["release_namespace"], source["inventory_count"]
     if source["source_count"] != count:
         raise ReleaseError("observation release source_count mismatch")
-    inventory = pl.scan_parquet(shard / "inventory.parquet")
+    inventory = scan_table(shard / "inventory.parquet")
     _check_positions(shard / "inventory.parquet", namespace)
     if count_rows(inventory, pl.col("native_id").is_null()):
         raise ReleaseError(f"{namespace} has a source without a native ID")
@@ -922,10 +992,14 @@ def _verify_source(shard: Path, source: dict[str, Any]) -> None:
                 raise ReleaseError(f"{namespace} must have one {kind} row per source and mapping")
             _check_ids(path, column, Path(scratch))
             known = inventory.select("source_id")
-            orphans = pl.scan_parquet(path).join(known, on="source_id", how="anti")
+            orphans = scan_table(path).join(known, on="source_id", how="anti")
             if orphans.select(pl.len()).collect(engine="streaming").item():
                 raise ReleaseError(f"{namespace} has {kind} rows of unknown sources")
+            # The total above does not show one source with the rows of another.
+            per_source = scan_table(path).group_by("source_id").agg(pl.len().alias("rows"))
+            if count_rows(per_source, pl.col("rows") != len(source[mappings])):
+                raise ReleaseError(f"{namespace} must have one {kind} row per source and mapping")
     for kind in _SHARDS:
-        rows = pl.scan_parquet(shard / f"{kind}.parquet")
+        rows = scan_table(shard / f"{kind}.parquet")
         if count_rows(rows, pl.col("release_namespace") != namespace):
             raise ReleaseError(f"{kind} rows of {namespace} name another release_namespace")

@@ -92,19 +92,25 @@ publication. The helper does not change matching defaults or download data.
 `source_inventory(source)` returns `source_id`, `release_namespace`, string
 `native_id`, `native_id_type`, `ra_deg`, `dec_deg`, `epoch_jyear`, and a
 `native` struct containing every original column. All sources survive,
-including sources without photometry and sources absent from other surveys. A
-missing or NaN coordinate is null in `ra_deg`/`dec_deg`; an infinite one, or a
-declination beyond 90 degrees, stops the release. Standard coordinate columns
-carry the original declared frame's longitude and latitude; the inventory does
-not transform frames. The release manifest records that frame. Consumers doing
-ICRS matching must transform or reject other frames. The crossmatch
-orchestrator rejects unequal declared frames before spatial matching or remote
-acquisition. Same-frame spherical matching is allowed; target-epoch propagation
-requires ICRS. Relational ID joins do not require a coordinate frame transform.
+including sources without photometry and sources absent from other surveys.
+Coordinates are read in degrees: a column that declares another unit (an astropy
+table, a FITS or Parquet file) is refused, as it is in a match, and so are motion
+columns in other units than a match reads. A missing or NaN coordinate is null in
+`ra_deg`/`dec_deg`; an infinite one, or a declination beyond 90 degrees, stops the
+release. Standard coordinate columns carry the original declared frame's
+longitude and latitude; the inventory does not transform frames. The release
+manifest records that frame. Consumers doing ICRS matching must transform or
+reject other frames. The crossmatch orchestrator rejects unequal declared frames
+before spatial matching or remote acquisition. Same-frame spherical matching is
+allowed; target-epoch propagation requires ICRS. Relational ID joins do not
+require a coordinate frame transform.
 
-`epoch_jyear` comes only from declared astrometric reference-epoch metadata.
-An equinox such as J2000 must not be used as an observation/reference epoch.
-Photometric times are supplied separately in the measurement mapping.
+`epoch_jyear` comes only from declared astrometric reference-epoch metadata: the
+row's own `epoch_column`, converted from its `epoch_unit`, or the catalogue's
+`epoch` where the row has none. An epoch outside the Julian years 1000 to 3000,
+such as an MJD without `epoch_unit="mjd"`, stops the release. An equinox such as
+J2000 must not be used as an observation/reference epoch. Photometric times are
+supplied separately in the measurement mapping.
 
 `validate_source_inventory(parquet_path)` refuses null or repeated source
 identities. It reads `source_id` in Arrow batches and checks up to two million
@@ -121,12 +127,12 @@ Each mapping requires `passband`, `value_column`, and `unit`. Optional fields ar
 | `error_column`, `error_kind` | Native uncertainty and its representation. Supported kinds are `sigma` (default), `variance` and `inverse_variance`. |
 | `method`, `calibration_id` | Upstream PSF/aperture/model convention and calibration reference |
 | `passband_version`, `passband_uri` | Supplied filter-curve version and reference; no curve is downloaded |
-| `zeropoint_jy` | Positive Vega zero-point flux density for this passband/convention |
+| `zeropoint_jy` | Positive Vega zero-point flux density for this passband/convention, only with the unit `Vegamag` |
 | `flux_scale_jy` | Positive Jy per native linear unit, requiring `calibration_id` |
 | `status_column`, `status_values`, `status_char_index` | Explicit status mapping, with an optional zero-based index for a per-band character in the native code |
-| `missing_values` | Explicit numeric missing-data sentinels |
+| `missing_values` | Explicit numeric missing-data sentinels, compared at the column's precision (`-99.99` is found in a Float32 column) |
 | `quality_column` | Native quality code, retained without interpreting it |
-| `observation_time_column` or `observation_time` | Native observation time, requiring `time_format` and `time_scale` |
+| `observation_time_column` or `observation_time` | Native observation time as a number (dates are refused), requiring `time_format` and `time_scale` |
 | `limit_sigma`, `limit_confidence`, `limit_convention` | Supplied limit semantics (`limit_sigma > 0`, `0 < limit_confidence < 1`); sigma and probability are never inferred from one another |
 
 `method` is recorded as `measurement_method`, `"unknown"` when omitted. Each row's
@@ -183,7 +189,8 @@ Optional fields are `error_column`, `unit`, `quality_column`, `reference_frame`,
 `doppler_convention`, observation-time fields as above, `model_id`,
 `input_features`, `association_id_column`, and `upstream_evidence_id_column`.
 Values are retained as native strings with their dtype; nested arrays/structs
-use JSON so posterior samples or distributions are not collapsed to a scalar.
+use JSON so posterior samples or distributions are not collapsed to a scalar
+(NaN and infinity, which JSON lacks, become `null`; dates become ISO text).
 Each row's `evidence_id` is `xmatch.property.evidence.v1:` plus the SHA-256 of
 its `source_id` and the mapping; `input_features` is stored as
 `input_features_json`.
@@ -216,8 +223,9 @@ mapping, in mapping order. The release directory holds:
   source-0001/...              # one directory per input source, in input order
 ```
 
-The manifest records the supplied provenance and, per source, registry
-mappings, `release_metadata`, frame/motion/error metadata, and each shard's
+The manifest records the supplied provenance and, per source, the photometry
+and evidence mappings as they are hashed into the record IDs (numbers as floats,
+unset fields left out), `release_metadata`, frame/motion/error metadata, and each shard's
 `<kind>_path`, `<kind>_count`, `<kind>_content` (its content digest) and
 `<kind>_sha256` (the checksum of its bytes). Its `release_id` is derived from
 all of that except the byte checksums: see
