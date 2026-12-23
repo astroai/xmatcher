@@ -478,10 +478,10 @@ archive sessions' pooled connections.
 | `scratch_dir` | `str \| Path \| None` | `None` | Parent directory for spill partitions; a spill there is checkpointed and resumes when the same request is rerun. |
 | `partition_order` | `str \| int` | `"auto"` | Sky-zone order of the spill path. |
 | `engine` | `str` | `"auto"` | Engine name (see [Execution engines](#execution-engines)). |
-| `id_join` | `bool` | `False` | Relational join on ID columns instead of a positional match. |
+| `id_join` | `bool` | `False` | Relational join on ID columns instead of a positional match. A null or NaN ID matches nothing. Leave `engine` at `"auto"`: naming another is an error. |
 | `id_column_1`, `id_column_2` | `str \| None` | `None` | ID columns for `id_join`. |
 | `side1`, `side2` | `SideOverrides` | `SideOverrides()` | Per-side column and astrometry overrides. |
-| `cone_ra_deg`, `cone_dec_deg`, `cone_radius_deg` | `float \| None` | `None` | Cone for remote TAP/CDS downloads; give all three or none. Required when both inputs are remote (except the same-service TAP join used for `angular-separation`, `matches="all"`, `keep_rows="matched"`) and for remote `scaled-positional-errors`, `error-ellipse` or `target_epoch` requests, whose uncertainty or motion halo cannot be inferred. |
+| `cone_ra_deg`, `cone_dec_deg`, `cone_radius_deg` | `float \| None` | `None` | Cone for remote TAP/CDS downloads; give all three or none. Required when both inputs are remote (except the same-service TAP join used for `angular-separation`, `matches="all"`, `keep_rows="matched"`). With a local input, the region is derived from its rows; an epoch match with a catalogue of unknown epoch still needs a cone. |
 | `probabilistic` | `bool` | `False` | Add positional `p_match` scoring. Both catalogues need declared positional errors or an explicit `default_pos_error_arcsec`. Not valid with `id_join`. |
 
 Invalid field values raise `ValueError` at construction.

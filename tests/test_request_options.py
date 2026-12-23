@@ -9,8 +9,8 @@ import numpy as np
 import polars as pl
 import pytest
 
-from xmatcher import CatalogueResolver, CrossMatch, MatchRequest, SideOverrides
-from xmatcher.exceptions import InputError
+from xmatcher import CatalogueResolver, CrossMatch, MatchRequest, SideOverrides, write_frame
+from xmatcher.exceptions import InputError, OptionError
 from xmatcher.options import SIDE_SOURCE_OPTIONS
 
 
@@ -189,3 +189,36 @@ def test_crossmatch_closes_its_archive_sessions(monkeypatch):
     with CrossMatch() as cm:
         monkeypatch.setattr(cm.catalogues.auth_config, "close", lambda: closed.append(True))
     assert closed == [True]
+
+
+def test_an_unknown_engine_is_refused_before_the_inputs_are_read():
+    with pytest.raises(OptionError, match="engine must be one of auto, fast.*got 'bogus'"):
+        CrossMatch().crossmatch("missing-1.csv", "missing-2.csv", radius_arcsec=1, engine="bogus")
+    assert MatchRequest.from_params("a", "b", radius_arcsec=1, engine="FAST").engine == "fast"
+    assert MatchRequest.from_params("a", "b", radius_arcsec=1, engine=None).engine == "auto"
+
+
+@pytest.mark.parametrize("engine", ["fast", "stilts", "ray"])
+def test_an_id_join_refuses_a_positional_engine(engine):
+    with pytest.raises(OptionError, match=f"engine='{engine}' has no effect with id_join"):
+        MatchRequest.from_params("a", "b", id_join=True, engine=engine)
+    assert MatchRequest.from_params("a", "b", id_join=True, engine="auto").id_join
+
+
+@pytest.mark.parametrize("rows", [0, -5])
+def test_hats_split_rows_is_a_row_count(tmp_path, rows):
+    frame = pl.DataFrame({"ra": [1.0], "dec": [2.0]})
+    out = tmp_path / "out.hats"
+    with pytest.raises(OptionError, match="hats_split_rows must be at least 1"):
+        CrossMatch().crossmatch(frame, frame, out, radius_arcsec=1, hats_split_rows=rows)
+    assert not out.exists()
+
+
+def test_a_union_refuses_a_memory_budget_it_cannot_apply(tmp_path):
+    frame = pl.DataFrame({"ra": [1.0, 2.0], "dec": [2.0, 3.0]})
+    write_frame(frame, tmp_path / "a.hats")
+    write_frame(frame, tmp_path / "b.hats")
+    inputs, out = [tmp_path / "a.hats", tmp_path / "b.hats"], tmp_path / "out.parquet"
+    with pytest.raises(OptionError, match="HATS or remote inputs cannot honor memory_budget_bytes"):
+        CrossMatch().union_match(inputs, out, radius_arcsec=1, memory_budget_bytes=4096)
+    assert not out.exists()

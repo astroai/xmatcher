@@ -18,6 +18,8 @@ MATCH_METHODS = (
     "auf",
     "macauff",
 )
+#: ``engine``: what searches the candidates; ``auto`` is ``fast``.
+ENGINES = ("auto", "fast", "torchsky", "astropy", "stilts", "ray", "ray-union", "ray-anchor")
 #: ``matches``: the pairs kept per source.
 MATCHES = ("best", "all", "unique", "mutual")
 #: ``keep_rows``: the rows of the result.

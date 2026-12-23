@@ -345,6 +345,32 @@ def test_id_join_inner_and_anti():
     assert id_join(a.lazy(), b.lazy(), "oid", "oid", "all-sources").collect().height == 4
 
 
+@pytest.mark.parametrize("missing", [None, float("nan")])
+def test_id_join_matches_no_missing_id(missing):
+    a = pl.DataFrame({"oid": [1.0, missing], "g": [1, 2]}, schema_overrides={"oid": pl.Float64})
+    b = pl.DataFrame({"oid": [missing, 1.0], "r": [3, 4]}, schema_overrides={"oid": pl.Float64})
+
+    def rows(keep_rows, *columns):
+        return id_join(a.lazy(), b.lazy(), "oid", "oid", keep_rows).collect().select(columns).rows()
+
+    assert rows("matched", "g", "r") == [(1, 4)]
+    assert rows("all-sources", "g", "r") == [(1, 4), (2, None), (None, 3)]
+    assert rows("unmatched-1", "g") == [(2,)]
+    assert rows("unmatched-2", "r") == [(3,)]
+
+
+def test_id_join_of_integer_types_with_ids_above_int64():
+    big = 2**63 + 5
+    unsigned = pl.DataFrame({"oid": pl.Series([1, big], dtype=pl.UInt64)})
+    small = pl.DataFrame({"oid": pl.Series([1], dtype=pl.UInt32)})
+    assert id_join(unsigned.lazy(), small.lazy(), "oid", "oid").collect().rows() == [(1,)]
+    signed = pl.DataFrame({"oid": pl.Series([1, -7], dtype=pl.Int64)})
+    assert id_join(unsigned.head(1).lazy(), signed.lazy(), "oid", "oid").collect().rows() == [(1,)]
+    for pair in ((unsigned, signed), (signed, unsigned)):
+        with pytest.raises(InputError, match=r"unsigned IDs above 2\^63 - 1 in 'oid'"):
+            id_join(pair[0].lazy(), pair[1].lazy(), "oid", "oid")
+
+
 # ------------------------------------------------------------------- tier 1
 def test_sky_engine_fast_matches_astropy_within_tolerance():
     """Tier 1 (scipy cKDTree) must agree with astropy within 1e-6 arcsec."""
@@ -1789,7 +1815,7 @@ def test_pm_prior_inflates_errors_for_sources_without_pm():
         pm_prior=True,
     )
     out = sky_match(src_a, src_b, left.lazy(), right.lazy(), spec, engine="fast").collect()
-    assert "sep_arcsec" in out.columns
+    assert out.height == 1
 
 
 def test_pm_prior_no_epoch_skips_gracefully():
@@ -1865,7 +1891,7 @@ def test_pm_prior_with_skyerr_matcher():
         pm_prior=True,
     )
     out = sky_match(src_a, src_b, left.lazy(), right.lazy(), spec, engine="fast").collect()
-    assert "sep_arcsec" in out.columns
+    assert out.height == 0  # 7.2" apart: the radius still bounds a pair
 
 
 def test_pm_prior_magnitude_column_scales_dispersion():
