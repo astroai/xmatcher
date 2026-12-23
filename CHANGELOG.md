@@ -240,6 +240,8 @@ Files:
   but a catalogue, and keep the old output until the new one is complete.
 - An output path through a directory that does not exist yet (`new/../a.csv`)
   replaced an input, or an existing file without `--overwrite`.
+- `convert`, `export-hats`, `project-hats` and matches refuse an output they cannot
+  write, such as `s3://…`. They wrote to a local directory of that name.
 - CSV output refuses durations by name. `convert` wrote them as bare numbers.
 - Files and directories whose name holds brackets (`tile[1].parquet`) are read
   under that name.

@@ -6,7 +6,7 @@ import polars as pl
 import pyarrow as pa
 import pytest
 
-from xmatcher import CrossMatch, InputError, OptionError, UnknownCatalogueError
+from xmatcher import CrossMatch, InputError, OptionError, UnknownCatalogueError, write_frame
 from xmatcher.cli import main
 from xmatcher.convert import convert
 from xmatcher.request import MatchRequest
@@ -125,6 +125,23 @@ def test_convert_does_not_replace_a_file_reached_through_a_new_directory(files):
     with pytest.raises(InputError, match="exists; pass overwrite=True"):
         convert(files / "a.csv", files / "new" / ".." / "b.csv")
     assert (files / "b.csv").read_bytes() == before and not (files / "new").exists()
+
+
+@pytest.mark.parametrize("output", ["vos:me/o.parquet", "s3://bucket/o.parquet"])
+def test_a_command_that_writes_local_files_refuses_a_remote_output(files, capsys, output):
+    """They were written to a local directory named ``vos:me``, and reported as written."""
+    before = sorted(files.iterdir())
+    write_frame(pl.read_csv(files / "a.csv"), files / "t.hats")
+    for argv in (
+        ["convert", "a.csv", output],
+        ["export-hats", "t.hats", output],
+        ["project-hats", "t.hats", output, "--columns", "id,ra,dec"],
+    ):
+        assert main(argv) == 1, argv
+        assert f"Output '{output}' is not a local path" in capsys.readouterr().err
+    with pytest.raises(InputError, match="Output 's3://bucket/o.csv' is not a local path"):
+        CrossMatch().crossmatch(files / "a.csv", files / "b.csv", "s3://bucket/o.csv")
+    assert sorted(files.iterdir()) == sorted([*before, files / "t.hats"])
 
 
 def test_a_request_checks_its_options_too(files):
