@@ -212,7 +212,7 @@ def test_target_epoch_bypasses_unpropagated_cds_xmatch(cm, monkeypatch):
     assert downloads == ["gaia_dr3_cds"]
 
 
-def test_one_survey_has_one_epoch_in_every_entry():
+def test_one_release_has_one_epoch_in_every_entry():
     """Some entries gave the equinox, J2000, as the epoch of surveys observed years later:
     ``pairwise_epochs`` moved Gaia stars to where they were in 2000."""
     config = CatalogueResolver().catalogues_config
@@ -220,8 +220,15 @@ def test_one_survey_has_one_epoch_in_every_entry():
         ("des_dr2", "des_y6_gold"),
         ("vhs_dr5", "vhs_dr5_hats", "vhs_dr7"),
         ("galex_ais", "galex_gr67_hats", "galex_guvcat_ais"),
-        ("delve", "delve3", "delve_dr3_gold"),
-        ("ukidss_las", "ukidss_gps", "ukidss_dr11_las", "ukidss_dr11_gcs"),
+        ("delve",),
+        ("delve3", "delve_dr3_gold"),
+        ("hsc_pdr3_hats", *(f"hsc_pdr3_forced_{band}" for band in "grizy")),
+        ("legacy_dr11", "ls_dr11_sweep"),
+        ("splus", "splus_dr4_hats", "splus_dr4_dual"),
+        ("uhs_dr3", "uhs_dr3_hats"),
+        ("ukidss_las", "ukidss_dr11_las"),
+        ("ukidss_dr11_gcs",),
+        ("ukidss_gps",),
     ):
         assert len({config[name]["epoch"] for name in names}) == 1, names
         assert config[names[0]]["epoch"] != 2000.0
