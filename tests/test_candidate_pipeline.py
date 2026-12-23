@@ -770,3 +770,30 @@ def test_candidate_inventory_holds_the_epoch_each_row_is_moved_from(tmp_path):
     moving._frame = moving.lazy().with_columns(epoch=57000.0)
     with pytest.raises(CrossMatchError, match='epoch_unit="mjd"'):
         write_candidate_release(tmp_path / "other", [moving, fixed])
+
+
+def test_hypotheses_keep_integer_ids_and_refuse_a_null_namespace():
+    pairs = pl.DataFrame({"source_id": [1], "candidate_id": [7], "log_weight": [0.0]})
+    result = normalize_candidate_hypotheses(
+        pl.DataFrame({"source_id": [1, 2]}), pairs, candidate_namespace="targets/v1"
+    ).collect()
+    assert result.select("source_id", "candidate_id", "probability").rows() == [
+        (1, None, 0.5),
+        (1, 7, 0.5),
+        (2, None, 1.0),
+    ]
+    # Source "lost" had no row in the result: neither a counterpart nor no-match.
+    inventory = pl.DataFrame(
+        {"source_id": ["s", "lost", "c"], "release_namespace": ["source/v1", None, "target/v1"]}
+    )
+    named = pl.DataFrame(
+        {
+            "source_id": ["s"],
+            "candidate_id": ["c"],
+            "source_namespace": ["source/v1"],
+            "candidate_namespace": ["target/v1"],
+            "log_weight": [0.0],
+        }
+    )
+    with pytest.raises(ValueError, match="release_namespace must not be null"):
+        normalize_candidate_hypotheses(inventory, named, candidate_namespace="target/v1")

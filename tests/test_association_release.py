@@ -177,3 +177,26 @@ def test_empty_release_is_valid_with_explicit_provenance(tmp_path) -> None:
     assert manifest.record_count == 0
     assert list(iter_association_release(target)) == []
     assert verify_association_release(target) == manifest
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        lambda raw: raw.replace(b"cosmos2020", b"cosmos\xff020"),
+        lambda raw: raw.replace(b'"record_count":4', b'"record_count":' + b"4" * 5000),
+        lambda raw: raw[:80],
+    ],
+    ids=["not-utf8", "endless-integer", "truncated"],
+)
+def test_a_damaged_manifest_is_a_release_error(tmp_path, damage) -> None:
+    from xmatcher.releases.release_io import ReleaseError
+
+    records = _records()
+    target = tmp_path / "release"
+    write_association_release(records, target, provenance=records[0].provenance)
+    path = target / "manifest.json"
+    raw = path.read_bytes()
+    assert damage(raw) != raw
+    path.write_bytes(damage(raw))
+    with pytest.raises(ReleaseError, match="cannot read association release manifest"):
+        verify_association_release(target)

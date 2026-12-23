@@ -515,7 +515,7 @@ def load_association_release_manifest(
     path = Path(directory) / _RELEASE_MANIFEST
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         raise ReleaseError(f"cannot read association release manifest: {path}") from exc
     if not isinstance(data, Mapping):
         raise ReleaseError("association release manifest must be an object")
@@ -544,7 +544,7 @@ def _validated_release_records(
                 )
             try:
                 data = json.loads(line)
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            except ValueError as exc:
                 raise ReleaseError(
                     f"association record line {line_number} is not valid JSON"
                 ) from exc
@@ -901,7 +901,7 @@ def load_association_member_equivalence_release_manifest(
     path = Path(directory) / _RELEASE_MANIFEST
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         raise ReleaseError(f"cannot read association member equivalence manifest: {path}") from exc
     if not isinstance(data, Mapping):
         raise ReleaseError("association member equivalence release manifest must be an object")
@@ -931,7 +931,7 @@ def _validated_member_equivalences(
                 )
             try:
                 data = json.loads(line)
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            except ValueError as exc:
                 raise ReleaseError(
                     f"association member equivalence line {line_number} is not valid JSON"
                 ) from exc
@@ -986,11 +986,7 @@ def verify_association_member_equivalence_release(
     parent_association_release_directory: str | os.PathLike[str] | None = None,
     current_association_release_directory: str | os.PathLike[str] | None = None,
 ) -> AssociationMemberEquivalenceReleaseManifest:
-    """Stream-verify a member crosswalk and optional association endpoints.
-
-    Bijection validation retains the two endpoint-member sets; endpoint checks
-    otherwise consume the crosswalk one row at a time.
-    """
+    """Stream-verify a member crosswalk and optional association endpoints."""
     path = Path(directory)
     manifest = load_association_member_equivalence_release_manifest(path)
     parent_manifest: AssociationReleaseManifest | None = None
@@ -1478,7 +1474,7 @@ def load_association_component_release_manifest(
     path = Path(directory) / _RELEASE_MANIFEST
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         raise ReleaseError(f"cannot read association component release manifest: {path}") from exc
     if not isinstance(data, Mapping):
         raise ReleaseError("association component release manifest must be an object")
@@ -1553,7 +1549,7 @@ def _validated_component_memberships(
                 )
             try:
                 data = json.loads(line)
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            except ValueError as exc:
                 raise ReleaseError(
                     f"association component membership line {line_number} is not valid JSON"
                 ) from exc
@@ -2609,7 +2605,7 @@ def load_association_component_delta_release_manifest(
     path = Path(directory) / _RELEASE_MANIFEST
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         raise ReleaseError(f"cannot read association component delta manifest: {path}") from exc
     if not isinstance(data, Mapping):
         raise ReleaseError("association component delta release manifest must be an object")
@@ -2637,7 +2633,7 @@ def _validated_component_deltas(
                 )
             try:
                 data = json.loads(line)
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            except ValueError as exc:
                 raise ReleaseError(
                     f"association component delta line {line_number} is not valid JSON"
                 ) from exc
@@ -2690,7 +2686,15 @@ def verify_association_component_delta_release(
     current_component_directory: str | os.PathLike[str] | None = None,
     member_equivalence_directory: str | os.PathLike[str] | None = None,
 ) -> AssociationComponentDeltaReleaseManifest:
-    """Verify a delta artifact and, when supplied, its component endpoints."""
+    """Verify a delta artifact and, when supplied, its component endpoints.
+
+    With both endpoints the classification is recomputed; it then needs the
+    ``member_equivalence_directory`` the deltas were made with, if any.
+    """
+    if member_equivalence_directory is not None and (
+        parent_component_directory is None or current_component_directory is None
+    ):
+        raise ReleaseError("member equivalence requires both component releases")
     path = Path(directory)
     manifest = load_association_component_delta_release_manifest(path)
     actual = list(_validated_component_deltas(path, manifest))

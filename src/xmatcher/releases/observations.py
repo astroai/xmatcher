@@ -972,6 +972,10 @@ def _verify_source(shard: Path, source: dict[str, Any]) -> None:
             orphans = scan_table(path).join(known, on="source_id", how="anti")
             if orphans.select(pl.len()).collect(engine="streaming").item():
                 raise ReleaseError(f"{namespace} has {kind} rows of unknown sources")
+            # The total above does not show one source with the rows of another.
+            per_source = scan_table(path).group_by("source_id").agg(pl.len().alias("rows"))
+            if count_rows(per_source, pl.col("rows") != len(source[mappings])):
+                raise ReleaseError(f"{namespace} must have one {kind} row per source and mapping")
     for kind in _SHARDS:
         rows = scan_table(shard / f"{kind}.parquet")
         if count_rows(rows, pl.col("release_namespace") != namespace):

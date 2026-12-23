@@ -548,6 +548,8 @@ def normalize_candidate_hypotheses(
             raise ReleaseError(
                 "namespaced pairs require complete namespace columns and inventory namespaces"
             )
+        if count_rows(inventory, pl.col("release_namespace").is_null()):
+            raise ReleaseError("inventory release_namespace must not be null")
         target_in_inventory = (
             inventory.select((pl.col("release_namespace") == candidate_namespace).any())
             .collect(engine="streaming")
@@ -652,7 +654,7 @@ def normalize_candidate_hypotheses(
     ):
         raise ReleaseError("duplicate candidate hypothesis")
     no_match = inventory.with_columns(
-        pl.lit(None, dtype=pl.String).alias("candidate_id"),
+        pl.lit(None, dtype=pairs.collect_schema()["candidate_id"]).alias("candidate_id"),
         pl.lit(no_match_log_weight, dtype=pl.Float64).alias("log_weight"),
     )
     alternatives = pl.concat([pairs, no_match]).with_columns(

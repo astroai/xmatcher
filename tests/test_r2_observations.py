@@ -334,6 +334,22 @@ def test_verification_leaves_a_read_only_release_alone(two_source_release, monke
     verify_observation_release(two_source_release)
 
 
+def test_verification_counts_the_rows_of_each_source(tmp_path) -> None:
+    from xmatcher.releases.release_io import ReleaseError
+
+    frame = pl.DataFrame({"id": [1, 2], "g": [1.0, 2.0], "r": [3.0, 4.0]})
+    target = tmp_path / "release"
+    write_observation_release(target, [_source(frame, photometry=_BANDS[:2])], provenance={})
+    path = target / "source-0000" / "photometry.parquet"
+    rows = pl.read_parquet(path)
+    # Three rows of one source and one of the other: the total and the IDs fit.
+    moved = [rows["source_id"][0]] * 3 + [rows["source_id"][1]]
+    rows.with_columns(source_id=pl.Series(moved)).write_parquet(path)
+    _sealed(target)
+    with pytest.raises(ReleaseError, match="one photometry row per source and mapping"):
+        verify_observation_release(target)
+
+
 def test_release_path_with_brackets_is_not_a_pattern(tmp_path) -> None:
     source = _source(
         pl.DataFrame({"id": [1], "g": [1.0]}), photometry=_BANDS[:1], property_evidence=_EVIDENCE
