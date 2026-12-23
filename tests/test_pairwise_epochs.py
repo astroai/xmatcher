@@ -683,6 +683,36 @@ def test_fill_missing_motion_rejects_ambiguous_or_incomplete_inputs():
         fill_missing_motion(frame, twice, columns=("pmra",))
 
 
+def test_fill_missing_motion_never_confuses_ids_of_unlike_types():
+    big = 2**60
+    motion = {"pmra": [1.0, 2.0], "pmdec": [1.0, 2.0], "parallax": [1.0, 2.0]}
+    lacking = {
+        name: pl.Series([None, None], dtype=pl.Float64) for name in ("pmra", "pmdec", "parallax")
+    }
+    ids = pl.DataFrame({"source_id": [big, big + 1], **lacking})
+    companion = pl.DataFrame({"source_id": [big + 1, big + 2], **motion})
+    # As floats the companion's IDs are both the ID of the first row: it was doubled, or took
+    # the motion of another star.
+    as_float = pl.col("source_id").cast(pl.Float64)
+    for frame, other in ((ids.with_columns(as_float), companion), (ids, companion[:1])):
+        if frame is ids:
+            other = other.with_columns(as_float)
+        with pytest.raises(CrossMatchError, match="keys cannot be compared"):
+            fill_missing_motion(frame, other)
+    # Integers of any width compare, and one beyond the frame's type matches nothing.
+    small = ids.with_columns(pl.Series("source_id", [1, 2], dtype=pl.Int32))
+    other = companion.with_columns(pl.Series("source_id", [2, big]))
+    filled = fill_missing_motion(small, other)
+    assert filled["pmra"].to_list() == [None, 1.0]
+    assert filled.schema["source_id"] == pl.Int32
+
+
+def test_fill_missing_motion_fills_columns_of_nulls_alone():
+    frame = pl.DataFrame({"source_id": [1], "pmra": [None], "pmdec": [None], "parallax": [None]})
+    other = pl.DataFrame({"source_id": [1], "pmra": [1.5], "pmdec": [2.5], "parallax": [3.5]})
+    assert fill_missing_motion(frame, other).rows() == [(1, 1.5, 2.5, 3.5, True)]
+
+
 def test_filled_motion_moves_rows_at_target_epoch():
     gaia = _with_gaps()
     companion = _survey(n=6, n_fast=0)[0].select("source_id", "pmra", "pmdec", "parallax")
