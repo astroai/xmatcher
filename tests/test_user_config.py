@@ -271,6 +271,31 @@ def test_append_catalogue_to_user_config(tmp_path):
         append_catalogue_to_user_config("ps1_local", entry, path=dest, archives=archives)
 
 
+@pytest.mark.parametrize(
+    "name, alias, message",
+    [
+        ("gaia", None, "'gaia' is already an alias of 'gaia_dr3_cds'"),
+        ("Gaia_ESA", None, "already a catalogue"),
+        ("mine", "gaia_esa", "already a catalogue"),
+        ("mine", "GAIA", "already an alias"),
+        ("mine", "Mine", "already the name of the new catalogue"),
+    ],
+)
+def test_adopting_a_name_in_use_is_refused(tmp_path, name, alias, message):
+    """Every later command refused the configuration it wrote, or ``gaia`` meant the new entry."""
+    dest = tmp_path / "xmatcher.yaml"
+    entry = {
+        "archive": "cds",
+        "service_id": "tap_service",
+        "access_identifier": "II/999/test",
+        "ra_column": "RAJ2000",
+        "dec_column": "DEJ2000",
+    }
+    with pytest.raises(ConfigError, match=message):
+        append_catalogue_to_user_config(name, entry, path=dest, alias=alias)
+    assert not dest.exists()
+
+
 def test_failed_user_config_serialization_preserves_previous_file(tmp_path, monkeypatch):
     dest = tmp_path / "xmatcher.yaml"
     original = "archives: {cds: {}}\ncatalogues: {}\n"
