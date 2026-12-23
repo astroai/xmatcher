@@ -33,7 +33,7 @@ from . import capabilities
 from .exceptions import OptionError, UnknownOptionError
 from .inputs import number
 from .matchers import MatchSpec, require_used_options
-from .options import SIDE_SOURCE_OPTIONS
+from .options import ENGINES, SIDE_SOURCE_OPTIONS
 from .resolver import FrameInput
 
 _Method = TypeVar("_Method", bound=Callable[..., Any])
@@ -135,9 +135,11 @@ def _check_spill_options(
 def check_split_rows(
     hats_split_rows: int | None, output_file: str | Path | None, engine: str | None = None
 ) -> None:
-    """Raise when ``hats_split_rows`` is set and there are no partitions for it to size."""
+    """Raise when ``hats_split_rows`` is no row count, or there are no partitions for it to size."""
     if hats_split_rows in (None, MATCH_OPTIONS["hats_split_rows"][1]):
         return
+    if hats_split_rows is not None and hats_split_rows < 1:
+        raise OptionError(f"hats_split_rows must be at least 1, got {hats_split_rows}.")
     if str(engine or "").lower() in ("ray-union", "ray-anchor"):
         return  # it sizes the mirrors of TAP tables
     if Path(str(output_file or "").rstrip("/")).suffix.lower() != ".hats":
@@ -364,6 +366,14 @@ class MatchRequest:
                     f"cone_radius_deg must be in (0, 180], got {self.cone_radius_deg:g}"
                 )
         _check_spill_options(self.memory_budget_bytes, self.scratch_dir, self.partition_order)
+        engine = str(self.engine or "auto").lower()
+        if engine not in ENGINES:
+            raise OptionError(f"engine must be one of {', '.join(ENGINES)}, got {self.engine!r}")
+        self.engine = engine
+        if self.id_join and engine not in ("auto", "ray-union", "ray-anchor"):
+            raise OptionError(
+                f"engine={engine!r} has no effect with id_join, which matches identifiers."
+            )
         if not isinstance(self.probabilistic, bool):
             raise OptionError("probabilistic must be a boolean")
         if self.probabilistic or self.spec.probabilistic:

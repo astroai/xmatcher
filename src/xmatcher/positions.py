@@ -34,6 +34,9 @@ logger = logging.getLogger(__name__)
 
 # The largest angular radius on the sphere (180 degrees).
 _MAX_RADIUS_ARCSEC = 648_000.0
+# The least radius to search with: a pair without positional errors has a limit of
+# 0, and torchsky puts coincident sources up to about 1e-11 arcsec apart.
+_MIN_RADIUS_ARCSEC = 1e-9
 
 
 def _first_occurrence_indices(sorted_array: np.ndarray) -> np.ndarray:
@@ -339,6 +342,18 @@ def _ts_tensor(values: np.ndarray):
     return torch.from_numpy(a if a.flags.writeable else a.copy())
 
 
+def _exact_zeros(
+    seps: np.ndarray, l_ra: np.ndarray, l_dec: np.ndarray, r_ra: np.ndarray, r_dec: np.ndarray
+) -> np.ndarray:
+    """``seps`` of the aligned pairs, 0 where both positions are the same numbers.
+
+    torchsky's arcs carry about 1e-11 arcsec of rounding. Over a pair's error
+    limit that would rank coincident duplicates by their errors, and reject a
+    coincident pair without errors.
+    """
+    return np.where((l_ra == r_ra) & (l_dec == r_dec), 0.0, seps)
+
+
 class _SkySearch:
     """Exact sky candidate search on the right rows (torchsky zone index).
 
@@ -366,7 +381,9 @@ class _SkySearch:
         rj = res.right_index.numpy().astype(np.int64)
         sep = res.separation_arcsec.numpy().astype(float)
         order = np.lexsort((rj, li))
-        return li[order], rj[order], sep[order]
+        li, rj, sep = li[order], rj[order], sep[order]
+        r_ra, r_dec = self._r_ra.numpy(), self._r_dec.numpy()
+        return li, rj, _exact_zeros(sep, l_ra[li], l_dec[li], r_ra[rj], r_dec[rj])
 
     def count(self, l_ra: np.ndarray, l_dec: np.ndarray, radius_arcsec: float) -> np.ndarray:
         """Number of right rows within ``radius_arcsec`` of each left row."""

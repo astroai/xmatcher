@@ -156,7 +156,7 @@ def _check_ray_output(output_file: str | Path, engine: str) -> None:
             f"engine='{engine}' writes a HATS directory, not a {suffix} file: name the output "
             "'<name>.hats', then turn it into one file with `xmatcher convert`."
         )
-    if not str(output_file).startswith("vos:") and Path(output_file).is_file():
+    if not str(output_file).startswith("vos:") and Path(output_file).expanduser().is_file():
         raise InputError(
             f"Output '{output_file}' is a file, and engine='{engine}' writes a HATS directory: "
             "choose another output."
@@ -1553,7 +1553,7 @@ class CrossMatch:
         # dir (any existing remote tree is pulled back first, so resume and
         # reruns continue where they left off) and the tree is uploaded on
         # success.
-        out_text = str(output_file)
+        out_text = os.path.expanduser(str(output_file))
         vos_out = out_text.startswith("vos:")
         if vos_out:
             from .mirror import _copy_tree_files
@@ -1750,7 +1750,7 @@ class CrossMatch:
             or DEFAULT_MIN_FREE_GB
         )
         assert_headroom(cache_root, min_free, f"cache root '{cache_root}'")
-        out_dir = Path(str(output_file))
+        out_dir = Path(output_file).expanduser()
         assert_writable(out_dir, "output directory", cache_cfg)
         out_dir.mkdir(parents=True, exist_ok=True)
         assert_headroom(str(out_dir.parent), min_free, f"output directory '{out_dir.parent}'")
@@ -1878,6 +1878,8 @@ class CrossMatch:
                         stilts=self._stilts_settings(),
                     )
                     return None
+                if not (left.is_local and right.is_local):
+                    capabilities.require("non-local", {"memory_budget": True})
             else:
                 capabilities.require("sequential", {"memory_budget": True})
 
