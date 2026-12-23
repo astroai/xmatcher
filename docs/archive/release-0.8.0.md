@@ -1,11 +1,22 @@
 # xmatcher 0.8.0
 
-This release cleans up the interface and fixes what three full audits found. The
+This release cleans up the interface and fixes what four full audits found. The
 Python keywords and the command-line options now have the same names and take
 the same values, an option that has no effect is an error, and a match either
 does what was asked or says what is missing.
 
 It breaks code written for 0.7: see [Upgrading](#upgrading-from-07).
+
+## Results to compute again
+
+- **Ray matches of 0.7.** `ray-union`, `ray-anchor` and `engine="ray"` missed
+  counterparts just across the corner of a HEALPix cell, and wrote their sources
+  as unmatched. Few sources are affected, and nothing in the output marks them.
+- **CatWISE2020 at another epoch.** `catwise_2020` and `catwise2020_hats` read
+  proper motions in arcsec/yr as mas/yr, so a match at a `target_epoch`, or with
+  `pairwise_epochs`, hardly moved their stars. They no longer have motions.
+- **`pairwise_epochs` with DES DR2, DELVE, VHS DR5, GALEX or UKIDSS.** Their
+  epoch was given as 2000.0, the equinox, and moving stars were lost.
 
 ## Matching
 
