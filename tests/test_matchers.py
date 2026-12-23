@@ -2862,6 +2862,26 @@ def test_ray_and_zone_extra_distance_cols_and_probabilistic_parity(_ray_cluster)
     assert np.allclose(ray_df["p_match"], fast_df["p_match"], atol=1e-6)
 
 
+def test_ray_engine_finds_pairs_exactly_at_the_radius(_ray_cluster):
+    """Radius and positions reach the tasks as given: `ray` returns what `fast` does, to the bit."""
+    rng = np.random.default_rng(1)
+    ra, dec = rng.uniform(0, 360, 12), rng.uniform(-80, 80, 12)
+    step = rng.uniform(1e-4, 5e-4, (2, 12))
+    left = pl.DataFrame({"id": np.arange(12), "ra": ra, "dec": dec}).lazy()
+    right = pl.DataFrame({"id": np.arange(12), "ra": ra + step[0], "dec": dec + step[1]}).lazy()
+
+    def matched(engine: str, radius: float) -> pl.DataFrame:
+        spec = MatchSpec(radius_arcsec=radius, keep_rows="matched")
+        out = sky_match(_src("a"), _src("b"), left, right, spec, engine=engine)
+        return out.select("id", "sep_arcsec").collect().sort("id")
+
+    wide = matched("fast", 10.0)
+    assert wide.height == 12
+    for radius in wide["sep_arcsec"]:
+        found = matched("ray", radius)
+        assert found.equals(wide.filter(pl.col("sep_arcsec") <= radius))
+
+
 def test_ray_fof_match_parity(_ray_cluster):
     """fof_match with engine='ray' must match local execution."""
     from xmatcher import CrossMatch
