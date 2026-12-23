@@ -1340,3 +1340,84 @@ def test_surgical_repair_keeps_the_names_of_list_elements(tmp_path: Path, compli
     assert res["partitions_modified"] == 1
     for _, _, path in hats_native.list_hats_pixels(tree):
         assert pq.ParquetFile(path).schema.equals(schema)
+
+
+def test_a_repair_keeps_the_permissions_of_the_metadata(tmp_path: Path) -> None:
+    """A tree that others read stays readable to them whatever the umask of the repair."""
+    tree = _tree_with_a_duplicate(tmp_path / "tree")
+    _chmod_tree(tree, 0o755, 0o644)
+    umask = os.umask(0o077)
+    try:
+        res = repair_partitions_surgical(tree, dedup_id_cols=["object_id"])
+    finally:
+        os.umask(umask)
+    assert res["partitions_modified"] == 1
+    modes = {p.name: stat.S_IMODE(p.stat().st_mode) for p in tree.rglob("*") if p.is_file()}
+    assert set(modes.values()) == {0o644}, modes
+
+
+def test_metadata_upgrade_reads_the_older_name_of_the_epoch(tmp_path: Path) -> None:
+    tree = _small_tree(tmp_path / "tree")
+    with (tree / "hats.properties").open("a") as props:
+        props.write("hats_epoch=J2015.5\n")
+    before = (tree / "hats.properties").read_text()
+    assert upgrade_hats_metadata_additive(tree, epoch=2016.0)["kept"] == {"hats_epoch": "J2015.5"}
+    assert (tree / "hats.properties").read_text() == before
+    updates = upgrade_hats_metadata_additive(tree, epoch=2015.5)["updates"]
+    assert updates == {"hats_coordinate_epoch": "J2015.5"}
+
+
+def test_surgical_repair_records_the_epoch_of_a_sound_tree(tmp_path: Path) -> None:
+    tree = _write_tree(tmp_path / "tree", _four_partition_frame(), epoch="J2015.5")
+    before = _bytes(tree)
+    res = repair_partitions_surgical(tree, recompute_hp29=True, epoch=2016.0)
+    assert res["partitions_modified"] == 0
+    assert "hats_coordinate_epoch=J2016.0" in (tree / "hats.properties").read_text()
+    data = {name for name in before if "Npix=" in name}
+    assert data and all(_bytes(tree)[name] == before[name] for name in data)
+    # Asked again, there is nothing left to write.
+    before = _bytes(tree)
+    assert repair_partitions_surgical(tree, epoch=2016.0)["new_nrows"] is None
+    assert _bytes(tree) == before
+
+
+def test_string_repair_changes_only_the_columns_it_casts(tmp_path: Path) -> None:
+    n = 4
+    schema = pa.schema(
+        [
+            pa.field("ra", pa.float64(), metadata={"fits_tunit": "deg"}),
+            pa.field("dec", pa.float64(), nullable=False),
+            pa.field("MAG_AUTO", pa.string(), metadata={"unit": "mag"}),
+            pa.field("code", pa.binary(3)),
+            pa.field("raw", pa.binary()),
+            pa.field("name", pa.string()),
+            pa.field("tags", pa.map_(pa.string(), pa.int32())),
+            pa.field("band", pa.dictionary(pa.int32(), pa.string())),
+        ]
+    )
+    table = pa.table(
+        {
+            "ra": np.arange(n) + 10.0,
+            "dec": np.arange(n) * 1.0,
+            "MAG_AUTO": ["18.5", "99", None, "19"],
+            "code": pa.array([b"abc"] * n, pa.binary(3)),
+            "raw": pa.array([b"\xff"] * n),
+            "name": ["x"] * n,
+            "tags": pa.array([[("k", 1)]] * n, pa.map_(pa.string(), pa.int32())),
+            "band": pa.array(["g", "r"] * 2).dictionary_encode(),
+        },
+        schema=schema,
+    )
+    pq.write_table(table, tmp_path / "in.parquet")
+    convert(tmp_path / "in.parquet", tmp_path / "raw.hats")
+    repair_string_photometry_tree(tmp_path / "raw.hats", tmp_path / "staged")
+    for (_, _, old), (_, _, new) in zip(
+        hats_native.list_hats_pixels(tmp_path / "raw.hats"),
+        hats_native.list_hats_pixels(tmp_path / "staged"),
+        strict=True,
+    ):
+        before, after = pq.read_table(old), pq.read_table(new)
+        i = before.schema.get_field_index("MAG_AUTO")
+        assert after.field(i).type == pa.float32()
+        assert after.field(i).metadata == {b"unit": b"mag"}
+        assert after.remove_column(i).equals(before.remove_column(i), check_metadata=True)

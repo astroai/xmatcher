@@ -21,6 +21,7 @@ import math
 import os
 import re
 import secrets
+import shutil
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -234,12 +235,18 @@ def dataset_dir(root: Path) -> Path:
 
 
 def _replace(dest: Path, write: Callable[[Path], object]) -> None:
-    """Write ``dest`` through a unique temporary file beside it, then rename it into place."""
+    """Write ``dest`` through a unique temporary file beside it, then rename it into place.
+
+    A file that is replaced keeps its permissions, whatever the umask: the
+    metadata of a tree that others read stays readable to them.
+    """
     from .storage import durable_replace  # noqa: PLC0415 - storage imports nothing of ours
 
     tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
         write(tmp)
+        if dest.exists():
+            shutil.copymode(dest, tmp)
         durable_replace(tmp, dest)
     finally:
         tmp.unlink(missing_ok=True)
