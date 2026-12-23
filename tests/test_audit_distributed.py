@@ -7,6 +7,7 @@ import math
 import shutil
 import sys
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -15,8 +16,9 @@ import polars as pl
 import pytest
 
 from xmatcher import ray_union
+from xmatcher.exceptions import CrossMatchError
 from xmatcher.mirror import _write_hats_native
-from xmatcher.ray_anchor import ray_anchor_match
+from xmatcher.ray_anchor import build_anchor_plan, ray_anchor_match
 from xmatcher.sources import CatalogueSource
 
 from .test_ray_union import _catalogue, _pixeled_catalogue, _read_output, _sep_arcsec
@@ -149,7 +151,9 @@ def _anchor_inputs(tmp_path: Path) -> None:
     _write_hats_native(survey, tmp_path / "survey", ra_column="ra", dec_column="dec")
 
 
-def _run_anchor(tmp_path: Path, out: Path, *, survey_epoch: float | None) -> pl.DataFrame:
+def _run_anchor(
+    tmp_path: Path, out: Path, *, survey_epoch: float | None, target_epoch: float | None = None
+) -> pl.DataFrame:
     common: dict[str, Any] = {
         "is_local": True,
         "access_method": "hats",
@@ -177,6 +181,7 @@ def _run_anchor(tmp_path: Path, out: Path, *, survey_epoch: float | None) -> pl.
         ],
         sep_arcsec=1.5,
         output_file=str(out),
+        target_epoch=target_epoch,
     )
     files = sorted((out / "dataset").glob("Norder=*/*/*.parquet"))
     return pl.concat([pl.read_parquet(f) for f in files]).sort("source_id")
@@ -190,6 +195,56 @@ def test_anchor_pm_warn_flags_rows_without_usable_motion(tmp_path: Path, monkeyp
     result = _run_anchor(tmp_path, tmp_path / "out", survey_epoch=2000.0)
     # 1 mas/yr * 16 yr = 16 mas: no warning; null and NaN motion: warning.
     assert result["survey_pm_warn"].to_list() == [False, True, True]
+
+
+def test_anchor_pm_warn_takes_the_epoch_a_row_without_motion_stays_at(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Rows without motion stay at 2016 when the others move to the survey's
+    epoch, so they are 16 years from it, and 2 years from a survey of 2014."""
+    monkeypatch.setitem(sys.modules, "ray", None)
+    _anchor_inputs(tmp_path)
+    moved = _run_anchor(tmp_path, tmp_path / "a", survey_epoch=2000.0, target_epoch=2000.0)
+    assert moved["survey_pm_warn"].to_list() == [False, True, True]
+    assert moved["survey_quality"].to_list() == ["good", "pm_warn", "no_match"]
+    near = _run_anchor(tmp_path, tmp_path / "b", survey_epoch=2014.0, target_epoch=2030.0)
+    assert near["survey_pm_warn"].to_list() == [False, False, False]
+
+
+def test_anchor_target_epoch_that_moves_nothing_is_reported(tmp_path: Path, caplog) -> None:
+    """An anchor with proper motions and no epoch was matched as published
+    without a word, also with ``require_motion``."""
+    _anchor_inputs(tmp_path)
+    common: dict[str, Any] = {
+        "is_local": True,
+        "access_method": "hats",
+        "ra_column": "ra",
+        "dec_column": "dec",
+    }
+    survey = CatalogueSource(name="survey", path=tmp_path / "survey", id_column="sid", **common)
+    still = CatalogueSource(
+        name="anchor", path=tmp_path / "anchor", id_column="source_id", epoch=2016.0, **common
+    )
+    undated = replace(still, epoch=None, pm_ra_column="pmra", pm_dec_column="pmdec")
+
+    def plan(anchor: CatalogueSource, target_epoch: float, **options: Any) -> None:
+        build_anchor_plan(
+            anchor,
+            [survey],
+            sep_arcsec=1.5,
+            out_dir=str(tmp_path / "out"),
+            target_epoch=target_epoch,
+            **options,
+        )
+
+    plan(undated, 2000.0)
+    assert "'anchor' cannot be moved to epoch 2000.0, it has proper motions but no" in caplog.text
+    with pytest.raises(CrossMatchError, match="proper motions but no epoch"):
+        plan(undated, 2000.0, require_motion=True)
+    with pytest.raises(CrossMatchError, match="has no proper motions"):
+        plan(still, 2000.0, require_motion=True)
+    # An anchor at the target epoch needs no motion, and neither does a survey.
+    plan(still, 2016.0, require_motion=True)
 
 
 def test_anchor_resume_fingerprint_tracks_epochs_and_input_content(

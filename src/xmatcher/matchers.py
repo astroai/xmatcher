@@ -1335,41 +1335,6 @@ def _torchsky_match(
     return left_idx, right_idx, seps
 
 
-# --------------------------------------------------------------------------- #
-# Tier 2 — HEALPix zone engine
-# --------------------------------------------------------------------------- #
-def _cone_search_pixels(
-    hp_module,
-    lon_rad: float,
-    lat_rad: float,
-    radius_rad: float,
-    depth: int,
-) -> np.ndarray:
-    """Depth-``depth`` pixels covered by a cone (cdshealpix >= 0.8 API).
-
-    ``cone_search`` returns *parent* cells for fully-contained subtrees, so
-    parents are expanded to all children at the requested depth — callers get
-    a flat set of same-depth pixels.
-    """
-    from astropy.coordinates import Angle, Latitude, Longitude
-
-    ipix, depths, _ = hp_module.cone_search(
-        Longitude(lon_rad, unit="rad"),
-        Latitude(lat_rad, unit="rad"),
-        Angle(radius_rad, unit="rad"),
-        np.uint8(depth),
-    )
-    out: list[int] = []
-    for ipx, d in zip(np.asarray(ipix).tolist(), np.asarray(depths).tolist(), strict=True):
-        dif = depth - int(d)
-        if dif <= 0:
-            out.append(int(ipx))
-            continue
-        base = int(ipx) << (2 * dif)
-        out.extend(range(base, base + (1 << (2 * dif))))
-    return np.asarray(out, dtype=np.int64)
-
-
 def _astropy_match(
     left: pl.DataFrame,
     right: pl.DataFrame,

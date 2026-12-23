@@ -237,22 +237,25 @@ contributing catalogues (`"1+2+3"`).
   `scaled-positional-errors` and `error-ellipse`, full-outer join types only,
   and HATS output only. It rejects regions, filters, ID joins, probabilistic
   scores and extra distance columns. Interval planning handles mixed-order and
-  RING inputs; distributed tasks widen the search by measured per-source
-  uncertainty and epoch-motion halos, so planning may read additional
-  partitions.
+  RING inputs. With `target_epoch`, planning also reads the columns that move
+  the sources, and a partition's search widens by the largest move in it.
+  Positional errors never widen it: `radius_arcsec` bounds every pair.
 - `engine="ray"` with a full-outer join, `matches="all"`, a `.hats` or `vos:`
   output, an `angular-separation`/`scaled-positional-errors`/`error-ellipse` matcher, and
   compatible inputs and options is also routed to `ray-union`. Otherwise
   `engine="ray"` distributes only the pairwise candidate search; inputs are
   materialized and the result is collected on the coordinator.
-- The pairwise native HATS path materializes both catalogues for adaptive,
-  RING, mixed-order and epoch-aligned cases.
+- A pairwise match of a HATS left input runs partition by partition, with mixed
+  partition orders and `target_epoch` too. RING trees and requests that need
+  whole-catalogue statistics materialize both catalogues
+  ([user guide](usage.md#hats-native-matching)).
 - HATS union outputs carry non-null `_union_ra` and `_union_dec` routing
   coordinates taken from the lowest-indexed catalogue in each row (at
   `target_epoch` when one is given); the tree
   metadata declares NESTED ordering and these columns as the spatial
   coordinates. In-memory unions (`crossmatch` with an outer or right join,
-  `crossmatch_multi`, `union_match`) written to `.hats` do the same.
+  `crossmatch_multi`, `union_match`) written to `.hats` do the same, with the
+  catalogues' own positions also when `target_epoch` is given.
 - Valid zero-row HATS inputs keep their advertised schema. The first nonempty
   input supplies the output tiling without changing catalogue order or column
   suffixes; if every input is empty, the result is a readable zero-row HATS
@@ -581,11 +584,11 @@ counterparts.
 |---|---|---|---|
 | `auto` | Same as `fast` | Same as `fast` | The default. Never selects STILTS, so results do not depend on what is installed. |
 | `fast` | torchsky `SkyIndex` (`match_within`, `match_nearest`): exact declination-zone index | In process; both sides materialized as CPU tensors; torch intra-op threads | All matchers; `extra_distance_columns` ranking. |
-| `torchsky` | `torchsky.catalogs.crossmatch_sky` | In process | `angular-separation` and `scaled-positional-errors` only; `extra_distance_columns` or another matcher raises `CrossMatchError`. |
+| `torchsky` | `torchsky.catalogs.crossmatch_sky` | In process | `angular-separation` and `scaled-positional-errors` only; `extra_distance_columns` or another matcher raises `OptionError`. |
 | `astropy` | Astropy `match_to_catalog_sky` (`angular-separation`, `matches="best"`) or `search_around_sky` | In process | All pairwise matchers but `likelihood-ratio`, which raises `OptionError`; `extra_distance_columns` ranking as `fast`. |
 | `stilts` | STILTS `tmatch2` | Java subprocess; needs a working `stilts` command | Explicit reference engine. `angular-separation` and `scaled-positional-errors`. Other matchers, `pairwise_epochs` and `extra_distance_columns` raise `OptionError`; a failed STILTS run is an error. |
 | `ray` | Depth-5 HEALPix pixel batches (cdshealpix); each Ray task queries a torchsky `SkyIndex` over its pixel's neighbours | Ray tasks; inputs materialized and results collected on the coordinator | All pairwise matchers but `likelihood-ratio`, which raises `OptionError`, and `extra_distance_columns`. An error when Ray is missing or no cluster can be started or joined; see [Running on a Ray cluster](ray-cluster.md). |
-| `ray-union` | Mirrored HATS partitions; per-chunk neighbourhoods with torchsky's sky index | Ray tasks; HATS output | `angular-separation`, `scaled-positional-errors`, `error-ellipse`; full-outer joins only; handles mixed-order and RING inputs and uncertainty/epoch halos. |
+| `ray-union` | Mirrored HATS partitions; per-chunk neighbourhoods with torchsky's sky index | Ray tasks; HATS output | `angular-separation`, `scaled-positional-errors`, `error-ellipse`; full-outer joins only; handles mixed-order and RING inputs and `target_epoch` motion. |
 | `ray-anchor` | Mirrored HATS partitions; per anchor partition a torchsky `SkyIndex` (`match_nearest` with `k=2`, `count_within`) | One Ray task per anchor partition; resumable; HATS output | `angular-separation` only; best counterpart per survey plus `sep_second`, `n_within`, `crowded`, `pm_warn`, `quality`. |
 
 `engine="auto"` resolves as follows:

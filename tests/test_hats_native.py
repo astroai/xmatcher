@@ -377,6 +377,23 @@ def test_margin_pixels_includes_healpix_neighbors():
     assert 9999 not in margin
 
 
+@pytest.mark.parametrize("order", [5, 9])
+def test_a_radius_of_many_pixels_is_covered_exactly(order: int) -> None:
+    """The time and memory of the cover grew eightfold with each pixel of
+    radius: with the ten here it did not end."""
+    import numpy as np
+    from cdshealpix.nested import healpix_to_lonlat
+    from torchsky.sphere.healpix import max_pixel_radius
+
+    lon, lat = healpix_to_lonlat(np.arange(12 * 4**order, dtype=np.uint64), order)
+    pix, size = 7 << (2 * (order - 2)), max_pixel_radius(2**order)
+    half = np.sin((lat.rad - lat.rad[pix]) / 2) ** 2
+    half += np.cos(lat.rad) * np.cos(lat.rad[pix]) * np.sin((lon.rad - lon.rad[pix]) / 2) ** 2
+    inside = 2.0 * np.arcsin(np.sqrt(half)) <= 12 * size
+    got = hats_native._healpix_neighbors(order, pix, radius_arcsec=np.degrees(10 * size) * 3600)
+    assert got == np.flatnonzero(inside).tolist()
+
+
 @pytest.mark.parametrize("keep_rows", ["matched", "all-from-1", "unmatched-1", "all-sources"])
 def test_hats_native_ray_engine_joins(tmp_path: Path, keep_rows: str):
     ray = pytest.importorskip("ray")
@@ -716,6 +733,40 @@ def test_target_epoch_pixel_tasks_widen_their_margin_by_the_motion(
     without = hats_native.hats_native_crossmatch(*args, spec, **kwargs)
     pairs = pl.col("rid").is_not_null() & pl.col("id").is_not_null()
     assert without.filter(pairs).height < expected.filter(pairs).height
+
+
+def test_target_epoch_reads_partitions_of_differing_schemas(tmp_path):
+    """Matched as published, a tree may have partitions of other number types or
+    columns; the pass that measures the motions refused them."""
+    n = 40
+    frame = pl.DataFrame(
+        {"id": range(n), "ra": [9.0 * i for i in range(n)], "dec": [0.0] * n, "pmra": [100.0] * n}
+    ).with_columns(pmdec=pl.lit(0.0))
+    mirror._write_hats_native(frame, tmp_path / "t", ra_column="ra", dec_column="dec", threshold=5)
+    src = CatalogueSource(
+        name="T",
+        is_local=True,
+        path=tmp_path / "t",
+        access_method="hats",
+        ra_column="ra",
+        dec_column="dec",
+        epoch=2016.0,
+        pm_ra_column="pmra",
+        pm_dec_column="pmdec",
+    )
+    spec = MatchSpec(radius_arcsec=1.0, target_epoch=2000.0)
+    expected = hats_native.hats_native_crossmatch(src, src, spec).select("id", "id_2", "sep_arcsec")
+    assert expected.height == n
+    changes = [
+        [pl.col("pmra").cast(pl.Float32)],
+        [pl.col("pmra").cast(pl.Int64)],
+        [pl.lit(1).alias("extra")],
+    ]
+    files = [path for _, _, path in hats_native.list_hats_pixels(src.path)]
+    for path, change in zip(files[1:], changes, strict=False):
+        pl.read_parquet(path).with_columns(change).write_parquet(path)
+    got = hats_native.hats_native_crossmatch(src, src, spec)
+    assert got.select("id", "id_2", "sep_arcsec").equals(expected)
 
 
 def test_target_epoch_pixel_tasks_report_rows_without_motion_once(tmp_path, caplog):
