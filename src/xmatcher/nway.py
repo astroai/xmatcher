@@ -19,7 +19,7 @@ from . import _torchsky
 from .exceptions import CrossMatchError
 from .positions import _pos_covariance, _pos_sigma_arcsec, _ts_tensor
 from .results import LOG_LR_COLUMN, PMATCH_COLUMN, SEP_COLUMN, result_names
-from .scoring import _lr_photometric_term
+from .scoring import _footprint, _lr_photometric_term
 from .sources import CatalogueSource
 
 NWAY_BEST_COLUMN = "nway_best"
@@ -267,6 +267,10 @@ def nway_associate(
             gate_pvalue=_NWAY_GATE_PVALUE,
             max_radius_arcsec=float(radius_arcsec),
             completeness=comp,
+            footprints=[
+                None,
+                *(_footprint(catalogs, cats[0], cat, float(radius_arcsec)) for cat in cats[1:]),
+            ],
             terms=terms if any(terms) else None,
             # Beyond its budget torchsky searches one combination at a time, which
             # overflows in 0.6.0 and is slower than enumerating them all.

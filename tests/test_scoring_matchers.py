@@ -217,6 +217,19 @@ def test_ml_too_few_primaries_is_an_error(match_method):
 
 
 @pytest.mark.parametrize("match_method", ["ml", "xgb"])
+def test_ml_with_all_its_negatives_in_one_fold_is_an_error(match_method):
+    # A compact group has no random pair 10 radii apart, and one primary has a second
+    # candidate: the fold holding it left one class to train on, an IndexError.
+    step = np.arange(12)
+    left = pl.DataFrame({"ra": 10.0 + step % 4 * 3 / 3600, "dec": step // 4 * 3 / 3600})
+    left = left.with_columns(mag=pl.Series(15.0 + step / 4))
+    second = left.head(1).with_columns(pl.col("dec") + 0.5 / 3600)
+    right = pl.concat([left.with_columns(pl.col("ra") + 0.1 / 3600), second])
+    with pytest.raises(CrossMatchError, match="cannot train: 12 primaries .* and 1 negatives"):
+        _match(left, right, radius_arcsec=2.0, match_method=match_method, ml_color_columns=["mag"])
+
+
+@pytest.mark.parametrize("match_method", ["ml", "xgb"])
 def test_ml_beats_nearest_neighbour_with_colours(match_method):
     # Dense field: the nearest candidate is wrong for some primaries; the
     # magnitude difference tells them apart.

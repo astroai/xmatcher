@@ -541,6 +541,43 @@ def test_skyerr_drift_prior_matches_the_documented_radial_rms(monkeypatch):
     assert evaluated["_xmatcher_epoch_sigma"].item() == pytest.approx(np.sqrt(26))
 
 
+@pytest.mark.parametrize("missing", [-999.0, None, float("nan")])
+def test_a_missing_error_is_no_error_at_the_target_epoch(missing):
+    # A -999 error was squared: the row matched a source 60 arcsec away.
+    left = pl.DataFrame(
+        {"id": [0, 1], "ra": [10.0, 20.0], "dec": [0.0, 0.0], "e": [0.1, missing]},
+        schema_overrides={"e": pl.Float64},
+    )
+    right = pl.DataFrame(
+        {"rid": [0, 1], "ra": [10.0, 20.0], "dec": [0.2 / 3600, 60.0 / 3600], "e": [0.1, 0.1]}
+    )
+
+    def match(default, target_epoch):
+        first, second = (
+            CatalogueSource(
+                name=name,
+                is_local=True,
+                ra_column="ra",
+                dec_column="dec",
+                ra_err_column="e",
+                dec_err_column="e",
+                epoch=2000.0,
+                default_pos_error_arcsec=error,
+            )
+            for name, error in (("first", default), ("second", None))
+        )
+        spec = MatchSpec(
+            match_method="scaled-positional-errors", radius_arcsec=100.0, target_epoch=target_epoch
+        )
+        out = sky_match(first, second, left.lazy(), right.lazy(), spec).collect()
+        return out.select("id", "rid").rows()
+
+    assert match(0.1, 2000.0) == match(0.1, None) == [(0, 0)]
+    for target_epoch in (2000.0, None):
+        with pytest.raises(CrossMatchError, match="positional.(uncertainty|error)"):
+            match(None, target_epoch)
+
+
 def test_dated_catalogue_without_motion_aligns_at_its_nominal_epoch(monkeypatch):
     # 2MASS dates every row but is nominally J2000.0: a scaled-positional-errors match at J2000.0
     # keeps it as before; the drift prior uses each row's own date.
@@ -644,6 +681,36 @@ def test_fill_missing_motion_rejects_ambiguous_or_incomplete_inputs():
         fill_missing_motion(frame.with_columns(pl.lit(True).alias("motion_filled")), twice)
     with pytest.raises(ValueError, match="proper-motion columns first"):
         fill_missing_motion(frame, twice, columns=("pmra",))
+
+
+def test_fill_missing_motion_never_confuses_ids_of_unlike_types():
+    big = 2**60
+    motion = {"pmra": [1.0, 2.0], "pmdec": [1.0, 2.0], "parallax": [1.0, 2.0]}
+    lacking = {
+        name: pl.Series([None, None], dtype=pl.Float64) for name in ("pmra", "pmdec", "parallax")
+    }
+    ids = pl.DataFrame({"source_id": [big, big + 1], **lacking})
+    companion = pl.DataFrame({"source_id": [big + 1, big + 2], **motion})
+    # As floats the companion's IDs are both the ID of the first row: it was doubled, or took
+    # the motion of another star.
+    as_float = pl.col("source_id").cast(pl.Float64)
+    for frame, other in ((ids.with_columns(as_float), companion), (ids, companion[:1])):
+        if frame is ids:
+            other = other.with_columns(as_float)
+        with pytest.raises(CrossMatchError, match="keys cannot be compared"):
+            fill_missing_motion(frame, other)
+    # Integers of any width compare, and one beyond the frame's type matches nothing.
+    small = ids.with_columns(pl.Series("source_id", [1, 2], dtype=pl.Int32))
+    other = companion.with_columns(pl.Series("source_id", [2, big]))
+    filled = fill_missing_motion(small, other)
+    assert filled["pmra"].to_list() == [None, 1.0]
+    assert filled.schema["source_id"] == pl.Int32
+
+
+def test_fill_missing_motion_fills_columns_of_nulls_alone():
+    frame = pl.DataFrame({"source_id": [1], "pmra": [None], "pmdec": [None], "parallax": [None]})
+    other = pl.DataFrame({"source_id": [1], "pmra": [1.5], "pmdec": [2.5], "parallax": [3.5]})
+    assert fill_missing_motion(frame, other).rows() == [(1, 1.5, 2.5, 3.5, True)]
 
 
 def test_filled_motion_moves_rows_at_target_epoch():

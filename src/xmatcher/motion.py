@@ -40,7 +40,8 @@ def fill_missing_motion(
     are then taken from the companion, so one astrometric solution supplies
     the motion and the parallax; every other row and column is unchanged, and
     the column types of *frame* are kept.  The companion must use the same
-    column names and reference epoch as *frame*, and at most one row per key.
+    column names, key type (any integers) and reference epoch as *frame*, and
+    at most one row per key.
 
     ``flag`` names a boolean column added to mark the filled rows (``None``
     adds none).  Returns the same kind of frame it was given.
@@ -69,6 +70,18 @@ def fill_missing_motion(
             raise CrossMatchError(f"fill_missing_motion: the {label} has no column(s) {absent}")
     if flag is not None and flag in schema.names():
         raise CrossMatchError(f"fill_missing_motion: the frame already has a '{flag}' column")
+    # Read as the other's type, unlike keys can collide: a float holds no integer ID above 2**53.
+    if schema[key] != other_schema[key] and not (
+        schema[key].is_integer() and other_schema[key].is_integer()
+    ):
+        raise CrossMatchError(
+            f"fill_missing_motion: the keys cannot be compared: '{key}' is {schema[key]} in the "
+            f"frame and {other_schema[key]} in the companion. Convert one of them."
+        )
+    # A column of nulls alone has no type of its own to keep.
+    types = {
+        name: other_schema[name] if schema[name] == pl.Null else schema[name] for name in columns
+    }
     duplicated = (
         other.filter(pl.col(key).is_not_null())
         .group_by(key)
@@ -92,8 +105,9 @@ def fill_missing_motion(
     offered = finite(pm_ra + _SUFFIX) & finite(pm_dec + _SUFFIX)
     take = (lacking & offered).fill_null(False)
     other = other.select(
-        pl.col(key).cast(schema[key]),
-        *(pl.col(name).cast(schema[name]).alias(name + _SUFFIX) for name in columns),
+        # An integer beyond the frame's type becomes null: it is none of the frame's.
+        pl.col(key).cast(schema[key], strict=False),
+        *(pl.col(name).cast(types[name]).alias(name + _SUFFIX) for name in columns),
     )
     out = lf.join(other, on=key, how="left", maintain_order="left").with_columns(
         *(
