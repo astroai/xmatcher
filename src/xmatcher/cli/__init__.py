@@ -227,7 +227,7 @@ def _run(argv_list: list[str]) -> int:
             return print_help_all()
         if not positional and any(tok in ("-h", "--help") for tok in argv_list):
             build_top_parser().parse_args(argv_list)  # prints the help, exits 0
-        return match.run(argv_list)
+        return match.run(argv_list, bare=True)
     return COMMANDS[cmd].run(remaining)
 
 
