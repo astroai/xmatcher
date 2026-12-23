@@ -138,7 +138,7 @@ def check_output(path: str | Path, schema: pl.Schema | None = None) -> None:
     Nothing is written.
     """
     from .convert import detect_format, format_problem
-    from .storage import assert_writable
+    from .storage import assert_writable, require_vos
 
     fmt = detect_format(path, output=True)
     for name, dtype in (schema or {}).items():
@@ -149,6 +149,7 @@ def check_output(path: str | Path, schema: pl.Schema | None = None) -> None:
         if problem is not None:
             raise InputError(problem)
     if str(path).startswith("vos:"):
+        require_vos()
         return
     out = output_path(path)
     assert_writable(out, "output")
@@ -631,14 +632,18 @@ def _replaceable_hats(out: Path) -> bool:
     """Whether a HATS tree stands at ``out``; anything else there is an error."""
     if out.is_symlink() or (out.exists() and not out.is_dir()):
         raise InputError(f"HATS output must be a directory: '{out}'")
-    existing = {path.name for path in out.iterdir()} if out.exists() else set()
-    existing.discard(".DS_Store")  # left by the macOS Finder
+    return _is_written_tree(out, [path.name for path in out.iterdir()] if out.exists() else [])
+
+
+def _is_written_tree(out: str | Path, names: Iterable[str]) -> bool:
+    """Whether ``names``, the entries of ``out``, are those of a tree xmatcher wrote."""
+    existing = set(names) - {".DS_Store"}  # left by the macOS Finder
     if not existing:
         return False
     if existing not in (
         {"dataset", "properties", "partition_info.csv"},
         {"dataset", "hats.properties", "partition_info.csv"},
-    ) or not is_hats_dir(out):
+    ):
         raise InputError(
             f"HATS output '{out}' contains other files. Choose a fresh output directory."
         )
@@ -719,13 +724,12 @@ def _write_frame_vospace(
 ) -> None:
     """Write a frame to a ``vos:`` node: VOSpace has no POSIX path, so the
     frame is written to a local staging area and uploaded through the storage
-    layer (single files via ``stage_out``; HATS trees file-by-file via
-    :func:`xmatcher.mirror._replicate_tree`).
+    layer. A HATS tree is uploaded beside the one it replaces, then renamed.
     """
     import shutil
     import tempfile
 
-    from .storage import LocalStorage, open_storage
+    from .storage import open_storage
 
     root, _, rel = str(output_file).rpartition("/")
     if not root or not rel:
@@ -733,19 +737,20 @@ def _write_frame_vospace(
     storage = open_storage(root)
     suffix = Path(rel).suffix.lower()
     if suffix == ".hats":
+        _is_written_tree(output_file, storage.list(rel))
         staging = Path(tempfile.mkdtemp(prefix="xmatcher-hats-vos-"))
         try:
             write_hats(
                 frame,
-                staging / Path(rel).name,
+                staging / rel,
                 ra_column=ra_column,
                 dec_column=dec_column,
                 threshold=hats_split_rows,
                 epoch=epoch,
             )
-            from .mirror import _replicate_tree
+            from .mirror import _copy_tree_up
 
-            _replicate_tree(LocalStorage(str(staging)), storage, "")
+            _copy_tree_up(storage, staging / rel, rel)
         finally:
             shutil.rmtree(staging, ignore_errors=True)
         logger.info("Wrote HATS catalogue to %s", output_file)
@@ -753,7 +758,7 @@ def _write_frame_vospace(
 
     staging = Path(tempfile.mkdtemp(prefix="xmatcher-out-vos-"))
     try:
-        local = staging / Path(rel).name
+        local = staging / rel
         _write_file(to_lazy(frame), local)
         storage.stage_out(local, rel)
     finally:

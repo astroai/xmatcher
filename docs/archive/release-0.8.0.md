@@ -17,6 +17,8 @@ It breaks code written for 0.7: see [Upgrading](#upgrading-from-07).
   `pairwise_epochs`, hardly moved their stars. They no longer have motions.
 - **`pairwise_epochs` with DES DR2, DELVE, VHS DR5, GALEX or UKIDSS.** Their
   epoch was given as 2000.0, the equinox, and moving stars were lost.
+- **HATS results written over an earlier one on VOSpace.** `-o vos:….hats` kept
+  the partitions that only the earlier result had, so its rows stayed.
 
 ## Matching
 

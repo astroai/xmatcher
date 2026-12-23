@@ -661,7 +661,8 @@ class CatalogueResolver:
             raise CrossMatchError(
                 f"fallback '{text}' for '{primary_name}' is not a known catalogue"
             )
-        return self._remote_source(self.get_catalogue_config(resolved), {})
+        # Its own fallbacks are not tried, and may name this catalogue.
+        return self._remote_source(self.get_catalogue_config(resolved) | {"fallback": None}, {})
 
     def _remote_source(self, cfg: dict[str, Any], overrides) -> CatalogueSource:
         access_method = cfg.get("access_method")

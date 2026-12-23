@@ -49,8 +49,7 @@ def space(tmp_path, monkeypatch) -> Path:
             local(source).rename(local(target))
 
         def delete(self, uri: str) -> None:
-            self.get_node(uri)
-            local(uri).unlink()
+            local(uri).rmdir() if self.isdir(uri) else local(uri).unlink()
 
     copied: list[str] = []
     Client.copied = copied  # type: ignore[attr-defined]
@@ -145,3 +144,26 @@ def test_a_wrong_input_is_not_tried_again(space, tmp_path, inputs, monkeypatch):
             cache_root=str(tmp_path / "cache"),
         )
     assert len(tries) == 1
+
+
+def test_a_written_tree_replaces_the_one_that_stands_there(space):
+    """The partitions of the earlier result stayed among those of the new one."""
+    frame = pl.DataFrame({"id": [1, 2], "ra": [10.0, 200.0], "dec": [1.0, -50.0]})
+    output = space / "me" / "matched.hats"
+    _write(space / "me" / "matched.hats.old", {"notes.txt": "my backup"})
+    write_frame(frame, "vos:me/matched.hats")
+    write_frame(frame.head(1), "vos:me/matched.hats")
+    assert pl.concat(map(pl.read_parquet, output.rglob("Npix=*.parquet")))["id"].to_list() == [1]
+    assert sorted(p.name for p in (space / "me").iterdir()) == [
+        "matched.hats",
+        "matched.hats.old",
+        "other.hats",
+    ]
+    assert _read(space / "me" / "matched.hats.old") == {"notes.txt": "my backup"}
+
+
+def test_a_container_with_other_files_is_not_replaced(space):
+    frame = pl.DataFrame({"id": [1], "ra": [10.0], "dec": [1.0]})
+    with pytest.raises(InputError, match="contains other files"):
+        write_frame(frame, "vos:me/other.hats")
+    assert _read(space / "me" / "other.hats") == {"Npix=0.parquet": "another catalogue"}

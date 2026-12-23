@@ -1,3 +1,5 @@
+import sys
+import types
 from unittest import mock
 
 import numpy as np
@@ -5,8 +7,8 @@ import polars as pl
 import pytest
 from astropy.io import fits
 
-from xmatcher import io_utils
-from xmatcher.exceptions import InputError
+from xmatcher import CrossMatch, io_utils
+from xmatcher.exceptions import ConfigError, InputError
 
 
 @pytest.fixture
@@ -420,7 +422,7 @@ def test_check_output_refuses(tmp_path, name, schema, message):
         io_utils.check_output(path, None if schema is None else pl.Schema(schema))
 
 
-def test_check_output_accepts_and_writes_nothing(tmp_path):
+def test_check_output_accepts_and_writes_nothing(tmp_path, monkeypatch):
     schema = pl.Schema(
         {
             "id": pl.Int64,
@@ -433,8 +435,18 @@ def test_check_output_accepts_and_writes_nothing(tmp_path):
     (tmp_path / "finder.hats" / ".DS_Store").write_text("")
     for name in ("new/deep/out.fits", "out.parquet", "out.hats", "finder.hats"):
         io_utils.check_output(tmp_path / name, schema)
+    monkeypatch.setitem(sys.modules, "vos", types.SimpleNamespace())
     io_utils.check_output("vos:cat/out.csv", pl.Schema({"id": pl.Int64}))
     assert [p.name for p in tmp_path.iterdir()] == ["finder.hats"]
+
+
+def test_a_vospace_output_without_the_package_stops_before_the_match(monkeypatch):
+    """It was reported after the match, whose result was lost."""
+    monkeypatch.setitem(sys.modules, "vos", None)  # as if not installed
+    monkeypatch.setattr(CrossMatch, "_match_route", lambda *_a, **_k: pytest.fail("matched"))
+    frame = pl.DataFrame({"ra": [1.0], "dec": [2.0]})
+    with pytest.raises(ConfigError, match="needs the python 'vos' package"):
+        CrossMatch().crossmatch(frame, frame, output_file="vos:cat/out.csv")
 
 
 def test_hats_output_replaces_a_directory_the_finder_visited(tmp_path):
