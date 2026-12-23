@@ -315,6 +315,8 @@ def _mapping(
     ):
         _text(result.get("time_format"), "time_format")
         _text(result.get("time_scale"), "time_scale")
+    if "observation_time_column" in result and "observation_time" in result:
+        raise ReleaseError("set observation_time_column or observation_time, not both")
     return result
 
 
@@ -430,6 +432,8 @@ def _photometry(source: CatalogueSource, schema: pl.Schema, key: str) -> list[li
             or not mapping.get("status_column")
         ):
             raise ReleaseError("status_char_index requires a zero-based index and status_column")
+        if mapping.get("status_values") and not mapping.get("status_column"):
+            raise ReleaseError("status_values requires the status_column it describes")
         if mapping.get("status_column"):
             status_values = mapping.get("status_values")
             if (
@@ -453,9 +457,13 @@ def _photometry(source: CatalogueSource, schema: pl.Schema, key: str) -> list[li
                 .otherwise(pl.lit("invalid"))
             )
         if missing:
-            # The measurement expression is Float64. Polars requires the
-            # membership values to have the same type.
-            is_missing = value.is_in([float(item) for item in missing])
+            # A Float32 column holds the Float32 nearest to the sentinel, so
+            # -99.99 is compared as the column spells it.
+            sentinels = pl.Series(missing, dtype=pl.Float64)
+            native_type = schema[mapping["value_column"]]
+            if native_type.is_float():
+                sentinels = sentinels.cast(native_type).cast(pl.Float64)
+            is_missing = value.is_in(sentinels.to_list())
             status = pl.when(is_missing).then(pl.lit("missing")).otherwise(status)
         status = (
             pl.when(status.is_in(["measured", "upper_limit"]) & ~valid_value)
@@ -477,6 +485,10 @@ def _photometry(source: CatalogueSource, schema: pl.Schema, key: str) -> list[li
                 )
             _text(mapping.get("calibration_id"), "calibration_id")
             factor = scale
+        if mapping.get("zeropoint_jy") is not None and unit != "Vegamag":
+            raise ReleaseError(
+                f"zeropoint_jy is the zero point of Vegamag values; the unit here is {unit!r}"
+            )
         zero = 3631.0 if unit == "ABmag" else mapping.get("zeropoint_jy")
         magnitude = unit in {"ABmag", "Vegamag"} and zero is not None
         if factor is not None:
@@ -553,7 +565,7 @@ def _photometry(source: CatalogueSource, schema: pl.Schema, key: str) -> list[li
                 .cast(pl.Float64)
                 .alias("upper_limit_jy"),
                 status.alias("status"),
-                pl.lit(mapping.get("method", "unknown")).alias("measurement_method"),
+                _nullable_text(mapping.get("method", "unknown")).alias("measurement_method"),
                 _nullable_text(mapping.get("calibration_id")).alias("calibration_id"),
                 _time(schema, mapping).alias("observation_time"),
                 _nullable_text(mapping.get("time_format")).alias("time_format"),
@@ -618,7 +630,10 @@ def _evidence(source: CatalogueSource, schema: pl.Schema, key: str) -> list[list
             raise ReleaseError(f"mapped column {value_column!r} is missing")
         dtype = schema[value_column]
         if dtype.is_nested():
-            native_value = pl.col(value_column).map_elements(
+            nested = pl.col(value_column)
+            if isinstance(dtype, pl.Array):
+                nested = nested.arr.to_list()  # map_elements passes an array as a bare handle
+            native_value = nested.map_elements(
                 lambda value: json.dumps(
                     value.to_list() if isinstance(value, pl.Series) else value
                 ),
@@ -639,8 +654,10 @@ def _evidence(source: CatalogueSource, schema: pl.Schema, key: str) -> list[list
                 pl.lit(mapping["category"]).alias("category"),
                 pl.lit(mapping["method"]).alias("method"),
                 _column(schema, mapping.get("quality_column"), pl.String).alias("quality"),
-                pl.lit(mapping.get("reference_frame", "unknown")).alias("reference_frame"),
-                pl.lit(mapping.get("doppler_convention", "unknown")).alias("doppler_convention"),
+                _nullable_text(mapping.get("reference_frame", "unknown")).alias("reference_frame"),
+                _nullable_text(mapping.get("doppler_convention", "unknown")).alias(
+                    "doppler_convention"
+                ),
                 _time(schema, mapping).alias("observation_time"),
                 _nullable_text(mapping.get("time_format")).alias("time_format"),
                 _nullable_text(mapping.get("time_scale")).alias("time_scale"),

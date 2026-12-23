@@ -127,10 +127,10 @@ Each mapping requires `passband`, `value_column`, and `unit`. Optional fields ar
 | `error_column`, `error_kind` | Native uncertainty and its representation. Supported kinds are `sigma` (default), `variance` and `inverse_variance`. |
 | `method`, `calibration_id` | Upstream PSF/aperture/model convention and calibration reference |
 | `passband_version`, `passband_uri` | Supplied filter-curve version and reference; no curve is downloaded |
-| `zeropoint_jy` | Positive Vega zero-point flux density for this passband/convention |
+| `zeropoint_jy` | Positive Vega zero-point flux density for this passband/convention, only with the unit `Vegamag` |
 | `flux_scale_jy` | Positive Jy per native linear unit, requiring `calibration_id` |
 | `status_column`, `status_values`, `status_char_index` | Explicit status mapping, with an optional zero-based index for a per-band character in the native code |
-| `missing_values` | Explicit numeric missing-data sentinels |
+| `missing_values` | Explicit numeric missing-data sentinels, compared at the column's precision (`-99.99` is found in a Float32 column) |
 | `quality_column` | Native quality code, retained without interpreting it |
 | `observation_time_column` or `observation_time` | Native observation time as a number (dates are refused), requiring `time_format` and `time_scale` |
 | `limit_sigma`, `limit_confidence`, `limit_convention` | Supplied limit semantics (`limit_sigma > 0`, `0 < limit_confidence < 1`); sigma and probability are never inferred from one another |

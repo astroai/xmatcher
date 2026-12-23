@@ -545,6 +545,50 @@ def test_equal_photometry_settings_give_equal_measurement_ids():
     assert whole != ids(limit_sigma=3, missing_values=[-999])
 
 
+def test_sentinels_are_found_in_a_float32_column():
+    """-99.99 in a Float32 column is -99.98999786..., and was published as measured."""
+    from xmatcher.releases.observations import normalize_photometry
+
+    band = {
+        "passband": "g",
+        "value_column": "m",
+        "unit": "ABmag",
+        "missing_values": [-99.99, 99.9, -999],
+    }
+    for dtype in (pl.Float32, pl.Float64):
+        values = pl.Series([-99.99, 99.9, -999.0, 20.0], dtype=dtype)
+        rows = normalize_photometry(
+            _source({"id": [1, 2, 3, 4], "m": values}, photometry=[band])
+        ).collect()
+        assert rows["status"].to_list() == ["missing"] * 3 + ["measured"]
+        assert rows["flux_jy"].null_count() == 3
+
+
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        ({"status_values": {"M": "missing"}}, "requires the status_column"),
+        ({"unit": "ABmag", "zeropoint_jy": 3500.0}, "zero point of Vegamag"),
+        ({"zeropoint_jy": 3500.0}, "zero point of Vegamag"),
+        (
+            {
+                "observation_time": 57000.0,
+                "observation_time_column": "t",
+                "time_format": "mjd",
+                "time_scale": "utc",
+            },
+            "not both",
+        ),
+    ],
+)
+def test_photometry_settings_without_effect_are_refused(settings, message):
+    from xmatcher.releases.observations import normalize_photometry
+
+    band = {"passband": "g", "value_column": "f", "unit": "Jy", **settings}
+    with pytest.raises(ValueError, match=message):
+        normalize_photometry(_source({"id": [1], "f": [1.0], "t": [58000.0]}, photometry=[band]))
+
+
 def test_dates_are_not_read_as_numbers():
     """The cast gave microseconds since 1970 under time_format "mjd"."""
     import datetime
@@ -579,3 +623,23 @@ def test_inventory_refuses_coordinates_declared_in_other_units():
     )
     with pytest.raises(InputError, match="'ra' .* hourangle; xmatcher reads it in deg"):
         source_inventory(source)
+
+
+def test_evidence_spells_fixed_size_arrays_as_lists():
+    from xmatcher.releases.observations import normalize_property_evidence
+
+    mapping = {
+        "property": "redshift.posterior",
+        "value_column": "p",
+        "category": "measured",
+        "method": "test",
+    }
+    for dtype, value in (
+        (pl.Array(pl.Float64, 2), [0.2, 0.8]),
+        (pl.Array(pl.Int64, (2, 2)), [[1, 2], [3, 4]]),
+    ):
+        values = pl.Series([value, None], dtype=dtype)
+        rows = normalize_property_evidence(
+            _source({"id": [1, 2], "p": values}, property_evidence=[mapping])
+        ).collect()
+        assert rows["native_value"].to_list() == [json.dumps(value), None]

@@ -343,6 +343,19 @@ def test_release_path_with_brackets_is_not_a_pattern(tmp_path) -> None:
     assert verify_observation_release(target) == manifest
 
 
+def test_optional_text_settings_are_recorded_as_text(tmp_path) -> None:
+    """``method: 5`` made an integer column, which verification refused."""
+    source = _source(
+        pl.DataFrame({"id": [1], "g": [1.0]}),
+        photometry=[{**_BANDS[0], "method": 5}],
+        property_evidence=[{**_EVIDENCE[0], "reference_frame": 1, "doppler_convention": 2}],
+    )
+    target = tmp_path / "release"
+    manifest = write_observation_release(target, [source], provenance={})
+    assert verify_observation_release(target) == manifest
+    assert normalize_photometry(source).collect()["measurement_method"].to_list() == ["5"]
+
+
 def test_release_refuses_epochs_that_are_no_julian_years(tmp_path) -> None:
     from xmatcher.exceptions import CrossMatchError
 
