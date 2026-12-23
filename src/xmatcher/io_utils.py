@@ -117,8 +117,14 @@ def output_path(path: str | Path) -> Path:
     """The local path an output named ``path`` is written to, ``~`` expanded.
 
     Its directories are resolved: ``new/../cat.csv`` names an existing
-    ``cat.csv`` as soon as the directory ``new`` is made for it.
+    ``cat.csv`` as soon as the directory ``new`` is made for it. A remote
+    address is an error, not a local directory of that name.
     """
+    if re.match(r"vos:|[A-Za-z][A-Za-z0-9+.-]*://", str(path)):
+        raise InputError(
+            f"Output '{path}' is not a local path: write a local file or directory, then copy "
+            "it there."
+        )
     out = Path(path).expanduser()
     return out.parent.resolve() / out.name
 
