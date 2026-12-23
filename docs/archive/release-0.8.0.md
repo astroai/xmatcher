@@ -174,6 +174,10 @@ refused.
 - The HATS repair functions are no longer in the package: they maintain the
   CANFAR trees and live in the repository, in `scripts/canfar`.
 - `FrameLike`, `is_hats_dir` and `QAConfig` are no longer exported.
+- The Ray engines no longer look for a CANFAR cluster. Without `RAY_ADDRESS`
+  they run on this machine. On CANFAR, set
+  `RAY_ADDRESS=ray://<head ip>:10001`; canfar-lab records the head's `ip` in
+  `~/.canfar/lab/ray/clusters/<name>/head.json`.
 - `XMATCHER_VIZIER_*` is `XMATCHER_CDS_*`, `XMATCHER_GAIA_ARCHIVE_*` is
   `XMATCHER_ESA_GAIA_*`, and `XMATCHER_MIN_FREE_GB` is
   `XMATCHER_MIN_FREE_GIB`.

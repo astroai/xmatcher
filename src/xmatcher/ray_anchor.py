@@ -988,9 +988,9 @@ def run_anchor_partition(plan: AnchorPlan, index: int) -> dict[str, Any]:
 def _task_reservation(plan: AnchorPlan, index: int, scale: float) -> int:
     """Ray ``memory`` to reserve for one task (0 with ``scale`` 0: no reservation).
 
-    Never clamped to what a worker offers: :func:`ray_cluster.require_memory_fit`
-    stops the run instead, so a task never runs with less memory than its
-    estimate.
+    Never clamped to what a worker offers, so a task never runs with less
+    memory than its estimate: :func:`ray_cluster.require_memory_fit` reports
+    one that no worker can hold.
     """
     if scale <= 0 or not plan.task_memory:
         return 0
@@ -1430,7 +1430,6 @@ def _run_anchor(
             settings=session.settings,
             label="ray-anchor",
             request_of=lambda index: {"CPU": 1.0, "memory": float(reservations[index])},
-            target=session.target,
         )
 
     assembled = _write_metadata(plan, invalid, empty)

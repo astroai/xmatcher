@@ -2071,7 +2071,6 @@ def _ray_motion_bounds(ray: Any, session: ray_cluster.RaySession) -> MotionBound
             settings=session.settings,
             label="ray-union motion bounds",
             request_of=lambda _item: {"CPU": 1.0},
-            target=session.target,
         )
         return [found[i] for i in range(len(items))]
 
@@ -2686,7 +2685,7 @@ def _run_union(
 
     # Each task reserves its own estimate (the worker baseline plus its data),
     # so Ray packs small tasks densely and never more large ones onto a node
-    # than its memory holds; a task no worker can hold stops the run here.
+    # than its memory holds; a task no worker can hold is reported here.
     def reserved(task: ChunkPlan | RestPlan) -> int:
         return _task_reservation(task.memory_bytes, memory_scale)
 
@@ -2757,7 +2756,6 @@ def _run_union(
             "CPU": 1.0,
             "memory": float(reserved(item[1])),
         },
-        target=session.target,
     )
     assembled = _assemble(plan)
     rows = int(assembled.get("rows", 0))  # assembled total, not the task delta

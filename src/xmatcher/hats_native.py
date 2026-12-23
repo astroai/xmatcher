@@ -902,7 +902,6 @@ def _pixel_tasks_on_ray(
             settings=session.settings,
             label="HATS native ray",
             request_of=lambda _item: {"CPU": 1.0},
-            target=session.target,
         )
         return [frames[i] for i in range(len(tasks))]
     except CrossMatchError:

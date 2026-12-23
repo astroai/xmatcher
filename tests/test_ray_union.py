@@ -1522,10 +1522,10 @@ def test_union_reserves_each_tasks_own_estimate(tmp_path: Path, monkeypatch) -> 
             )
         assert seen == {key: int(memory * scale) for key, memory in full.items()}
 
-    monkeypatch.setattr(ray_cluster, "largest_worker_memory", lambda ray, target: 1024**3)
+    monkeypatch.setattr(ray_cluster, "largest_worker_memory", lambda ray: 1024**3)
     seen.clear()
     with pytest.raises(
-        CrossMatchError, match=r"reserves 2\.\d GiB of memory, more than any worker"
+        CrossMatchError, match=r"reserves 2\.\d GiB of memory, more than any running worker"
     ):
         ray_union.ray_union_match(sources, sep_arcsec=1.0, output_file=str(tmp_path / "o2"))
     assert seen == {}

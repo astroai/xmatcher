@@ -9,20 +9,21 @@ workers, and pace their work. The engines themselves are described in the
 
 ## Which cluster
 
-The driver joins the first of these that is set:
+`RAY_ADDRESS` names the cluster the driver joins:
 
-1. `RAY_ADDRESS`. Ray sets it for the driver of a Ray Job. `RAY_ADDRESS=local`
-   asks for a private cluster on this machine.
-2. `CANFAR_RAY_JOBS_ADDRESS`, the head's Jobs address
-   (`http://<head ip>:8265`). The driver connects with Ray Client at
-   `ray://<head ip>:10001`.
-3. The active canfar-lab cluster. `~/.canfar/lab/ray/active` holds its name,
-   and `~/.canfar/lab/ray/clusters/<name>/head.json` gives the head's IP.
-   The driver connects with Ray Client at `ray://<head ip>:10001`. A cluster
-   whose manager heartbeat is older than
-   `RAY_MANAGER_HEARTBEAT_TIMEOUT_SECONDS` (120 s by default) is reported as
-   stopped.
-4. With none of them, a private cluster on this machine.
+| `RAY_ADDRESS` | Cluster |
+|---|---|
+| unset, or `local` | A private cluster on this machine. |
+| `ray://<head>:10001` | A running cluster, through Ray Client: from a machine that is not one of its nodes. |
+| `<head>:6379` | A running cluster, from one of its nodes. |
+
+Ray sets it for the driver of a Ray Job, so a job joins the cluster it runs
+on. xmatcher looks for a cluster nowhere else:
+
+```bash
+export RAY_ADDRESS=ray://10.1.2.3:10001
+xmatcher match a.parquet b.parquet --engine ray --radius-arcsec 1 -o matched.parquet
+```
 
 A cluster the driver cannot join (unreachable, another Ray or Python, a
 refused token) is an error for every Ray engine: a distributed run never
@@ -34,19 +35,18 @@ it is and skips the checks below.
 
 ## Token
 
-CANFAR clusters require a Ray token, and Ray 2.61 sends one by default. Ray
+Ray 2.61 sends a token to every cluster by default. It
 reads it from `RAY_AUTH_TOKEN` if that is set. Otherwise xmatcher points Ray
 at the token file `RAY_AUTH_TOKEN_PATH`, or `~/.ray/auth_token` by default.
-A canfar-lab manager writes that file into the `/arc` home when the cluster
-starts, so sessions of the cluster's owner already have it.
+It must hold the token the cluster started with: on another machine or home,
+copy the file there.
 
 xmatcher sets `RAY_AUTH_TOKEN_PATH` only while it connects and then restores
 the value the calling process had, so later Ray sessions of the same process
 are not pointed at the file. A missing token stops the run before it connects,
 and the message names the file it looked for. A refused token means the file is
-not the one the cluster started with. Restart the cluster
-(`canfar lab cluster stop -y && canfar lab cluster start`) if the token
-changed. For a cluster without token authentication, set
+not the one the cluster started with. Restart the cluster if the token
+changed since. For a cluster without token authentication, set
 `RAY_AUTH_MODE=disabled`.
 
 ## Ray and Python versions
@@ -73,14 +73,14 @@ come from the nodes' environment. Choose how they get there:
   each node:
 
   ```bash
-  export XMATCHER_RAY_RUNTIME_ENV='{"py_executable": "/arc/projects/myproject/envs/xmatcher/bin/python"}'
+  export XMATCHER_RAY_RUNTIME_ENV='{"py_executable": "/shared/envs/xmatcher/bin/python"}'
   ```
 
 - **Installed by Ray on each node.** Ray builds a virtualenv per node and
   caches it. List every library at the driver's version, for example:
 
   ```bash
-  export XMATCHER_RAY_RUNTIME_ENV=@/arc/projects/myproject/xmatcher-runtime-env.json
+  export XMATCHER_RAY_RUNTIME_ENV=@/shared/xmatcher-runtime-env.json
   ```
 
   with the file holding `{"uv": ["polars==2.1.0", "pyarrow==26.0.1",
@@ -97,7 +97,7 @@ dictionary form,
 that add `https://download.pytorch.org/whl/cpu` as an extra index; the refusal
 message spells them out.
 
-Under Ray Client, the CANFAR path, the head runs part of the driver. It
+Under Ray Client (`ray://`), the head runs part of the driver. It
 unpickles the run's objects in a process started with this runtime_env. The
 head must therefore be able to import xmatcher's libraries too: from its
 image, from a `py_executable` that exists on the head, or through a `uv` or
@@ -107,7 +107,7 @@ image, from a `py_executable` that exists on the head, or through a `uv` or
 
 Before mirroring any input, `ray-union` and `ray-anchor` check that Ray is
 installed (`ray-union` without it stops with an error naming the `ray` extra),
-that the cluster looks alive and that its token exists. They then join the
+that a `host:port` address answers and that the token exists. They then join the
 cluster and run these checks before they plan, so a stopped cluster, a refused
 token, a missing Ray install or a worker with other software is reported before
 the planner reads every partition footer.
@@ -128,8 +128,7 @@ fails:
   sees what the worker writes, and the worker sees what the driver writes.
 
 The workers and the driver must share the inputs and the output directory.
-On CANFAR that means `/arc` or another mount every node has, not a per-node
-`/scratch` or `/tmp`. The check is a write-and-read probe, not a list of
+Use a filesystem that every node mounts, not a per-node `/scratch` or `/tmp`. The check is a write-and-read probe, not a list of
 allowed paths, so any filesystem that passes it works.
 
 A private local cluster shares the driver's machine and interpreter, so it is
@@ -162,21 +161,17 @@ counts and column types (see
 `--task-memory-scale` multiplies it (`0` reserves nothing); small jobs on a
 laptop use far less than the baseline. Small tasks therefore share a node, and
 a node never takes more large ones than its memory holds. A reservation is
-never lowered to fit a node. When the largest one exceeds the memory of every
-running worker and of every pool the canfar-lab autoscaler can start, the run
-stops before any task is submitted and names the task. When no worker size is
-known yet, the run starts and the stall diagnosis below reports a task that
-cannot be placed.
+never lowered to fit a node. When the largest one exceeds the memory of this
+machine, the run stops before any task is submitted and names the task. On a
+remote cluster, where an autoscaler may still start a bigger worker, it logs a
+warning and goes on. While no worker is running, the stall diagnosis below
+reports a task that cannot be placed.
 
 When no task has finished for `XMATCHER_RAY_STALL_SECONDS`, the
-driver logs one of three diagnoses. The tasks may be infeasible, because no
-pool of the CANFAR cluster can hold the largest request. They may be waiting
-for a worker that the autoscaler should add. When the canfar-lab
-autoscaler keeps failing to start that worker (for example, Skaha cannot pull
-the worker image), the message quotes its last launch error. Or, when the
-cluster has room, they may simply be long. A stall cancels nothing, and a
-diagnosis that fails (for example, a malformed `cluster.json`) is logged
-rather than ending the run. When the driver itself fails (a task error,
+driver logs why. Either no running worker can hold the largest request, and
+the tasks start only if the cluster adds one that can, or the cluster has room
+and the tasks are simply long. A stall cancels nothing, and a diagnosis that
+fails is logged rather than ending the run. When the driver itself fails (a task error,
 Ctrl-C), it cancels the tasks it submitted and has not collected yet.
 
 ## Who wrote an output

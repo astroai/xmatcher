@@ -85,6 +85,12 @@ Data and configuration:
   `XMATCHER_ESA_GAIA_*`, and `XMATCHER_MIN_FREE_GB` is
   `XMATCHER_MIN_FREE_GIB`. The configuration has no `cache.roots`.
 
+- The Ray engines join the cluster that `RAY_ADDRESS` names, else a private one
+  on this machine. They no longer look for a CANFAR cluster, in
+  `CANFAR_RAY_JOBS_ADDRESS` or in canfar-lab's files under `~/.canfar`.
+- On a remote Ray cluster, a task larger than every running worker is a warning
+  and not an error: the cluster may still start a bigger worker.
+
 Releases (`xmatcher.releases`):
 
 - The release modules are the subpackage `xmatcher.releases`, and their

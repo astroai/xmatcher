@@ -357,7 +357,6 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
         settings=session.settings,
         label="engine='ray'",
         request_of=lambda _batch: {"CPU": 1.0},
-        target=session.target,
     )
 
     if not l_parts:

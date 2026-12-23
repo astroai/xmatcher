@@ -1,4 +1,4 @@
-"""Joining a Ray cluster: discovery, token, software checks, visibility, load.
+"""Joining a Ray cluster: address, token, software checks, visibility, load.
 
 Most tests drive :mod:`xmatcher.ray_cluster` with a small synchronous fake of
 the Ray API; one starts a real local cluster to check that the driver's
@@ -12,7 +12,6 @@ import logging
 import os
 import re
 import socket
-import time
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +22,7 @@ from xmatcher.exceptions import CrossMatchError
 from xmatcher.ray_cluster import ClusterTarget, RaySession, RaySettings
 
 GIB = 1024**3
+HEAD = "ray://10.1.2.3:10001"
 
 
 # --------------------------------------------------------------------------- #
@@ -126,95 +126,34 @@ def _node(node_id: str, *, cpu: float, memory: float, alive: bool = True) -> dic
     }
 
 
-def _cluster(name: str = "c1", ip: str = "10.1.2.3", *, heartbeat_age: float | None = 1.0) -> Path:
-    home = ray_cluster.canfar_ray_home()
-    cluster_dir = home / "clusters" / name
-    cluster_dir.mkdir(parents=True, exist_ok=True)
-    (home / "active").write_text(name + "\n")
-    (cluster_dir / "head.json").write_text(
-        json.dumps(
-            {
-                "session_id": "abc",
-                "ip": ip,
-                "port": 6379,
-                "dashboard_port": 8265,
-                "manager_port": 5000,
-                "mode": "headless",
-                "started": 0,
-            }
-        )
-    )
-    if heartbeat_age is not None:
-        beat = cluster_dir / "manager-heartbeat"
-        beat.touch()
-        stamp = time.time() - heartbeat_age
-        os.utime(beat, (stamp, stamp))
-    return cluster_dir
-
-
 # --------------------------------------------------------------------------- #
-# discovery
+# where the cluster is
 # --------------------------------------------------------------------------- #
-def test_no_cluster_anywhere_is_a_private_local_cluster() -> None:
+def test_ray_address_names_the_cluster(monkeypatch) -> None:
+    monkeypatch.setenv("RAY_ADDRESS", HEAD)
     target = ray_cluster.resolve_target()
-    assert target == ray_cluster.LOCAL
-    assert not target.remote
-
-
-def test_active_cluster_head_record_gives_a_ray_client_address() -> None:
-    _cluster("other", ip="10.9.9.9")  # a second cluster: only the active one counts
-    _cluster("c1", ip="10.1.2.3")
-    target = ray_cluster.resolve_target()
-    assert target.address == "ray://10.1.2.3:10001"
-    assert (target.source, target.cluster) == ("head.json", "c1")
+    assert target == ClusterTarget(HEAD, "RAY_ADDRESS")
     assert target.remote and target.client
-    assert "clusters/c1/head.json" in str(target.origin)
-
-
-def test_jobs_address_overrides_the_head_record(monkeypatch) -> None:
-    _cluster("c1", ip="10.1.2.3")
-    monkeypatch.setenv("CANFAR_RAY_JOBS_ADDRESS", "http://10.7.7.7:8265")
-    target = ray_cluster.resolve_target()
-    assert target.address == "ray://10.7.7.7:10001"
-    assert target.source == "CANFAR_RAY_JOBS_ADDRESS"
-    assert target.cluster == "c1"  # pools still come from the active cluster
-
-
-def test_ray_address_wins_over_canfar_discovery(monkeypatch) -> None:
-    _cluster("c1")
-    monkeypatch.setenv("CANFAR_RAY_JOBS_ADDRESS", "http://10.7.7.7:8265")
+    assert target.describe() == f"the Ray cluster at RAY_ADDRESS={HEAD}"
     monkeypatch.setenv("RAY_ADDRESS", "10.0.0.1:6379")
-    assert ray_cluster.resolve_target() == ClusterTarget("10.0.0.1:6379", "RAY_ADDRESS")
-    monkeypatch.setenv("RAY_ADDRESS", "local")
-    assert not ray_cluster.resolve_target().remote
+    target = ray_cluster.resolve_target()
+    assert target.remote and not target.client
 
 
-def test_ingress_jobs_url_is_refused(monkeypatch) -> None:
-    monkeypatch.setenv(
-        "CANFAR_RAY_JOBS_ADDRESS", "https://ws-uv.canfar.net/session/contrib/abc/dashboard"
-    )
-    with pytest.raises(CrossMatchError, match="not the head pod's Jobs address"):
-        ray_cluster.resolve_target()
-
-
-def test_active_cluster_without_head_record_is_not_running() -> None:
-    cluster_dir = _cluster("c1")
-    (cluster_dir / "head.json").unlink()
-    with pytest.raises(CrossMatchError, match="'c1' is not running.*RAY_ADDRESS=local"):
-        ray_cluster.resolve_target()
-
-
-def test_stale_manager_heartbeat_is_refused() -> None:
-    _cluster("c1", heartbeat_age=600.0)
-    with pytest.raises(CrossMatchError, match="looks stopped"):
-        ray_cluster.resolve_target()
-
-
-def test_invalid_active_pointer_is_refused() -> None:
-    _cluster("c1")
-    (ray_cluster.canfar_ray_home() / "active").write_text("Not-A-Name")
-    with pytest.raises(CrossMatchError, match="names no valid Ray cluster"):
-        ray_cluster.resolve_target()
+def test_without_an_address_the_cluster_is_private_and_local(monkeypatch, tmp_path) -> None:
+    """Only ``RAY_ADDRESS`` names a cluster: the files and variables of a
+    platform's own tools do not."""
+    record = tmp_path / ".canfar" / "lab" / "ray" / "clusters" / "c1" / "head.json"
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps({"ip": "10.1.2.3"}))
+    (record.parents[2] / "active").write_text("c1")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CANFAR_RAY_JOBS_ADDRESS", "http://10.7.7.7:8265")
+    for address in (None, "", "local"):
+        if address is not None:
+            monkeypatch.setenv("RAY_ADDRESS", address)
+        target = ray_cluster.resolve_target()
+        assert target.address == "local" and not target.remote
 
 
 # --------------------------------------------------------------------------- #
@@ -223,7 +162,7 @@ def test_invalid_active_pointer_is_refused() -> None:
 def test_token_file_is_passed_to_ray_explicitly(monkeypatch) -> None:
     resets: list[bool] = []
     monkeypatch.setattr(ray_cluster, "_reset_ray_token_cache", lambda: resets.append(True))
-    target = ClusterTarget("ray://10.1.2.3:10001", "head.json", cluster="c1")
+    target = ClusterTarget(HEAD, "RAY_ADDRESS")
     path = ray_cluster.use_ray_token(target)
     assert path == ray_cluster.ray_token_path()
     assert path is not None and path.read_text() == "test-token"
@@ -235,7 +174,7 @@ def test_token_file_is_passed_to_ray_explicitly(monkeypatch) -> None:
 def test_connect_points_ray_at_the_token_only_while_it_connects(monkeypatch) -> None:
     """The token path is set for ray.init and removed again, so a later Ray in
     this process is not handed this cluster's token."""
-    _cluster("c1")
+    monkeypatch.setenv("RAY_ADDRESS", HEAD)
     resets: list[bool] = []
     monkeypatch.setattr(ray_cluster, "_reset_ray_token_cache", lambda: resets.append(True))
     seen: list[str | None] = []
@@ -254,7 +193,7 @@ def test_connect_points_ray_at_the_token_only_while_it_connects(monkeypatch) -> 
 
 
 def test_connect_restores_a_token_path_the_caller_set(monkeypatch, tmp_path) -> None:
-    _cluster("c1")
+    monkeypatch.setenv("RAY_ADDRESS", HEAD)
     monkeypatch.setenv("RAY_AUTH_TOKEN_PATH", "/caller/token")
     fake = FakeRay()
     fake.init_error = ConnectionError("unreachable")
@@ -264,13 +203,10 @@ def test_connect_restores_a_token_path_the_caller_set(monkeypatch, tmp_path) -> 
 
 
 def test_check_target_reports_problems_without_connecting(monkeypatch, tmp_path) -> None:
-    """A stopped cluster, a missing token or a missing Ray are found before any
-    long preparatory work, without a connection."""
+    """A missing token or a missing Ray are found before any long preparatory
+    work, without a connection."""
     assert ray_cluster.check_target("ray-union") == ray_cluster.LOCAL
-    _cluster("c1", heartbeat_age=10_000.0)
-    with pytest.raises(CrossMatchError, match="looks stopped"):
-        ray_cluster.check_target("ray-union")
-    _cluster("c1")
+    monkeypatch.setenv("RAY_ADDRESS", HEAD)
     missing = tmp_path / "missing-token"
     monkeypatch.setattr(ray_cluster, "ray_token_path", lambda environ=None: missing)
     with pytest.raises(CrossMatchError, match="needs a Ray token"):
@@ -301,7 +237,7 @@ def test_an_address_nothing_listens_at_fails_before_ray_retries_it(monkeypatch) 
 def test_missing_token_is_reported_before_connecting(monkeypatch, tmp_path) -> None:
     missing = tmp_path / "nowhere" / "auth_token"
     monkeypatch.setattr(ray_cluster, "ray_token_path", lambda environ=None: missing)
-    _cluster("c1")
+    monkeypatch.setenv("RAY_ADDRESS", HEAD)
     fake = FakeRay()
     with pytest.raises(CrossMatchError, match=re.escape(f"has none: {missing} is missing")):
         ray_cluster.connect(fake, engine="ray-union")
@@ -320,7 +256,7 @@ class AuthenticationError(ConnectionError):
 
 
 def test_refused_token_is_explained(monkeypatch) -> None:
-    _cluster("c1")
+    monkeypatch.setenv("RAY_ADDRESS", HEAD)
     fake = FakeRay()
     fake.init_error = AuthenticationError("Token authentication is enabled but ... invalid")
     with pytest.raises(ray_cluster.RayInitError, match="refused this session's Ray token") as err:
@@ -330,7 +266,7 @@ def test_refused_token_is_explained(monkeypatch) -> None:
 
 
 def test_version_mismatch_is_explained(monkeypatch) -> None:
-    _cluster("c1")
+    monkeypatch.setenv("RAY_ADDRESS", HEAD)
     fake = FakeRay()
     fake.init_error = RuntimeError(
         "Version mismatch: The cluster was started with:\n    Ray: 2.61.0\n    Python: 3.13.9\n"
@@ -340,11 +276,11 @@ def test_version_mismatch_is_explained(monkeypatch) -> None:
         ray_cluster.connect(fake, engine="ray")
 
 
-def test_unreachable_head_names_the_client_port() -> None:
-    _cluster("c1")
+def test_unreachable_head_names_the_client_port(monkeypatch) -> None:
+    monkeypatch.setenv("RAY_ADDRESS", HEAD)
     fake = FakeRay()
     fake.init_error = ConnectionError("ray client connection timeout")
-    with pytest.raises(CrossMatchError, match="could not join the CANFAR Ray cluster 'c1'.*10001"):
+    with pytest.raises(CrossMatchError, match="could not join the Ray cluster at .*10001"):
         ray_cluster.connect(fake, engine="ray-union")
 
 
@@ -352,7 +288,7 @@ def test_unreachable_head_names_the_client_port() -> None:
 # what workers run
 # --------------------------------------------------------------------------- #
 def test_remote_join_ships_the_driver_xmatcher_with_the_delivery(monkeypatch) -> None:
-    _cluster("c1")
+    monkeypatch.setenv("RAY_ADDRESS", HEAD)
     monkeypatch.setenv(
         ray_cluster.RUNTIME_ENV_ENV, json.dumps({"py_executable": "/opt/env/bin/python"})
     )
@@ -442,7 +378,7 @@ def test_worker_with_other_libraries_refuses_to_run_a_task() -> None:
 # --------------------------------------------------------------------------- #
 def _remote_session(**settings: Any) -> RaySession:
     return RaySession(
-        ClusterTarget("ray://10.1.2.3:10001", "head.json", cluster="c1"),
+        ClusterTarget(HEAD, "RAY_ADDRESS"),
         RaySettings(**settings),
         owns=True,
         expected=ray_cluster.environment_report(),
@@ -571,7 +507,7 @@ class _Clock:
         return self.now
 
 
-def _stalled_run(fake: FakeRay, request: dict[str, float], caplog, cluster: str | None = None):
+def _stalled_run(fake: FakeRay, request: dict[str, float], caplog):
     fake.stalled = 5
     task = fake.remote(lambda value: value)
     caplog.set_level(logging.WARNING, logger="xmatcher.ray_cluster")
@@ -583,7 +519,6 @@ def _stalled_run(fake: FakeRay, request: dict[str, float], caplog, cluster: str 
         settings=RaySettings(max_in_flight=3, stall_seconds=250.0),
         label="ray-anchor",
         request_of=lambda _item: request,
-        target=ClusterTarget("ray://h:10001", "head.json", cluster=cluster),
         clock=_Clock(),
     )
     return [r.getMessage() for r in caplog.records if "no task has finished" in r.getMessage()]
@@ -600,88 +535,16 @@ def test_stall_warns_without_cancelling_long_tasks(caplog) -> None:
     assert all(ref.done for ref in fake.submitted)  # the run still finished
 
 
-def test_stall_names_tasks_no_pool_can_hold(caplog) -> None:
-    cluster_dir = _cluster("c1")
-    (cluster_dir / "cluster.json").write_text(
-        json.dumps(
-            {
-                "name": "c1",
-                "pools": {
-                    "cpu": {"cores": 2, "ram_gb": 8, "max_workers": 1000},
-                    "mem-xl": {"cores": 8, "ram_gb": 64, "max_workers": 0},
-                },
-            }
-        )
-    )
+def test_stall_names_tasks_no_running_worker_can_hold(caplog) -> None:
     fake = FakeRay(nodes=[_node("a", cpu=2, memory=5 * GIB)])
-    warnings = _stalled_run(fake, {"CPU": 1.0, "memory": 40 * GIB}, caplog, cluster="c1")
-    assert "infeasible" in warnings[0]
-    assert "cpu 2c/5.2 GiB" in warnings[0]  # mem-xl has max 0: it cannot start
+    warnings = _stalled_run(fake, {"CPU": 1.0, "memory": 40 * GIB}, caplog)
+    assert "No running worker can hold one (largest running worker: 2 CPU / 5.0 GiB)" in warnings[0]
+    assert "starts one that can, the tasks never start" in warnings[0]
 
 
-def test_stall_waits_for_the_autoscaler_when_a_pool_fits(caplog) -> None:
-    cluster_dir = _cluster("c1")
-    (cluster_dir / "cluster.json").write_text(
-        json.dumps({"pools": {"mem-xl": {"cores": 8, "ram_gb": 64, "max_workers": 2}}})
-    )
-    fake = FakeRay(nodes=[])
-    warnings = _stalled_run(fake, {"CPU": 1.0, "memory": 40 * GIB}, caplog, cluster="c1")
-    assert "autoscaler should add one" in warnings[0]
-    assert "mem-xl" in warnings[0]
-
-
-def test_stall_names_the_autoscalers_launch_error(caplog) -> None:
-    cluster_dir = _cluster("c1")
-    (cluster_dir / "cluster.json").write_text(
-        json.dumps({"pools": {"cpu": {"cores": 1, "ram_gb": 4, "max_workers": 8}}})
-    )
-    refused = "Skaha could not pull images.canfar.net/astroai/ray-worker:26.12"
-    (cluster_dir / "autoscaler-status.json").write_text(
-        json.dumps(
-            {
-                "pools": {
-                    "cpu": {
-                        "running": 0,
-                        "consecutive_failures": 12,
-                        "last_error": refused,
-                    }
-                }
-            }
-        )
-    )
-    fake = FakeRay(nodes=[])
-    warnings = _stalled_run(fake, {"CPU": 1.0}, caplog, cluster="c1")
-    assert "cannot start a worker" in warnings[0]
-    assert f"pool cpu failed its last 12 launch(es): {refused}" in warnings[0]
-    assert "should add one" not in warnings[0]
-
-
-@pytest.mark.parametrize(
-    "cluster_json, status_json",
-    [
-        ({"pools": ["cpu", "mem"]}, {"pools": {"cpu": {"running": 0}}}),
-        ({"pools": {"cpu": {"cores": 1, "ram_gb": "lots", "max_workers": 8}}}, {}),
-        ({"pools": {"cpu": {"cores": 1, "ram_gb": 4, "max_workers": "x"}}}, {}),
-        (
-            {"pools": {"cpu": {"cores": 1, "ram_gb": 4, "max_workers": 8}}},
-            {"pools": {"cpu": {"running": "?", "last_error": "boom"}}},
-        ),
-        (
-            {"pools": {"cpu": {"cores": 1, "ram_gb": 4, "max_workers": 8}}},
-            {"pools": ["cpu"]},
-        ),
-    ],
-)
-def test_malformed_canfar_cluster_files_never_end_a_run(caplog, cluster_json, status_json) -> None:
-    """canfar-lab's files may be mid-write or of another shape: the stall
-    diagnosis treats them as unknown instead of raising out of run_bounded."""
-    cluster_dir = _cluster("c1")
-    (cluster_dir / "cluster.json").write_text(json.dumps(cluster_json))
-    (cluster_dir / "autoscaler-status.json").write_text(json.dumps(status_json))
-    fake = FakeRay(nodes=[])
-    warnings = _stalled_run(fake, {"CPU": 1.0, "memory": 40 * GIB}, caplog, cluster="c1")
-    assert warnings
-    assert all(ref.done for ref in fake.submitted)
+def test_stall_without_a_worker_says_so(caplog) -> None:
+    warnings = _stalled_run(FakeRay(nodes=[]), {"CPU": 1.0}, caplog)
+    assert "no worker is running" in warnings[0]
 
 
 def test_a_failing_stall_diagnosis_is_logged_not_raised(caplog, monkeypatch) -> None:
@@ -718,57 +581,48 @@ def test_driver_failure_cancels_the_pending_tasks() -> None:
     assert [ref.args[0] for ref in fake.cancelled] == [2, 3, 4]
 
 
-def test_stall_ignores_a_launch_error_the_autoscaler_recovered_from(caplog) -> None:
-    cluster_dir = _cluster("c1")
-    (cluster_dir / "cluster.json").write_text(
-        json.dumps({"pools": {"cpu": {"cores": 1, "ram_gb": 4, "max_workers": 8}}})
-    )
-    (cluster_dir / "autoscaler-status.json").write_text(
-        json.dumps({"pools": {"cpu": {"consecutive_failures": 0, "last_error": "old"}}})
-    )
-    fake = FakeRay(nodes=[])
-    warnings = _stalled_run(fake, {"CPU": 1.0}, caplog, cluster="c1")
-    assert "autoscaler should add one" in warnings[0]
-
-
 # --------------------------------------------------------------------------- #
 # memory reservations, worker threads
 # --------------------------------------------------------------------------- #
 def test_a_reservation_no_worker_can_hold_stops_the_run() -> None:
     fake = FakeRay(nodes=[_node("a", cpu=4, memory=16 * GIB), _node("b", cpu=4, memory=32 * GIB)])
-    ray_cluster.require_memory_fit(fake, None, {"small": 2 * GIB, "big": 32 * GIB}, engine="x")
+    ray_cluster.require_memory_fit(
+        fake, ray_cluster.LOCAL, {"small": 2 * GIB, "big": 32 * GIB}, engine="x"
+    )
     with pytest.raises(CrossMatchError, match=r"task big reserves 40.0 GiB.*\(32.0 GiB\)"):
-        ray_cluster.require_memory_fit(fake, None, {"small": 2 * GIB, "big": 40 * GIB}, engine="x")
+        ray_cluster.require_memory_fit(
+            fake, ray_cluster.LOCAL, {"small": 2 * GIB, "big": 40 * GIB}, engine="x"
+        )
 
 
 def test_a_worker_below_the_baseline_is_not_told_to_split_its_inputs() -> None:
     """No input is small enough for it: only its size or the reservation helps."""
     small = FakeRay(nodes=[_node("a", cpu=2, memory=1.7 * GIB)])
     with pytest.raises(CrossMatchError, match="--task-memory-scale") as error:
-        ray_cluster.require_memory_fit(small, None, {"t": 2 * GIB}, engine="x")
+        ray_cluster.require_memory_fit(small, ray_cluster.LOCAL, {"t": 2 * GIB}, engine="x")
     assert "project-hats" not in str(error.value)
     large = FakeRay(nodes=[_node("a", cpu=2, memory=8 * GIB)])
     with pytest.raises(CrossMatchError, match="project-hats"):
-        ray_cluster.require_memory_fit(large, None, {"t": 9 * GIB}, engine="x")
+        ray_cluster.require_memory_fit(large, ray_cluster.LOCAL, {"t": 9 * GIB}, engine="x")
 
 
-def test_reservations_fit_a_pool_the_autoscaler_can_start() -> None:
-    cluster_dir = _cluster("c1")
-    (cluster_dir / "cluster.json").write_text(
-        json.dumps({"pools": {"mem-xl": {"cores": 8, "ram_gb": 100, "max_workers": 2}}})
-    )
-    target = ClusterTarget("ray://h:10001", "head.json", cluster="c1")
+def test_a_remote_cluster_may_still_start_a_bigger_worker(caplog) -> None:
+    """Its autoscaler alone knows that, so the run goes on with a warning."""
     fake = FakeRay(nodes=[_node("a", cpu=2, memory=4 * GIB)])
-    assert ray_cluster.largest_worker_memory(fake, target) == pytest.approx(65 * GIB)
-    ray_cluster.require_memory_fit(fake, target, {"t": 60 * GIB}, engine="x")
-    with pytest.raises(CrossMatchError, match="more than any worker"):
-        ray_cluster.require_memory_fit(fake, target, {"t": 70 * GIB}, engine="x")
+    remote = ClusterTarget(HEAD, "RAY_ADDRESS")
+    caplog.set_level(logging.WARNING, logger="xmatcher.ray_cluster")
+    ray_cluster.require_memory_fit(fake, remote, {"t": 4 * GIB}, engine="x")
+    assert not caplog.records
+    ray_cluster.require_memory_fit(fake, remote, {"t": 60 * GIB}, engine="x")
+    (warning,) = [r.getMessage() for r in caplog.records]
+    assert "task t reserves 60.0 GiB" in warning and "(4.0 GiB)" in warning
+    assert "unless the cluster starts a bigger worker, that task never starts" in warning
 
 
 def test_unknown_worker_sizes_are_not_refused() -> None:
     fake = FakeRay(nodes=[])
-    assert ray_cluster.largest_worker_memory(fake, None) == 0.0
-    ray_cluster.require_memory_fit(fake, None, {"t": 1e15}, engine="x")
+    assert ray_cluster.largest_worker_memory(fake) == 0.0
+    ray_cluster.require_memory_fit(fake, ray_cluster.LOCAL, {"t": 1e15}, engine="x")
 
 
 def test_start_task_limits_torch_to_one_thread() -> None:
