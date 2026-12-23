@@ -267,7 +267,7 @@ def test_append_catalogue_to_user_config(tmp_path):
     data = yaml.safe_load(dest.read_text())
     assert "ps1_local" in data["catalogues"]
     assert data["catalogue_aliases"]["ps1x"] == "ps1_local"
-    with pytest.raises(ConfigError, match="already exists"):
+    with pytest.raises(ConfigError, match="is already a catalogue"):
         append_catalogue_to_user_config("ps1_local", entry, path=dest, archives=archives)
 
 

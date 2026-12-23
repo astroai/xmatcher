@@ -179,8 +179,6 @@ def append_catalogue_to_user_config(
     cats = data.setdefault("catalogues", {})
     if not isinstance(cats, dict):
         raise ConfigError(f"'catalogues' in {dest} must be a mapping.")
-    if name in cats:
-        raise ConfigError(f"Catalogue '{name}' already exists in {dest}.")
     _check_new_names(name, alias, deep_merge(load_yaml_mapping(bundled_config_path()), data))
     cats[name] = entry
 

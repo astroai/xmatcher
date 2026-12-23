@@ -900,36 +900,6 @@ def handle_discover(
     return 0
 
 
-def _name_taken(resolver: CatalogueResolver, name: str, alias: str | None) -> str | None:
-    """Why the configuration has no room for a catalogue ``name`` with ``alias``, if it has none.
-
-    Names are matched without regard to case, and one that is both a catalogue
-    and an alias makes the whole configuration invalid.
-    """
-    catalogues = {key.casefold() for key in resolver.catalogues_config}
-    aliases = {key.casefold(): target for key, target in resolver.aliases_config.items()}
-    if name.casefold() in catalogues:
-        return (
-            f"Catalogue '{name}' already exists in the active config. "
-            "Pass --name to choose a different key."
-        )
-    if name.casefold() in aliases:
-        return (
-            f"'{name}' is already an alias of '{aliases[name.casefold()]}'. "
-            "Pass --name to choose a different key."
-        )
-    if not alias:
-        return None
-    alias = alias.lower()
-    if alias in catalogues or alias == name.casefold():
-        return (
-            f"Alias '{alias}' collides with an existing catalogue name. Choose a different --alias."
-        )
-    if alias in aliases:
-        return f"Alias '{alias}' already points at '{aliases[alias]}'. Choose a different --alias."
-    return None
-
-
 def handle_adopt_hats(
     resolver: CatalogueResolver,
     location: str,
@@ -956,10 +926,6 @@ def handle_adopt_hats(
         if alias:
             sys.stdout.write(f"  # alias: {alias.lower()} -> {name}\n")
         return 0
-    problem = _name_taken(resolver, name, alias)
-    if problem is not None:
-        console.error(problem)
-        return 1
     # A --config file without the hats archive leaves it to the bundled one.
     archives = {k: v for k, v in resolver.archives_config.items() if k == "hats"}
     try:
@@ -1031,11 +997,6 @@ def handle_adopt(
         if alias:
             sys.stdout.write(f"  # alias: {alias.lower()} -> {name}\n")
         return 0
-
-    problem = _name_taken(resolver, name, alias)
-    if problem is not None:
-        console.error(problem)
-        return 1
 
     try:
         path = append_catalogue_to_user_config(

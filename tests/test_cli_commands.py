@@ -407,10 +407,10 @@ def test_discover_and_adopt_query_an_endpoint_with_the_same_credentials(resolver
     ("options", "message"),
     [
         ({"catalogue_name": "gaia"}, "'gaia' is already an alias of 'gaia_dr3_cds'"),
-        ({"catalogue_name": "GAIA_DR3_CDS"}, "Catalogue 'GAIA_DR3_CDS' already exists"),
-        ({"catalogue_name": "t2", "alias": "t2"}, "Alias 't2' collides"),
-        ({"catalogue_name": "t2", "alias": "gaia_dr3_cds"}, "Alias 'gaia_dr3_cds' collides"),
-        ({"catalogue_name": "t2", "alias": "Gaia"}, "Alias 'gaia' already points at"),
+        ({"catalogue_name": "GAIA_DR3_CDS"}, "'GAIA_DR3_CDS' is already a catalogue ('gaia_dr3_cds')"),
+        ({"catalogue_name": "t2", "alias": "t2"}, "'t2' is already the name of the new catalogue"),
+        ({"catalogue_name": "t2", "alias": "gaia_dr3_cds"}, "'gaia_dr3_cds' is already a catalogue"),
+        ({"catalogue_name": "t2", "alias": "Gaia"}, "'Gaia' is already an alias of 'gaia_dr3_cds'"),
     ],
 )
 @pytest.mark.parametrize("endpoint", ["noirlab", "hats"])
