@@ -180,3 +180,14 @@ def test_tap_queries_quote_a_dotted_column_as_one_name():
 
     assert _quote_id("flux.err") == '"flux.err"'
     assert _table_ref("II/349/ps1") == '"II/349/ps1"'
+
+
+def test_a_mistyped_command_is_named(files, capsys):
+    """``xmatcher mach a.csv b.csv`` suggested catalogues that sound like it."""
+    for argv in (["mach", "a.csv", "b.csv"], ["conver", "a.csv", "o.fits"]):
+        assert _status(argv) == 2
+        error = capsys.readouterr().err
+        assert "neither a command nor a catalogue" in error and "Did you mean:" not in error
+        assert f"did you mean `xmatcher {'match' if argv[0] == 'mach' else 'convert'}`?" in error
+    assert _status(["match", "mach", "a.csv"]) == 1  # a catalogue is asked for
+    assert "Did you mean:" in capsys.readouterr().err

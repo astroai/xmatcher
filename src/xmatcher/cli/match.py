@@ -22,7 +22,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ..exceptions import InputError
+from ..exceptions import InputError, OptionError, UnknownCatalogueError
 from ..options import KEEP_ROWS, MATCH_METHODS, MATCHES, SIDE_SOURCE_OPTIONS
 from .common import (
     EXIT_FAILURE,
@@ -1006,20 +1006,24 @@ def parse_args(
     return args, catalogue_options
 
 
-def _too_few(catalogues: Sequence[str]) -> str:
-    """Why one name is no match: the command it may be a misspelling of, or the usage."""
+def _command_like(name: str, cutoff: float) -> str | None:
+    """The command that ``name``, which is no file, may be a misspelling of."""
     from . import COMMANDS  # noqa: PLC0415 - the table names this module
 
+    if Path(name).expanduser().exists():
+        return None
+    return next(iter(difflib.get_close_matches(name, COMMANDS, n=1, cutoff=cutoff)), None)
+
+
+def _too_few(catalogues: Sequence[str]) -> str:
+    """Why one name is no match: the command it may be a misspelling of, or the usage."""
     message = "a match needs at least two catalogues: xmatcher CATALOGUE1 CATALOGUE2 [options]"
-    if catalogues and not Path(catalogues[0]).expanduser().exists():
-        command = difflib.get_close_matches(catalogues[0], COMMANDS, n=1, cutoff=0.6)
-        if command:
-            message += f" (or did you mean `xmatcher {command[0]}`?)"
-    return message
+    command = _command_like(catalogues[0], 0.6) if catalogues else None
+    return message + (f" (or did you mean `xmatcher {command}`?)" if command else "")
 
 
-def run(argv: Sequence[str]) -> int:
-    """``xmatcher match`` (and ``xmatcher CAT1 CAT2 ...``)."""
+def run(argv: Sequence[str], *, bare: bool = False) -> int:
+    """``xmatcher match``, or ``xmatcher CAT1 CAT2 ...`` when ``bare``."""
     args, catalogue_options = parse_args(argv)
     args.output_file = resolve_output_path(args.output_file)
     setup_logging(args.verbose, reword=as_options)
@@ -1027,9 +1031,17 @@ def run(argv: Sequence[str]) -> int:
     cm = load_crossmatch(args.config_file, console)
     if cm is None:
         return EXIT_USAGE
-    return guarded(
-        cm.catalogues,
-        console,
-        lambda: _execute(args, catalogue_options, cm, console),
-        reword=as_options,
-    )
+
+    def execute() -> int:
+        try:
+            return _execute(args, catalogue_options, cm, console)
+        except UnknownCatalogueError as exc:
+            command = _command_like(args.catalogues[0], 0.75) if bare else None
+            if command is None or exc.source != args.catalogues[0]:
+                raise
+            raise OptionError(
+                f"'{exc.source}' is neither a command nor a catalogue; did you mean "
+                f"`xmatcher {command}`?"
+            ) from exc
+
+    return guarded(cm.catalogues, console, execute, reword=as_options)

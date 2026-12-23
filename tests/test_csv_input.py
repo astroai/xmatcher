@@ -103,6 +103,8 @@ def test_header_only_and_changed_files(tmp_path):
     ("text", "message"),
     [
         ("# made by me\nid,ra,dec\n1,2,3\n", "starts with a '#' line"),
+        ("id;ra;dec\n1;2;3\n", "single column, 'id;ra;dec', which looks like several .* by ';'"),
+        ("id\tra\tdec\n1\t2\t3\n", "looks like several separated by .*tabs in a .tsv file"),
         ("id,ra,dec,ra\n1,2,3,4\n", "several columns named 'ra'"),
         ("id,ra,dec\n1,2,3\n1,2,3,4\n", "Could not read .*a.csv"),
     ],

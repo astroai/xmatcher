@@ -90,6 +90,12 @@ def _header(path: Path) -> list[str]:
             f"{path} starts with a '#' line: remove the comment lines above the header, and "
             "any '#' before the first column name."
         )
+    other = next((c for c in ";|,\t" if len(names) == 1 and c in names[0]), None)
+    if other:
+        raise InputError(
+            f"{path} has a single column, {names[0]!r}, which looks like several separated by "
+            f"{other!r}: xmatcher reads commas in a .csv file and tabs in a .tsv file."
+        )
     stripped = [name.strip() for name in names]
     repeated = sorted({name for name in stripped if stripped.count(name) > 1})
     if repeated:
