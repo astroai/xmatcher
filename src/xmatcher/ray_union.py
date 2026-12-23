@@ -809,12 +809,16 @@ def build_union_plan(
             dec_column=src.dec_column or props.get("hats_col_dec") or "dec",
         )
         check_columns(src, ci + 1, cols, union_columns(src, ci + 1, spec))
-        final_cols: list[str] = []
-        for col in cols:
-            while col in used:
-                col = f"{col}_{ci + 1}"
-            used.add(col)
-            final_cols.append(col)
+        # Named in alphabetical order, as the in-memory union names its columns
+        # (results.result_names): an input's own `id_2` then keeps that name in
+        # both or in neither.
+        names: dict[str, str] = {}
+        for col in sorted(cols):
+            names[col] = col
+            while names[col] in used:
+                names[col] = f"{names[col]}_{ci + 1}"
+            used.add(names[col])
+        final_cols = [names[col] for col in cols]
 
         dtypes: dict[str, pl.DataType] = {
             final: schema[orig] for orig, final in zip(cols, final_cols, strict=True)

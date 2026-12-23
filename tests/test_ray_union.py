@@ -503,6 +503,33 @@ def test_far_partner_rows_survive_as_singles(tmp_path: Path) -> None:
     assert (df["_src_cats"] == "2").sum() == 12
 
 
+def test_union_names_columns_as_the_in_memory_union(tmp_path: Path) -> None:
+    """``id_2`` held the second catalogue's own ``id_2`` column or its ``id``,
+    whichever the file lists first."""
+    from xmatcher import CrossMatch
+
+    first = pl.DataFrame({"id": [1], "ra": [10.0], "dec": [0.0]})
+    second = pl.DataFrame({"id_2": ["own"], "id": [2], "ra": [10.0], "dec": [0.0]})
+    memory = CrossMatch().union_match([first, second], radius_arcsec=1.0, matches="all")
+    assert memory is not None
+    plan = ray_union.build_union_plan(
+        [
+            _pixeled_catalogue(tmp_path / name, name, frame, 1)
+            for name, frame in (("a", first), ("b", second))
+        ],
+        sep_arcsec=1.0,
+        task_rows=1000,
+        chunk_memory_gib=1.0,
+        max_combinations_per_source=1000,
+        out_dir=str(tmp_path / "out"),
+    )
+    ray_union._run_chunk(plan, plan.chunks[0])
+    (chunk,) = (tmp_path / "out" / "chunks").glob("*.parquet")
+    names = ["id", "id_2", "id_2_2"]
+    assert pl.read_parquet(chunk).select(names).rows() == memory.select(names).rows()
+    assert memory.select(names).rows() == [(1, 2, "own")]
+
+
 def test_cone_ranges_hold_every_cell_a_cone_meets() -> None:
     """``cdshealpix.cone_search`` left out cells a cone reaches only with a
     corner: the partitions there were never read, and their matches lost."""
