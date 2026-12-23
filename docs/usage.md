@@ -1102,7 +1102,9 @@ supported. Requests that need whole-catalogue statistics (the scoring
 matchers, priors, probabilistic scoring, extra-distance columns,
 diagnostics) or per-pair epochs, a non-HATS left input and RING-ordered
 trees run one global match of the materialised catalogues instead, which
-needs O(N) memory; the reason is logged. The driver also holds the result,
+needs O(N) memory; the reason is logged. For a non-HATS left input only the
+right partitions in its reach are read, unless the join keeps unmatched right
+rows. The driver also holds the result,
 and a local right catalogue, in memory: HATS partitioning bounds the
 matching work per task, not the whole run.
 
@@ -1112,8 +1114,8 @@ matching work per task, not the whole run.
 full-outer union to a HATS directory. It supports `angular-separation`,
 `scaled-positional-errors`, and `error-ellipse`; it rejects region-limited
 requests and unsupported filters, ID joins, scoring options, and extra columns.
-Compressed interval planning handles mixed HATS orders and RING ordering, and
-distributed tasks apply measured per-source uncertainty or epoch-motion halos.
+Compressed interval planning handles mixed HATS orders and RING ordering.
+`radius_arcsec` bounds every pair, whatever the positional errors.
 With `target_epoch`, planning reads each moving partition's propagation columns
 (as Ray tasks) to bound its largest move, which widens only that partition's
 reach. Rows that cannot move follow the alignment rules of
