@@ -109,6 +109,9 @@ _HATS_METADATA_NAMES = frozenset(
     }
 )
 _HTTP_RETRIES = 3
+#: What a failed HTTP request raises: URLError and HTTPError are OSErrors, but
+#: a body cut short is an ``http.client.IncompleteRead``, which is not.
+_HTTP_ERRORS = (OSError, http.client.HTTPException)
 # A remote HATS sync rewrites its manifest at least this often (seconds), so an
 # interrupted or killed multi-day sync resumes instead of starting over.
 _MANIFEST_CHECKPOINT_S = 30.0
@@ -283,9 +286,8 @@ def _http_request(
                 delay = retry_after_seconds(exc.headers.get("Retry-After") if exc.headers else None)
             else:
                 raise
-        except (http.client.IncompleteRead, urllib.error.URLError, OSError) as exc:
-            # Truncated chunked/identity bodies are common on long HATS parquet
-            # GETs; IncompleteRead is an HTTPException, not a URLError/OSError.
+        except _HTTP_ERRORS as exc:
+            # Truncated bodies are common on long HATS parquet GETs.
             last_exc = exc
             delay = DEFAULT_DELAY_S
         if attempt < _HTTP_RETRIES - 1:
@@ -301,7 +303,7 @@ def _http_listing(url: str, bucket: TokenBucket) -> tuple[list[str], bool]:
     url = url.rstrip("/") + "/"
     try:
         body, _ = _http_request(url, bucket)
-    except (urllib.error.HTTPError, urllib.error.URLError, OSError):
+    except _HTTP_ERRORS:
         return [], False
     if not body:
         return [], False
@@ -334,9 +336,9 @@ def _http_probe(url: str, bucket: TokenBucket) -> tuple[bool, int | None]:
         try:
             body, size = _http_request(url, bucket, range_probe=True)
             return body is not None, size
-        except (urllib.error.HTTPError, urllib.error.URLError, OSError):
+        except _HTTP_ERRORS:
             return False, None
-    except (urllib.error.URLError, OSError):
+    except _HTTP_ERRORS:
         return False, None
 
 
@@ -376,7 +378,7 @@ def _http_hats_properties(root: str, bucket: TokenBucket) -> tuple[dict[str, Any
     for rel in _HATS_PROPERTIES_RELS:
         try:
             body, size = _http_request(f"{root}/{rel}", bucket)
-        except (urllib.error.HTTPError, urllib.error.URLError, OSError):
+        except _HTTP_ERRORS:
             continue
         if not body:
             continue
@@ -519,7 +521,7 @@ def resolve_hats_tree_root(url: str, *, bucket: TokenBucket | None = None) -> st
     # the directory listing below finds no trees there.
     try:
         body, _ = _http_request(f"{root}/{_COLLECTION_PROPERTIES}", bucket)
-    except (urllib.error.HTTPError, urllib.error.URLError, OSError):
+    except _HTTP_ERRORS:
         body = None
     primary_rel = (
         _collection_primary(body, root) if body and not body.lstrip().startswith(b"<") else None
@@ -762,7 +764,7 @@ def _remote_hats_listing(
     for info_rel in ("dataset/partition_info.parquet", "partition_info.parquet"):
         try:
             body, info_size = _http_request(f"{root}/{info_rel}", bucket)
-        except (urllib.error.HTTPError, urllib.error.URLError, OSError):
+        except _HTTP_ERRORS:
             continue
         if not body:
             continue
@@ -797,7 +799,7 @@ def _remote_hats_listing(
     for info_rel in ("dataset/partition_info.csv", "partition_info.csv"):
         try:
             body, info_size = _http_request(f"{root}/{info_rel}", bucket)
-        except (urllib.error.HTTPError, urllib.error.URLError, OSError):
+        except _HTTP_ERRORS:
             continue
         if not body or body.lstrip().startswith(b"<"):
             # HTML directory index disguised as a 200 for a missing CSV.
@@ -2114,7 +2116,7 @@ def _rebuild_tap_hats(
 # --------------------------------------------------------------------------- #
 # endpoint failover + replica roots
 # --------------------------------------------------------------------------- #
-_ENDPOINT_ERRORS = (urllib.error.URLError, OSError, TimeoutError, TapError)
+_ENDPOINT_ERRORS = (*_HTTP_ERRORS, TapError)
 
 
 def _gate_fallback(primary: CatalogueSource, fb: CatalogueSource, label: str) -> None:
@@ -2181,9 +2183,11 @@ def _sync_with_failover(
     mirrored incrementally, so a dead endpoint is only visible as failed
     transfers), so a candidate that failed any file — or moved zero files
     at all (listing or every fetch failed) — is retried against the next
-    fallback.
+    fallback.  Once a fallback completes the mirror, the files its
+    predecessors failed to serve no longer count in ``stats.failed``.
     """
     candidates = _fallback_candidates(src)
+    failed_before = stats.failed
     for i, cand in enumerate(candidates):
         if i:
             logger.warning(
@@ -2195,11 +2199,8 @@ def _sync_with_failover(
             if src.access_method == "hats":
                 # stats accumulate across candidates; judge this candidate
                 # by the delta it produced.
-                dl0, sk0, fa0 = (
-                    stats.files_downloaded,
-                    stats.files_skipped,
-                    stats.failed,
-                )
+                dl0, sk0 = stats.files_downloaded, stats.files_skipped
+                stats.failed = failed_before
                 mirror_kwargs: dict[str, Any] = {
                     "bucket": bucket,
                     "force": force,
@@ -2212,7 +2213,7 @@ def _sync_with_failover(
                 if target_prefix is not None:
                     mirror_kwargs["target_prefix"] = target_prefix
                 _mirror_remote_hats(src, cache, **mirror_kwargs)
-                d_fail = stats.failed - fa0
+                d_fail = stats.failed - failed_before
                 if d_fail > 0:
                     raise urllib.error.URLError(
                         f"{d_fail} file(s) failed to download from {cand.access_identifier}"

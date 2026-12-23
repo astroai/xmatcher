@@ -331,6 +331,11 @@ def _mirror_rows(cache_root: str, src: CatalogueSource) -> pl.DataFrame:
     return pl.concat(frames, how="diagonal_relaxed") if frames else pl.DataFrame()
 
 
+def _tree_ids(tree: Path) -> list[int]:
+    """The ids of every partition file under ``tree``."""
+    return sorted(pl.read_parquet(sorted((tree / "dataset").rglob("Npix*.parquet")))["id"])
+
+
 def _sync(src: CatalogueSource, cache_root: str, **kw) -> mirror.SyncStats:
     return mirror.sync_catalogue(
         src,
@@ -1291,7 +1296,39 @@ def test_sync_hats_partial_transfer_fails_over(tmp_path: Path, monkeypatch) -> N
     ]
     assert stats.files_downloaded == 3
     assert stats.files_skipped == 5
-    assert stats.failed == 2  # partial-failure facts preserved for the caller
+    assert stats.failed == 0  # the mirror is complete, whichever copy served it
+
+
+@pytest.mark.parametrize("fault", ["missing file", "properties cut short"])
+def test_a_copy_that_fails_leaves_a_complete_mirror_from_the_fallback(
+    tmp_path: Path, http_tree, monkeypatch, fault: str
+) -> None:
+    """The mirror was refused as incomplete, or the cut body ended the sync."""
+    tree, src = http_tree
+    shutil.copytree(tree, tree.parent / "copy")
+    src.fallbacks = [src.access_identifier.removesuffix("cat") + "copy"]
+    lost = hats_native.list_hats_pixels(tree)[0][2].name
+    real_request = mirror._http_request
+
+    def faulty(url: str, bucket, **kwargs):
+        if fault == "properties cut short" and "/cat/" in url:
+            raise http.client.IncompleteRead(b"", 988)
+        if f"/cat/dataset/Norder=0/Dir=0/{lost}" in url and kwargs.get("dest"):
+            raise urllib.error.HTTPError(url, 404, "missing", hdrs=None, fp=None)  # type: ignore[arg-type]
+        return real_request(url, bucket, **kwargs)
+
+    monkeypatch.setattr(mirror, "_http_request", faulty)
+    replica = tmp_path / "replica"
+    mirrored = mirror.ensure_mirrored(
+        src,
+        cache_root=str(tmp_path / "cache"),
+        replica_roots=[str(replica)],
+        rate_limit_rps=0.0,
+        min_free_gib=0.0,
+    )
+    assert mirrored.path is not None
+    assert _tree_ids(mirrored.path) == list(range(120))
+    assert mirror.locate_mirrored(src, cache_roots=[str(replica)])
 
 
 def test_sync_fallback_column_mismatch_refuses(tmp_path: Path, tap_server) -> None:
