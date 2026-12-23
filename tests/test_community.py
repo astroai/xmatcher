@@ -298,6 +298,11 @@ def test_local_paths_verified_and_metadata_kept(tmp_path: Path, monkeypatch) -> 
     )
     assert _snapshot(tmp_path / "trees") == before
 
+    # a copy whose own sync record says it is unfinished is not usable either
+    (good / "sync.json").write_text(json.dumps({"source": "https://x", "version": "v"}))
+    assert find_read_only_copy(src, read_roots=[]) is None
+    (good / "sync.json").unlink()
+
     # every local path failing verification -> fallback to the writable cache
     src.local_paths = [str(bad)]
     with pytest.raises(CrossMatchError, match="not mirrored yet"):

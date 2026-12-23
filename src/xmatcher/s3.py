@@ -267,6 +267,16 @@ class S3Remote:
         download(lambda: self._open(url), body, self.display(url))
         return body.getvalue()
 
+    def _list_page(self, rel: str, token: str | None, *, recursive: bool = False) -> bytes:
+        """One listing page; S3 answers 404 only for a bucket it does not have."""
+        try:
+            return self._read_url(self._list_url(rel, token, recursive=recursive))
+        except _Missing as exc:
+            raise FileNotFoundError(
+                f"no S3 bucket '{self.bucket}' at {self.endpoint or 's3.amazonaws.com'} "
+                f"(listing s3://{self.bucket}/{self.key(rel)}: HTTP 404)"
+            ) from exc
+
     # -- Storage read surface --------------------------------------------- #
     def exists(self, rel: str = "") -> bool:
         """True when ``rel`` names an object; a 403 is an error, not ``False``."""
@@ -296,7 +306,7 @@ class S3Remote:
         names: set[str] = set()
         token: str | None = None
         for _ in range(_MAX_LIST_PAGES):
-            body = self._read_url(self._list_url(rel, token))
+            body = self._list_page(rel, token)
             page_names, token = parse_s3_listing(body, self.key(rel))
             names.update(page_names)
             if token is None:
@@ -317,7 +327,7 @@ class S3Remote:
         objects: dict[str, int] = {}
         token: str | None = None
         for _ in range(_MAX_LIST_PAGES):
-            body = self._read_url(self._list_url(rel, token, recursive=True))
+            body = self._list_page(rel, token, recursive=True)
             page, token = parse_s3_objects(body)
             for key, size in page.items():
                 relative = key[len(base) :] if key.startswith(base) else key

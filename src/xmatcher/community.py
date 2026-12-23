@@ -144,6 +144,7 @@ def verify_tree(
 ) -> tuple[bool, str]:
     """Check that ``tree`` is a complete HATS copy consistent with ``src``.
 
+    ``record`` is its sync record (default: the one in ``tree``, if any).
     Returns ``(ok, reason)``.  Only cheap metadata reads are made (no data
     partition is opened).
     """
@@ -155,10 +156,13 @@ def verify_tree(
         return False, "no HATS properties file"
     if not any((path / rel).exists() for rel in _PARTITION_INDEX):
         return False, "no partition index (partition_info.csv / dataset/_metadata)"
-    if record is not None:
-        reason = _record_complete(record, path)
-        if reason:
-            return False, reason
+    if record is None:
+        try:
+            assert_sync_complete(path)
+        except CrossMatchError as exc:
+            return False, str(exc)
+    elif reason := _record_complete(record, path):
+        return False, reason
     if src.expected_hats_nrows is not None:
         nrows = props.get("hats_nrows")
         if nrows is None or str(nrows).strip() != str(int(src.expected_hats_nrows)):

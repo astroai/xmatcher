@@ -212,6 +212,21 @@ def test_target_epoch_bypasses_unpropagated_cds_xmatch(cm, monkeypatch):
     assert downloads == ["gaia_dr3_cds"]
 
 
+def test_one_survey_has_one_epoch_in_every_entry():
+    """Some entries gave the equinox, J2000, as the epoch of surveys observed years later:
+    ``pairwise_epochs`` moved Gaia stars to where they were in 2000."""
+    config = CatalogueResolver().catalogues_config
+    for names in (
+        ("des_dr2", "des_y6_gold"),
+        ("vhs_dr5", "vhs_dr5_hats", "vhs_dr7"),
+        ("galex_ais", "galex_gr67_hats", "galex_guvcat_ais"),
+        ("delve", "delve3", "delve_dr3_gold"),
+        ("ukidss_las", "ukidss_gps", "ukidss_dr11_las", "ukidss_dr11_gcs"),
+    ):
+        assert len({config[name]["epoch"] for name in names}) == 1, names
+        assert config[names[0]]["epoch"] != 2000.0
+
+
 def test_download_remote_requires_region_when_no_local(cm):
     from xmatcher.exceptions import CrossMatchError
 
@@ -250,6 +265,39 @@ def test_datalab_cone_box_is_a_conservative_spherical_bound():
 
     wrap_query = _cone_predicate('"ra"', '"dec"', 0.1, 0.0, 1.0, box=True)
     assert 't."ra" >= 359.1 OR t."ra" <= 1.1' in wrap_query
+
+
+def test_datalab_rows_outside_the_cone_are_not_returned(cm, monkeypatch):
+    """The box of the query holds more than the cone, and its corners were matched too."""
+    import xmatcher.remote_tap as rt
+
+    sky = pl.DataFrame({"id": [1, 2, 3], "ra": [10.0, 10.09, 359.95], "dec": [0.0, 0.09, 0.0]})
+
+    class Table(list):
+        rows: pl.DataFrame
+
+    def answer(service, query, **kwargs):
+        table = Table()
+        table.rows = pl.SQLContext(t=sky).execute(query.replace("s.t", "t"), eager=True)
+        return table
+
+    monkeypatch.setattr(rt, "get_tap_service", lambda *args, **kwargs: object())
+    monkeypatch.setattr(rt, "execute_tap_query", answer)
+    monkeypatch.setattr(rt, "astropy_table_to_polars", lambda table: table.rows)
+    src = CatalogueSource(
+        name="survey",
+        is_local=False,
+        access_method="tap",
+        tap_url="https://datalab.noirlab.edu/tap",
+        access_identifier="s.t",
+        ra_column="ra",
+        dec_column="dec",
+        id_column="id",
+    )
+    found = rt.download_from_tap(src, ra=10.0, dec=0.0, radius_deg=0.1)
+    assert found["id"].to_list() == [1]
+    assert rt.download_from_tap(src, ra=0.0, dec=0.0, radius_deg=0.1)["id"].to_list() == [3]
+    assert rt.download_from_tap(src).height == 3
 
 
 @pytest.mark.parametrize(
@@ -510,6 +558,7 @@ def test_tap_without_projection_selects_all_columns():
 
     assert _table_ref("gaiadr3.gaia_source") == "gaiadr3.gaia_source"
     assert _table_ref("II/349/ps1") == '"II/349/ps1"'
+    assert _table_ref("J/other/Nat/567.200/table1") == '"J/other/Nat/567.200/table1"'
 
     src = CatalogueSource(
         name="tap",

@@ -481,7 +481,7 @@ archive sessions' pooled connections.
 | `id_join` | `bool` | `False` | Relational join on ID columns instead of a positional match. |
 | `id_column_1`, `id_column_2` | `str \| None` | `None` | ID columns for `id_join`. |
 | `side1`, `side2` | `SideOverrides` | `SideOverrides()` | Per-side column and astrometry overrides. |
-| `cone_ra_deg`, `cone_dec_deg`, `cone_radius_deg` | `float \| None` | `None` | Cone for remote TAP/CDS downloads; give all three or none. Required when both inputs are remote (except the same-service TAP join used for `angular-separation`, `matches="all"`, `keep_rows="matched"`) and for remote `scaled-positional-errors`, `error-ellipse` or `target_epoch` requests, whose uncertainty or motion halo cannot be inferred. |
+| `cone_ra_deg`, `cone_dec_deg`, `cone_radius_deg` | `float \| None` | `None` | Cone for remote TAP/CDS downloads; give all three or none. Derived from the local catalogue when omitted. Required when both inputs are remote (except the same-service TAP join used for `angular-separation`, `matches="all"`, `keep_rows="matched"`), and for a `target_epoch` or `pairwise_epochs` match with a remote catalogue that dates each row and declares no epoch, or with a catalogue that has proper motions and no epoch. |
 | `probabilistic` | `bool` | `False` | Add positional `p_match` scoring. Both catalogues need declared positional errors or an explicit `default_pos_error_arcsec`. Not valid with `id_join`. |
 
 Invalid field values raise `ValueError` at construction.
@@ -1012,8 +1012,7 @@ from xmatcher.storage import open_storage
   URI. Its `parquet_footers(rel)`, `parquet_row_count(rel)` and
   `parquet_schema(rel)` read only the Parquet footers of a file or an
   `Npix=N/` partition: on `vos:` through HTTP range requests of the python
-  `vos` client (one or two per file), or, with the `vos` command-line tools,
-  which cannot read a range, by staging the file once.
+  `vos` client (one or two per file).
 - **Cache root.** `XMATCHER_CACHE_ROOT`, then `cache.root`, then
   `~/.cache/xmatcher`. A catalogue is stored under
   `<cache>/<name>/<version>/`.
@@ -1057,9 +1056,11 @@ from xmatcher.storage import open_storage
   read-only; a gated or private dataset is reported as denied.
   `XMATCHER_HF_ENDPOINT` selects a Hub-compatible endpoint.
 - **TAP tables.** Downloaded in keyset pages with a resume manifest
-  (`sync.json`); a stable, unique, non-null key is required. Re-sync uses
-  `COUNT(*)` probes, which detect row-count changes but not same-count value
-  edits (use `--force`), and fetches appended higher keys from the tail.
+  (`sync.json`); a stable, unique, non-null key is required. The mirror holds
+  `default_columns` and every column that the entry names (errors, motions,
+  epoch). Re-sync counts the rows of each stored key range (`COUNT(*)`) and
+  fetches the ranges whose count changed; an edit that keeps the count needs
+  `--force`.
 - **Rate limiting.** `TokenBucket(rps, burst=10)` is a thread-safe per-host
   token bucket (`rps=0` disables it). Mirror HTTP requests retry 429, 502,
   503 and 504 responses, truncated bodies and transient network errors,

@@ -19,8 +19,10 @@ import hashlib
 import http.client
 import shutil
 import threading
+import time
 import urllib.error
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -331,6 +333,11 @@ def _mirror_rows(cache_root: str, src: CatalogueSource) -> pl.DataFrame:
     return pl.concat(frames, how="diagonal_relaxed") if frames else pl.DataFrame()
 
 
+def _tree_ids(tree: Path) -> list[int]:
+    """The ids of every partition file under ``tree``."""
+    return sorted(pl.read_parquet(sorted((tree / "dataset").rglob("Npix*.parquet")))["id"])
+
+
 def _sync(src: CatalogueSource, cache_root: str, **kw) -> mirror.SyncStats:
     return mirror.sync_catalogue(
         src,
@@ -459,6 +466,34 @@ def test_tap_mirror_follows_a_change_of_columns(tmp_path: Path, tap_server) -> N
     _sync(src, cache)
     src.default_columns = ["id", "ra", "dec", "mag"]
     assert _sync(src, cache).pages == 2
+
+
+def test_tap_mirror_holds_every_column_the_entry_names(tmp_path: Path, tap_server) -> None:
+    """An engine reading the mirror found no error column: only default columns were fetched."""
+    src = _tap_source(tap_server)
+    src.ra_err_column, src.dec_err_column, src.epoch_column = "e_ra", "e_dec", "obs"
+    _sync(src, str(tmp_path / "cache"))
+    pages = [query for query in tap_server.queries if "TOP" in query]
+    assert pages and all(
+        '"dec", "e_dec", "e_ra", "id", "obs", "ra" FROM' in query for query in pages
+    )
+
+
+def test_tap_mirror_directory_has_no_password(tap_server) -> None:
+    src = _tap_source(tap_server)
+    src.tap_url = "https://user:s3cret@tap.example.org:8443/tap"
+    assert mirror._version_dir(src).startswith("tap-tap.example.org_8443-tap.probe-")
+
+
+def test_tap_tables_of_one_name_do_not_sync_at_once(tmp_path: Path, tap_server) -> None:
+    """They share the page store: the one that ended first deleted the other's pages."""
+    src = _tap_source(tap_server)
+    cache = str(tmp_path / "cache")
+    with (
+        mirror._sync_lock(LocalStorage(cache), src),
+        pytest.raises(CrossMatchError, match="Another 'xmatcher sync'"),
+    ):
+        _sync(replace(src, access_identifier="tap.other"), cache)
 
 
 def test_tap_force_refetches(tmp_path: Path, tap_server) -> None:
@@ -1115,6 +1150,30 @@ def test_ensure_mirrored_converts_a_replaced_file_again(tmp_path: Path) -> None:
     assert first.path is not None and not first.path.exists()
 
 
+def test_two_runs_convert_a_local_file_once(tmp_path: Path, monkeypatch) -> None:
+    """Both staged their tree under one name, and one published half of the other's files."""
+    path, cache = tmp_path / "cat.parquet", str(tmp_path / "cache")
+    pl.DataFrame({"id": [1, 2], "ra": [10.0, 200.0], "dec": [1.0, 2.0]}).write_parquet(path)
+    converted: list[str] = []
+    real_write = mirror._write_hats_native
+
+    def slow_write(*args, **kwargs):
+        converted.append(threading.current_thread().name)
+        time.sleep(0.5)  # the other run looks for the tree meanwhile
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(mirror, "_write_hats_native", slow_write)
+    with ThreadPoolExecutor(2) as pool:
+        runs = [
+            pool.submit(mirror.ensure_mirrored, _local_source(path), cache_root=cache)
+            for _ in range(2)
+        ]
+        trees = {run.result(timeout=60).path for run in runs}
+    assert len(converted) == 1
+    [tree] = trees
+    assert tree is not None and _tree_ids(tree) == [1, 2]
+
+
 def test_ensure_mirrored_tells_same_named_files_and_columns_apart(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -1185,6 +1244,60 @@ def test_fresh_after_still_probes_when_stale(tmp_path: Path, tap_server) -> None
     stats = _sync(src, cache, fresh_after=30)
     assert stats.pages == 0  # table unchanged: no page refetched
     assert len(tap_server.queries) > queries_before  # probe queries did run
+
+
+def test_fresh_after_holds_for_the_columns_that_were_mirrored(tmp_path: Path) -> None:
+    """The copy sorted by ``ra``/``dec`` was taken for one sorted by ``l``/``b``."""
+    rows = [{**row, "l": row["ra"] + 180.0, "b": -row["dec"]} for row in make_rows(20)]
+    server = FakeTAPServer(rows, cols=("id", "ra", "dec", "l", "b"))
+    try:
+        cache = str(tmp_path / "cache")
+        src = _tap_source(server)
+        src.default_columns = ["id", "ra", "dec", "l", "b"]
+        _sync(src, cache)
+        moved = replace(src, ra_column="l", dec_column="b")
+        with pytest.raises(CrossMatchError, match="sorted by ra, not l"):
+            mirror.locate_mirrored(moved, cache_root=cache)
+        assert _sync(moved, cache, fresh_after=30).converted
+        assert mirror.locate_mirrored(moved, cache_root=cache)
+        assert not _sync(moved, cache, fresh_after=30).converted
+        # Another table of this name shares the page store, not the freshness.
+        other = replace(src, access_identifier="tap.other")
+        _sync(other, cache)
+        assert _sync(moved, cache, fresh_after=30).pages == 1
+    finally:
+        server.shutdown()
+
+
+def test_fresh_after_does_not_vouch_for_another_catalogue(tmp_path: Path, http_tree) -> None:
+    """``sync B --output-dir D --fresh-after N`` succeeded over the copy of A in D."""
+    tree, src = http_tree
+    shutil.copytree(tree, tree.parent / "other")
+    out = tmp_path / "out"
+    options = {"output_dir": out, "rate_limit_rps": 0.0, "min_free_gib": 0.0, "fresh_after": 7.0}
+    mirror.sync_catalogue(src, **options)
+    assert mirror.sync_catalogue(src, **options).files_skipped == 0  # fresh: not even listed
+    other = replace(src, access_identifier=src.access_identifier.removesuffix("cat") + "other")
+    with pytest.raises(CrossMatchError, match="holds a mirror of"):
+        mirror.sync_catalogue(other, **options)
+
+
+def test_partitions_the_listing_lacks_do_not_stay_in_the_mirror(tmp_path: Path, http_tree) -> None:
+    """Readers take every partition file, so those of another tree added their rows."""
+    _, src = http_tree
+    out = tmp_path / "out"
+    stray = pl.DataFrame({"id": [999], "ra": [1.0], "dec": [-80.0]})
+    mirror._write_hats_native(stray, out, ra_column="ra", dec_column="dec")
+    options = {"output_dir": out, "rate_limit_rps": 0.0, "min_free_gib": 0.0}
+    with pytest.raises(CrossMatchError, match=r"1 partition file\(s\) that .* does not have"):
+        mirror.sync_catalogue(src, **options)
+    assert _tree_ids(out) == [999]
+    assert mirror.sync_catalogue(src, force=True, **options).failed == 0
+    assert _tree_ids(out) == list(range(120))
+    # One left by a killed sync of an earlier release, never recorded.
+    stray.write_parquet(out / "dataset" / "Norder=0" / "Dir=0" / "Npix=99.parquet")
+    assert mirror.sync_catalogue(src, **options).failed == 0
+    assert _tree_ids(out) == list(range(120))
 
 
 def test_headroom_gate_blocks_sync_when_disk_full(tmp_path: Path, tap_server, monkeypatch) -> None:
@@ -1291,7 +1404,39 @@ def test_sync_hats_partial_transfer_fails_over(tmp_path: Path, monkeypatch) -> N
     ]
     assert stats.files_downloaded == 3
     assert stats.files_skipped == 5
-    assert stats.failed == 2  # partial-failure facts preserved for the caller
+    assert stats.failed == 0  # the mirror is complete, whichever copy served it
+
+
+@pytest.mark.parametrize("fault", ["missing file", "properties cut short"])
+def test_a_copy_that_fails_leaves_a_complete_mirror_from_the_fallback(
+    tmp_path: Path, http_tree, monkeypatch, fault: str
+) -> None:
+    """The mirror was refused as incomplete, or the cut body ended the sync."""
+    tree, src = http_tree
+    shutil.copytree(tree, tree.parent / "copy")
+    src.fallbacks = [src.access_identifier.removesuffix("cat") + "copy"]
+    lost = hats_native.list_hats_pixels(tree)[0][2].name
+    real_request = mirror._http_request
+
+    def faulty(url: str, bucket, **kwargs):
+        if fault == "properties cut short" and "/cat/" in url:
+            raise http.client.IncompleteRead(b"", 988)
+        if f"/cat/dataset/Norder=0/Dir=0/{lost}" in url and kwargs.get("dest"):
+            raise urllib.error.HTTPError(url, 404, "missing", hdrs=None, fp=None)  # type: ignore[arg-type]
+        return real_request(url, bucket, **kwargs)
+
+    monkeypatch.setattr(mirror, "_http_request", faulty)
+    replica = tmp_path / "replica"
+    mirrored = mirror.ensure_mirrored(
+        src,
+        cache_root=str(tmp_path / "cache"),
+        replica_roots=[str(replica)],
+        rate_limit_rps=0.0,
+        min_free_gib=0.0,
+    )
+    assert mirrored.path is not None
+    assert _tree_ids(mirrored.path) == list(range(120))
+    assert mirror.locate_mirrored(src, cache_roots=[str(replica)])
 
 
 def test_sync_fallback_column_mismatch_refuses(tmp_path: Path, tap_server) -> None:

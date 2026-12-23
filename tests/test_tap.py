@@ -276,6 +276,13 @@ def test_service_cache_is_bounded_and_keyed_by_session(monkeypatch):
         tap.get_tap_service("https://three.example.org/tap", auth_session=object())
 
 
+def test_a_password_in_a_tap_url_is_not_logged(caplog):
+    with caplog.at_level("INFO", logger="xmatcher.tap"):
+        tap.get_tap_service("https://user:s3cret@private.example.org:8443/tap")
+    assert "Connected to TAP service https://private.example.org:8443/tap" in caplog.text
+    assert "s3cret" not in caplog.text
+
+
 def test_credentials_stay_on_the_host_of_their_service():
     import requests
 
