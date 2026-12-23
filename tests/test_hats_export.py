@@ -87,6 +87,13 @@ def test_scan_hats_lazy_row_count(tiny_hats: Path) -> None:
     assert int(lf.select(pl.len()).collect().item()) == 3
 
 
+def test_brackets_in_a_path_are_part_of_its_name(tiny_hats: Path, tmp_path: Path) -> None:
+    tree = tiny_hats.rename(tmp_path / "tiny [v1]")
+    (tree / "partition_info.csv").unlink()  # the partitions are then those of dataset/_metadata
+    assert scan_hats(tree).collect().height == 3
+    assert export_hats(tree, tmp_path / "flat [v1].parquet")["rows"] == 3
+
+
 def test_cli_export_hats(tiny_hats: Path, tmp_path: Path, capsys) -> None:
     out = tmp_path / "cli.parquet"
     assert main(["export-hats", str(tiny_hats), str(out), "--columns", "id,ra,dec"]) == 0

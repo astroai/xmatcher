@@ -533,7 +533,7 @@ class _Tree:
 def _select_sample_partitions(
     parts: list[tuple[int, int, Path]], sample_parts: int | None
 ) -> list[tuple[int, int, Path]]:
-    if sample_parts is None or sample_parts <= 0 or len(parts) <= sample_parts:
+    if sample_parts is None or len(parts) <= sample_parts:
         return list(parts)
     # Deterministic evenly spaced indices spanning the full HEALPix order/pixel range.
     indices = np.linspace(0, len(parts) - 1, num=sample_parts, dtype=int)
@@ -895,7 +895,7 @@ def _run_layer1(cfg: QAConfig) -> tuple[dict[str, Any], _Tree]:
             f"{len(strays)} Npix= entries are not partitions of this tree "
             f"(first: {strays[0].relative_to(root)})"
         )
-    if orphan_on_disk:
+    if orphan_on_disk and info is not None:
         issues.append(
             f"{len(orphan_on_disk)} orphan partition(s) on disk not in {info_rel} "
             f"({_cell_names(orphan_on_disk)})"
@@ -1038,7 +1038,7 @@ def _run_layer1(cfg: QAConfig) -> tuple[dict[str, Any], _Tree]:
     sample_file = next((f for _, _, path in disk_parts for f in reader.files(path)), None)
     if sample_file is not None:
         try:
-            df_head = pl.scan_parquet(sample_file).head(5).collect()
+            df_head = pl.scan_parquet(sample_file, glob=False).head(5).collect()
             interop["polars_scan_parquet"] = {
                 "status": "ok",
                 "sample_rows": df_head.height,
@@ -2815,7 +2815,7 @@ def _run_layer6(
                 break
         try:
             t0 = time.perf_counter()
-            out_df = pl.scan_parquet(sample_file).select(proj_cols).head(100).collect()
+            out_df = pl.scan_parquet(sample_file, glob=False).select(proj_cols).head(100).collect()
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             if list(out_df.columns) == proj_cols:
                 proj_report = {
@@ -3132,6 +3132,12 @@ def qa_hats(
         raise OptionError(
             f"Invalid epoch_format={epoch_format!r}; expected 'jyear', 'mjd', or 'jd'."
         )
+    if sample_parts is not None and (
+        isinstance(sample_parts, bool) or not isinstance(sample_parts, int) or sample_parts < 1
+    ):
+        raise OptionError(f"sample_parts must be an integer >= 1; got {sample_parts!r}.")
+    if gaia_checks is not None and gaia_ref is None:
+        raise OptionError("gaia_checks sets the thresholds of the gaia_ref checks; give gaia_ref.")
     kinds = {str(c).strip(): str(k).strip() for c, k in (column_kinds or {}).items()}
     unknown = sorted({k for k in kinds.values() if k not in COLUMN_KINDS})
     if unknown or "" in kinds:

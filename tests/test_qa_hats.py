@@ -21,7 +21,7 @@ from xmatcher import cli, hats_native, mirror
 from xmatcher.astro_utils import propagate_proper_motion
 from xmatcher.convert import convert
 from xmatcher.exceptions import InputError, OptionError
-from xmatcher.hats_qa import qa_hats
+from xmatcher.hats_qa import GaiaChecks, qa_hats
 
 
 def _hp29(ra: np.ndarray, dec: np.ndarray) -> np.ndarray:
@@ -913,7 +913,6 @@ def test_column_kinds_decide_the_checks_a_column_gets(tmp_path: Path) -> None:
 
 def test_gaia_check_thresholds_come_from_the_config(tmp_path: Path) -> None:
     from xmatcher.exceptions import CrossMatchError
-    from xmatcher.hats_qa import GaiaChecks
 
     gaia_dir, target_dir = _make_gaia_and_target(tmp_path)
     kw: dict[str, Any] = {
@@ -1088,6 +1087,21 @@ def test_a_column_that_is_not_there_is_a_usage_error(
     assert cli.main(argv) == 2
 
 
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"sample_parts": 0}, "sample_parts must be an integer >= 1"),
+        ({"sample_parts": 2.5}, "sample_parts must be an integer >= 1"),
+        ({"gaia_checks": GaiaChecks(max_matches=3)}, "give gaia_ref"),
+    ],
+)
+def test_an_option_without_effect_is_a_usage_error(
+    tmp_path: Path, options: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(OptionError, match=message):
+        qa_hats(_quadrants(tmp_path / "cat"), **options)
+
+
 def test_only_a_hats_tree_can_be_checked_or_be_the_reference(tmp_path: Path) -> None:
     tree = _quadrants(tmp_path / "cat")
     folder = tmp_path / "folder"
@@ -1209,6 +1223,16 @@ def test_placeholders_are_read_before_the_unit_is_converted(tmp_path: Path) -> N
     ra = report["positional_errors"]["ra_error"]
     assert (ra["placeholders"], ra["le_zero_count"], ra["min"]) == (4, 0, 0.03)
     assert any("4 placeholder" in w for w in report["warnings"])
+
+
+def test_a_tree_without_a_partition_index_has_that_one_finding(tmp_path: Path) -> None:
+    """Its partitions are not orphans of an index that is not there."""
+    tree = _quadrants(tmp_path / "cat [v1]")
+    (tree / "partition_info.csv").unlink()
+    layer = qa_hats(tree)["layers"]["layer1_structure"]
+    ours = [issue for issue in layer["issues"] if not issue.startswith(("hats.", "lsdb."))]
+    assert ours == ["Missing partition_info.csv and partition_info.parquet"]
+    assert layer["interop"]["polars_scan_parquet"]["status"] == "ok"
 
 
 def test_an_error_name_with_several_units_is_reported_as_stored(tmp_path: Path) -> None:
