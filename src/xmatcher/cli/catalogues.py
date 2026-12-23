@@ -1038,7 +1038,7 @@ def run_sync(argv: Sequence[str]) -> int:
     def body() -> int:
         from ..community import resolve_in_place
         from ..mirror import SyncStats, sync_catalogue
-        from ..storage import all_cache_roots, community_roots, replica_roots
+        from ..storage import all_cache_roots, community_roots
 
         cache_cfg = resolver.cache_config()
         cache_root: str | None = None
@@ -1047,8 +1047,7 @@ def run_sync(argv: Sequence[str]) -> int:
         if not args.output_dir:
             # A direct --output-dir sync touches no cache, replica or community root.
             # --cache-root replaces the default root: only configured replicas get a copy.
-            cache_root = args.cache_root or all_cache_roots(cache_cfg)[0]
-            replicas = [root for root in replica_roots(cache_cfg) if root != cache_root]
+            cache_root, *replicas = all_cache_roots(cache_cfg, args.cache_root)
             read_roots = community_roots(cache_cfg)
         rate_limit = args.rate_limit_rps
         if rate_limit is None:

@@ -1636,3 +1636,24 @@ def test_hats_native_rejects_a_remote_source_with_sync_guidance() -> None:
     message = str(excinfo.value)
     assert "xmatcher sync hats:https://data.lsdb.io/hats/tns/2026-10-22" in message
     assert "ray-union" in message
+
+
+def test_a_sync_honours_the_configured_free_space_and_a_home_relative_root(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("XMATCHER_MIN_FREE_GIB", raising=False)
+    frame = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
+    frame.write_parquet(tmp_path / "t.parquet")
+    src = CatalogueSource(
+        name="t",
+        is_local=True,
+        path=tmp_path / "t.parquet",
+        ra_column="ra",
+        dec_column="dec",
+        cache_config={"min_free_gib": 1e9},
+    )
+    with pytest.raises(CrossMatchError, match="GiB free"):
+        mirror.ensure_mirrored(src, cache_root="~/cache")
+    copy = mirror.ensure_mirrored(src, cache_root="~/cache", min_free_gib=0)
+    assert copy.hats_cache_root == str(tmp_path / "home" / "cache")
+    assert not (tmp_path / "~").exists()

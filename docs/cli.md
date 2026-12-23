@@ -266,7 +266,7 @@ where the table says otherwise.
 | `--task-memory-scale FLOAT` | `1.0` | Reserve this multiple of each task's estimated peak memory as Ray `memory` (`ray-union` and `ray-anchor`); a run whose largest reservation no worker can hold stops before any task starts; `0` schedules by CPU only. |
 | `--retries INT` | `0` | Driver-level retries after a backoff; mirror gaps refill incrementally and finished chunks are skipped (`ray-union` only). |
 | `--fresh-after DAYS` | always probe | Skip the mirror change-probe for copies fully synced within this many days. |
-| `--min-free-gib FLOAT` | `10.0` | Fail fast when the cache root or output filesystem has less free space than this many GiB. `XMATCHER_MIN_FREE_GIB` overrides the default. |
+| `--min-free-gib FLOAT` | `10.0` | Fail fast when the cache root or output filesystem has less free space than this many GiB. `XMATCHER_MIN_FREE_GIB`, or `cache.min_free_gib` in the configuration, sets another default; 0 turns the check off. |
 
 ### Run control
 
@@ -470,7 +470,7 @@ replica root inside a read-only root is refused.
 | `--hats-split-rows INT` | `100000` | Subdivide a HEALPix cell above this row count when a TAP table is converted to HATS. |
 | `--max-rows N` | `1000000` | Refuse a TAP table with more rows than this, before downloading any. A larger limit is remembered for later syncs of the same table. |
 | `--fresh-after DAYS` | always probe | Skip the change-probe for copies fully synced within this many days. |
-| `--min-free-gib FLOAT` | `10.0` | Fail fast when the cache root (or `--output-dir`) has less free space than this many GiB. `XMATCHER_MIN_FREE_GIB` overrides the default. |
+| `--min-free-gib FLOAT` | `10.0` | Fail fast when the cache root (or `--output-dir`) has less free space than this many GiB. `XMATCHER_MIN_FREE_GIB`, or `cache.min_free_gib` in the configuration, sets another default; 0 turns the check off. |
 
 ---
 

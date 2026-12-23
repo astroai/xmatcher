@@ -23,6 +23,7 @@ import errno
 import io
 import logging
 import os
+import re
 import secrets
 import shutil
 from pathlib import Path
@@ -37,6 +38,9 @@ from .exceptions import ConfigError, ReadOnlyRootError
 from .io_utils import parquet_schema
 
 logger = logging.getLogger(__name__)
+
+#: The free space a sync or a union starts with unless told otherwise, in GiB.
+DEFAULT_MIN_FREE_GIB = 10.0
 
 
 class Storage:
@@ -628,7 +632,8 @@ def _split_roots(value: object) -> list[str]:
     if value is None:
         return []
     if isinstance(value, str):
-        items: list[object] = list(value.split(os.pathsep))
+        # The colon of a vos: URI separates no paths.
+        items: list[object] = list(re.split(rf"(?<!\bvos){re.escape(os.pathsep)}", value))
     elif isinstance(value, (list, tuple)):
         items = list(value)
     else:
@@ -716,9 +721,15 @@ def assert_writable(path: str | Path, label: str, cache_cfg: dict | None = None)
         )
 
 
+def cache_root_path(root: str | Path) -> str:
+    """``root`` with ``~`` and environment variables expanded; a ``vos:`` URI is kept."""
+    text = str(root)
+    return text if text.startswith("vos:") else os.path.expandvars(os.path.expanduser(text))
+
+
 def default_cache_root() -> str:
     """Use the configured environment root or the user's local cache."""
-    return os.environ.get("XMATCHER_CACHE_ROOT") or str(Path.home() / ".cache" / "xmatcher")
+    return cache_root_path(os.environ.get("XMATCHER_CACHE_ROOT") or "~/.cache/xmatcher")
 
 
 def default_output_root() -> str | None:
@@ -733,13 +744,16 @@ def replica_roots(cache_cfg: dict | None = None) -> list[str]:
     after the primary by the ``--no-sync`` readers.  They are never read-only:
     a replica inside a community root is a configuration error.
     """
-    return list(dict.fromkeys(_split_roots((cache_cfg or {}).get("replica_roots") or [])))
+    roots = _split_roots((cache_cfg or {}).get("replica_roots") or [])
+    return list(dict.fromkeys(cache_root_path(root) for root in roots))
 
 
-def all_cache_roots(cache_cfg: dict | None = None) -> list[str]:
+def all_cache_roots(
+    cache_cfg: dict | None = None, cache_root: str | Path | None = None
+) -> list[str]:
     """Ordered, deduplicated writable cache roots: primary first, then replicas.
 
-    Primary = ``$XMATCHER_CACHE_ROOT`` → ``cache_cfg["root"]`` →
+    Primary = ``cache_root`` → ``$XMATCHER_CACHE_ROOT`` → ``cache_cfg["root"]`` →
     :func:`default_cache_root`.  :func:`replica_roots` are appended after it
     (blank entries dropped; the primary is never duplicated as a replica).
     Never returns ``[]``.  Replicas may be ``vos:`` URIs — :func:`open_storage`
@@ -749,8 +763,13 @@ def all_cache_roots(cache_cfg: dict | None = None) -> list[str]:
     replica inside one raises :class:`ReadOnlyRootError`.
     """
     cache_cfg = cache_cfg or {}
-    primary = os.environ.get("XMATCHER_CACHE_ROOT") or cache_cfg.get("root") or default_cache_root()
-    roots = [str(primary)]
+    primary = (
+        cache_root
+        or os.environ.get("XMATCHER_CACHE_ROOT")
+        or cache_cfg.get("root")
+        or default_cache_root()
+    )
+    roots = [cache_root_path(primary)]
     for text in replica_roots(cache_cfg):
         if text not in roots:
             roots.append(text)
@@ -759,8 +778,21 @@ def all_cache_roots(cache_cfg: dict | None = None) -> list[str]:
     return roots
 
 
-def assert_headroom(path: str | Path, min_free_gib: float, label: str) -> None:
-    """Fail fast when ``path``'s filesystem has less than ``min_free_gib`` GiB free.
+def min_free_gib(explicit: float | None, cache_cfg: dict | None = None) -> float:
+    """The least free space a sync or a union starts with, in GiB.
+
+    ``explicit`` → ``$XMATCHER_MIN_FREE_GIB`` → ``cache_cfg["min_free_gib"]``
+    → 10; 0 turns the check off.
+    """
+    configured = os.environ.get("XMATCHER_MIN_FREE_GIB") or (cache_cfg or {}).get("min_free_gib")
+    for value in (explicit, configured):
+        if value is not None:
+            return float(value)
+    return DEFAULT_MIN_FREE_GIB
+
+
+def assert_headroom(path: str | Path, min_free: float, label: str) -> None:
+    """Fail fast when ``path``'s filesystem has less than ``min_free`` GiB free.
 
     Runs before any day-scale mirror/union starts so a multi-day run cannot
     die at 95% into a full disk. ``label`` names the mount in the error.
@@ -777,8 +809,8 @@ def assert_headroom(path: str | Path, min_free_gib: float, label: str) -> None:
         return
     os.makedirs(str(path), exist_ok=True)
     free_gib = shutil.disk_usage(str(path)).free / 1024**3
-    if free_gib < min_free_gib:
+    if free_gib < min_free:
         raise CrossMatchError(
             f"{label} has only {free_gib:.1f} GiB free, below the --min-free-gib floor "
-            f"of {min_free_gib:g} GiB; refusing to start a sync/union it cannot fit."
+            f"of {min_free:g} GiB; refusing to start a sync/union it cannot fit."
         )

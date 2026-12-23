@@ -63,7 +63,7 @@ from typing import Any
 
 import polars as pl
 
-from . import io_utils
+from . import io_utils, storage
 from .exceptions import CrossMatchError, InputError, TapError
 from .hats_properties import hats_properties, partition_rel, write_hats_metadata
 from .hf import HFRemote, is_hf_uri
@@ -115,20 +115,11 @@ _HTTP_ERRORS = (OSError, http.client.HTTPException)
 # A remote HATS sync rewrites its manifest at least this often (seconds), so an
 # interrupted or killed multi-day sync resumes instead of starting over.
 _MANIFEST_CHECKPOINT_S = 30.0
-_DEFAULT_MIN_FREE_GB = 10.0
 # Auxiliary HATS trees published beside a catalogue: HEALPix margin caches and
 # id indexes.  They are real HATS trees but not the survey catalogue.
 # LSDB names them `*_margin_10arcsec` / `*_index_object_id`; hats-import uses
 # `*_10arcs` / `*_source_id_index`.
 _AUXILIARY_TREE = re.compile(r"(?:\d+arcs(?:ec)?|_margin(?:_|$)|_index(?:_|$))")
-
-
-def _min_free_gb(explicit: float | None) -> float:
-    """Resolve the free-space floor: explicit > env > 10 GiB default."""
-    if explicit is not None:
-        return float(explicit)
-    env = os.environ.get("XMATCHER_MIN_FREE_GIB")
-    return float(env) if env else _DEFAULT_MIN_FREE_GB
 
 
 # --------------------------------------------------------------------------- #
@@ -2551,13 +2542,14 @@ def sync_catalogue(
     is a :class:`ValueError`.
     ``min_free_gib`` floors the free space on the cache root or output
     directory before any fetch begins (default 10 GiB; env
-    ``XMATCHER_MIN_FREE_GIB`` or config ``cache.min_free_gib`` override), and
+    ``XMATCHER_MIN_FREE_GIB`` or config ``cache.min_free_gib`` override; 0 turns
+    the check off), and
     a remote HATS sync also refuses to start when the listed bytes still to
     download would cross it.  A local cache is locked per tree for the whole
     sync: a second concurrent sync of the same tree fails fast.
     """
     from .community import resolve_in_place
-    from .storage import assert_headroom, assert_writable, default_cache_root
+    from .storage import assert_headroom, assert_writable, cache_root_path, default_cache_root
 
     _check_sync_options(
         rate_limit_rps=rate_limit_rps,
@@ -2581,7 +2573,7 @@ def sync_catalogue(
         label = "output directory"
         target_prefix = ""
     else:
-        root = cache_root or default_cache_root()
+        root = cache_root_path(cache_root or default_cache_root())
         label = "cache root"
     assert_writable(root, label)
     for replica in replica_roots or []:
@@ -2599,7 +2591,7 @@ def sync_catalogue(
             f"Cannot sync access method '{src.access_method}'; only TAP and HATS are mirrorable."
         )
 
-    min_free = _min_free_gb(min_free_gib)
+    min_free = storage.min_free_gib(min_free_gib, src.cache_config)
     assert_headroom(root, min_free, f"{label} '{root}'")
     with _sync_lock(cache, src, target_prefix=target_prefix):
         if fresh_after is not None and not force:
@@ -2790,13 +2782,14 @@ def ensure_mirrored(
     union reader), as do the other options.
     """
     from .community import resolve_in_place
-    from .storage import assert_headroom, default_cache_root
+    from .storage import assert_headroom, cache_root_path, default_cache_root
 
-    root = cache_root or default_cache_root()
+    root = cache_root_path(cache_root or default_cache_root())
     in_place = resolve_in_place(src, read_roots=read_roots, cache_root=root)
     if in_place is not None:
         return in_place
-    assert_headroom(root, _min_free_gb(min_free_gib), f"cache root '{root}'")
+    min_free = storage.min_free_gib(min_free_gib, src.cache_config)
+    assert_headroom(root, min_free, f"cache root '{root}'")
     if src.access_method == "hats" and not _is_remote_hats(src):
         return src
     if src.is_local:

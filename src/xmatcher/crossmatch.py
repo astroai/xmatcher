@@ -75,7 +75,6 @@ logger = logging.getLogger(__name__)
 
 # Defaults shared with the CLI for the engine='ray-union' route (mirror + plan).
 DEFAULT_SYNC_RATE_LIMIT = 1.0
-DEFAULT_MIN_FREE_GB = 10.0
 DEFAULT_SYNC_WORKERS = 8
 DEFAULT_HATS_THRESHOLD = 100_000
 DEFAULT_RADIUS_ARCSEC = 1.0
@@ -1533,15 +1532,17 @@ class CrossMatch:
             sources, "ray-union", lambda src, side: ray_union.union_columns(src, side, spec)
         )
         ray_cluster.check_target("ray-union")
-        from .storage import all_cache_roots, assert_headroom, assert_writable, community_roots
+        from .storage import (
+            all_cache_roots,
+            assert_headroom,
+            assert_writable,
+            community_roots,
+            min_free_gib,
+        )
 
         cache_cfg = self.catalogues.cache_config()
-        roots = all_cache_roots(cache_cfg)
+        roots = all_cache_roots(cache_cfg, params.get("cache_root"))
         read_roots = community_roots(cache_cfg)
-        if params.get("cache_root"):
-            # an explicit --cache-root wins the primary slot; configured
-            # replicas still ride along as fallback copies.
-            roots = [params["cache_root"], *(r for r in roots if r != params["cache_root"])]
         cache_root = roots[0]
         rate_limit_rps = params.get("rate_limit_rps")
         rate_limit = float(
@@ -1551,12 +1552,7 @@ class CrossMatch:
         )
         sync_workers = params.get("sync_workers")
         workers = int(sync_workers if sync_workers is not None else DEFAULT_SYNC_WORKERS)
-        min_free = float(
-            params.get("min_free_gib")
-            or os.environ.get("XMATCHER_MIN_FREE_GIB")
-            or cache_cfg.get("min_free_gib")
-            or DEFAULT_MIN_FREE_GB
-        )
+        min_free = min_free_gib(params.get("min_free_gib"), cache_cfg)
         # Fail-fast headroom: a multi-day run must not die at 95% into a full disk.
         assert_headroom(cache_root, min_free, f"cache root '{cache_root}'")
         # A vos: output has no POSIX path: the engine writes a local staging
@@ -1737,13 +1733,17 @@ class CrossMatch:
         )
         if importlib.util.find_spec("ray") is not None:
             ray_cluster.check_target("ray-anchor")
-        from .storage import all_cache_roots, assert_headroom, assert_writable, community_roots
+        from .storage import (
+            all_cache_roots,
+            assert_headroom,
+            assert_writable,
+            community_roots,
+            min_free_gib,
+        )
 
         cache_cfg = self.catalogues.cache_config()
-        roots = all_cache_roots(cache_cfg)
+        roots = all_cache_roots(cache_cfg, params.get("cache_root"))
         read_roots = community_roots(cache_cfg)
-        if params.get("cache_root"):
-            roots = [params["cache_root"], *(r for r in roots if r != params["cache_root"])]
         cache_root = roots[0]
         rate_limit_rps = params.get("rate_limit_rps")
         rate_limit = float(
@@ -1753,12 +1753,7 @@ class CrossMatch:
         )
         sync_workers = params.get("sync_workers")
         workers = int(sync_workers if sync_workers is not None else DEFAULT_SYNC_WORKERS)
-        min_free = float(
-            params.get("min_free_gib")
-            or os.environ.get("XMATCHER_MIN_FREE_GIB")
-            or cache_cfg.get("min_free_gib")
-            or DEFAULT_MIN_FREE_GB
-        )
+        min_free = min_free_gib(params.get("min_free_gib"), cache_cfg)
         assert_headroom(cache_root, min_free, f"cache root '{cache_root}'")
         out_dir = Path(output_file).expanduser()
         assert_writable(out_dir, "output directory", cache_cfg)
