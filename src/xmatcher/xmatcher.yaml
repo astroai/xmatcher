@@ -504,7 +504,10 @@ catalogues:
     ra_column: "RA_ICRS"
     dec_column: "DE_ICRS"
     id_column: "objID"
-    epoch: 2000.0
+    # Each row is at the date of its imaging (1998-2009); `epoch` is typical of them.
+    epoch: 2005.0
+    epoch_column: "rMJD"
+    epoch_unit: "mjd"
     default_columns: ["objID", "RA_ICRS", "DE_ICRS", "mode", "class", "clean", "flags", "upmag", "gpmag", "rpmag", "ipmag", "zpmag", "e_upmag", "e_gpmag", "e_rpmag", "e_ipmag", "e_zpmag", "uMJD", "gMJD", "rMJD", "iMJD", "zMJD", "pmRA", "pmDE", "Q"]
     pm_ra_column: "pmRA"
     pm_dec_column: "pmDE"
@@ -514,6 +517,8 @@ catalogues:
     default_pos_error_arcsec: 0.1
 
   catwise2020_hats:
+    # pmRA/pmDE are arcsec/yr, so they are projected but not wired as motion columns
+    # epoch: positions refer to MJD 57170 (2015.4)
     description: "CatWISE2020 via CDS on-the-fly HATS"
     archive: hats
     service_id: hats_service
@@ -523,10 +528,8 @@ catalogues:
     ra_column: "RA_ICRS"
     dec_column: "DE_ICRS"
     id_column: "objID"
-    epoch: 2015.0
+    epoch: 2015.4
     default_columns: ["objID", "RA_ICRS", "DE_ICRS", "W1mproPM", "W2mproPM", "e_W1mproPM", "e_W2mproPM", "pmRA", "pmDE", "e_pmRA", "e_pmDE", "MJD", "pmQual"]
-    pm_ra_column: "pmRA"
-    pm_dec_column: "pmDE"
     ra_err_column: "e_RA_ICRS"
     dec_err_column: "e_DE_ICRS"
     pos_err_units: "arcsec"
@@ -693,7 +696,7 @@ catalogues:
   sdss_dr16_photoprimary:
     # id is THING_ID and can repeat. Imaging keys may use RERUN/RUN/CAMCOL/FIELD/ID.
     # Fluxes are nanomaggies, IVAR in nmgy^-2.
-    # epoch: imaging spans 1998-2009 and the tree has no per-row epoch; 2000.0 matches sdss_dr16_hats
+    # epoch: imaging spans 1998-2009 and the tree has no per-row epoch; 2005.0 as sdss_dr16_hats
     # no positional-error columns in this tree
     description: "SDSS DR16 photoPrimary imaging (community tree; directory says dr13, properties and build record say DR16)"
     archive: hats
@@ -706,7 +709,7 @@ catalogues:
     ra_column: "RA"
     dec_column: "DEC"
     id_column: "id"
-    epoch: 2000.0
+    epoch: 2005.0
     default_columns: ["id", "RA", "DEC", "OBJC_TYPE", "OBJC_FLAGS", "OBJC_FLAGS2", "RESOLVE_STATUS", "PSFFLUX_u", "PSFFLUX_g", "PSFFLUX_r", "PSFFLUX_i", "PSFFLUX_z", "PSFFLUX_IVAR_u", "PSFFLUX_IVAR_g", "PSFFLUX_IVAR_r", "PSFFLUX_IVAR_i", "PSFFLUX_IVAR_z", "MODELFLUX_u", "MODELFLUX_g", "MODELFLUX_r", "MODELFLUX_i", "MODELFLUX_z", "MODELFLUX_IVAR_u", "MODELFLUX_IVAR_g", "MODELFLUX_IVAR_r", "MODELFLUX_IVAR_i", "MODELFLUX_IVAR_z", "EXTINCTION_u", "EXTINCTION_g", "EXTINCTION_r", "EXTINCTION_i", "EXTINCTION_z"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.1
@@ -1201,6 +1204,7 @@ catalogues:
     dec_err_column: "e_DEJ2000"
     pos_err_units: "arcsec"
     epoch_column: "Epoch"
+    epoch_unit: "mjd"
     default_pos_error_arcsec: 0.1
 
   twomass_psc:
@@ -1211,15 +1215,21 @@ catalogues:
     release: "allsky"
     access_identifier: "II/246/out"
     table_name: "II/246/out"
+    # Nominal epoch, dates and observer as in twomass_psc_hats.
     epoch: 2000.0
+    epoch_column: "JD"
+    epoch_unit: "jd"
+    observer: "earth"
     estimated_size: 'huge'
     ra_column: "RAJ2000"
     dec_column: "DEJ2000"
     id_column: "2MASS"
-    default_columns: ["2MASS", "RAJ2000", "DEJ2000", "Jmag", "e_Jmag", "Hmag", "e_Hmag", "Kmag", "e_Kmag"]
+    default_columns: ["2MASS", "RAJ2000", "DEJ2000", "Jmag", "e_Jmag", "Hmag", "e_Hmag", "Kmag", "e_Kmag", "JD"]
     default_pos_error_arcsec: 0.2
 
   catwise_2020:
+    # pmRA/pmDE are arcsec/yr, so they are projected but not wired as motion columns
+    # epoch: positions refer to MJD 57170 (2015.4)
     description: "CatWISE2020 mid-IR catalog via CDS VizieR"
     archive: cds
     also_at: [catwise2020.main]
@@ -1227,14 +1237,12 @@ catalogues:
     release: "2020"
     access_identifier: "II/365/catwise"
     table_name: "II/365/catwise"
-    epoch: 2015.0
+    epoch: 2015.4
     estimated_size: 'huge'
     ra_column: "RA_ICRS"
     dec_column: "DE_ICRS"
     id_column: "objID"
     default_columns: ["objID", "RA_ICRS", "DE_ICRS", "W1mproPM", "W2mproPM", "pmRA", "pmDE"]
-    pm_ra_column: "pmRA"
-    pm_dec_column: "pmDE"
     default_pos_error_arcsec: 0.2
 
   sdss:
@@ -1244,12 +1252,15 @@ catalogues:
     release: "dr16"
     access_identifier: "V/154/sdss16"
     table_name: "V/154/sdss16"
-    epoch: 2000.0
+    # Each row is at the date of its imaging (1998-2009); `epoch` is typical of them.
+    epoch: 2005.0
+    epoch_column: "MJD"
+    epoch_unit: "mjd"
     estimated_size: 'huge'
     ra_column: "RA_ICRS"
     dec_column: "DE_ICRS"
     id_column: "objID"
-    default_columns: ["objID", "RA_ICRS", "DE_ICRS", "upmag", "gpmag", "rpmag", "ipmag", "zpmag"]
+    default_columns: ["objID", "RA_ICRS", "DE_ICRS", "upmag", "gpmag", "rpmag", "ipmag", "zpmag", "MJD"]
     default_pos_error_arcsec: 0.1
 
   skymapper:

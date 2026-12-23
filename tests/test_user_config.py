@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import polars as pl
 import pytest
 import yaml
 
@@ -80,8 +81,6 @@ def test_catalogue_entry_from_schema_builds_yaml_ready_dict():
 
 
 def test_detect_radec_columns_uses_tap_ucd_when_names_are_uninformative():
-    import polars as pl
-
     from xmatcher.discovery import detect_radec_columns
 
     columns = pl.DataFrame(
@@ -94,8 +93,6 @@ def test_detect_radec_columns_uses_tap_ucd_when_names_are_uninformative():
 
 
 def test_detect_radec_columns_handles_empty_tap_schema():
-    import polars as pl
-
     from xmatcher.discovery import detect_radec_columns
 
     assert detect_radec_columns(pl.DataFrame()) == (None, None)
@@ -354,7 +351,7 @@ def test_source_from_table_id_uses_mock_schema(monkeypatch):
 
     def fake_schema(tap_url, table_id, auth_session=None):
         return {
-            "columns": None,
+            "columns": pl.DataFrame({"column_name": ["RAJ2000", "DEJ2000"], "unit": ["deg", None]}),
             "columns_count": 5,
             "ra_column": "RAJ2000",
             "dec_column": "DEJ2000",
@@ -381,6 +378,7 @@ def test_the_default_endpoint_comes_before_the_guess(monkeypatch):
     def fake_schema(tap_url, table_id, auth_session=None):
         asked.append(tap_url)
         return {
+            "columns": pl.DataFrame({"column_name": ["ra", "dec"], "unit": ["deg", "deg"]}),
             "columns_count": 2,
             "ra_column": "ra",
             "dec_column": "dec",

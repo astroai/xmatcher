@@ -342,21 +342,31 @@ _MAX_PROPER_MOTION_ARCSEC_YR = 10.4
 _MAX_PARALLAX_ARCSEC = 0.8
 
 
+def _epochs_move_pairs(src: CatalogueSource, spec: MatchSpec) -> bool:
+    """Whether the epochs of ``src`` change how far apart a match finds its pairs."""
+    return spec.pairwise_epochs or (
+        spec.target_epoch is not None and bool(src.pm_ra_column and src.pm_dec_column)
+    )
+
+
 def _motion_halo_arcsec(
     remote: CatalogueSource, local: CatalogueSource, local_frame, spec: MatchSpec
 ) -> float:
     """How far a local-remote pair can drift apart over the epochs a match compares.
 
     The epochs are ``target_epoch`` and each side's catalogue ``epoch`` or,
-    for the local side, the range of its ``epoch_column``. A remote catalogue
-    that dates each row stands for its declared ``epoch``, which
-    :func:`_check_remote_epochs` verifies on the rows downloaded. A remote
-    that dates each row with no declared epoch, or a moving side with no
-    epoch, needs an explicit region.
+    for the local side, the range of its ``epoch_column``; at a target epoch,
+    those of a side without proper motions do not count, as it stands still.
+    A remote catalogue that dates each row stands for its declared ``epoch``,
+    which :func:`_check_remote_epochs` verifies on the rows downloaded. A
+    remote that dates each row with no declared epoch, or a moving side with
+    no epoch, needs an explicit region.
     """
     epochs = [] if spec.target_epoch is None else [float(spec.target_epoch)]
     moving = 0
     for src, frame in ((remote, None), (local, local_frame)):
+        if not _epochs_move_pairs(src, spec):
+            continue
         if src.pm_ra_column and src.pm_dec_column:
             moving += 1
         if src.epoch_column and frame is not None and src is local:
@@ -2637,7 +2647,6 @@ class CrossMatch:
         by_region = dict(zip(wanted, downloads, strict=True))
         parts = [by_region[i] if part is None else part for i, part in enumerate(found)]
         downloaded = parts[0] if len(parts) == 1 else _merge_cones(parts, src, regions)
-        moves = req.spec.target_epoch is not None or req.spec.pairwise_epochs
-        if moves and None in explicit:
+        if None in explicit and _epochs_move_pairs(src, req.spec):
             _check_remote_epochs(downloaded, src)
         return downloaded

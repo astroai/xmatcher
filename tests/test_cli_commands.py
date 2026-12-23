@@ -406,9 +406,15 @@ def test_discover_and_adopt_query_an_endpoint_with_the_same_credentials(resolver
     ("options", "message"),
     [
         ({"catalogue_name": "gaia"}, "'gaia' is already an alias of 'gaia_dr3_cds'"),
-        ({"catalogue_name": "GAIA_DR3_CDS"}, "'GAIA_DR3_CDS' is already a catalogue ('gaia_dr3_cds')"),
+        (
+            {"catalogue_name": "GAIA_DR3_CDS"},
+            "'GAIA_DR3_CDS' is already a catalogue ('gaia_dr3_cds')",
+        ),
         ({"catalogue_name": "t2", "alias": "t2"}, "'t2' is already the name of the new catalogue"),
-        ({"catalogue_name": "t2", "alias": "gaia_dr3_cds"}, "'gaia_dr3_cds' is already a catalogue"),
+        (
+            {"catalogue_name": "t2", "alias": "gaia_dr3_cds"},
+            "'gaia_dr3_cds' is already a catalogue",
+        ),
         ({"catalogue_name": "t2", "alias": "Gaia"}, "'Gaia' is already an alias of 'gaia_dr3_cds'"),
     ],
 )

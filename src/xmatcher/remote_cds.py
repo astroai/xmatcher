@@ -9,6 +9,7 @@ import polars as pl
 
 from . import capabilities
 from .exceptions import ArchiveUnreachableError, CrossMatchError
+from .inputs import read_archive_table
 from .io_utils import astropy_table_to_polars
 from .matchers import MatchSpec
 from .remote_tap import other_archives
@@ -134,7 +135,7 @@ def download_from_cds(
         return pl.DataFrame(schema=schema)
     if progress_cb is not None:
         progress_cb(f"received {len(tables)} table(s); converting to polars")
-    return astropy_table_to_polars(tables[0])
+    return read_archive_table(src, tables[0])
 
 
 def cds_xmatch_local_remote(

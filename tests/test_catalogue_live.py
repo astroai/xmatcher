@@ -16,12 +16,14 @@ import os
 import re
 import socket
 import time
+from dataclasses import replace
 
 import pytest
 
 from xmatcher import CatalogueResolver
 from xmatcher.discovery import get_table_schema
 from xmatcher.exceptions import ArchiveUnreachableError, ConfigError, TapError
+from xmatcher.inputs import check_units, use_units
 
 # Archive outages are not registry defects: Data Lab returns 502 for every
 # endpoint when it is down (observed 2026-10-22). Retry briefly, then skip
@@ -71,6 +73,8 @@ def _declared_columns(source) -> list[str]:
         source.ra_err_column,
         source.dec_err_column,
         source.corr_column,
+        source.epoch_column,
+        *(source.astrometric_covariance_columns or {}).values(),
         source.pm_ra_column,
         source.pm_dec_column,
         source.parallax_column,
@@ -132,6 +136,16 @@ def test_bundled_catalogue_matches_its_live_tap_schema(name: str, source) -> Non
         f"{name}: {source.access_identifier!r} declares columns that the live "
         f"schema does not have: {missing}. Available: {sorted(available)[:20]}…"
     )
+    # The units the archive declares are those the entry's columns are read in.
+    units = {
+        row["column_name"]: row["unit"]
+        for row in schema["columns"].iter_rows(named=True)
+        if row["unit"]
+    }
+    declared = replace(source, column_units=units)
+    check_units(declared)
+    use_units(declared, ())
+    assert declared.pos_err_units == source.pos_err_units
 
 
 def _other_archives() -> list[str]:

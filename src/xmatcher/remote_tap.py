@@ -10,6 +10,7 @@ import polars as pl
 
 from . import capabilities
 from .exceptions import ArchiveUnreachableError, CrossMatchError, TapError
+from .inputs import read_archive_table
 from .io_utils import astropy_table_to_polars
 from .matchers import MatchSpec
 from .results import SEP_COLUMN, result_names
@@ -167,7 +168,7 @@ def download_from_tap(
             )
         raise TapError(f"{exc}{hint}") from exc
     logger.info("Downloaded %d rows from %s.", len(table), src.name)
-    frame = astropy_table_to_polars(table)
+    frame = read_archive_table(src, table)
     if ra is not None and _uses_box_cone(src.tap_url):
         # The box holds more than the cone that was asked for.
         from .crossmatch import _cone_filter_frame  # noqa: PLC0415 - avoid an import cycle

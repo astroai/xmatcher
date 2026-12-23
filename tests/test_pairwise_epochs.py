@@ -725,6 +725,26 @@ def test_filled_motion_moves_rows_at_target_epoch():
 # --------------------------------------------------------------------------- #
 # Registry, configuration and CLI
 # --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    "name, epoch, column, unit, observer",
+    [
+        ("twomass_psc", 2000.0, "JD", "jd", "earth"),
+        ("ps1_dr1", 2012.0, "Epoch", "mjd", "barycentric"),
+        ("sdss", 2005.0, "MJD", "mjd", "barycentric"),
+        ("sdss_dr16_hats", 2005.0, "rMJD", "mjd", "barycentric"),
+        ("catwise_2020", 2015.4, None, "jyear", "barycentric"),
+        ("catwise2020_hats", 2015.4, None, "jyear", "barycentric"),
+    ],
+)
+def test_registry_dates_of_the_imaging_surveys(name, epoch, column, unit, observer):
+    source = CatalogueResolver().resolve_source(name)
+    assert (source.epoch, source.epoch_column) == (epoch, column)
+    assert (source.epoch_unit, source.observer) == (unit, observer)
+    assert column is None or column in (source.default_columns or [])
+    # CatWISE has its motions in arcsec/yr, which a match does not read.
+    assert ("catwise" in name) <= (source.pm_ra_column is None)
+
+
 def test_registry_dates_each_twomass_row():
     source = CatalogueResolver().resolve_source("twomass_psc_hats")
     assert (source.epoch_column, source.epoch_unit, source.observer) == ("jdate", "jd", "earth")

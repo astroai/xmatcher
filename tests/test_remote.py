@@ -13,8 +13,8 @@ from astropy.coordinates import SkyCoord
 
 from xmatcher import CatalogueResolver, CrossMatch
 from xmatcher.discovery import guess_endpoint, looks_like_table_id
-from xmatcher.exceptions import ArchiveUnreachableError, CrossMatchError
-from xmatcher.matchers import MatchSpec
+from xmatcher.exceptions import ArchiveUnreachableError, CrossMatchError, InputError
+from xmatcher.matchers import MatchSpec, sky_match
 from xmatcher.request import MatchRequest
 from xmatcher.sources import CatalogueSource
 
@@ -269,21 +269,18 @@ def test_datalab_cone_box_is_a_conservative_spherical_bound():
 
 def test_datalab_rows_outside_the_cone_are_not_returned(cm, monkeypatch):
     """The box of the query holds more than the cone, and its corners were matched too."""
+    from astropy.table import Table
+
     import xmatcher.remote_tap as rt
 
     sky = pl.DataFrame({"id": [1, 2, 3], "ra": [10.0, 10.09, 359.95], "dec": [0.0, 0.09, 0.0]})
 
-    class Table(list):
-        rows: pl.DataFrame
-
     def answer(service, query, **kwargs):
-        table = Table()
-        table.rows = pl.SQLContext(t=sky).execute(query.replace("s.t", "t"), eager=True)
-        return table
+        rows = pl.SQLContext(t=sky).execute(query.replace("s.t", "t"), eager=True)
+        return Table(rows.to_dict(as_series=False))
 
     monkeypatch.setattr(rt, "get_tap_service", lambda *args, **kwargs: object())
     monkeypatch.setattr(rt, "execute_tap_query", answer)
-    monkeypatch.setattr(rt, "astropy_table_to_polars", lambda table: table.rows)
     src = CatalogueSource(
         name="survey",
         is_local=False,
@@ -929,6 +926,79 @@ def test_remote_dating_each_row_without_an_epoch_needs_a_region(cm, monkeypatch)
     spec = MatchSpec(radius_arcsec=1.0, target_epoch=2020.0)
     with pytest.raises(CrossMatchError, match="dates each row.*explicit region"):
         _cone_radii(cm, monkeypatch, spec, _GAIA_ROWS, epoch=None)
+
+
+@pytest.mark.parametrize("pairwise", [False, True])
+def test_a_dated_remote_without_motions_only_matters_to_pairwise_epochs(cm, monkeypatch, pairwise):
+    """SDSS dates each row and stands still: at a target epoch only the local star moves."""
+    rows = pl.DataFrame({"RA_ICRS": [42.0] * 2, "DE_ICRS": [5.0] * 2, "MJD": [51075.0, 55150.0]})
+    motions = {"pm_ra_column": "pmra", "pm_dec_column": "pmdec", "epoch": 2016.0}
+    local = cm.catalogues.resolve_source(
+        pl.DataFrame({"ra": [42.0], "dec": [5.0], "pmra": [100.0], "pmdec": [0.0]}), motions
+    )
+    epochs = {"pairwise_epochs": True} if pairwise else {"target_epoch": 2005.0}
+    req = MatchRequest("a", "b", spec=MatchSpec(radius_arcsec=1.0, **epochs))
+    radii = []
+
+    def fake_cone(src, columns, ra, dec, radius_deg):
+        radii.append(radius_deg * 3600.0)
+        return rows
+
+    monkeypatch.setattr("xmatcher.crossmatch._try_mirrored_cone", fake_cone)
+    remote = cm.catalogues.resolve_source("sdss")
+    if pairwise:
+        with pytest.raises(CrossMatchError, match="dates its rows 1998.7.* to 2009.8"):
+            cm._download_remote(remote, req, side=2, around=[local])
+        return
+    assert cm._download_remote(remote, req, side=2, around=[local]).height == 2
+    assert radii == [pytest.approx(1.0 + 10.4 * 11, abs=0.1)]
+
+
+_CATWISE_COLUMNS = pl.DataFrame(
+    {
+        "column_name": ["source_name", "ra", "dec", "e_ra", "e_dec", "pmra", "pmdec"],
+        "unit": [None, "deg", "deg", "mas", "mas", "arcsec/yr", "arcsec/yr"],
+    }
+)
+
+
+def test_a_table_by_its_identifier_is_read_in_the_units_of_its_archive(cm, monkeypatch):
+    """CatWISE has its motions in arcsec/yr: read as mas/yr they are 1000 times too small."""
+    schema = {
+        "access_identifier": "II/365/catwise",
+        "ra_column": "ra",
+        "dec_column": "dec",
+        "columns_count": _CATWISE_COLUMNS.height,
+        "columns_list": _CATWISE_COLUMNS["column_name"].to_list(),
+        "columns": _CATWISE_COLUMNS,
+    }
+    monkeypatch.setattr("xmatcher.resolver.get_table_schema", lambda *a, **k: schema)
+    errors = {"ra_err_column": "e_ra", "dec_err_column": "e_dec"}
+    table = cm.catalogues.source_from_table_id("II/365/catwise", endpoint="cds", overrides=errors)
+    assert table.pos_err_units == "mas"
+    motions = {"pm_ra_column": "pmra", "pm_dec_column": "pmdec", "epoch": 2015.4}
+    remote = cm.catalogues.source_from_table_id("II/365/catwise", endpoint="cds", overrides=motions)
+    frame = pl.DataFrame({"ra": [1.0], "dec": [2.0], "pmra": [0.1], "pmdec": [0.1]})
+    local = cm.catalogues.resolve_source(frame)
+    with pytest.raises(InputError, match="'pmra' of 'ii_365_catwise' is in arcsec / yr"):
+        sky_match(remote, local, frame.lazy(), frame.lazy(), MatchSpec(radius_arcsec=1.0))
+
+
+def test_a_download_whose_units_are_not_the_declared_ones_is_an_error(cm, monkeypatch):
+    from astropy import units as u
+    from astropy.table import Table
+
+    import xmatcher.remote_tap as rt
+
+    table = Table({"RA_ICRS": [1.0], "DE_ICRS": [2.0], "pmRA": [0.1], "pmDE": [0.2]})
+    table["pmRA"].unit = table["pmDE"].unit = u.arcsec / u.yr
+    monkeypatch.setattr(rt, "get_tap_service", lambda url, auth_session=None: object())
+    monkeypatch.setattr(rt, "execute_tap_query", lambda *a, **k: table)
+    plain = cm.catalogues.resolve_source("catwise_2020")
+    assert rt.download_from_tap(plain).height == 1
+    motions = {"pm_ra_column": "pmRA", "pm_dec_column": "pmDE"}
+    with pytest.raises(InputError, match="'pmRA' of 'catwise_2020' is in arcsec / yr"):
+        rt.download_from_tap(cm.catalogues.resolve_source("catwise_2020", motions))
 
 
 def test_pairwise_epochs_halo_spans_the_local_row_dates():

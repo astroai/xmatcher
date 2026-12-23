@@ -1765,11 +1765,11 @@ def _tap_service(src: CatalogueSource, auth_session: Any):
 
 def _tap_run(src: CatalogueSource, service, query: str, maxrec: int | None = None) -> pl.DataFrame:
     """The rows of ``query``, or the first of them when the service caps its results."""
-    from .io_utils import astropy_table_to_polars
+    from .inputs import read_archive_table
     from .tap import execute_tap_query
 
-    return astropy_table_to_polars(
-        execute_tap_query(service, query, maxrec=maxrec, allow_truncated=True)
+    return read_archive_table(
+        src, execute_tap_query(service, query, maxrec=maxrec, allow_truncated=True)
     )
 
 
