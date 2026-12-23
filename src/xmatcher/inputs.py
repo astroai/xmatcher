@@ -2,7 +2,7 @@
 
 :func:`read_table` turns a pandas, astropy, PyArrow or NumPy table, a mapping
 of columns or a ``SkyCoord`` into a polars frame, with the units its columns
-declare.  :func:`use_units` and :func:`check_units` hold those units against
+declare; :func:`read_archive_table` does so for a downloaded table.  :func:`use_units` and :func:`check_units` hold those units against
 what a match reads: degrees, mas/yr, mas, and the units of the positional
 errors, which an astropy table states and the option ``pos_err_units`` need not
 repeat.
@@ -13,7 +13,8 @@ from __future__ import annotations
 import logging
 import math
 import sys
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -33,6 +34,21 @@ ACCEPTED = (
     "astropy Table or SkyCoord, a PyArrow table, a NumPy structured array, a dict of columns, "
     "or a CatalogueSource"
 )
+
+
+def column_names(value: Any, name: str = "columns") -> list[str] | None:
+    """The columns an option names: a comma-separated string or names; ``None`` for none."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        items = [c.strip() for c in value.split(",") if c.strip()]
+    elif isinstance(value, Iterable):
+        items = list(value)
+    else:
+        raise OptionError(f"{name} must be a comma-separated string or a list of column names")
+    if not all(isinstance(item, str) and item for item in items):
+        raise OptionError(f"{name} must name columns with nonempty strings")
+    return items or None
 
 
 def number(value: Any, name: str, unit: str | None = None) -> float:
@@ -200,3 +216,16 @@ def check_units(src: CatalogueSource) -> None:
                     f"{unit_read}. Convert it first.",
                     source=src.name,
                 )
+
+
+def read_archive_table(src: CatalogueSource, table: Any) -> pl.DataFrame:
+    """The rows an archive sent for ``src``, once their declared units are those ``src`` states."""
+    units = {
+        name: str(unit)
+        for name in table.colnames
+        if (unit := getattr(table[name], "unit", None)) is not None
+    }
+    received = replace(src, column_units=units)
+    check_units(received)
+    use_units(received, {"pos_err_units"})
+    return astropy_table_to_polars(table)

@@ -13,6 +13,7 @@ from xmatcher.matchers import (
     id_join,
     sky_match,
 )
+from xmatcher.results import SCORE_COLUMNS
 from xmatcher.sources import CatalogueSource
 
 
@@ -230,7 +231,7 @@ def test_unknown_positional_error_units_fail_instead_of_assuming_arcsec():
 def test_unusable_position_errors_take_the_default_or_are_refused(invalid):
     from xmatcher.positions import _pos_covariance, _pos_sigma_arcsec
 
-    frame = pl.DataFrame({"rae": [invalid], "dee": [0.1], "rho": [0.0]})
+    frame = pl.DataFrame({"ra": [1.0], "dec": [2.0], "rae": [invalid], "dee": [0.1], "rho": [0.0]})
     source = _src(
         "bad-errors",
         ra_err_column="rae",
@@ -243,7 +244,7 @@ def test_unusable_position_errors_take_the_default_or_are_refused(invalid):
     np.testing.assert_allclose([variance_ra[0], variance_dec[0]], 0.01**2)
     without = dataclasses.replace(source, default_pos_error_arcsec=None)
     for read in (_pos_sigma_arcsec, _pos_covariance):
-        with pytest.raises(InputError, match="1 of 1 rows have no usable positional error"):
+        with pytest.raises(InputError, match="1 of 1 rows .* error in rae/dee .first at ra=1.0"):
             read(frame, without)
 
 
@@ -343,6 +344,32 @@ def test_id_join_inner_and_anti():
     assert id_join(a.lazy(), b.lazy(), "oid", "oid", "unmatched-1").collect().height == 1
     assert id_join(a.lazy(), b.lazy(), "oid", "oid", "unmatched-2").collect().height == 1
     assert id_join(a.lazy(), b.lazy(), "oid", "oid", "all-sources").collect().height == 4
+
+
+@pytest.mark.parametrize("missing", [None, float("nan")])
+def test_id_join_matches_no_missing_id(missing):
+    a = pl.DataFrame({"oid": [1.0, missing], "g": [1, 2]}, schema_overrides={"oid": pl.Float64})
+    b = pl.DataFrame({"oid": [missing, 1.0], "r": [3, 4]}, schema_overrides={"oid": pl.Float64})
+
+    def rows(keep_rows, *columns):
+        return id_join(a.lazy(), b.lazy(), "oid", "oid", keep_rows).collect().select(columns).rows()
+
+    assert rows("matched", "g", "r") == [(1, 4)]
+    assert rows("all-sources", "g", "r") == [(1, 4), (2, None), (None, 3)]
+    assert rows("unmatched-1", "g") == [(2,)]
+    assert rows("unmatched-2", "r") == [(3,)]
+
+
+def test_id_join_of_integer_types_with_ids_above_int64():
+    big = 2**63 + 5
+    unsigned = pl.DataFrame({"oid": pl.Series([1, big], dtype=pl.UInt64)})
+    small = pl.DataFrame({"oid": pl.Series([1], dtype=pl.UInt32)})
+    assert id_join(unsigned.lazy(), small.lazy(), "oid", "oid").collect().rows() == [(1,)]
+    signed = pl.DataFrame({"oid": pl.Series([1, -7], dtype=pl.Int64)})
+    assert id_join(unsigned.head(1).lazy(), signed.lazy(), "oid", "oid").collect().rows() == [(1,)]
+    for pair in ((unsigned, signed), (signed, unsigned)):
+        with pytest.raises(InputError, match=r"unsigned IDs above 2\^63 - 1 in 'oid'"):
+            id_join(pair[0].lazy(), pair[1].lazy(), "oid", "oid")
 
 
 # ------------------------------------------------------------------- tier 1
@@ -475,7 +502,7 @@ def test_probabilistic_scoring_requires_declared_uncertainty():
     left = pl.DataFrame({"ra": [10.0], "dec": [5.0], "mag": [12.0]})
     right = pl.DataFrame({"ra": [10.00001], "dec": [5.0], "mag": [12.0]})
     with pytest.raises(
-        CrossMatchError, match="requires positional errors or default_pos_error_arcsec"
+        CrossMatchError, match="probabilistic=True needs the positional errors of both catalogues"
     ):
         sky_match(
             _src("left"),
@@ -1746,41 +1773,19 @@ def test_nway_crossmatch_two_catalogues_works():
 # --------------------------------------------------------------------------- #
 # PM drift prior tests (Wilson 2023)
 # --------------------------------------------------------------------------- #
-def test_pm_prior_inflates_errors_for_sources_without_pm():
-    """pm_prior should work with scaled-positional-errors matcher (inflated error floor)."""
-    left = pl.DataFrame(
-        {
-            "ra": [10.0],
-            "dec": [5.0],
-            "ra_error": [0.1],
-            "dec_error": [0.1],
-            "epoch": [2000.0],
-        }
-    )
+@pytest.mark.parametrize("offset_arcsec, matched", [(0.2, 1), (0.4, 0)])
+def test_pm_prior_adds_the_drift_to_the_errors_of_sources_without_pm(offset_arcsec, matched):
+    """The declared errors allow 0.1 arcsec (5 sigma), 16 years of drift about 0.29."""
+    errors = {"ra_error": [0.01], "dec_error": [0.01]}
+    left = pl.DataFrame({"ra": [10.0], "dec": [5.0], "epoch": [2000.0]} | errors)
     right = pl.DataFrame(
-        {
-            "ra": [10.0002],
-            "dec": [5.0],
-            "ra_error": [0.1],
-            "dec_error": [0.1],
-            "epoch": [2016.0],
-        }
+        {"ra": [10.0], "dec": [5.0 + offset_arcsec / 3600], "epoch": [2016.0]} | errors
     )
-    src_a = _src(
-        "a",
-        ra_err_column="ra_error",
-        dec_err_column="dec_error",
-        epoch_column="epoch",
-        epoch=2000.0,
-    )
-    src_b = _src(
-        "b",
-        ra_err_column="ra_error",
-        dec_err_column="dec_error",
-        epoch_column="epoch",
-        epoch=2016.0,
-    )
-
+    columns = {
+        "ra_err_column": "ra_error",
+        "dec_err_column": "dec_error",
+        "epoch_column": "epoch",
+    }
     spec = MatchSpec(
         radius_arcsec=2.0,
         match_method="scaled-positional-errors",
@@ -1788,8 +1793,15 @@ def test_pm_prior_inflates_errors_for_sources_without_pm():
         target_epoch=2016.0,
         pm_prior=True,
     )
-    out = sky_match(src_a, src_b, left.lazy(), right.lazy(), spec, engine="fast").collect()
-    assert "sep_arcsec" in out.columns
+    out = sky_match(
+        _src("a", epoch=2000.0, **columns),
+        _src("b", epoch=2016.0, **columns),
+        left.lazy(),
+        right.lazy(),
+        spec,
+        engine="fast",
+    ).collect()
+    assert out.height == matched
 
 
 def test_pm_prior_no_epoch_skips_gracefully():
@@ -1819,52 +1831,6 @@ def test_pm_prior_no_epoch_skips_gracefully():
     )
     out = sky_match(src_a, src_b, left.lazy(), right.lazy(), spec, engine="fast").collect()
     assert out.height >= 1
-    assert "sep_arcsec" in out.columns
-
-
-def test_pm_prior_with_skyerr_matcher():
-    """pm_prior inflated errors should work with scaled-positional-errors matcher."""
-    left = pl.DataFrame(
-        {
-            "ra": [10.0],
-            "dec": [5.0],
-            "ra_error": [0.1],
-            "dec_error": [0.1],
-            "epoch": [2000.0],
-        }
-    )
-    right = pl.DataFrame(
-        {
-            "ra": [10.002],
-            "dec": [5.0],
-            "ra_error": [0.1],
-            "dec_error": [0.1],
-            "epoch": [2016.0],
-        }
-    )
-    src_a = _src(
-        "a",
-        ra_err_column="ra_error",
-        dec_err_column="dec_error",
-        epoch_column="epoch",
-        epoch=2000.0,
-    )
-    src_b = _src(
-        "b",
-        ra_err_column="ra_error",
-        dec_err_column="dec_error",
-        epoch_column="epoch",
-        epoch=2016.0,
-    )
-
-    spec = MatchSpec(
-        radius_arcsec=2.0,
-        match_method="scaled-positional-errors",
-        max_normalized_offset=5.0,
-        target_epoch=2016.0,
-        pm_prior=True,
-    )
-    out = sky_match(src_a, src_b, left.lazy(), right.lazy(), spec, engine="fast").collect()
     assert "sep_arcsec" in out.columns
 
 
@@ -2567,8 +2533,8 @@ def test_nonfinite_coordinates_raise_clean_error(engine):
 
 
 def test_an_impossible_declination_is_an_error():
-    left = pl.DataFrame({"ra": [10.0], "dec": [95.0]})
-    with pytest.raises(CrossMatchError, match="out-of-range"):
+    left = pl.DataFrame({"ra": [None, 10.0], "dec": [1.0, 95.0]})
+    with pytest.raises(CrossMatchError, match="out-of-range .*first at row 1: RA 10.0, Dec 95.0"):
         sky_match(_src("a"), _src("b"), left.lazy(), left.lazy(), MatchSpec()).collect()
 
 
@@ -2773,19 +2739,9 @@ def test_ray_and_astropy_all_matchers_parity(_ray_cluster, match_method: str, ma
         assert other_df["id"].to_list() == fast_df["id"].to_list()
         assert other_df["id_2"].to_list() == fast_df["id_2"].to_list()
         assert np.allclose(other_df["sep_arcsec"], fast_df["sep_arcsec"], atol=1e-6)
-        for score_col in (
-            "likelihood-ratio",
-            "reliability",
-            "ml_score",
-            "xgb_score",
-            "auf_prob",
-            "macauff_prob",
-        ):
-            if score_col in fast_df.columns:
-                assert score_col in other_df.columns
-                assert np.allclose(
-                    other_df[score_col], fast_df[score_col], atol=1e-6, equal_nan=True
-                )
+        assert other_df.columns == fast_df.columns
+        for score_col in SCORE_COLUMNS.get(match_method, ()):
+            assert np.allclose(other_df[score_col], fast_df[score_col], atol=1e-6, equal_nan=True)
 
 
 def test_ray_and_zone_extra_distance_cols_and_probabilistic_parity(_ray_cluster):

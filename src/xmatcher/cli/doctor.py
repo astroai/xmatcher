@@ -35,39 +35,9 @@ Examples:
   xmatcher doctor --quiet
 """
 
-# Field classifications used by `_diff_configs` to bucket catalogue / archive
-# differences.  A field listed in OUTDATED_FIELDS contributes to exit code 1
-# (silent breakage risk on the user side).  Informational fields are still
-# reported (so the user *sees* them) but do not flip the exit status by
-# themselves.  Any field not in either set is treated as outdated — the
-# surplus is then surfaced without ambiguity.
-OUTDATED_CATALOGUE_FIELDS: frozenset[str] = frozenset(
-    {
-        "archive",
-        "service_id",
-        "access_identifier",
-        "table_name",
-        "release",
-        "ra_column",
-        "dec_column",
-        "id_column",
-        "ra_err_column",
-        "dec_err_column",
-        "pm_ra_column",
-        "pm_dec_column",
-        "parallax_column",
-        "radial_velocity_column",
-        "epoch_column",
-        "epoch_unit",
-        "observer",
-        "pos_err_units",
-        "default_pos_error_arcsec",
-        "default_columns",
-    }
-)
-INFORMATIONAL_CATALOGUE_FIELDS: frozenset[str] = frozenset(
-    {"description", "estimated_size", "epoch"}
-)
+# The catalogue fields that no match reads: `doctor` shows a difference in one of them, and
+# exits with 0. A difference in any other field can change the matches, and exits with 1.
+INFORMATIONAL_CATALOGUE_FIELDS: frozenset[str] = frozenset({"description", "estimated_size"})
 
 
 def build_parser():
@@ -234,16 +204,7 @@ def _diff_configs(bundled: dict[str, Any], user: dict[str, Any]) -> dict[str, An
             continue
         bundled_entry = bundled_cats[name] or {}
         usr = user_cats[name] or {}
-        # Union of all fields appearing in either side, plus the known
-        # structural / informational fields so we never silently skip
-        # them on the other side.
-        keys = (
-            set(bundled_entry)
-            | set(usr)
-            | OUTDATED_CATALOGUE_FIELDS
-            | INFORMATIONAL_CATALOGUE_FIELDS
-        )
-        for field in sorted(keys):
+        for field in sorted(set(bundled_entry) | set(usr)):
             in_bund = field in bundled_entry
             in_user = field in usr
             bund_v = bundled_entry.get(field)

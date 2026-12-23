@@ -8,7 +8,7 @@ dispatcher.  Catalogue names and TAP endpoints come from the active
 
 from __future__ import annotations
 
-import logging
+import argparse
 import sys
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
@@ -18,8 +18,6 @@ from .common import Command, add_global_options, make_console, new_parser, setup
 
 if TYPE_CHECKING:
     from ..resolver import CatalogueResolver
-
-logger = logging.getLogger(__name__)
 
 EXAMPLES = """\
 Examples:
@@ -39,7 +37,7 @@ Examples:
   xmatcher completion bash | less
 """
 
-# Fallback catalogue / endpoint lists used when the active xmatcher.yaml
+# Fallback catalogue list used when the active xmatcher.yaml
 # cannot be loaded at completion-emission time.  Kept small so emitted
 # shell scripts stay lightweight; users with extensive local configs
 # will see their full catalogue set when ``xmatcher completion`` is run
@@ -57,13 +55,6 @@ FALLBACK_CATALOGUES: tuple[str, ...] = (
     "sdss",
     "des",
     "des_noao",
-    "vizier",
-)
-FALLBACK_ENDPOINTS: tuple[str, ...] = (
-    "gaia",
-    "noirlab",
-    "vizier",
-    "cadc",
 )
 
 
@@ -72,34 +63,14 @@ def collect_completion_names(
 ) -> tuple[list[str], list[str]]:
     """Return ``(catalogues, endpoints)`` lists for shell-tab completion.
 
-    ``catalogues`` is the union of catalogue names, aliases, and public
-    TAP endpoint short-names (so a user can complete any of them when
-    typing a positional for ``xmatcher match`` / ``xmatcher describe`` /
-    ``xmatcher discover``).  ``endpoints`` is the smaller set of TAP
-    endpoint short-names used by ``xmatcher discover`` specifically.
-
-    Falls back to :data:`FALLBACK_CATALOGUES` / :data:`FALLBACK_ENDPOINTS`
-    whenever any lookup fails — so the completion subcommand never breaks
-    (the worst-case is offering a short static list rather than the user's
-    full catalogue set).
+    ``catalogues`` are the catalogue names and aliases of the configuration,
+    or :data:`FALLBACK_CATALOGUES` when it could not be loaded, and
+    ``endpoints`` the public TAP endpoints' short names.
     """
     catalogues: set[str] = set(FALLBACK_CATALOGUES)
-    endpoints: set[str] = set(FALLBACK_ENDPOINTS)
     if resolver is not None:
-        try:
-            catalogues.update(resolver.catalogues_config.keys())
-            catalogues.update(resolver.aliases_config.keys())
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("completion: could not enumerate catalogues: %s", exc)
-        try:
-            for ep_name in get_public_endpoints():
-                endpoints.add(ep_name)
-                # Public TAP endpoints are also valid positional names
-                # for ``xmatcher match`` (e.g. ``xmatcher a.csv gaia``).
-                catalogues.add(ep_name)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("completion: could not enumerate endpoints: %s", exc)
-    return sorted(catalogues), sorted(endpoints)
+        catalogues = {*resolver.catalogues_config, *resolver.aliases_config}
+    return sorted(catalogues), sorted(get_public_endpoints())
 
 
 # These functions generate self-contained POSIX-style shell scripts that
@@ -152,6 +123,23 @@ def _names_with(commands: Mapping[str, Command], kind: str) -> list[str]:
     return [name for name, command in commands.items() if command.completes == kind]
 
 
+def _options(command: Command) -> list[argparse.Action]:
+    """The options of ``command`` (its positional arguments have no flags)."""
+    return [action for action in command.parser()._actions if action.option_strings]
+
+
+def _option_cases(commands: Mapping[str, Command]) -> str:
+    """The ``case`` branches, in bash and zsh, that set ``options`` to a subcommand's.
+
+    Without a subcommand they are those of ``match``, which then runs.
+    """
+    return "\n".join(
+        f"            {'match|""' if name == 'match' else name}) options="
+        f"'{' '.join(flag for action in _options(command) for flag in action.option_strings)}' ;;"
+        for name, command in commands.items()
+    )
+
+
 def emit_bash(
     commands: Mapping[str, Command], catalogues: Sequence[str], endpoints: Sequence[str]
 ) -> str:
@@ -177,7 +165,7 @@ _xmatcher_shells=( bash zsh fish )
 _xmatcher_subcommands=( {names} )
 
 _xmatcher() {{
-    local cur="" words="" cword=0 i subcmd=""
+    local cur="" prev="" words="" cword=0 i subcmd="" options="" name
     # Use bash-completion's _init_completion if available, otherwise
     # fall back to raw COMP_WORDS parsing so we never require an extra
     # dependency for tab completion.
@@ -192,47 +180,58 @@ _xmatcher() {{
         words=( "${{COMP_WORDS[@]}}" )
         cword=$COMP_CWORD
     fi
+    prev="${{words[cword-1]}}"
+    COMPREPLY=()
 
-    # Skip past leading flag tokens to locate the subcommand keyword.
+    # The first word that is no option: a subcommand, or an input of a match.
     for ((i = 1; i < cword; i++)); do
         case "${{words[i]}}" in
-            {keywords})
-                subcmd="${{words[i]}}"; break ;;
+            --config) ((i++)) ;;
+            -*) ;;
+            {keywords}) subcmd="${{words[i]}}"; break ;;
+            *) subcmd=match; break ;;
         esac
     done
 
-    # Subcommand keyword position (1st positional, before any subcmd).
-    if [[ -z "$subcmd" && "$cur" != -* ]]; then
-        COMPREPLY=( $(compgen -W "${{_xmatcher_subcommands[*]}}" -- "$cur") )
-        return 0
-    fi
-
-    # Completing an option: offer the standard global flag set.
     if [[ "$cur" == -* ]]; then
-        COMPREPLY=( $(compgen -W "-h --help -v --verbose --config --no-color --version" -- "$cur") )
+        case "$subcmd" in
+{_option_cases(commands)}
+        esac
+        COMPREPLY=( $(compgen -W "$options" -- "$cur") )
         return 0
     fi
 
-    case "$subcmd" in
-        {"|".join(_names_with(commands, "catalogue"))})
-            COMPREPLY=( $(compgen -W "${{_xmatcher_catalogues[*]}}" -- "$cur") )
-            ;;
-        {"|".join(_names_with(commands, "endpoint"))})
-            COMPREPLY=( $(compgen -W "${{_xmatcher_endpoints[*]}}" -- "$cur") )
-            ;;
-        {"|".join(_names_with(commands, "shell"))})
-            COMPREPLY=( $(compgen -W "${{_xmatcher_shells[*]}}" -- "$cur") )
-            ;;
-        {"|".join(_names_with(commands, "command"))})
-            COMPREPLY=( $(compgen -W "${{_xmatcher_subcommands[*]}}" -- "$cur") )
-            ;;
-        {"|".join(_names_with(commands, "file"))})
-            COMPREPLY=( $(compgen -f -- "$cur") )
-            ;;
-    esac
+    if [[ "$prev" != --config ]]; then
+        case "$subcmd" in
+            "")
+                COMPREPLY=( $(compgen -W "${{_xmatcher_subcommands[*]}}" -- "$cur") )
+                ;;
+            {"|".join(_names_with(commands, "catalogue"))})
+                COMPREPLY=( $(compgen -W "${{_xmatcher_catalogues[*]}}" -- "$cur") )
+                ;;
+            {"|".join(_names_with(commands, "file"))}) ;;
+            {"|".join(_names_with(commands, "endpoint"))})
+                COMPREPLY=( $(compgen -W "${{_xmatcher_endpoints[*]}}" -- "$cur") )
+                return 0
+                ;;
+            {"|".join(_names_with(commands, "shell"))})
+                COMPREPLY=( $(compgen -W "${{_xmatcher_shells[*]}}" -- "$cur") )
+                return 0
+                ;;
+            {"|".join(_names_with(commands, "command"))})
+                COMPREPLY=( $(compgen -W "${{_xmatcher_subcommands[*]}}" -- "$cur") )
+                return 0
+                ;;
+            *) return 0 ;;
+        esac
+    fi
+    # Files beside the names (one per line: a file name can hold spaces).
+    while IFS= read -r name; do
+        COMPREPLY+=( "$name" )
+    done < <(compgen -f -- "$cur")
     return 0
 }}
-complete -F _xmatcher xmatcher
+complete -o filenames -F _xmatcher xmatcher
 """
 
 
@@ -261,7 +260,7 @@ _xmatcher_endpoints=( {ep_array} )
 _xmatcher_shells=( bash zsh fish )
 
 _xmatcher() {{
-    local state
+    local state options cmd
     _arguments -C \\
         '(-h --help)'{{-h,--help}}'[show help and exit]' \\
         '(-v --verbose)'{{-v,--verbose}}'[increase verbosity]' \\
@@ -269,29 +268,42 @@ _xmatcher() {{
         '--no-color[disable ANSI colours]' \\
         '--version[show version and exit]' \\
         '*:: :->rest'
-    case $state in
-        rest)
-            if (( CURRENT == 1 )); then
-                _describe 'subcommand' _xmatcher_subcommands
-                return
-            fi
-            case $words[1] in
-                {"|".join(_names_with(commands, "catalogue"))})
-                    _describe 'catalogue' _xmatcher_catalogues
-                    ;;
-                {"|".join(_names_with(commands, "endpoint"))})
-                    _describe 'endpoint' _xmatcher_endpoints
-                    ;;
-                {"|".join(_names_with(commands, "shell"))})
-                    _describe 'shell' _xmatcher_shells
-                    ;;
-                {"|".join(_names_with(commands, "command"))})
-                    _describe 'subcommand' _xmatcher_subcommands
-                    ;;
-                {"|".join(_names_with(commands, "file"))})
-                    _files
-                    ;;
-            esac
+    [[ $state == rest ]] || return
+    if (( CURRENT == 1 )); then
+        _describe 'subcommand' _xmatcher_subcommands
+        _files
+        return
+    fi
+    # A first word that is no subcommand is an input of a match.
+    cmd=$words[1]
+    (( ${{_xmatcher_subcommands[(I)$cmd:*]}} )) || cmd=match
+    if [[ $words[CURRENT] == -* ]]; then
+        case $cmd in
+{_option_cases(commands)}
+        esac
+        compadd -- ${{=options}}
+        return
+    fi
+    if [[ $words[CURRENT-1] == --config ]]; then
+        _files
+        return
+    fi
+    case $cmd in
+        {"|".join(_names_with(commands, "catalogue"))})
+            _describe 'catalogue' _xmatcher_catalogues
+            _files
+            ;;
+        {"|".join(_names_with(commands, "endpoint"))})
+            _describe 'endpoint' _xmatcher_endpoints
+            ;;
+        {"|".join(_names_with(commands, "shell"))})
+            _describe 'shell' _xmatcher_shells
+            ;;
+        {"|".join(_names_with(commands, "command"))})
+            _describe 'subcommand' _xmatcher_subcommands
+            ;;
+        {"|".join(_names_with(commands, "file"))})
+            _files
             ;;
     esac
 }}
@@ -311,6 +323,13 @@ def emit_fish(
         f"-a {_fish_quote(name)} -d {_fish_quote(command.summary)}"
         for name, command in commands.items()
     )
+    options = "\n".join(
+        f"complete -c xmatcher -n '_xmatcher_is {name} (commandline -opc)'"
+        + "".join(f" {'-l' if o[:2] == '--' else '-s'} {o.lstrip('-')}" for o in a.option_strings)
+        + ("" if a.nargs == 0 else " -r")
+        for name, command in commands.items()
+        for a in _options(command)
+    )
     return f"""\
 # fish completion for xmatcher — generated by `xmatcher completion fish`.
 # Install:
@@ -324,6 +343,10 @@ function _xmatcher_subcmd
                 return
         end
     end
+end
+
+function _xmatcher_is
+    contains -- $argv[1] (_xmatcher_subcmd $argv[2..-1])
 end
 
 function _xmatcher_needs_catalogue
@@ -346,8 +369,6 @@ function _xmatcher_needs_command
     contains -- "$cmd" {" ".join(_names_with(commands, "command"))}
 end
 
-set -l _xmatcher_subcommands {names}
-
 {cat_lines}
 
 {ep_lines}
@@ -355,8 +376,11 @@ set -l _xmatcher_subcommands {names}
 # Subcommand keyword (1st positional, no subcommand typed yet).
 {described}
 
-# Catalogue names for `xmatcher match <TAB>`, `xmatcher describe <TAB>`, …
-complete -c xmatcher -f -n '_xmatcher_needs_catalogue (commandline -opc); and test (count (commandline -opc)) -eq 2' -a '$_xmatcher_catalogues'
+# The options of each subcommand (-r: one that takes a value).
+{options}
+
+# Catalogue names, beside files, for `xmatcher match <TAB>`, `xmatcher describe <TAB>`, …
+complete -c xmatcher -n '_xmatcher_needs_catalogue (commandline -opc); and test (count (commandline -opc)) -ge 2' -a '$_xmatcher_catalogues'
 
 # Endpoint names for `xmatcher discover <TAB>` and `xmatcher adopt <TAB>`.
 complete -c xmatcher -f -n '_xmatcher_needs_endpoint (commandline -opc); and test (count (commandline -opc)) -eq 2' -a '$_xmatcher_endpoints'
@@ -365,7 +389,7 @@ complete -c xmatcher -f -n '_xmatcher_needs_endpoint (commandline -opc); and tes
 complete -c xmatcher -f -n '_xmatcher_needs_shell (commandline -opc); and test (count (commandline -opc)) -eq 2' -a 'bash zsh fish'
 
 # Command names for `xmatcher help <TAB>`.
-complete -c xmatcher -f -n '_xmatcher_needs_command (commandline -opc); and test (count (commandline -opc)) -eq 2' -a '$_xmatcher_subcommands'
+complete -c xmatcher -f -n '_xmatcher_needs_command (commandline -opc); and test (count (commandline -opc)) -eq 2' -a '{names}'
 """
 
 

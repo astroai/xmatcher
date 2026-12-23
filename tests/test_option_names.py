@@ -10,7 +10,7 @@ import pytest
 import xmatcher.cli.match as match_cli
 from xmatcher import CrossMatch
 from xmatcher.cli import main
-from xmatcher.options import KEEP_ROWS, MATCH_METHODS, MATCHES
+from xmatcher.options import ENGINES, KEEP_ROWS, MATCH_METHODS, MATCHES
 from xmatcher.request import MATCH_OPTIONS, check_match_params
 
 METHODS = {
@@ -50,6 +50,7 @@ def test_the_command_has_the_python_defaults_and_values():
             # The operation's own default applies to options the command leaves out.
             assert action.default == default or action.default in empty, action.dest
     choices = {a.dest: a.choices for a in parser._actions if a.choices}
+    assert set(choices["engine"]) == set(ENGINES)
     assert choices["match_method"] == MATCH_METHODS
     assert choices["matches"] == MATCHES
     assert choices["keep_rows"] == KEEP_ROWS

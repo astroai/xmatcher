@@ -141,14 +141,20 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
     """Fan the pixel batches of :func:`ray_zone_match` out on a running Ray."""
     import math
 
+    from .hats_native import cone_cells
     from .matchers import (
-        _cone_search_pixels,
         _rank_nd_candidates,
         _skyellipse_pair_filter,
         _skyellipse_search_radius,
         _skyerr_pair_filter,
     )
-    from .positions import _pos_covariance, _pos_sigma_arcsec, _radec_to_xyz, _search_radius
+    from .positions import (
+        _MIN_RADIUS_ARCSEC,
+        _pos_covariance,
+        _pos_sigma_arcsec,
+        _radec_to_xyz,
+        _search_radius,
+    )
 
     empty = (np.array([], int), np.array([], int), np.array([], float))
     if left.height == 0 or right.height == 0:
@@ -203,11 +209,7 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
         if spec.radius_arcsec is not None:
             # Pre-query clamp: N-sigma may only narrow the hard radius ceiling.
             search_radius = min(search_radius, float(spec.radius_arcsec))
-        radius = _search_radius(max(search_radius, 0.0))
-    if radius <= 0:
-        return empty
-
-    import cdshealpix as hp
+        radius = _search_radius(max(search_radius, _MIN_RADIUS_ARCSEC))
 
     from .healpix import healpix
 
@@ -273,13 +275,15 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
                 2.0 * np.arcsin(np.clip(np.linalg.norm(batch_xyz - rep, axis=-1) * 0.5, 0.0, 1.0))
             )
         )
-        npix = _cone_search_pixels(
-            hp,
-            float(np.radians(l_ra[rep_i])),
-            float(np.radians(l_dec[rep_i])),
-            min(math.pi, float(np.radians(radius / 3600.0)) + batch_spread_rad),
-            DEPTH,
+        # Two orders finer than the batches: a cone much smaller than a pixel
+        # then takes in few pixels it does not touch.
+        fine = cone_cells(
+            DEPTH + 2,
+            float(l_ra[rep_i]),
+            float(l_dec[rep_i]),
+            radius / 3600.0 + math.degrees(batch_spread_rad),
         )
+        npix = np.unique(fine >> 4)
         task_refs = {int(p): r_radec_refs[int(p)] for p in npix if int(p) in r_radec_refs}
         task_groups = {int(p): r_groups[int(p)] for p in npix if int(p) in r_groups}
         return pixel_batch_fn.remote(

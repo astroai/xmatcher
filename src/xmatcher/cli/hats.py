@@ -589,8 +589,16 @@ def run_qa_match(argv: Sequence[str]) -> int:
     except (CrossMatchError, OSError) as exc:
         console.error(f"Error: {exc}")
         return EXIT_USAGE
+    except KeyboardInterrupt:
+        console.error("Interrupted.")
+        return EXIT_INTERRUPTED
     if args.as_json:
-        print(json.dumps(summary, indent=2))
+        # JSON has no NaN: a statistic of separations that are not finite is null.
+        finite = {
+            key: None if isinstance(value, float) and not math.isfinite(value) else value
+            for key, value in summary.items()
+        }
+        print(json.dumps(finite, indent=2, allow_nan=False))
     else:
         console.header(f"{args.result}: {summary['status']}")
         for key, value in summary.items():

@@ -36,6 +36,9 @@ LOG_LR_COLUMN = "log_lr"
 LEFT_SUFFIX = "_1"
 RIGHT_SUFFIX = "_2"
 
+# Columns the package adds for its own use, and drops from the result, begin with one of these.
+INTERNAL_PREFIXES = ("_xmatcher_", "__xm")
+
 # The score columns of each scoring matcher; the first one ranks its pairs.
 SCORE_COLUMNS: Mapping[str, tuple[str, ...]] = {
     "likelihood-ratio": ("reliability", LOG_LR_COLUMN),
@@ -92,6 +95,17 @@ def result_names(
     return left_names, right_names
 
 
+def filter_error(post_match_filter: str, columns: Iterable[str], exc: Exception) -> OptionError:
+    """The error for a ``post_match_filter`` that Polars refuses on a result with ``columns``."""
+    # Polars lists every column too, those that hold row numbers included.
+    reason = str(exc).splitlines()[0].split("; valid columns:")[0]
+    names = ", ".join(name for name in columns if not name.startswith(INTERNAL_PREFIXES))
+    return OptionError(
+        f"post_match_filter {post_match_filter!r} cannot be applied: {reason}. "
+        f"The columns are: {names}"
+    )
+
+
 def filter_pairs(pairs: pl.DataFrame, post_match_filter: str) -> np.ndarray:
     """Row numbers of ``pairs`` that satisfy ``post_match_filter``, a SQL ``WHERE`` condition.
 
@@ -106,10 +120,7 @@ def filter_pairs(pairs: pl.DataFrame, post_match_filter: str) -> np.ndarray:
             .to_numpy()
         )
     except (pl.exceptions.PolarsError, TypeError, ValueError) as exc:
-        raise OptionError(
-            f"post_match_filter {post_match_filter!r} cannot be applied: {str(exc).splitlines()[0]}. "
-            f"The columns are: {', '.join(pairs.columns)}"
-        ) from exc
+        raise filter_error(post_match_filter, pairs.columns, exc) from exc
     logger.info("post_match_filter kept %d of %d matched pairs.", kept.size, pairs.height)
     return np.sort(kept)
 
@@ -160,7 +171,7 @@ def build_result(
 
     one_sided = join in ("unmatched-1", "unmatched-2")
     pairs = None if one_sided and not spec.post_match_filter else matched()
-    if spec.post_match_filter and pairs is not None and pairs.height:
+    if spec.post_match_filter and pairs is not None:
         kept = filter_pairs(pairs, spec.post_match_filter)
         pairs = pairs[kept]
         left_index, right_index = left_index[kept], right_index[kept]

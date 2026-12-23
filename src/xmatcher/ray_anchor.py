@@ -453,6 +453,33 @@ def _motion_halo_arcsec(catalogues: Sequence[CataloguePlan], target_epoch: float
     return 2.0 * max(_MIN_MOTION_ARCSEC, _MAX_MOTION_ARCSEC_YR * max(years, default=0.0))
 
 
+def _check_motion(
+    anchor: CataloguePlan,
+    surveys: Sequence[CataloguePlan],
+    target_epoch: float | None,
+    require_motion: bool,
+) -> None:
+    """Report the catalogues ``target_epoch`` cannot move, which no task aligns.
+
+    A survey without proper motions stays at its published positions, also
+    with ``require_motion``: ``pm_warn`` flags the anchor's motion since.
+    """
+    if target_epoch is None:
+        return
+    for cat in (anchor, *surveys):
+        motion = bool(cat.pm_ra_column and cat.pm_dec_column)
+        if motion and not _moves(cat, target_epoch):
+            problem = "has proper motions but no epoch: declare its epoch, or an epoch_column"
+        elif cat is anchor and not motion and require_motion and cat.epoch != target_epoch:
+            problem = "has no proper motions: declare its pm_ra_column and pm_dec_column"
+        else:
+            continue
+        message = f"catalogue '{cat.name}' cannot be moved to epoch {target_epoch}, it {problem}"
+        if require_motion:
+            raise CrossMatchError(message)
+        logger.warning("%s. Its positions are matched as published.", message)
+
+
 def build_anchor_plan(
     anchor: CatalogueSource,
     surveys: Sequence[CatalogueSource],
@@ -540,6 +567,7 @@ def build_anchor_plan(
         for number, (source, tag) in enumerate(zip(surveys, tags, strict=True), start=2)
     ]
 
+    _check_motion(anchor_plan, survey_plans, target_epoch, require_motion)
     delta = _motion_halo_arcsec([anchor_plan, *survey_plans], target_epoch) / 3600.0
 
     epoch_columns: list[str] = []
@@ -666,7 +694,7 @@ def _read_frame(
     def read_one(index: int) -> tuple[int, pl.DataFrame, int]:
         part = cat.partitions[index]
         if isinstance(storage, LocalStorage):
-            frame = pl.read_parquet(Path(storage.root) / part.rel, columns=cat.cols)
+            frame = pl.read_parquet(Path(storage.root) / part.rel, columns=cat.cols, glob=False)
         else:
             frame = storage.read_parquet(part.rel, columns=cat.cols)
         frame = frame.rename(dict(zip(cat.cols, cat.final_cols, strict=True)))
@@ -755,40 +783,32 @@ def _null_frame(cat: CataloguePlan, height: int) -> pl.DataFrame:
 
 
 def _pm_warn(anchor_frame: pl.DataFrame, plan: AnchorPlan, survey: CataloguePlan) -> np.ndarray:
-    height = anchor_frame.height
-    warn = np.zeros(height, dtype=bool)
-    if not height:
-        return warn
     # The baseline is between the epochs the positions are actually at: a
     # catalogue that was propagated sits at the target epoch, one that could
     # not move keeps its own.
     target = plan.target_epoch
-    anchor_epoch = target if _moves(plan.anchor, target) else plan.anchor_epoch
     survey_epoch = target if _moves(survey, target) else survey.epoch
-    if anchor_epoch is None or survey_epoch is None:
-        return warn
-    dt = abs(float(anchor_epoch) - float(survey_epoch))
-    if dt <= 0.0:
-        return warn
-    pmra_col = plan.anchor.pm_ra_column
-    pmde_col = plan.anchor.pm_dec_column
-    if (
-        pmra_col
-        and pmde_col
-        and pmra_col in anchor_frame.columns
-        and pmde_col in anchor_frame.columns
-    ):
-        pmra = anchor_frame[pmra_col].cast(pl.Float64).fill_null(np.nan).to_numpy()
-        pmde = anchor_frame[pmde_col].cast(pl.Float64).fill_null(np.nan).to_numpy()
-        drift_arcsec = np.hypot(pmra, pmde) * dt / 1000.0
-        usable = np.isfinite(drift_arcsec)
-        # Rows without usable motion (Gaia two-parameter solutions) get the
-        # same long-baseline flag as an anchor with no motion columns.
-        return np.where(usable, drift_arcsec > 0.5 * plan.sep_arcsec, dt > 5.0)
-    # No usable anchor PM: flag long baselines rather than pretending the
-    # source is stationary.
-    warn[:] = dt > 5.0
-    return warn
+
+    def years(anchor_epoch: float | None) -> float:
+        if anchor_epoch is None or survey_epoch is None:
+            return 0.0
+        return abs(float(anchor_epoch) - float(survey_epoch))
+
+    motion = np.full(anchor_frame.height, np.nan)
+    if plan.anchor.pm_ra_column and plan.anchor.pm_dec_column:
+        pmra, pmde = (
+            anchor_frame[c].cast(pl.Float64).fill_null(np.nan).to_numpy()
+            for c in (plan.anchor.pm_ra_column, plan.anchor.pm_dec_column)
+        )
+        motion = np.hypot(pmra, pmde)
+    moving = years(target if _moves(plan.anchor, target) else plan.anchor_epoch)
+    # A row without usable motion (Gaia two-parameter solutions, an anchor with
+    # no motion columns) stays at its catalogue position, also when the others
+    # were propagated: flag its long baseline rather than take it as stationary.
+    still = years(plan.anchor_epoch)
+    return np.where(
+        np.isfinite(motion), motion * moving / 1000.0 > 0.5 * plan.sep_arcsec, still > 5.0
+    )
 
 
 def _quality(
@@ -1237,14 +1257,16 @@ def ray_anchor_match(
                 progress_cb=progress_cb,
                 sep_arcsec=float(sep_arcsec),
                 cache_root=cache_root,
-                task_rows=int(task_rows or DEFAULT_TASK_ROWS),
-                chunk_memory_gib=float(chunk_memory_gib or DEFAULT_CHUNK_MEMORY_GB),
+                task_rows=DEFAULT_TASK_ROWS if task_rows is None else task_rows,
+                chunk_memory_gib=(
+                    DEFAULT_CHUNK_MEMORY_GB if chunk_memory_gib is None else chunk_memory_gib
+                ),
                 target_epoch=target_epoch,
                 anchor_id_name=anchor_id_name,
                 match_method=match_method,
                 require_motion=require_motion,
                 anchor_partitions=anchor_partitions,
-                read_threads=int(read_threads or DEFAULT_READ_THREADS),
+                read_threads=DEFAULT_READ_THREADS if read_threads is None else read_threads,
             )
         finally:
             if session is not None and session.owns:

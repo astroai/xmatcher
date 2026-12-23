@@ -488,10 +488,10 @@ class CatalogueResolver:
 
         if looks_like_table_id(text):
             # An explicit endpoint wins over the table-id heuristic (VizieR
-            # slash vs schema.table); ``tap:<endpoint>/<table>`` scopes an
-            # endpoint to one operand.
+            # slash vs schema.table), the operand's own before the resolver's;
+            # ``tap:<endpoint>/<table>`` scopes an endpoint to one operand.
             endpoint: str | None = (
-                overrides.get("endpoint") or guess_endpoint(text) or self.default_endpoint
+                overrides.get("endpoint") or self.default_endpoint or guess_endpoint(text)
             )
             if endpoint:
                 return self.source_from_table_id(text, endpoint=endpoint, overrides=overrides)
@@ -572,36 +572,30 @@ class CatalogueResolver:
         if overrides.get("dec_column"):
             schema = dict(schema)
             schema["dec_column"] = overrides["dec_column"]
-        if archive_name not in self.archives_config:
-            # Synthesize a minimal archive so _remote_source can pick up tap URL.
-            name, entry = catalogue_entry_from_schema(
-                table_id,
-                schema,
-                archive=archive_name,
-                service_id=service_id,
-            )
-            cfg = {
-                **entry,
-                "access_method": "tap",
-                "access_url": tap_url,
-                "_catalogue_name": name,
-                "_archive_name": archive_name,
-            }
-            return self._remote_source(cfg, overrides)
-
         name, entry = catalogue_entry_from_schema(
             table_id,
             schema,
             archive=archive_name,
             service_id=service_id,
         )
-        # Merge archive service fields the same way as configured catalogues.
-        service = self.archives_config[archive_name].get(service_id, {})
-        cfg = dict(service) if isinstance(service, dict) else {}
+        if archive_name in self.archives_config:
+            # Merge archive service fields the same way as configured catalogues.
+            service = self.archives_config[archive_name].get(service_id, {})
+            cfg = dict(service) if isinstance(service, dict) else {}
+        else:
+            # Synthesize a minimal archive so _remote_source can pick up tap URL.
+            cfg = {"access_method": "tap", "access_url": tap_url}
         cfg.update(entry)
         cfg["_catalogue_name"] = name
         cfg["_archive_name"] = archive_name
-        return self._remote_source(cfg, overrides)
+        src = self._remote_source(cfg, overrides)
+        src.column_units = {
+            row["column_name"]: row["unit"]
+            for row in schema["columns"].iter_rows(named=True)
+            if row.get("unit")
+        }
+        use_units(src, _source_metadata(overrides))
+        return src
 
     def _local_source(
         self,

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..exceptions import InputError, OptionError, UnknownOptionError
+from ..tap import shown_url
 from .common import Console
 
 if TYPE_CHECKING:
@@ -64,10 +65,13 @@ def _output_schema(
     op: str,
     params: dict[str, Any],
     route: str,
+    output_file: str | None,
 ) -> tuple[list[dict[str, str]] | None, str | None]:
     """``(columns, None)``, or ``(None, why the columns are not known yet)``."""
     import polars as pl  # noqa: PLC0415
 
+    from ..crossmatch import _is_hats_output  # noqa: PLC0415
+    from ..hats_export import scan_hats  # noqa: PLC0415
     from .match import run_match  # noqa: PLC0415
 
     if route in ("ray-union", "ray-anchor"):
@@ -87,19 +91,19 @@ def _output_schema(
             target.parent.mkdir()
             pl.DataFrame(schema=src.schema()).write_parquet(target)
             empties.append(str(target))
+        # A HATS output is written for real: it can gain the _union_ra, _union_dec columns.
+        written = str(Path(tmp) / "out.hats") if _is_hats_output(output_file or "") else None
         # The empty run's warnings (nothing to train on, no pairs) are not the run's.
         package_logger.setLevel(logging.ERROR)
         try:
-            result = run_match(cm, empties, op, schema_params, output_file=None)
+            result = run_match(cm, empties, op, schema_params, output_file=written)
+            schema = (scan_hats(written) if written else result.lazy()).collect_schema()
         except (OptionError, UnknownOptionError, InputError):
             raise  # the run would fail in the same way
         except Exception as exc:  # noqa: BLE001 - reported in the plan
             return None, f"not derived: {exc}"
         finally:
             package_logger.setLevel(level)
-    if result is None:
-        return None, "not derived: the match returned no frame"
-    schema = result.collect_schema() if hasattr(result, "collect_schema") else result.schema
     return [{"name": name, "dtype": str(dtype)} for name, dtype in schema.items()], None
 
 
@@ -120,7 +124,7 @@ def _route(
     if engine in ("ray-union", "ray-anchor"):
         return engine
     if op == "crossmatch":
-        return cm.match_route(req, sources[0], sources[1])
+        return cm._match_route(req, sources[0], sources[1])
     if op == "union_match" and capabilities.remote_union(sources, params):
         return "ray-union"
     if (
@@ -157,7 +161,7 @@ def build_plan(
         _region_needed,
         _side_overrides,
     )
-    from ..io_utils import check_output  # noqa: PLC0415
+    from ..io_utils import check_output, output_path  # noqa: PLC0415
     from ..matchers import match_columns  # noqa: PLC0415
     from ..out_of_core import preflight_request, projected_input_bytes  # noqa: PLC0415
     from ..request import MatchRequest, SideOverrides, check_match_params  # noqa: PLC0415
@@ -198,6 +202,8 @@ def build_plan(
         if remote and not _around(sources, every=True):
             raise _region_needed(remote[0])
 
+    # First: an option the match refuses is refused here with the match's own message.
+    columns, note = _output_schema(cm, sources, op, params, route, output_file)
     inputs = []
     for i, (cat, src) in enumerate(zip(catalogues, sources, strict=True), start=1):
         side = 0 if i == 1 else 1
@@ -216,8 +222,10 @@ def build_plan(
                 "input": cat,
                 "name": src.name,
                 "kind": _kind(src),
-                "location": str(src.path) if src.path is not None else src.access_identifier,
-                "tap_url": src.tap_url,
+                "location": str(src.path)
+                if src.path is not None
+                else shown_url(src.access_identifier),
+                "tap_url": shown_url(src.tap_url) or None,
                 "ra_column": src.ra_column,
                 "dec_column": src.dec_column,
                 "id_column": id_column,
@@ -235,11 +243,15 @@ def build_plan(
             }
         )
 
-    columns, note = _output_schema(cm, sources, op, params, route)
     output: dict[str, Any] = {
         "path": output_file,
         "format": _output_format(output_file),
-        "exists": bool(output_file) and Path(str(output_file)).expanduser().exists(),
+        # VOSpace is not asked: opening it can create the container.
+        "exists": (
+            None
+            if (output_file or "").startswith("vos:")
+            else bool(output_file) and output_path(str(output_file)).exists()
+        ),
         "columns": columns,
         "columns_note": note,
     }

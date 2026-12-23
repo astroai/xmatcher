@@ -30,8 +30,8 @@ xmatcher match a.parquet b.csv -r 1.5
 
 Every subcommand accepts these options, before or after the subcommand name
 (except `--config`, as noted). A numeric option outside its range (a zero
-worker count, a negative rate limit, ...) is a usage error: the command prints
-the usage line and exits with status 2.
+worker count, a negative rate limit, ...) is a usage error: the command names
+the option and exits with status 2.
 
 | Option | Default | Description |
 |---|---|---|
@@ -100,7 +100,7 @@ xmatcher match CATALOGUE1 CATALOGUE2 [CATALOGUE ...] [options]
 
 - `catalogues`: two or more catalogue specifications:
   - Local files: `.parquet`, `.csv`, `.tsv`, `.tab`, `.fits`, `.fit`, `.fts`;
-    CSV and FITS files may be gzip-compressed (`.csv.gz`, `.fits.gz`).
+    CSV and FITS files may be gzip-compressed (`.csv.gz`, `.tsv.gz`, `.fits.gz`).
   - HATS directories: path to a local HATS tree or collection.
   - Configured catalogue names or aliases, matched case-insensitively: `gaia`,
     `allwise`, `twomass`, `des_dr2`, `ps1`, etc. (`xmatcher list --aliases`).
@@ -266,33 +266,33 @@ where the table says otherwise.
 | `--task-memory-scale FLOAT` | `1.0` | Reserve this multiple of each task's estimated peak memory as Ray `memory` (`ray-union` and `ray-anchor`); a run whose largest reservation no worker can hold stops before any task starts; `0` schedules by CPU only. |
 | `--retries INT` | `0` | Driver-level retries after a backoff; mirror gaps refill incrementally and finished chunks are skipped (`ray-union` only). |
 | `--fresh-after DAYS` | always probe | Skip the mirror change-probe for copies fully synced within this many days. |
-| `--min-free-gib FLOAT` | `10.0` | Fail fast when the cache root or output filesystem has less free space than this many GiB. `XMATCHER_MIN_FREE_GIB` overrides the default. |
+| `--min-free-gib FLOAT` | `10.0` | Fail fast when the cache root or output filesystem has less free space than this many GiB. `XMATCHER_MIN_FREE_GIB`, or `cache.min_free_gib` in the configuration, sets another default; 0 turns the check off. |
 
 ### Run control
 
 | Option | Default | Description |
 |---|---|---|
 | `--plan` | off | Resolve the inputs as the match would and print what it would read and write, without matching or downloading. A run that would be refused before it reads any rows (an output of unknown format, a remote catalogue without a region, a missing ID column) is refused here with the same message and status. |
-| `--summary-json FILE` | none | Write a JSON record of the run (or of the `--plan`) to `FILE`; `-` writes it to stdout, which needs `-o` or `--plan` (the matched rows go to stdout otherwise). `FILE` cannot be an input or the output. |
+| `--summary-json FILE` | none | Write a JSON record of the run (or of the `--plan`) to `FILE`; `-` writes it to stdout, which needs `-o` or `--plan` (the matched rows go to stdout otherwise). `FILE` cannot be an input or the output, and its directory must exist. |
 | `-q`, `--quiet` | off | Print no progress and no summary line. Errors and warnings still print. |
 | `--no-clobber` | off | Refuse to replace an existing output: exit 1 before matching. |
 | `--help-all` | | Print the help with every option and exit. |
 
-The summary line on stderr gives the elapsed time: `Results written to
-out.parquet in 2.4 s.` or, for CSV on stdout, `Matched 812 rows in 2.4 s.`
+The summary line on stderr gives the rows and the elapsed time: `812 rows
+written to out.parquet in 2.4 s.` or, for CSV on stdout, `812 rows in 2.4 s.`
 
 `--plan` reports the match method (`operation`), the engine and the route
-(`local`, `spill`, `hats-native`, `cds-xmatch`, `tap-self-join`, `download`
-for a pairwise match; `sequential`, `fof`, `nway`, `ray-union` or
-`ray-anchor` otherwise). For each input it reports the resolved source (kind,
-location, coordinate and id columns, frame, epoch), the columns the match
-reads and their role, the kept columns, the row count (from Parquet, FITS or
-HATS metadata; a CSV is counted) and the file size with the projected bytes
-read. It also reports the output path, format, whether it exists and the
-output schema. The schema comes from running the same match on empty copies
-of the local inputs, so it is the schema the run writes. It is `null`, with
-`columns_note` giving the reason, for remote or HATS inputs and for the
-distributed engines.
+(`local`, `spill`, `hats-native`, `cds-xmatch`, `tap-self-join`, `download` for
+a pairwise match; `sequential`, `fof`, `nway`, `ray-union` or `ray-anchor`
+otherwise). For each input it reports the resolved source (kind, location,
+coordinate and id columns, frame, epoch), the columns the match reads and their
+role, the kept columns, the row count (from Parquet, FITS or HATS metadata; a
+CSV is counted) and the file size with the projected bytes read. It also
+reports the output path, format, whether it exists (`null` for a `vos:` output,
+which is not looked up) and the output schema. The schema comes from running
+the same match on empty copies of the local inputs, so it is the schema the run
+writes. It is `null`, with `columns_note` giving the reason, for remote or HATS
+inputs and for the distributed engines.
 
 ```bash
 xmatcher match targets.csv gaia -r 1 -o out.parquet --plan
@@ -465,12 +465,12 @@ replica root inside a read-only root is refused.
 | `--rate-limit-rps FLOAT` | catalogue `sync.rate_limit_rps`, else `cache.rate_limit_rps`, else `1.0` | Requests/sec per remote host; `0` disables throttling. |
 | `--force` | off | Refetch every file or page, ignoring the incremental manifest. |
 | `--cache-root PATH` | as for `match` | Durable cache root for mirrored HATS catalogues. |
-| `-o DIR`, `--output-dir DIR` | none | Mirror one remote HATS catalogue straight into `DIR` as a flat HATS tree, downloading to `.part` files and resuming cleanly. The cache, replica and community roots are not used, and the free-space check applies to `DIR`. `DIR` may not hold another catalogue's or release's mirror unless `--force` is given, and readers refuse it until a sync has finished (`sync.json` records `fetched_at`). |
+| `-o DIR`, `--output-dir DIR` | none | Mirror one remote HATS catalogue straight into `DIR` as a flat HATS tree, downloading to `.part` files and resuming cleanly. The cache, replica and community roots are not used (`--cache-root` is a usage error), and the free-space check applies to `DIR`. `DIR` may not hold another catalogue's or release's mirror unless `--force` is given, and readers refuse it until a sync has finished (`sync.json` records `fetched_at`). |
 | `--workers INT` | `8` | Parallel download workers. |
 | `--hats-split-rows INT` | `100000` | Subdivide a HEALPix cell above this row count when a TAP table is converted to HATS. |
 | `--max-rows N` | `1000000` | Refuse a TAP table with more rows than this, before downloading any. A larger limit is remembered for later syncs of the same table. |
 | `--fresh-after DAYS` | always probe | Skip the change-probe for copies fully synced within this many days. |
-| `--min-free-gib FLOAT` | `10.0` | Fail fast when the cache root (or `--output-dir`) has less free space than this many GiB. `XMATCHER_MIN_FREE_GIB` overrides the default. |
+| `--min-free-gib FLOAT` | `10.0` | Fail fast when the cache root (or `--output-dir`) has less free space than this many GiB. `XMATCHER_MIN_FREE_GIB`, or `cache.min_free_gib` in the configuration, sets another default; 0 turns the check off. |
 
 ---
 
@@ -665,7 +665,8 @@ counted once; a result with matched pairs only cannot tell, and has none. For a
 match run with `--diagnostics` it adds `crowded_fraction` (pairs whose source
 had several candidates), `shared_counterpart_fraction` (pairs whose counterpart
 several sources admitted), `likely_chance_fraction` (`chance_match_prob` above
-0.05) and the median `chance_match_prob`.
+0.05) and the median `chance_match_prob`. A statistic that is not finite is
+`null` in the `--json` report.
 
 | Check | FAIL or WARN when |
 |---|---|
@@ -698,7 +699,9 @@ directory of Parquet files), `.hats` (or any HATS directory as input), and
 `.csv`/`.tsv`. Rows stream in batches, so memory stays bounded whatever the
 catalogue size. An existing output is refused unless `--overwrite` is given;
 the source is read and the new output written in full before the old one is
-replaced, so a failed conversion leaves the old output in place.
+replaced, so a failed conversion leaves the old output in place. An output
+inside the directory of Parquet files it is made from, and an input inside the
+directory to replace, are refused.
 
 ```bash
 xmatcher convert <source> <output> [options]
@@ -735,10 +738,12 @@ xmatcher convert survey.hats survey.fits --overwrite
      followed by the metadata.
 
   The tree passes `hats` strict validation and also reads as a plain Parquet
-  dataset. Every row needs a finite position.
+  dataset. Every row needs a finite position, stored as a number.
 - **Reading a HATS tree.** Partitions are read in (order, pixel) order, from
   `Npix=N.parquet` files or `Npix=N/` directories of Parquet files. The
-  `_healpix_29` column is dropped unless `--keep-healpix29` is given.
+  `_healpix_29` column is dropped unless `--keep-healpix29` is given. A
+  partition that lacks columns of the first one, has others, or stores a
+  column in a wider floating type is an error.
 - **Reading a Parquet directory.** The columns are those of every file: a
   column a file lacks is null for its rows, a column stored in different
   numeric types takes the wider, and the keys of a hive layout
@@ -770,15 +775,16 @@ xmatcher convert survey.hats survey.fits --overwrite
     uses both extremes is refused: fill its nulls or cast it first.
   - Float nulls become NaN, because FITS has no other float null.
   - String nulls are written blank: a binary table has no string null.
-  - String widths come from the source FITS `TFORM`. Widths not known that
-    way, and the integer null values, take one extra pass over the string
-    and integer columns.
+  - String widths come from the `TFORM` of a FITS source. Other widths, and
+    the integer null values, take one extra pass over the string and integer
+    columns.
 
 ---
 
 ## `xmatcher completion`
 
-Emits a shell completion script for commands, flags, and catalogue names.
+Emits a shell completion script for commands, their options, catalogue names
+and files.
 Catalogue names and TAP endpoints are read from the active `xmatcher.yaml`
 when the script is generated; if it cannot be loaded, a short built-in list
 is used.
@@ -794,12 +800,15 @@ xmatcher completion {bash,zsh,fish}
 eval "$(xmatcher completion bash)"
 
 # Bash, loaded at login:
+mkdir -p ~/.local/share/bash-completion/completions
 xmatcher completion bash > ~/.local/share/bash-completion/completions/xmatcher
 
 # Zsh (a directory on $fpath):
+mkdir -p "${ZDOTDIR:-$HOME}/.zsh/completions"
 xmatcher completion zsh > "${ZDOTDIR:-$HOME}/.zsh/completions/_xmatcher"
 
 # Fish:
+mkdir -p ~/.config/fish/completions
 xmatcher completion fish > ~/.config/fish/completions/xmatcher.fish
 ```
 

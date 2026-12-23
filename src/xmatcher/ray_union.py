@@ -75,7 +75,7 @@ import polars as pl
 
 from . import alignment, matchers, positions, ray_cluster
 from .exceptions import CrossMatchError, InputError, OptionError
-from .hats_native import _pixel_parquet_files
+from .hats_native import _pixel_parquet_files, cone_cells
 from .hats_properties import (
     TREE_METADATA,
     hats_properties,
@@ -83,7 +83,8 @@ from .hats_properties import (
     properties_epoch,
     write_hats_metadata,
 )
-from .healpix import HEALPIX29, healpix29
+from .healpix import HEALPIX29, ORDER29, healpix29
+from .io_utils import parquet_schema
 from .matchers import MatchSpec
 from .options import SIDE_SOURCE_OPTIONS
 from .results import SEP_COLUMN
@@ -285,22 +286,23 @@ def _pixel_center_deg(order: int, pix: int) -> tuple[float, float]:
 
 
 def _cone_ranges(order: int, pix: int, radius_deg: float, depth: int) -> list[tuple[int, int]]:
-    """Half-open NESTED intervals at ``depth``; keep covered subtrees compressed."""
-    cds = _cdshealpix()
-    lon, lat = _pixel_center_deg(order, pix)
-    from astropy import units as u  # noqa: PLC0415
-    from astropy.coordinates import Latitude, Longitude  # noqa: PLC0415
+    """Half-open NESTED intervals at ``depth`` holding every cell a cone meets.
 
-    ipix, depths, _ = cds.cone_search(
-        Longitude(float(lon), unit="deg"),
-        Latitude(float(lat), unit="deg"),
-        float(radius_deg) * u.deg,
-        depth,
-    )
-    return [
-        (int(px) << (2 * (depth - int(d))), (int(px) + 1) << (2 * (depth - int(d))))
-        for px, d in zip(ipix, depths, strict=True)
-    ]
+    The cone is centred on a cell.  It is covered with cells of about an eighth
+    of its radius, whatever ``depth`` is: a wide cone over a deep catalogue
+    stays a few hundred intervals, and few cells beyond the cone are added.
+    """
+    lon, lat = _pixel_center_deg(order, pix)
+    # The largest cell of order k reaches 62 deg / 2**k from its centre.
+    level = min(ORDER29, max(0, math.ceil(math.log2(8.0 * 62.0 / radius_deg))))
+    cells = np.sort(cone_cells(level, lon, lat, radius_deg))
+    if level > depth:
+        cells = np.unique(cells >> (2 * (level - depth)))
+    breaks = np.flatnonzero(np.diff(cells) > 1) + 1
+    starts = cells[np.r_[0, breaks]]
+    ends = cells[np.r_[breaks - 1, cells.size - 1]] + 1
+    shift = 2 * max(0, depth - level)
+    return list(zip((starts << shift).tolist(), (ends << shift).tolist(), strict=True))
 
 
 # --------------------------------------------------------------------------- #
@@ -808,12 +810,16 @@ def build_union_plan(
             dec_column=src.dec_column or props.get("hats_col_dec") or "dec",
         )
         check_columns(src, ci + 1, cols, union_columns(src, ci + 1, spec))
-        final_cols: list[str] = []
-        for col in cols:
-            while col in used:
-                col = f"{col}_{ci + 1}"
-            used.add(col)
-            final_cols.append(col)
+        # Named in alphabetical order, as the in-memory union names its columns
+        # (results.result_names): an input's own `id_2` then keeps that name in
+        # both or in neither.
+        names: dict[str, str] = {}
+        for col in sorted(cols):
+            names[col] = col
+            while names[col] in used:
+                names[col] = f"{names[col]}_{ci + 1}"
+            used.add(names[col])
+        final_cols = [names[col] for col in cols]
 
         dtypes: dict[str, pl.DataType] = {
             final: schema[orig] for orig, final in zip(cols, final_cols, strict=True)
@@ -2160,7 +2166,7 @@ def _parquet_row_count(path: Path) -> int:
 
         return int(pq.ParquetFile(path).metadata.num_rows)
     except Exception:  # noqa: BLE001 - fall back to a real read
-        return pl.read_parquet(path).height
+        return pl.read_parquet(path, glob=False).height
 
 
 def _atomic_write_text(text: str, dest: Path) -> None:
@@ -2222,7 +2228,7 @@ def _assemble(plan: UnionPlan) -> dict[str, Any]:
     count_order = max(_OUTSIDE_COUNT_ORDER, *(order for order, _ in tiles))
     outside, outside_rows = np.zeros((2, 0), dtype=np.int64)
     for src in files:
-        placed = pl.read_parquet(src, columns=["_src_cats", "_union_ra", "_union_dec"])
+        placed = pl.read_parquet(src, columns=["_src_cats", "_union_ra", "_union_dec"], glob=False)
         for label, count in placed["_src_cats"].value_counts().iter_rows():
             by_sources[str(label)] += int(count)
         index = _union_index(placed)
@@ -2236,7 +2242,7 @@ def _assemble(plan: UnionPlan) -> dict[str, Any]:
     tiles += _outside_tiles(tiles, count_order, outside, outside_rows)
     route = _tile_router(tiles)
     for src in files:
-        for frame in pl.scan_parquet(src).collect_batches(
+        for frame in pl.scan_parquet(src, glob=False).collect_batches(
             chunk_size=_HUB_BLOCK, engine="streaming"
         ):
             index = _union_index(frame)
@@ -2251,7 +2257,7 @@ def _assemble(plan: UnionPlan) -> dict[str, Any]:
         # A zero-row catalogue still carries a readable schema and HATS metadata.
         stage(hub_parts[0].order, hub_parts[0].pix, _empty_union(plan))
 
-    schemas = {path: pl.read_parquet_schema(path) for paths in pieces.values() for path in paths}
+    schemas = {path: parquet_schema(path) for paths in pieces.values() for path in paths}
     target = _partition_schema(schemas.values(), plan)
     info: list[tuple[int, int, int]] = []
     for (order, pix), paths in sorted(pieces.items()):
@@ -2262,7 +2268,7 @@ def _assemble(plan: UnionPlan) -> dict[str, Any]:
             rows = _parquet_row_count(dest)
         else:
             frames = [
-                pl.scan_parquet(path).select(
+                pl.scan_parquet(path, glob=False).select(
                     pl.col(c).cast(dtype) if c in schemas[path] else pl.lit(None, dtype).alias(c)
                     for c, dtype in target.items()
                 )

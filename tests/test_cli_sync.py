@@ -113,6 +113,18 @@ def test_cli_sync_tap_cold_then_incremental_zero_download(tmp_path, tap_server) 
     assert _rows(cache, tap_server.url).height == 200
 
 
+def test_cli_sync_cache_root_replaces_the_default_root(tmp_path, tap_server, monkeypatch) -> None:
+    """``--cache-root`` leaves the default cache alone; a configured replica still gets a copy."""
+    monkeypatch.setenv("XMATCHER_CACHE_ROOT", str(tmp_path / "default"))
+    cfg = _config_path(tmp_path, tap_server.url)
+    cfg.write_text(cfg.read_text() + f"cache:\n  replica_roots: ['{tmp_path / 'replica'}']\n")
+    argv = ["sync", "probe", "--config", str(cfg), "--cache-root", str(tmp_path / "cache")]
+    assert main(argv) == 0
+    assert _rows(tmp_path / "cache", tap_server.url).height == 200
+    assert _rows(tmp_path / "replica", tap_server.url).height == 200
+    assert not (tmp_path / "default").exists()
+
+
 def test_cli_sync_unknown_catalogue_returns_one(tmp_path, tap_server, capsys) -> None:
     cfg = _config_path(tmp_path, tap_server.url)
     cache = tmp_path / "cache"

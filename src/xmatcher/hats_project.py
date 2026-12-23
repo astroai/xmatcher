@@ -36,7 +36,7 @@ from .hats_properties import (
     write_text_atomic,
 )
 from .healpix import HEALPIX29, ORDER29
-from .io_utils import is_hats_dir, select_columns
+from .io_utils import is_hats_dir, output_path, parquet_schema, select_columns
 from .ray_union import (
     _atomic_write_parquet,
     _catalogue_root,
@@ -56,12 +56,12 @@ logger = logging.getLogger(__name__)
 
 def _read_projected(storage: Any, part_rel: str, columns: Sequence[str]) -> pl.DataFrame:
     if isinstance(storage, LocalStorage):
-        return pl.read_parquet(Path(storage.root) / part_rel, columns=list(columns))
+        return pl.read_parquet(Path(storage.root) / part_rel, columns=list(columns), glob=False)
     tmpdir = Path(tempfile.mkdtemp(prefix="xmatcher-project-"))
     try:
         local = tmpdir / "part.parquet"
         storage.stage_in(part_rel, local)
-        return pl.read_parquet(local, columns=list(columns))
+        return pl.read_parquet(local, columns=list(columns), glob=False)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -75,7 +75,7 @@ def _check_resumed(dest: Path, expected: Mapping[str, Any]) -> None:
     The row count alone would accept a file another projection, or a
     changed source, left behind.
     """
-    found = dict(pl.read_parquet_schema(dest))
+    found = dict(parquet_schema(dest))
     if found != dict(expected):
         raise CrossMatchError(
             f"project-hats resume: {dest} holds {found} but the projection is "
@@ -94,7 +94,10 @@ def _prepare_output(
                 f"project-hats output {out} is not a HATS tree, so it is not replaced; "
                 "write to a new directory"
             )
-        shutil.rmtree(out)
+        if out.is_symlink():  # the link is replaced, never the tree it points to
+            out.unlink()
+        else:
+            shutil.rmtree(out)
     if not out.exists():
         out.mkdir(parents=True, exist_ok=True)
     elif not out.is_dir():
@@ -323,7 +326,7 @@ def project_hats(
             f"it first: xmatcher convert {source.path or source.name} OUT.hats "
             f"[--columns {','.join(columns)}]"
         )
-    out = Path(output).expanduser()
+    out = output_path(output)
     assert_writable(out, "project-hats output")
     # A verified read-only community/local copy is projected in place.
     source = resolve_in_place(source, cache_root=cache_root) or source

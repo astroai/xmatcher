@@ -9,6 +9,7 @@ import polars as pl
 import pytest
 
 from xmatcher.cli import main
+from xmatcher.hats_export import scan_hats
 
 
 @pytest.fixture
@@ -45,28 +46,45 @@ def test_plan_resolves_the_inputs_and_matches_nothing(inputs, tmp_path, capsys):
 
 
 @pytest.mark.parametrize(
-    ("n", "extra"),
+    ("n", "extra", "suffix"),
     [
-        (3, []),
-        (3, ["--union"]),
-        (3, ["--fof"]),
-        (2, ["--keep-rows", "all-from-1", "--matches", "all"]),
-        (2, ["--match-method", "auf"]),
-        (2, ["--diagnostics"]),
+        (3, [], "parquet"),
+        (3, ["--union"], "parquet"),
+        (3, ["--union"], "hats"),
+        (3, ["--fof"], "parquet"),
+        (2, ["--keep-rows", "all-from-1", "--matches", "all"], "parquet"),
+        (2, ["--keep-rows", "all-from-1"], "hats"),
+        (2, ["--keep-rows", "all-sources"], "hats"),
+        (2, ["--match-method", "auf"], "parquet"),
+        (2, ["--diagnostics"], "parquet"),
     ],
 )
-def test_plan_schema_is_the_written_schema(inputs, tmp_path, n, extra):
+def test_plan_schema_is_the_written_schema(inputs, tmp_path, n, extra, suffix):
     argv = ["match", *inputs[:n], *(_THIRD if n == 3 else []), "-r", "2", *extra]
     plan_file = tmp_path / "plan.json"
-    out = tmp_path / "out.parquet"
+    out = tmp_path / f"out.{suffix}"
     assert main([*argv, "-o", str(out), "--plan", "--summary-json", str(plan_file)]) == 0
+    assert not out.exists()
     plan = json.loads(plan_file.read_text())
     assert main([*argv, "-o", str(out), "-q"]) == 0
-    written = [{"name": k, "dtype": str(v)} for k, v in pl.read_parquet(out).schema.items()]
+    scan = scan_hats if suffix == "hats" else pl.scan_parquet
+    schema = scan(out).collect_schema()
+    assert ("_union_ra" in schema) == (suffix == "hats" and extra[-1] != "all-from-1")
+    written = [{"name": k, "dtype": str(v)} for k, v in schema.items()]
     assert plan["output"]["columns"] == written
     assert [item["rows"] for item in plan["inputs"]] == [3, 2, 1][:n]
     assert plan["inputs"][-1]["ra_column"] == ("RAdeg" if n == 3 else "ra")
     assert plan["output"]["exists"] is False
+
+
+@pytest.mark.parametrize("option", ["--columns-1", "--extra-distance-columns"])
+def test_plan_refuses_a_missing_column_as_the_run_does(inputs, capsys, option):
+    argv = ["match", *inputs[:2], option, "nope" if option == "--columns-1" else "nope:0.5"]
+    assert main(argv) == 1
+    refusal = capsys.readouterr().err
+    assert "nope" in refusal and option in refusal
+    assert main([*argv, "--plan"]) == 1
+    assert capsys.readouterr().err == refusal
 
 
 def test_plan_reports_remote_inputs_without_downloading(inputs, monkeypatch, capsys):
@@ -143,6 +161,30 @@ def test_summary_json_counts_rows_without_separations_and_collects_warnings(
     assert any("1 of 2 rows have no position" in text for text in record["warnings"])
 
 
+def test_summary_json_needs_an_existing_directory(inputs, tmp_path, capsys):
+    """Refused before the match, not after it."""
+    out = tmp_path / "out.parquet"
+    for target in (tmp_path, tmp_path / "missing" / "run.json"):
+        with pytest.raises(SystemExit) as exc:
+            main(["match", *inputs[:2], "-o", str(out), "--summary-json", str(target)])
+        assert exc.value.code == 2
+        assert "in a directory that exists" in capsys.readouterr().err
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("dtype", [pl.List(pl.Int64), pl.Array(pl.Float32, 2), pl.Binary])
+def test_standard_output_refuses_a_column_that_csv_cannot_hold(tmp_path, capsys, dtype):
+    table = tmp_path / "vectors.parquet"
+    value = b"x" if dtype == pl.Binary else [1, 2]
+    frame = pl.DataFrame({"ra": [10.0], "dec": [5.0], "v": pl.Series([value], dtype=dtype)})
+    frame.write_parquet(table)
+    assert main(["match", str(table), str(table), "--columns-2", "ra", "-q"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Error: CSV cannot hold column 'v'" in captured.err
+    assert "Traceback" not in captured.err
+
+
 def test_quiet_prints_no_summary_line(inputs, tmp_path, capsys):
     out = tmp_path / "out.parquet"
     assert main(["match", *inputs[:2], "-o", str(out), "-q"]) == 0
@@ -163,6 +205,23 @@ def test_no_clobber_refuses_an_existing_output(inputs, tmp_path, capsys):
     assert "--no-clobber refuses it" in capsys.readouterr().err
     assert main(["match", *inputs[:2], "-o", str(out)]) == 0
     assert out.read_text() != "keep me\n"
+
+
+def test_no_clobber_refuses_an_existing_vospace_node(inputs, monkeypatch, capsys):
+    from xmatcher import io_utils, storage
+
+    class Container:
+        def exists(self, name):
+            return name == "out.parquet"
+
+    monkeypatch.setattr(storage, "open_storage", lambda root: {"vos:me/cat": Container()}[root])
+    written = []
+    monkeypatch.setattr(io_utils, "_write_frame_vospace", lambda _, out, **kw: written.append(out))
+    argv = ["match", *inputs[:2], "--no-clobber", "-q"]
+    assert main([*argv, "-o", "vos:me/cat/out.parquet"]) == 1
+    assert "exists; --no-clobber" in capsys.readouterr().err
+    assert main([*argv, "-o", "vos:me/cat/new.parquet"]) == 0
+    assert written == ["vos:me/cat/new.parquet"]
 
 
 def test_library_option_errors_are_usage_errors(inputs, capsys):

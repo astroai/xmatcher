@@ -6,8 +6,8 @@ Thank you for contributing to `xmatcher`! User-facing installation is in
 ## Development setup
 
 Use [Pixi](https://pixi.sh) for the locked environment. It includes Python
-3.13, conda-forge CPU PyTorch, torchsky, torchfits, HATS, Ray and astroquery.
-The optional `ml` extra adds the machine-learning matchers.
+3.13, conda-forge CPU PyTorch, torchsky, torchfits, HATS, Ray, astroquery,
+scikit-learn and XGBoost.
 
 ```bash
 git clone https://github.com/astroai/xmatcher.git

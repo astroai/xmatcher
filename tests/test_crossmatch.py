@@ -435,8 +435,8 @@ def test_suggest_empty_for_unrelated_input(resolver):
 
 def test_suggest_lowercases_argument(resolver):
     """Catalogues are stored lowercase; the helper should too."""
-    assert "gaia" in resolver.suggest("GAIAESA") or "gaia_esa" in resolver.suggest("GAIAESA")
-    assert "gaia" in resolver.suggest("GaiaEsa") or "gaia_esa" in resolver.suggest("GaiaEsa")
+    assert "gaia" in resolver.suggest("GAIAESA")
+    assert resolver.suggest("GAIAESA") == resolver.suggest("GaiaEsa") == resolver.suggest("gaiaesa")
 
 
 def test_suggest_preserves_original_case_with_mixed_case_pool():
@@ -576,9 +576,7 @@ def test_crossmatch_multi_preserves_first_ra_dec(cm, three_frames):
     """The first catalogue's RA/Dec column names survive un-renamed through the chain."""
     a, b, c = three_frames
     out = cm.crossmatch_multi([a, b, c], radius_arcsec=1.0)
-    # First catalogue's RA/Dec are preserved
-    assert "ra" in out.columns
-    assert "dec" in out.columns
+    assert out.select("ra", "dec").row(0) == a.select("ra", "dec").row(0)
 
 
 # ----------------------------------------------------------- remote-first multi
@@ -961,7 +959,7 @@ def test_fof_match_preserves_primary_columns(fof_frames):
     assert "ra" in out.columns
     assert "dec" in out.columns
     # Cat-2/3 columns should have suffixes when colliding
-    assert "id_2" in out.columns or "id" in out.columns
+    assert {"id_2", "id_3"} <= set(out.columns)
 
 
 def test_fof_match_column_averaging_and_strings():
@@ -1160,6 +1158,33 @@ def test_ray_cluster_is_checked_before_mirroring(monkeypatch, tmp_path, engine):
             engine=engine,
             radius_arcsec=1.5,
         )
+
+
+@pytest.mark.parametrize("engine", ["ray-union", "ray-anchor"])
+def test_ray_output_expands_the_home_directory(monkeypatch, tmp_path, engine):
+    """The engines wrote to a directory named ``~`` in the working directory."""
+    pytest.importorskip("ray")
+    import xmatcher.ray_anchor as ra
+    import xmatcher.ray_cluster as rc
+    import xmatcher.ray_union as ru
+
+    written = []
+    monkeypatch.setattr(rc, "check_target", lambda name: None)
+    for module, name in ((ru, "ray_union_match"), (ra, "ray_anchor_match")):
+        monkeypatch.setattr(module, name, lambda *a, **k: written.append(k["output_file"]))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    run = CrossMatch().union_match if engine == "ray-union" else CrossMatch().anchor_match
+    run(
+        [str(_tiny_hats(tmp_path, "a", 0.0, 0.0)), str(_tiny_hats(tmp_path, "b", 0.0, 0.0))],
+        output_file="~/out.hats",
+        engine=engine,
+        no_sync=True,
+        cache_root=str(tmp_path / "cache"),
+        radius_arcsec=1.5,
+    )
+    assert written == [str(tmp_path / "home" / "out.hats")]
+    assert not (tmp_path / "~").exists()
 
 
 def test_union_match_is_not_an_anchor_join(tmp_path):

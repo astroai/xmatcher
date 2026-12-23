@@ -1,5 +1,7 @@
+import gzip
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -351,8 +353,12 @@ def test_catalogue_options_are_python_keywords_for_any_catalogue():
     [
         (["--ra-column-3", "RA"], "there is no catalogue 3"),
         (["--columns-3", "x"], "there is no catalogue 3"),
-        (["--epoch-1", "soon"], "invalid value"),
+        (["--epoch-1", "soon"], "argument --epoch-1: invalid float value: 'soon'"),
+        (["--epoch-1", "nan"], "'nan' must be a finite number"),
+        (["--default-pos-error-arcsec-2", "-1"], "'-1' must be a finite number of at least 0"),
         (["--ra-column-1"], "expected one argument"),
+        (["--ra-column-1", "--dec-column-1", "DE"], "--ra-column-1: expected one argument"),
+        (["--ra-column", "RA"], "--ra-column needs the number of its catalogue: --ra-column-1"),
     ],
 )
 def test_catalogue_option_usage_errors(argv, message, capsys):
@@ -360,6 +366,38 @@ def test_catalogue_option_usage_errors(argv, message, capsys):
         parse_args(["a.csv", "b.csv", *argv])
     assert exc.value.code == 2
     assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("option", "values"),
+    [
+        ("--hats-split-rows", ["0", "-1", "1.5"]),
+        ("--memory-budget-bytes", ["0"]),
+        ("--task-rows", ["0"]),
+        ("--max-combinations-per-source", ["0"]),
+        ("--read-threads", ["0"]),
+        ("--retries", ["-1", "nan"]),
+        ("--rate-limit-rps", ["-1", "nan"]),
+        ("--chunk-memory-gib", ["0", "nan"]),
+        ("--task-memory-scale", ["-1", "nan"]),
+        ("--fresh-after", ["-1", "nan"]),
+        ("--min-free-gib", ["-1", "nan"]),
+    ],
+)
+def test_a_number_outside_its_range_is_a_usage_error(option, values, capsys):
+    for value in values:
+        with pytest.raises(SystemExit) as exc:
+            parse_args(["a.csv", "b.csv", option, value])
+        assert exc.value.code == 2
+        assert f"argument {option}: " in capsys.readouterr().err
+
+
+def test_a_keyword_that_opens_a_message_is_written_as_its_option():
+    from xmatcher.cli.match import as_options
+
+    assert as_options("retries has no effect here") == "--retries has no effect here"
+    assert as_options("observer must be one of earth") == "--observer-N must be one of earth"
+    assert as_options("Too many matches here") == "Too many matches here"
 
 
 def test_cli_nway_fits_completeness_unless_a_counterpart_fraction_is_given():
@@ -754,7 +792,7 @@ def test_progress_enabled_emits_animated_frames(capfd):
     assert "downloading gaia" in err
     assert "phase: running 42 rows" in err
     # The trailing clean-up write is also expected.
-    assert err.rstrip("\r\033[K") in err or err.endswith("\r\033[K") or "\r\033[K" in err
+    assert err.endswith("\r\033[K")
 
 
 def test_progress_update_replaces_status(capfd):
@@ -841,7 +879,7 @@ def test_cli_completion_bash_emits_script(capsys):
     assert rc == 0
     out = capsys.readouterr().out
     # Header / registration:
-    assert "complete -F _xmatcher xmatcher" in out
+    assert "complete -o filenames -F _xmatcher xmatcher" in out
     assert "_xmatcher()" in out
     # Embedded catalogue list (must include at least one real name):
     assert "_xmatcher_catalogues=" in out
@@ -850,6 +888,48 @@ def test_cli_completion_bash_emits_script(capsys):
     assert f"_xmatcher_subcommands=( {' '.join(xmatcher.cli.COMMANDS)} )" in out
     # compgen against the catalogue var:
     assert 'compgen -W "${_xmatcher_catalogues[*]}"' in out
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_bash_completes_the_options_names_and_files_a_command_takes(tmp_path, capsys):
+    assert main(["completion", "bash"]) == 0
+    script = tmp_path / "xmatcher.bash"
+    script.write_text(capsys.readouterr().out)
+    for name in ("gaia targets.csv", "other.csv"):
+        (tmp_path / name).touch()
+
+    def complete(*words: str) -> list[str]:
+        run = 'source "$0"; COMP_WORDS=("$@"); COMP_CWORD=$(($# - 1)); _xmatcher; '
+        run += 'printf "%s\\n" "${COMPREPLY[@]}"'
+        argv = ["bash", "--norc", "-c", run, str(script), "xmatcher", *words]
+        done = subprocess.run(argv, capture_output=True, text=True, check=True, cwd=tmp_path)
+        assert done.stderr == ""
+        return done.stdout.split("\n")[:-1]
+
+    # Files were never offered, nor any option of a command.
+    assert {"gaia", "gaia_esa", "gaia targets.csv"} <= set(complete("match", "gai"))
+    assert complete("match", "gaia", "oth") == ["other.csv"]
+    assert complete("oth") == ["other.csv"]
+    assert "gaia_esa" in complete("other.csv", "gaia_")  # a match without the word
+    assert complete("match", "a", "b", "--summ") == ["--summary-json"]
+    assert complete("other.csv", "gaia", "--summ") == ["--summary-json"]
+    assert complete("convert", "--hd") == ["--hdu"]
+    assert complete("convert", "--conf") == [""]  # it rejects --config
+    assert complete("list", "--config", "oth") == ["other.csv"]
+    assert complete("discover", "viz") == ["vizier"]
+    assert complete("match", "viz") == [""]  # an endpoint is no catalogue
+    assert complete("completion", "z") == ["zsh"]
+    assert "match" in complete("")
+
+
+def test_completion_offers_only_names_that_resolve():
+    from xmatcher import CatalogueResolver
+    from xmatcher.cli.completion import FALLBACK_CATALOGUES, collect_completion_names
+
+    resolver = CatalogueResolver()
+    catalogues, _ = collect_completion_names(resolver)
+    for name in (*catalogues, *FALLBACK_CATALOGUES):
+        assert resolver.resolve_name(name) in resolver.catalogues_config
 
 
 def test_cli_completion_zsh_emits_script(capsys):
@@ -877,7 +957,11 @@ def test_cli_completion_fish_emits_script(capsys):
     assert "complete -c xmatcher" in out
     assert "gaia" in out, "fish script should embed real catalogue names"
     # All subcommands advertised:
-    assert f"set -l _xmatcher_subcommands {' '.join(xmatcher.cli.COMMANDS)}" in out
+    for name in xmatcher.cli.COMMANDS:
+        assert f"-a '{name}'" in out
+    # The options of a subcommand are its parser's:
+    assert "'_xmatcher_is match (commandline -opc)' -s r -l radius-arcsec -r" in out
+    assert "'_xmatcher_is convert (commandline -opc)' -l config" not in out
     # Fish predicates for each subcommand family:
     assert "_xmatcher_needs_catalogue" in out
     assert "_xmatcher_needs_endpoint" in out
@@ -923,10 +1007,11 @@ def test_cli_completion_falls_back_to_default_catalogues_when_config_missing(mon
     # Fallback list still advertises the common names + a hint to stderr:
     assert "_xmatcher_catalogues=" in out
     assert "gaia" in out
-    assert "complete -F _xmatcher xmatcher" in out
-    assert (
-        "Couldn't load config" in err or "fallback" in err.lower()
-    )  # ----------------------------------------------------------- doctor
+    assert "complete -o filenames -F _xmatcher xmatcher" in out
+    assert "Couldn't load config" in err
+
+
+# ----------------------------------------------------------- doctor
 
 
 def test_cli_doctor_help_lists_options(capsys):
@@ -946,8 +1031,7 @@ def test_cli_doctor_identical_returns_zero(tmp_path, capsys):
     rc = main(["doctor", "--config", _write_doctor_fixture(tmp_path, _BUNDLED_TEXT)])
     assert rc == 0
     out = capsys.readouterr().out
-    assert "matches baseline" in out or "drift" not in out.lower()
-    assert "[ OUTDATED FIELDS ]" in out
+    assert "[ OUTDATED FIELDS ] — none." in out
 
 
 def test_cli_doctor_default_columns_drift_returns_one(tmp_path, capsys):
@@ -962,7 +1046,7 @@ def test_cli_doctor_default_columns_drift_returns_one(tmp_path, capsys):
     assert rc == 1
     out = capsys.readouterr().out
     assert "default_columns" in out
-    assert "user has extra" in out or "bundled added" in out
+    assert "bundled added" in out
 
 
 def test_cli_doctor_raid_dec_rename_returns_one(tmp_path, capsys):
@@ -973,6 +1057,13 @@ def test_cli_doctor_raid_dec_rename_returns_one(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "ra_column" in out
     assert "nsc_noao" in out  # the renamed catalogue
+
+
+def test_cli_doctor_reports_another_epoch_as_outdated(tmp_path, capsys):
+    """A position is moved from its epoch, so an old value changes the matches."""
+    body = _BUNDLED_TEXT.replace("    epoch: 2015.5\n", "    epoch: 2000.0\n", 1)
+    assert main(["doctor", "--config", _write_doctor_fixture(tmp_path, body)]) == 1
+    assert "nsc_noao.epoch" in capsys.readouterr().out
 
 
 def test_cli_doctor_alias_redirect_returns_one(tmp_path, capsys):
@@ -1057,7 +1148,7 @@ def test_cli_doctor_informational_does_not_flip_exit(tmp_path, capsys):
     rc = main(["doctor", "--config", _write_doctor_fixture(tmp_path, body)])
     assert rc == 0
     out = capsys.readouterr().out
-    assert "description" in out or "INFORMATIONAL" in out
+    assert "user:    'Gaia via CDS (custom description)'" in out
 
 
 def test_cli_doctor_no_color_strips_ansi(tmp_path, monkeypatch, capsys):
@@ -1117,6 +1208,10 @@ def test_describe_a_local_file(local_files, capsys):
     assert f"Columns ({len(schema)}):" in out
     assert all(name in out for name in schema)
     assert re.search(r"RA column:\s+ra\n", out) and re.search(r"Format:\s+CSV\n", out)
+    packed = a.with_name("packed.csv.gz")
+    packed.write_bytes(gzip.compress(a.read_bytes()))
+    assert main(["describe", str(packed)]) == 0
+    assert re.search(r"Format:\s+CSV\n", capsys.readouterr().out)
 
 
 def test_a_closed_output_pipe_ends_quietly(tmp_path):

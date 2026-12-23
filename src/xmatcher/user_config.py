@@ -122,6 +122,24 @@ def format_catalogue_yaml(name: str, entry: dict[str, Any], *, indent: int = 2) 
     return "\n".join(pad + line if line else line for line in lines) + "\n"
 
 
+def _check_new_names(name: str, alias: str | None, config: dict[str, Any]) -> None:
+    """Refuse a new catalogue ``name`` or ``alias`` that ``config`` already uses.
+
+    Names and aliases are looked up in any case, so one name for two things
+    makes every command refuse the configuration, and an alias pointed
+    elsewhere changes what existing scripts match.
+    """
+    used = {str(key).casefold(): f"a catalogue ('{key}')" for key in config.get("catalogues") or {}}
+    for key, target in (config.get("catalogue_aliases") or {}).items():
+        used.setdefault(str(key).casefold(), f"an alias of '{target}'")
+    for new, option in ((name, "--name"), (alias, "--alias")):
+        if new is None:
+            continue
+        if taken := used.get(new.casefold()):
+            raise ConfigError(f"'{new}' is already {taken}; choose another {option}.")
+        used[new.casefold()] = "the name of the new catalogue"
+
+
 def append_catalogue_to_user_config(
     name: str,
     entry: dict[str, Any],
@@ -134,6 +152,8 @@ def append_catalogue_to_user_config(
 
     Ensures ``archives`` exist (copied from *archives* or the bundled file)
     so validation succeeds when the user file is loaded alone or as overlay.
+    A name or alias that a catalogue or alias already has, in any case, is a
+    :class:`~xmatcher.exceptions.ConfigError` and nothing is written.
     """
     dest = path or user_config_path()
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -159,8 +179,7 @@ def append_catalogue_to_user_config(
     cats = data.setdefault("catalogues", {})
     if not isinstance(cats, dict):
         raise ConfigError(f"'catalogues' in {dest} must be a mapping.")
-    if name in cats:
-        raise ConfigError(f"Catalogue '{name}' already exists in {dest}.")
+    _check_new_names(name, alias, deep_merge(load_yaml_mapping(bundled_config_path()), data))
     cats[name] = entry
 
     needed_archive = entry.get("archive")

@@ -10,11 +10,12 @@ import polars as pl
 
 from . import capabilities
 from .exceptions import ArchiveUnreachableError, CrossMatchError, TapError
+from .inputs import read_archive_table
 from .io_utils import astropy_table_to_polars
 from .matchers import MatchSpec
 from .results import SEP_COLUMN, result_names
 from .sources import CatalogueSource
-from .tap import execute_tap_query, get_tap_service
+from .tap import execute_tap_query, get_tap_service, shown_url
 
 logger = logging.getLogger(__name__)
 
@@ -27,8 +28,11 @@ def _quote_id(name: str) -> str:
 
 
 def _quote_table(name: str) -> str:
-    """Quote a table name, each part of ``schema.table`` on its own."""
-    return ".".join(_quote_id(part) for part in name.split("."))
+    """Quote a table name, each part of ``schema.table`` on its own.
+
+    A dot in a VizieR id (``J/other/Nat/567.200/table1``) separates no parts.
+    """
+    return ".".join(_quote_id(part) for part in ([name] if "/" in name else name.split(".")))
 
 
 def _select_columns(src: CatalogueSource, requested: list[str] | None) -> str:
@@ -150,7 +154,7 @@ def download_from_tap(
         )
     service = get_tap_service(src.tap_url, auth_session=auth_session)
     if progress_cb is not None:
-        progress_cb(f"connecting to {src.tap_url}")
+        progress_cb(f"connecting to {shown_url(src.tap_url)}")
     try:
         table = execute_tap_query(service, query, maxrec=maxrec, progress_cb=progress_cb)
     except ArchiveUnreachableError as exc:
@@ -164,7 +168,13 @@ def download_from_tap(
             )
         raise TapError(f"{exc}{hint}") from exc
     logger.info("Downloaded %d rows from %s.", len(table), src.name)
-    return astropy_table_to_polars(table)
+    frame = read_archive_table(src, table)
+    if ra is not None and _uses_box_cone(src.tap_url):
+        # The box holds more than the cone that was asked for.
+        from .crossmatch import _cone_filter_frame  # noqa: PLC0415 - avoid an import cycle
+
+        frame = _cone_filter_frame(frame, src.ra_column, src.dec_column, ra, dec, radius_deg)
+    return frame
 
 
 def other_archives(src: CatalogueSource) -> str:

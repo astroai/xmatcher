@@ -22,8 +22,6 @@ import importlib.util
 import logging
 import math
 import os
-import shutil
-import tempfile
 import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
@@ -40,7 +38,7 @@ from .astro_utils import (
     sky_extent,
 )
 from .exceptions import CrossMatchError, InputError, OptionError
-from .inputs import number
+from .inputs import column_names, number
 from .matchers import (
     _local_match,
     _positioned,
@@ -55,7 +53,6 @@ from .request import (
     MATCH_OPTIONS,
     MatchRequest,
     MatchSpec,
-    _parse_columns,
     check_match_params,
     check_split_rows,
     takes_match_options,
@@ -75,7 +72,6 @@ logger = logging.getLogger(__name__)
 
 # Defaults shared with the CLI for the engine='ray-union' route (mirror + plan).
 DEFAULT_SYNC_RATE_LIMIT = 1.0
-DEFAULT_MIN_FREE_GB = 10.0
 DEFAULT_SYNC_WORKERS = 8
 DEFAULT_HATS_THRESHOLD = 100_000
 DEFAULT_RADIUS_ARCSEC = 1.0
@@ -156,7 +152,7 @@ def _check_ray_output(output_file: str | Path, engine: str) -> None:
             f"engine='{engine}' writes a HATS directory, not a {suffix} file: name the output "
             "'<name>.hats', then turn it into one file with `xmatcher convert`."
         )
-    if not str(output_file).startswith("vos:") and Path(output_file).is_file():
+    if not str(output_file).startswith("vos:") and io_utils.output_path(output_file).is_file():
         raise InputError(
             f"Output '{output_file}' is a file, and engine='{engine}' writes a HATS directory: "
             "choose another output."
@@ -195,7 +191,7 @@ def _check_sources(
             )
     if output_file is None or str(output_file).startswith("vos:"):
         return
-    out = Path(output_file).expanduser()
+    out = io_utils.output_path(output_file)
     for number_, src in enumerate(sources, start=1):
         if src.path is not None and out.exists() and src.path.exists() and out.samefile(src.path):
             raise OptionError(
@@ -342,21 +338,31 @@ _MAX_PROPER_MOTION_ARCSEC_YR = 10.4
 _MAX_PARALLAX_ARCSEC = 0.8
 
 
+def _epochs_move_pairs(src: CatalogueSource, spec: MatchSpec) -> bool:
+    """Whether the epochs of ``src`` change how far apart a match finds its pairs."""
+    return spec.pairwise_epochs or (
+        spec.target_epoch is not None and bool(src.pm_ra_column and src.pm_dec_column)
+    )
+
+
 def _motion_halo_arcsec(
     remote: CatalogueSource, local: CatalogueSource, local_frame, spec: MatchSpec
 ) -> float:
     """How far a local-remote pair can drift apart over the epochs a match compares.
 
     The epochs are ``target_epoch`` and each side's catalogue ``epoch`` or,
-    for the local side, the range of its ``epoch_column``. A remote catalogue
-    that dates each row stands for its declared ``epoch``, which
-    :func:`_check_remote_epochs` verifies on the rows downloaded. A remote
-    that dates each row with no declared epoch, or a moving side with no
-    epoch, needs an explicit region.
+    for the local side, the range of its ``epoch_column``; at a target epoch,
+    those of a side without proper motions do not count, as it stands still.
+    A remote catalogue that dates each row stands for its declared ``epoch``,
+    which :func:`_check_remote_epochs` verifies on the rows downloaded. A
+    remote that dates each row with no declared epoch, or a moving side with
+    no epoch, needs an explicit region.
     """
     epochs = [] if spec.target_epoch is None else [float(spec.target_epoch)]
     moving = 0
     for src, frame in ((remote, None), (local, local_frame)):
+        if not _epochs_move_pairs(src, spec):
+            continue
         if src.pm_ra_column and src.pm_dec_column:
             moving += 1
         if src.epoch_column and frame is not None and src is local:
@@ -686,7 +692,7 @@ def _try_mirrored_cone(
         first_files = next((files for _, _, files in partitions if files), None)
         if first_files is None:
             return None
-        schema = set(pl.scan_parquet(first_files[0]).collect_schema().names())
+        schema = set(io_utils.parquet_schema(first_files[0]).names())
         want = set(columns) if columns else schema
         if not want.issubset(schema):
             return None
@@ -704,9 +710,9 @@ def _try_mirrored_cone(
             if _angsep_deg(cen_ra, cen_dec, ra, dec) > radius_deg + _pixel_diagonal_deg(order, pix):
                 continue
             if files:
-                lazy_parts.append(pl.scan_parquet(files))
+                lazy_parts.append(pl.scan_parquet(files, glob=False))
         if not lazy_parts:
-            return pl.scan_parquet(first_files).head(0).collect()
+            return pl.scan_parquet(first_files, glob=False).head(0).collect()
         frame = pl.concat(lazy_parts, how="vertical").collect()
         out = _cone_filter_frame(frame, ra_col, dec_col, ra, dec, radius_deg)
         logger.info(
@@ -778,8 +784,6 @@ class CrossMatch:
         self.stilts_java_opts = java_opts or stilts_config.get("java_opts")
         self.stilts_tmpdir = tmpdir or stilts_config.get("tmpdir")
         self.last_spill_stats: dict[str, int] | None = None
-        self.last_ray_union_plan: Any = None
-        self.last_ray_anchor_plan: Any = None
         logger.info("CrossMatch initialised from %s", self.catalogues.config_file)
 
     def _auth_session(self, src: CatalogueSource) -> Any | None:
@@ -1109,6 +1113,9 @@ class CrossMatch:
         This is a distributed HATS pipeline: inputs are mirrored on demand and
         the output is a HATS directory.  It requires an output path.
         """
+        engine = str(params.get("engine") or "auto").lower()
+        if engine not in ("auto", "ray-anchor"):
+            raise OptionError(f"anchor_match runs with engine='ray-anchor', not {engine!r}.")
         check_match_params(
             params, method="anchor_match", n_catalogues=len(catalogues), output_file=output_file
         )
@@ -1523,15 +1530,17 @@ class CrossMatch:
             sources, "ray-union", lambda src, side: ray_union.union_columns(src, side, spec)
         )
         ray_cluster.check_target("ray-union")
-        from .storage import all_cache_roots, assert_headroom, assert_writable, community_roots
+        from .storage import (
+            all_cache_roots,
+            assert_headroom,
+            assert_writable,
+            community_roots,
+            min_free_gib,
+        )
 
         cache_cfg = self.catalogues.cache_config()
-        roots = all_cache_roots(cache_cfg)
+        roots = all_cache_roots(cache_cfg, params.get("cache_root"))
         read_roots = community_roots(cache_cfg)
-        if params.get("cache_root"):
-            # an explicit --cache-root wins the primary slot; configured
-            # replicas still ride along as fallback copies.
-            roots = [params["cache_root"], *(r for r in roots if r != params["cache_root"])]
         cache_root = roots[0]
         rate_limit_rps = params.get("rate_limit_rps")
         rate_limit = float(
@@ -1541,44 +1550,17 @@ class CrossMatch:
         )
         sync_workers = params.get("sync_workers")
         workers = int(sync_workers if sync_workers is not None else DEFAULT_SYNC_WORKERS)
-        min_free = float(
-            params.get("min_free_gib")
-            or os.environ.get("XMATCHER_MIN_FREE_GIB")
-            or cache_cfg.get("min_free_gib")
-            or DEFAULT_MIN_FREE_GB
-        )
+        min_free = min_free_gib(params.get("min_free_gib"), cache_cfg)
         # Fail-fast headroom: a multi-day run must not die at 95% into a full disk.
         assert_headroom(cache_root, min_free, f"cache root '{cache_root}'")
-        # A vos: output has no POSIX path: the engine writes a local staging
-        # dir (any existing remote tree is pulled back first, so resume and
-        # reruns continue where they left off) and the tree is uploaded on
-        # success.
-        out_text = str(output_file)
-        vos_out = out_text.startswith("vos:")
-        if vos_out:
-            from .mirror import _copy_tree_files
-            from .storage import LocalStorage, open_storage
+        out_text = os.path.expanduser(str(output_file))
+        staged = None
+        if out_text.startswith("vos:"):
+            from .vos_output import StagedTree  # noqa: PLC0415
 
-            vos_root, _, _name = out_text.rpartition("/")
-            if not vos_root or not _name:
-                raise CrossMatchError(
-                    f"Invalid vos: output '{output_file}' (need a container and a name)."
-                )
-            vos_storage = open_storage(vos_root)
-            # Ray workers write the staged tree, so it must sit where they
-            # read their inputs (the shared cache root), never in the
-            # driver's own TMPDIR, which other pods cannot see.
-            staging_parent = Path(cache_root) / ".vos-staging"
-            staging_parent.mkdir(parents=True, exist_ok=True)
-            staging = Path(tempfile.mkdtemp(prefix="xmatcher-union-vos-", dir=staging_parent))
-            out_dir = staging / _name
-            if vos_storage.list(""):
-                try:
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    _copy_tree_files(vos_storage, LocalStorage(str(staging)), "")
-                    logger.info("staged existing vos: output from %s to %s", vos_root, out_dir)
-                except Exception as exc:  # noqa: BLE001 - best-effort pre-stage
-                    logger.warning("could not pre-stage existing vos: output: %s", exc)
+            staged = StagedTree(out_text, cache_root)
+            staged.fetch()
+            out_dir = staged.path
             engine_output = str(out_dir)
         else:
             out_dir = Path(out_text)
@@ -1654,16 +1636,13 @@ class CrossMatch:
                     require_motion=bool(params.get("require_motion")),
                     task_memory_scale=params.get("task_memory_scale"),
                 )
-                self.last_ray_union_plan = ray_union.last_plan()  # for tests / doctor
-                if vos_out:
-                    _copy_tree_files(LocalStorage(str(staging)), vos_storage, "")
-                    logger.info("uploaded union output to %s", out_text)
-                    _append_run("vos_uploaded", output=out_text)
-                    shutil.rmtree(staging, ignore_errors=True)
                 _append_run("done", attempt=attempt)
+                if staged is not None:
+                    staged.upload()
                 return None
             except Exception as exc:  # noqa: BLE001
-                if attempt > retries:
+                # A wrong option or input fails again however often it is tried.
+                if attempt > retries or isinstance(exc, (OptionError, InputError)):
                     _append_run("failed", attempt=attempt, error=str(exc))
                     raise
                 delay = min(10.0 * 2 ** (attempt - 1), 300.0)
@@ -1699,8 +1678,8 @@ class CrossMatch:
         match_method = features["match_method"]
         if str(output_file).startswith("vos:"):
             raise OptionError(
-                "engine='ray-anchor' currently writes a local HATS directory; "
-                "stage it to VOSpace with `xmatcher sync` afterwards."
+                "engine='ray-anchor' writes a local HATS directory: name one, then copy it to "
+                "VOSpace, e.g. with vcp."
             )
 
         from . import ray_anchor, ray_cluster
@@ -1727,13 +1706,17 @@ class CrossMatch:
         )
         if importlib.util.find_spec("ray") is not None:
             ray_cluster.check_target("ray-anchor")
-        from .storage import all_cache_roots, assert_headroom, assert_writable, community_roots
+        from .storage import (
+            all_cache_roots,
+            assert_headroom,
+            assert_writable,
+            community_roots,
+            min_free_gib,
+        )
 
         cache_cfg = self.catalogues.cache_config()
-        roots = all_cache_roots(cache_cfg)
+        roots = all_cache_roots(cache_cfg, params.get("cache_root"))
         read_roots = community_roots(cache_cfg)
-        if params.get("cache_root"):
-            roots = [params["cache_root"], *(r for r in roots if r != params["cache_root"])]
         cache_root = roots[0]
         rate_limit_rps = params.get("rate_limit_rps")
         rate_limit = float(
@@ -1743,14 +1726,9 @@ class CrossMatch:
         )
         sync_workers = params.get("sync_workers")
         workers = int(sync_workers if sync_workers is not None else DEFAULT_SYNC_WORKERS)
-        min_free = float(
-            params.get("min_free_gib")
-            or os.environ.get("XMATCHER_MIN_FREE_GIB")
-            or cache_cfg.get("min_free_gib")
-            or DEFAULT_MIN_FREE_GB
-        )
+        min_free = min_free_gib(params.get("min_free_gib"), cache_cfg)
         assert_headroom(cache_root, min_free, f"cache root '{cache_root}'")
-        out_dir = Path(str(output_file))
+        out_dir = io_utils.output_path(output_file)
         assert_writable(out_dir, "output directory", cache_cfg)
         out_dir.mkdir(parents=True, exist_ok=True)
         assert_headroom(str(out_dir.parent), min_free, f"output directory '{out_dir.parent}'")
@@ -1786,7 +1764,6 @@ class CrossMatch:
             read_threads=params.get("read_threads"),
             task_memory_scale=params.get("task_memory_scale"),
         )
-        self.last_ray_anchor_plan = ray_anchor.last_plan()
 
     def _multi_match_impl(
         self,
@@ -1878,6 +1855,8 @@ class CrossMatch:
                         stilts=self._stilts_settings(),
                     )
                     return None
+                if not (left.is_local and right.is_local):
+                    capabilities.require("non-local", {"memory_budget": True})
             else:
                 capabilities.require("sequential", {"memory_budget": True})
 
@@ -1930,7 +1909,7 @@ class CrossMatch:
         )
 
         columns = [
-            _parse_columns(params.get(f"columns_{i}"), f"columns_{i}")
+            column_names(params.get(f"columns_{i}"), f"columns_{i}")
             for i in range(1, len(sources) + 1)
         ]
         keep_all = union_match or req.spec.keep_rows == "all-sources"
@@ -2116,7 +2095,7 @@ class CrossMatch:
             catalogues,
             output_file,
             radius_arcsec=radius_arcsec,
-            same_band_columns=list(prior_columns or []),
+            same_band_columns=column_names(prior_columns, "prior_columns") or [],
             matches=params.get("matches") or "all",
             keep_unmatched=False,
             score_column=PMATCH_COLUMN,
@@ -2365,7 +2344,7 @@ class CrossMatch:
             "tmpdir": self.stilts_tmpdir,
         }
 
-    def match_route(self, req: MatchRequest, src1: CatalogueSource, src2: CatalogueSource) -> str:
+    def _match_route(self, req: MatchRequest, src1: CatalogueSource, src2: CatalogueSource) -> str:
         """The path :meth:`crossmatch_request` takes for ``req`` on the resolved sources.
 
         ``"spill"`` (bounded-memory local match), ``"hats-native"``,
@@ -2635,7 +2614,6 @@ class CrossMatch:
         by_region = dict(zip(wanted, downloads, strict=True))
         parts = [by_region[i] if part is None else part for i, part in enumerate(found)]
         downloaded = parts[0] if len(parts) == 1 else _merge_cones(parts, src, regions)
-        moves = req.spec.target_epoch is not None or req.spec.pairwise_epochs
-        if moves and None in explicit:
+        if None in explicit and _epochs_move_pairs(src, req.spec):
             _check_remote_epochs(downloaded, src)
         return downloaded

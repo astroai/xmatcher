@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import numpy as np
 import polars as pl
-import pytest
 
 from xmatcher.matchers import MatchSpec, _local_match, _torchsky_match
 from xmatcher.sources import CatalogueSource
@@ -66,7 +65,6 @@ def test_fast_skyerr_clamp_survives_corrupt_sigma():
 
 
 def test_torchsky_skyerr_clamp_survives_corrupt_sigma():
-    pytest.importorskip("torchsky")
     left, right, left_src, right_src = _frames()
     spec = MatchSpec(
         match_method="scaled-positional-errors",

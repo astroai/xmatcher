@@ -9,8 +9,9 @@ import numpy as np
 import polars as pl
 import pytest
 
-from xmatcher import CatalogueResolver, CrossMatch, MatchRequest, SideOverrides
-from xmatcher.exceptions import InputError
+from xmatcher import CatalogueResolver, CrossMatch, MatchRequest, SideOverrides, write_frame
+from xmatcher.exceptions import InputError, OptionError
+from xmatcher.matchers import MatchSpec
 from xmatcher.options import SIDE_SOURCE_OPTIONS
 
 
@@ -169,7 +170,7 @@ def test_tap_identifiers_resolve_configured_archives_and_their_credentials(monke
         "get_table_schema",
         lambda url, table, auth_session=None: {
             "columns_count": 3,
-            "columns": ["objid", "ra", "dec"],
+            "columns": pl.DataFrame({"column_name": ["objid", "ra", "dec"], "unit": [None] * 3}),
             "ra_column": "ra",
             "dec_column": "dec",
             "id_column": "objid",
@@ -189,3 +190,111 @@ def test_crossmatch_closes_its_archive_sessions(monkeypatch):
     with CrossMatch() as cm:
         monkeypatch.setattr(cm.catalogues.auth_config, "close", lambda: closed.append(True))
     assert closed == [True]
+
+
+def test_an_unknown_engine_is_refused_before_the_inputs_are_read():
+    with pytest.raises(OptionError, match="engine must be one of auto, fast.*got 'bogus'"):
+        CrossMatch().crossmatch("missing-1.csv", "missing-2.csv", radius_arcsec=1, engine="bogus")
+    assert MatchRequest.from_params("a", "b", radius_arcsec=1, engine="FAST").engine == "fast"
+    assert MatchRequest.from_params("a", "b", radius_arcsec=1, engine=None).engine == "auto"
+
+
+def test_a_multi_catalogue_match_refuses_an_engine_it_does_not_run(tmp_path):
+    with pytest.raises(OptionError, match="engine must be one of auto, fast.*got 'bogus'"):
+        CrossMatch().union_match(["missing-1.csv", "missing-2.csv"], engine="bogus")
+    with pytest.raises(
+        OptionError, match="anchor_match runs with engine='ray-anchor', not 'stilts'"
+    ):
+        CrossMatch().anchor_match(["a.hats", "b.hats"], tmp_path / "out.hats", engine="stilts")
+
+
+def test_column_lists_are_names_and_switches_are_booleans():
+    """``prior_columns="mag"`` was read as three columns, and ``"false"`` as true."""
+    spec = MatchRequest.from_params("a", "b", radius_arcsec=1, prior_columns="mag, g").spec
+    assert spec.prior_columns == ["mag", "g"]
+    assert MatchSpec(match_method="ml", ml_color_columns="g").ml_color_columns == ["g"]  # type: ignore[arg-type]
+    for switch in ("id_join", "no_sync", "pm_prior", "require_motion"):
+        with pytest.raises(OptionError, match=f"{switch} must be a boolean, got 'false'"):
+            MatchRequest.from_params("a", "b", radius_arcsec=1, **{switch: "false"})
+
+
+@pytest.mark.parametrize("engine", ["fast", "stilts", "ray"])
+def test_an_id_join_refuses_a_positional_engine(engine):
+    with pytest.raises(OptionError, match=f"engine='{engine}' has no effect with id_join"):
+        MatchRequest.from_params("a", "b", id_join=True, engine=engine)
+    assert MatchRequest.from_params("a", "b", id_join=True, engine="auto").id_join
+
+
+@pytest.mark.parametrize("rows", [0, -5])
+def test_hats_split_rows_is_a_row_count(tmp_path, rows):
+    frame = pl.DataFrame({"ra": [1.0], "dec": [2.0]})
+    out = tmp_path / "out.hats"
+    with pytest.raises(OptionError, match="hats_split_rows must be at least 1"):
+        CrossMatch().crossmatch(frame, frame, out, radius_arcsec=1, hats_split_rows=rows)
+    assert not out.exists()
+
+
+def test_a_union_refuses_a_memory_budget_it_cannot_apply(tmp_path):
+    frame = pl.DataFrame({"ra": [1.0, 2.0], "dec": [2.0, 3.0]})
+    write_frame(frame, tmp_path / "a.hats")
+    write_frame(frame, tmp_path / "b.hats")
+    inputs, out = [tmp_path / "a.hats", tmp_path / "b.hats"], tmp_path / "out.parquet"
+    with pytest.raises(OptionError, match="HATS or remote inputs cannot honor memory_budget_bytes"):
+        CrossMatch().union_match(inputs, out, radius_arcsec=1, memory_budget_bytes=4096)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("dec", [0.0, 30.0], ids=["pairs", "no-pair"])
+@pytest.mark.parametrize("route", ["memory", "union", "id_join", "hats", "budget"])
+def test_a_wrong_filter_is_an_error_whether_or_not_a_pair_is_found(tmp_path, route, dec):
+    """It was checked on the pairs only, so a typing error gave an empty result."""
+    left = pl.DataFrame({"key": [1, 2], "ra": [10.0, 20.0], "dec": [0.0, 1.0]})
+    right = left.with_columns(pl.col("dec") + dec, pl.col("key") + int(dec))
+    condition, matcher = {"post_match_filter": "nope > 1"}, CrossMatch()
+    with pytest.raises(
+        OptionError, match=r"unable to find column \"nope\". The columns are: "
+    ) as e:
+        if route == "memory":
+            matcher.crossmatch(left, right, radius_arcsec=1, keep_rows="unmatched-1", **condition)
+        elif route == "union":
+            matcher.union_match([left, right], radius_arcsec=1, **condition)
+        elif route == "id_join":
+            keys = {"id_column_1": "key", "id_column_2": "key"}
+            matcher.crossmatch(left, right, id_join=True, **keys, **condition)
+        elif route == "hats":
+            write_frame(left, tmp_path / "a.hats")
+            write_frame(right, tmp_path / "b.hats")
+            matcher.crossmatch(
+                tmp_path / "a.hats", tmp_path / "b.hats", radius_arcsec=1, **condition
+            )
+        else:
+            left.write_parquet(tmp_path / "a.parquet")
+            right.write_parquet(tmp_path / "b.parquet")
+            matcher.crossmatch(
+                tmp_path / "a.parquet",
+                tmp_path / "b.parquet",
+                tmp_path / "out.parquet",
+                radius_arcsec=1,
+                memory_budget_bytes=10**7,
+                **condition,
+            )
+    assert "_row" not in str(e.value) and "valid columns" not in str(e.value)
+
+
+@pytest.mark.parametrize("dec", [0.0, 30.0], ids=["pairs", "no-pair"])
+@pytest.mark.parametrize(
+    "options, needs",
+    [
+        ({"probabilistic": True}, "probabilistic=True needs"),
+        ({"prior_columns": ["mag"]}, "prior_columns need"),
+        (
+            {"match_method": "likelihood-ratio", "lr_magnitude_column": "mag"},
+            "match_method='likelihood-ratio' needs",
+        ),
+    ],
+)
+def test_a_probability_needs_positional_errors_whether_or_not_a_pair_is_found(options, needs, dec):
+    left = pl.DataFrame({"ra": [10.0, 20.0], "dec": [0.0, 1.0], "mag": [15.0, 16.0]})
+    right = left.with_columns(pl.col("dec") + dec)
+    with pytest.raises(OptionError, match=f"^{needs} the positional errors of both catalogues"):
+        CrossMatch().crossmatch(left, right, radius_arcsec=1, **options)

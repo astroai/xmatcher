@@ -66,7 +66,7 @@ from .hats_properties import (
 )
 from .healpix import HEALPIX29, healpix29, wrapped_ra
 from .inputs import check_units
-from .io_utils import FITS_SUFFIXES, file_suffix, fits_units
+from .io_utils import FITS_SUFFIXES, file_suffix, fits_units, output_path
 from .sources import CatalogueSource
 
 logger = logging.getLogger(__name__)
@@ -259,14 +259,24 @@ def _open_source(
         missing = [c for c in names if c not in schema.names]
         if missing:
             raise InputError(f"Columns {missing} are not in the HATS catalogue {root}.")
+        known = set(schema.names) | drop | {HEALPIX29}
         schema = pa.schema([schema.field(n) for n in names])
 
         def hats_batches(subset: Sequence[str] | None = None) -> Iterator[pa.RecordBatch]:
+            wanted = pa.schema([schema.field(name) for name in subset or names])
             for f in files:
                 with reading_partitions([f]):
-                    yield from pq.ParquetFile(f).iter_batches(
-                        batch_size=batch_rows, columns=list(subset or names)
-                    )
+                    part = pq.ParquetFile(f)
+                    found = part.schema_arrow
+                    if problem := _partition_problem(
+                        found, wanted, set(found.names) - known if cols is None else set()
+                    ):
+                        raise InputError(
+                            f"{f.relative_to(root)} differs from the first partition of the HATS "
+                            f"catalogue {root}: {problem}. 'xmatcher qa-hats' lists every such file."
+                        )
+                    for batch in part.iter_batches(batch_size=batch_rows, columns=wanted.names):
+                        yield _conform(batch, wanted)
 
         return _Source("hats", schema, hats_batches, props)
     if fmt == "csv":
@@ -287,6 +297,24 @@ def _open_source(
     raise InputError(f"Unsupported input format {fmt!r}.")
 
 
+def _partition_problem(found: pa.Schema, wanted: pa.Schema, extra: set[str]) -> str | None:
+    """Why a partition file cannot be read with the columns ``wanted``, if it cannot."""
+    if missing := [name for name in wanted.names if name not in found.names]:
+        return f"it lacks the columns {missing}"
+    if extra:
+        return f"only it has the columns {sorted(extra)}"
+    for field in wanted:
+        t = found.field(field.name).type
+        # The one cast that Arrow does without an error when it loses digits.
+        if (
+            pa.types.is_floating(t)
+            and pa.types.is_floating(field.type)
+            and t.bit_width > field.type.bit_width
+        ):
+            return f"its column {field.name!r} is {t}, not {field.type}"
+    return None
+
+
 def _conform(batch: pa.RecordBatch, schema: pa.Schema) -> pa.RecordBatch:
     """Cast a batch to the source's first schema (null-typed batches, int widths)."""
     if batch.schema.equals(schema, check_metadata=False):
@@ -303,11 +331,12 @@ def _as_text(t: pa.DataType) -> bool:
         or pa.types.is_date(t)
         or pa.types.is_time(t)
         or pa.types.is_timestamp(t)
+        or pa.types.is_string_view(t)
     )
 
 
 def _text(col: pa.Array) -> pa.Array:
-    """A date, time or categorical column as strings (ISO 8601, times in UTC)."""
+    """A column of :func:`_as_text` types as strings (ISO 8601, times in UTC)."""
     if pa.types.is_timestamp(col.type):
         col = pc.strftime(col.cast(pa.timestamp(col.type.unit)), format="%Y-%m-%dT%H:%M:%S")
     return col.cast(pa.string())
@@ -343,7 +372,13 @@ def format_problem(fmt: str, schema: pa.Schema) -> str | None:
         return _fits_problem(schema)
     for field in schema if fmt == "csv" else ():
         t = field.type
-        if pa.types.is_nested(t) or pa.types.is_binary(t) or pa.types.is_large_binary(t):
+        if (
+            pa.types.is_nested(t)
+            or pa.types.is_binary(t)
+            or pa.types.is_large_binary(t)
+            or pa.types.is_binary_view(t)
+            or pa.types.is_duration(t)
+        ):
             return (
                 f"CSV cannot hold column {field.name!r} of type {field.type}; drop the column "
                 "or write Parquet."
@@ -585,16 +620,15 @@ class _FitsTableWriter:
 
 
 def _radec(batch: pa.RecordBatch, ra: str, dec: str) -> tuple[np.ndarray, np.ndarray]:
-    try:
-        r, d = (
-            batch.column(name).cast(pa.float64()).to_numpy(zero_copy_only=False)
-            for name in (ra, dec)
-        )
-    except (pa.ArrowInvalid, pa.ArrowNotImplementedError) as exc:
+    columns = batch.column(ra), batch.column(dec)
+    # A HATS tree stores its positions as numbers: text is refused even when it spells some.
+    if not all(pa.types.is_integer(c.type) or pa.types.is_floating(c.type) for c in columns):
         raise InputError(
-            f"The coordinates ({ra}, {dec}) are not numbers in decimal degrees; convert "
-            "sexagesimal text first, e.g. with astropy.coordinates.SkyCoord."
-        ) from exc
+            f"The coordinates ({ra}, {dec}) are not numbers in decimal degrees but "
+            f"{columns[0].type} and {columns[1].type}; convert sexagesimal text first, e.g. "
+            "with astropy.coordinates.SkyCoord."
+        )
+    r, d = (c.cast(pa.float64()).to_numpy(zero_copy_only=False) for c in columns)
     bad = ~(np.isfinite(r) & np.isfinite(d) & (np.abs(d) <= 90.0))
     if bad.any():
         raise InputError(
@@ -658,14 +692,31 @@ def _write_hats(
             without_index,
             source.props,
         )
+
+    def indexed() -> Iterator[tuple[pa.RecordBatch, np.ndarray]]:
+        """Each batch as it is stored, its RA in [0, 360), and the order-29 cells of its rows.
+
+        The cells are those of the stored positions: wrapping a 32-bit RA rounds it, which
+        can move a row to the next cell.
+        """
+        index = source.schema.get_field_index(ra)
+        field = source.schema.field(index)
+        for batch in source.batches():
+            if batch.num_rows == 0:
+                continue
+            batch = _conform(batch, source.schema)
+            r, d = _radec(batch, ra, dec)
+            values = batch.column(index).to_numpy(zero_copy_only=False)
+            if (wrapped := wrapped_ra(values)) is not values:
+                batch = batch.set_column(index, field, pa.array(wrapped, type=field.type))
+                r = wrapped.astype(np.float64)
+            yield batch, healpix29(r, d)
+
     shift29 = 2 * (29 - max_order)
     # Pass 1: rows per cell at max_order.
     counts: dict[int, int] = {}
-    for batch in source.batches():
-        if batch.num_rows == 0:
-            continue
-        h = healpix29(*_radec(batch, ra, dec)) >> shift29
-        cells, n = np.unique(h, return_counts=True)
+    for _, h29 in indexed():
+        cells, n = np.unique(h29 >> shift29, return_counts=True)
         for c, k in zip(cells.tolist(), n.tolist(), strict=True):
             counts[c] = counts.get(c, 0) + k
     leaves = _tiling(counts, max_order, max_rows)
@@ -678,7 +729,8 @@ def _write_hats(
     dataset.mkdir(parents=True)
     spill = Path(tempfile.mkdtemp(prefix=".spill-", dir=out))
     try:
-        # Pass 2: route rows to their leaf, spilling to Arrow IPC files.
+        # Pass 2: route rows to their leaf, spilling to Arrow IPC streams (the file format
+        # refuses a categorical column whose batches have different categories).
         buffers: dict[int, list[pa.RecordBatch]] = {}
         buffered = 0
         nflush = 0
@@ -686,23 +738,14 @@ def _write_hats(
         def flush() -> None:
             nonlocal buffered, nflush
             for leaf, parts in buffers.items():
-                with ipc.new_file(spill / f"{leaf}.{nflush}.arrow", out_schema) as w:
+                with ipc.new_stream(spill / f"{leaf}.{nflush}.arrow", out_schema) as w:
                     for part in parts:
                         w.write_batch(part)
             buffers.clear()
             buffered = 0
             nflush += 1
 
-        for batch in source.batches():
-            if batch.num_rows == 0:
-                continue
-            batch = _conform(batch, source.schema)
-            h29 = healpix29(*_radec(batch, ra, dec))
-            index = batch.schema.get_field_index(ra)
-            values = batch.column(index).to_numpy(zero_copy_only=False)
-            if (wrapped := wrapped_ra(values)) is not values:
-                field = source.schema.field(index)
-                batch = batch.set_column(index, field, pa.array(wrapped, type=field.type))
+        for batch, h29 in indexed():
             leaf = np.searchsorted(starts, h29 >> shift29, side="right") - 1
             full = pa.RecordBatch.from_arrays(
                 [*batch.columns, pa.array(h29, pa.int64())], schema=out_schema
@@ -721,8 +764,8 @@ def _write_hats(
         for i, (order, pix) in enumerate(leaves):
             parts = list(buffers.get(i, []))
             for f in sorted(spill.glob(f"{i}.*.arrow"), key=lambda q: int(q.suffixes[0][1:])):
-                with ipc.open_file(f) as r:
-                    parts.extend(r.get_batch(k) for k in range(r.num_record_batches))
+                with pa.OSFile(str(f)) as stream, ipc.open_stream(stream) as r:
+                    parts.extend(r)
             table = pa.Table.from_batches(parts, schema=out_schema)
             table = table.take(pc.sort_indices(table, [(HEALPIX29, "ascending")]))
             dest = dataset / partition_rel(order, pix)
@@ -750,6 +793,12 @@ def _write_hats(
 # ---------------------------------------------------------------- driver
 
 
+def _kept_units(schema: pa.Schema) -> dict[str, str]:
+    """The FITS units (``TUNIT``) kept with the columns of a table converted from FITS."""
+    units = {f.name: (f.metadata or {}).get(b"fits_tunit", b"").decode() for f in schema}
+    return {name: unit for name, unit in units.items() if unit}
+
+
 def _position_columns(source: _Source, ra: str | None, dec: str | None) -> tuple[str, str]:
     """The RA and Dec columns of a HATS output: the given ones, else the source's own."""
     names = source.schema.names
@@ -771,8 +820,9 @@ def _position_columns(source: _Source, ra: str | None, dec: str | None) -> tuple
 def _fits_columns(source: _Source) -> list[_FitsColumn]:
     """The stored form of every column of a FITS output, in one pass over the source.
 
-    A string column takes its width from the source FITS ``TFORM`` or from its
-    longest value.  An integer column gets a null value (``TNULL``) only when
+    A string column takes its width from the ``TFORM`` of a FITS source, else from its
+    longest value (a Parquet file made from FITS keeps the ``TFORM``, but its rows may
+    have changed since).  An integer column gets a null value (``TNULL``) only when
     it holds nulls: its type's minimum, or its maximum, whichever no value
     uses, so a real value is never read back as null; the types stored with an
     offset are widened first (:data:`_FITS_NULLABLE`).
@@ -784,7 +834,7 @@ def _fits_columns(source: _Source) -> list[_FitsColumn]:
         element, _ = _element_type(field.type)
         form = (field.metadata or {}).get(b"fits_tform", b"").decode()
         if _is_string(element):
-            if element == field.type and form.endswith("A"):
+            if source.fmt == "fits" and element == field.type and form.endswith("A"):
                 widths[field.name] = int(form[:-1] or 1)
             else:
                 pending.append(field.name)
@@ -952,7 +1002,7 @@ def convert(
             raise OptionError(
                 f"epoch must be a Julian year in {first:g}-{last:g}, such as 2016.0; got {epoch!r}."
             )
-    src_p, dst_p = Path(src).expanduser(), Path(dst).expanduser()
+    src_p, dst_p = Path(src).expanduser(), output_path(dst)
     if not src_p.exists():
         raise InputError(f"Input '{src}' does not exist.")
     src_fmt = detect_format(src_p)
@@ -983,11 +1033,26 @@ def convert(
             raise OptionError(
                 f"{names[0]} is an option of a {wanted.upper()} {side}, and '{path}' is {fmt}."
             )
+    if (
+        src_fmt == "parquet"
+        and dst_fmt in ("parquet", "hats")
+        and src_p.is_dir()
+        and src_p.resolve() in dst_p.resolve().parents
+    ):
+        raise InputError(
+            f"Output '{dst}' is inside the input directory '{src}', whose Parquet files are all "
+            "read as one catalogue; write it elsewhere."
+        )
     if dst_p.exists() or dst_p.is_symlink():
         if not overwrite:
             raise InputError(f"Output '{dst}' exists; pass overwrite=True to replace it.")
         if dst_p.resolve() == src_p.resolve():
             raise InputError("Input and output are the same path.")
+        if not dst_p.is_symlink() and dst_p.resolve() in src_p.resolve().parents:
+            raise InputError(
+                f"Input '{src}' is inside the output directory '{dst}', which would be replaced; "
+                "choose another output."
+            )
         if other := _other_file(dst_p):
             raise InputError(
                 f"Output directory '{dst}' also holds '{other}', which is not part of a "
@@ -1030,7 +1095,9 @@ def convert(
                     is_local=True,
                     ra_column=ra,
                     dec_column=dec,
-                    column_units=fits_units(src_p, hdu) if src_fmt == "fits" else {},
+                    column_units=fits_units(src_p, hdu)
+                    if src_fmt == "fits"
+                    else _kept_units(source.schema),
                 )
             )
             tmp.mkdir(parents=True)

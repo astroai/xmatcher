@@ -34,6 +34,9 @@ logger = logging.getLogger(__name__)
 
 # The largest angular radius on the sphere (180 degrees).
 _MAX_RADIUS_ARCSEC = 648_000.0
+# The least radius to search with: a pair without positional errors has a limit of
+# 0, and torchsky puts coincident sources up to about 1e-11 arcsec apart.
+_MIN_RADIUS_ARCSEC = 1e-9
 
 
 def _first_occurrence_indices(sorted_array: np.ndarray) -> np.ndarray:
@@ -50,8 +53,8 @@ def _first_occurrence_indices(sorted_array: np.ndarray) -> np.ndarray:
 
 def _positional_error_arrays(
     df: pl.DataFrame, src: CatalogueSource
-) -> tuple[np.ndarray, np.ndarray]:
-    """The declared RA/Dec errors in arcsec.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The declared RA/Dec errors in arcsec, and the rows that have none.
 
     A missing (null, NaN) or negative error is the catalogue's default error,
     and an error without one.
@@ -67,9 +70,8 @@ def _positional_error_arrays(
         if default is None:
             raise InputError(
                 f"'{src.name}': {int(bad.sum())} of {bad.size} rows have no usable positional "
-                f"error in {src.ra_err_column}/{src.dec_err_column} (first at row "
-                f"{int(np.flatnonzero(bad)[0])}). Set default_pos_error_arcsec for them, or "
-                "remove them.",
+                f"error in {src.ra_err_column}/{src.dec_err_column} (first {_at(df, src, bad)}). "
+                "Set default_pos_error_arcsec for them, or remove them.",
                 source=src.name,
             )
         logger.info(
@@ -80,7 +82,15 @@ def _positional_error_arrays(
             default,
         )
         ra_err[bad] = dec_err[bad] = default
-    return ra_err, dec_err
+    return ra_err, dec_err, bad
+
+
+def _at(df: pl.DataFrame, src: CatalogueSource, bad: np.ndarray) -> str:
+    """The position of the first ``bad`` row: ``df`` may be a part of the catalogue."""
+    first = df[int(np.flatnonzero(bad)[0])]
+    return (
+        f"at {src.ra_column}={first[src.ra_column][0]}, {src.dec_column}={first[src.dec_column][0]}"
+    )
 
 
 def _default_pos_error(src: CatalogueSource) -> float | None:
@@ -124,8 +134,7 @@ def _pos_sigma_arcsec(df: pl.DataFrame, src: CatalogueSource) -> np.ndarray | No
         if bad.any():
             raise CrossMatchError(
                 f"Catalogue '{src.name}' has {int(bad.sum())} of {sigma.size} rows with a "
-                f"non-finite or negative positional uncertainty (first at row "
-                f"{int(np.flatnonzero(bad)[0])})."
+                f"non-finite or negative positional uncertainty (first {_at(df, src, bad)})."
             )
     return sigma
 
@@ -140,7 +149,7 @@ def _pos_sigma_values(df: pl.DataFrame, src: CatalogueSource) -> np.ndarray | No
         sigma = df[_EPOCH_SIGMA].to_numpy().astype(float)
         return np.hypot(sigma, drift) if drift is not None else sigma
     if src.ra_err_column in df.columns and src.dec_err_column in df.columns:
-        ra_e, de_e = _positional_error_arrays(df, src)
+        ra_e, de_e, _missing = _positional_error_arrays(df, src)
         sigma = np.sqrt(ra_e**2 + de_e**2)
         if floor is not None:
             sigma = np.maximum(sigma, floor)
@@ -191,7 +200,7 @@ def _pos_covariance(
 
     result = None
     if src.ra_err_column in df.columns and src.dec_err_column in df.columns:
-        ra_e, de_e = _positional_error_arrays(df, src)
+        ra_e, de_e, missing = _positional_error_arrays(df, src)
         sigma_sq_ra = ra_e**2
         sigma_sq_dec = de_e**2
         if floor is not None:
@@ -202,7 +211,8 @@ def _pos_covariance(
             sigma_sq_ra = sigma_sq_ra + drift_sq
             sigma_sq_dec = sigma_sq_dec + drift_sq
         if src.corr_column and src.corr_column in df.columns:
-            rho = df[src.corr_column].to_numpy().astype(float)
+            rho = df[src.corr_column].cast(pl.Float64).to_numpy(writable=True)
+            rho[missing] = 0.0  # the default error is that of a circle
             bad = ~np.isfinite(rho) | (np.abs(rho) > 1.0)
             if bad.any():
                 row = int(np.flatnonzero(bad)[0])
@@ -338,6 +348,18 @@ def _ts_tensor(values: np.ndarray):
     return torch.from_numpy(a if a.flags.writeable else a.copy())
 
 
+def _exact_zeros(
+    seps: np.ndarray, l_ra: np.ndarray, l_dec: np.ndarray, r_ra: np.ndarray, r_dec: np.ndarray
+) -> np.ndarray:
+    """``seps`` of the aligned pairs, 0 where both positions are the same numbers.
+
+    torchsky's arcs carry about 1e-11 arcsec of rounding. Over a pair's error
+    limit that would rank coincident duplicates by their errors, and reject a
+    coincident pair without errors.
+    """
+    return np.where((l_ra == r_ra) & (l_dec == r_dec), 0.0, seps)
+
+
 class _SkySearch:
     """Exact sky candidate search on the right rows (torchsky zone index).
 
@@ -365,7 +387,9 @@ class _SkySearch:
         rj = res.right_index.numpy().astype(np.int64)
         sep = res.separation_arcsec.numpy().astype(float)
         order = np.lexsort((rj, li))
-        return li[order], rj[order], sep[order]
+        li, rj, sep = li[order], rj[order], sep[order]
+        r_ra, r_dec = self._r_ra.numpy(), self._r_dec.numpy()
+        return li, rj, _exact_zeros(sep, l_ra[li], l_dec[li], r_ra[rj], r_dec[rj])
 
     def count(self, l_ra: np.ndarray, l_dec: np.ndarray, radius_arcsec: float) -> np.ndarray:
         """Number of right rows within ``radius_arcsec`` of each left row."""

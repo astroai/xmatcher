@@ -33,6 +33,7 @@ from .release_io import (
     off_sky,
     publish_directory,
     read_manifest,
+    scan_table,
     strictly_sorted,
     table_digest,
     verify_table,
@@ -89,9 +90,9 @@ def write_candidate_release(
     on rows whose reference epoch differs. Raw positions remain in the source
     inventory. No probability or adopted physical identity is manufactured.
     """
-    from .observations import source_inventory, validate_source_inventory
+    from .observations import check_epochs, source_inventory, validate_source_inventory
 
-    output = Path(directory)
+    output = Path(directory).expanduser()
     if not sources or any(not source.is_local for source in sources):
         raise ReleaseError("sources must contain local CatalogueSource inputs")
     if any(source.frame.lower() != "icrs" for source in sources):
@@ -169,9 +170,10 @@ def write_candidate_release(
                 ],
             ).sink_parquet(hashed, engine="streaming")
             validate_source_inventory(hashed)
-            inventories.append(pl.scan_parquet(hashed).select(*_INVENTORY_SCHEMA))
+            check_epochs(source, hashed)
+            inventories.append(scan_table(hashed).select(*_INVENTORY_SCHEMA))
             path = scratch / f"input-{index}.parquet"
-            pl.scan_parquet(hashed).select(
+            scan_table(hashed).select(
                 "source_id",
                 "release_namespace",
                 "ra_deg",
@@ -214,7 +216,7 @@ def write_candidate_release(
             )
             statistics.append(match_to_output(request, left, right, resumable=False))
             pair_path = scratch / f"pairs-{index}.parquet"
-            pl.scan_parquet(raw_path).select(
+            scan_table(raw_path).select(
                 "source_id",
                 pl.col("source_id_2").alias("candidate_id"),
                 pl.col("release_namespace").alias("source_namespace"),
@@ -224,14 +226,14 @@ def write_candidate_release(
             ).sink_parquet(pair_path, engine="streaming")
             pair_paths.append(pair_path)
         pairs = (
-            pl.concat([pl.scan_parquet(path) for path in pair_paths])
+            pl.concat([scan_table(path) for path in pair_paths])
             if pair_paths
             else pl.LazyFrame(schema=_PAIR_SCHEMA)
         )
         pairs.sort("source_id", "candidate_id").sink_parquet(
             temporary / "candidates.parquet", engine="streaming"
         )
-        pairs = pl.scan_parquet(temporary / "candidates.parquet")
+        pairs = scan_table(temporary / "candidates.parquet")
         endpoints = (
             pl.concat(
                 [pairs.select("source_id"), pairs.select(pl.col("candidate_id").alias("source_id"))]
@@ -245,7 +247,7 @@ def write_candidate_release(
         files = {
             name: {
                 "content": table_digest(temporary / name, omit=_OUTSIDE_IDENTITY[name]),
-                "rows": pl.scan_parquet(temporary / name)
+                "rows": scan_table(temporary / name)
                 .select(pl.len())
                 .collect(engine="streaming")
                 .item(),
@@ -374,7 +376,7 @@ def verify_candidate_release(directory: str | Path) -> dict:
     epoch. Without a target epoch every separation is recomputed. Raises
     :class:`~xmatcher.releases.release_io.ReleaseError`.
     """
-    root = Path(directory)
+    root = Path(directory).expanduser()
     manifest = read_manifest(root, _SCHEMA, _MANIFEST_KEYS, "candidate release")
     files = manifest["files"]
     if (
@@ -409,8 +411,8 @@ def verify_candidate_release(directory: str | Path) -> dict:
             "candidates.parquet must be sorted by (source_id, candidate_id), each pair present once"
         )
     sources, pairs = (
-        pl.scan_parquet(root / "sources.parquet"),
-        pl.scan_parquet(root / "candidates.parquet"),
+        scan_table(root / "sources.parquet"),
+        scan_table(root / "candidates.parquet"),
     )
     if count_rows(sources, pl.col("native_id").is_null() | pl.col("native_id_type").is_null()):
         raise ReleaseError("candidate release source has no native ID")
@@ -546,6 +548,8 @@ def normalize_candidate_hypotheses(
             raise ReleaseError(
                 "namespaced pairs require complete namespace columns and inventory namespaces"
             )
+        if count_rows(inventory, pl.col("release_namespace").is_null()):
+            raise ReleaseError("inventory release_namespace must not be null")
         target_in_inventory = (
             inventory.select((pl.col("release_namespace") == candidate_namespace).any())
             .collect(engine="streaming")
@@ -650,7 +654,7 @@ def normalize_candidate_hypotheses(
     ):
         raise ReleaseError("duplicate candidate hypothesis")
     no_match = inventory.with_columns(
-        pl.lit(None, dtype=pl.String).alias("candidate_id"),
+        pl.lit(None, dtype=pairs.collect_schema()["candidate_id"]).alias("candidate_id"),
         pl.lit(no_match_log_weight, dtype=pl.Float64).alias("log_weight"),
     )
     alternatives = pl.concat([pairs, no_match]).with_columns(

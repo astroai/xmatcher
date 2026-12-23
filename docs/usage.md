@@ -59,13 +59,16 @@ How values are read, the same in a match and in `xmatcher convert`:
 
 - **CSV and TSV**: a column's type is the narrowest that holds every value of
   the file. Integers written with leading zeros (`00123`) are identifiers and
-  stay strings. Spaces around a value are ignored. Lines that start with `#`
-  are skipped above the header; below it they are refused, since they would be
-  read as rows.
+  stay strings. In a file written with spaces after its separators, column
+  names included (`id, ra, dec`), the spaces around the names and values are
+  ignored; under a plain header they are part of the values. Comment lines that
+  start with `#` are refused, above the header and below it: remove them first.
 - **FITS**: an undefined logical value is null, not false.
-- **Units**: positions in radians or hours, or positional errors in another
-  unit than `pos_err_units`, are refused when a FITS table, an astropy table or
-  a Parquet file converted from one declares them.
+- **Units**: a FITS table, an astropy table and a Parquet file converted from
+  one declare the units of their columns. Positional errors are read in the
+  declared unit; a different `pos_err_units` wins, with a warning. Positions not
+  in degrees, proper motions not in mas/yr, parallaxes not in mas and radial
+  velocities not in km/s are refused.
 - **HATS output**: right ascensions are written in [0, 360), and the
   `_healpix_29` index is computed from the positions of the tree itself.
 
@@ -97,8 +100,10 @@ pairs = cm.crossmatch("catalog_a.parquet", "catalog_b.csv")
 close = pairs.filter(pl.col("sep_arcsec") < 0.5).select("ra", "dec", "phot_g_mean_mag")
 ```
 
-Every positional result carries a great-circle `sep_arcsec` column. Columns of
-the second catalogue that collide with the first take a `_2` suffix.
+Every positional match of two catalogues carries a great-circle `sep_arcsec`
+column; with three or more, `sep_arcsec_2`, `sep_arcsec_3`, … hold each later
+catalogue's separation. Columns of the second catalogue that collide with the
+first take a `_2` suffix.
 
 A single-file output (`.parquet`, `.csv`, `.tsv`, FITS) is written to a
 temporary file beside it and renamed into place, so an interrupted write leaves
@@ -169,10 +174,11 @@ locally. The region is one cone enclosing the local catalogue plus the match
 radius; when that cone is wider than 1° and up to 32 cones around groups of
 local sources cover less than half its area, each group is downloaded
 separately, four at a time, and every remote row is kept once. A sparse all-sky
-target list therefore no longer downloads the whole sky. If the remote catalogue has been
-mirrored with `xmatcher sync` and the mirror holds every requested column, the
-cones are read from the mirror instead. A remote HATS catalogue without a
-local copy is an error that names `xmatcher sync` and `--engine ray-union`.
+target list therefore does not download the whole sky. If the remote catalogue
+has been mirrored with `xmatcher sync` and the mirror holds every requested
+column, the cones are read from the mirror instead. A remote HATS catalogue
+without a local copy is an error that names `xmatcher sync` and
+`--engine ray-union`.
 
 ```bash
 # Gaia DR3 within the footprint of my_sources.csv
@@ -190,20 +196,6 @@ inner joins (`matched`), automatic engine selection, and no explicit region, ID
 join, post-filter, N-D feature, column projection, target epoch or
 probabilistic/photometric scoring. Other requests download a region and match
 locally.
-
-#### Archive credentials
-
-Public tables need no account. For the tables of an account, set the archive's
-user name and password in the environment; `match`, `sync`, `discover`,
-`search` and `adopt` then send them (HTTP basic authentication) to that
-archive's own TAP host and nowhere else:
-
-| Archive | Variables |
-|---|---|
-| NOIRLab Astro Data Lab | `XMATCHER_NOAO_DATALAB_USER`, `XMATCHER_NOAO_DATALAB_PASSWORD` |
-| CDS VizieR | `XMATCHER_CDS_USER`, `XMATCHER_CDS_PASSWORD` |
-| ESA Gaia | `XMATCHER_ESA_GAIA_USER`, `XMATCHER_ESA_GAIA_PASSWORD` |
-| CADC | `XMATCHER_CADC_USER`, `XMATCHER_CADC_PASSWORD` |
 
 The same-endpoint join returns each table's `default_columns`, or every column
 its `TAP_SCHEMA` lists when it has none, like a local match. Every TAP and
@@ -238,6 +230,20 @@ required when:
   local catalogue to derive a region from);
 - an epoch match involves a remote catalogue that dates each row and declares
   no epoch, or a catalogue with proper motions and no epoch.
+
+#### Archive credentials
+
+Public tables need no account. For the tables of an account, set the archive's
+user name and password in the environment; `match`, `sync`, `discover`,
+`search` and `adopt` then send them (HTTP basic authentication) to that
+archive's own TAP host and nowhere else:
+
+| Archive | Variables |
+|---|---|
+| NOIRLab Astro Data Lab | `XMATCHER_NOAO_DATALAB_USER`, `XMATCHER_NOAO_DATALAB_PASSWORD` |
+| CDS VizieR | `XMATCHER_CDS_USER`, `XMATCHER_CDS_PASSWORD` |
+| ESA Gaia | `XMATCHER_ESA_GAIA_USER`, `XMATCHER_ESA_GAIA_PASSWORD` |
+| CADC | `XMATCHER_CADC_USER`, `XMATCHER_CADC_PASSWORD` |
 
 ### Pre-computed crossmatch tables
 
@@ -279,8 +285,9 @@ xmatcher discover noirlab
 # Column schema of one table, with a suggested YAML snippet
 xmatcher discover noirlab --schema nsc_dr2.object
 
-# Probe a table and append it to ~/.config/xmatcher/xmatcher.yaml
-xmatcher adopt vizier II/349/ps1 --name ps1
+# Probe a table and append it to ~/.config/xmatcher/xmatcher.yaml, under a
+# name that `xmatcher list --aliases` does not show yet
+xmatcher adopt noirlab ls_dr9.tractor --name legacy_dr9
 ```
 
 `xmatcher adopt --dry-run` prints the YAML snippet without writing it.
@@ -423,8 +430,8 @@ Accepted keys are `ra_column`, `dec_column`, `id_column`, `ra_err_column`,
 `deg`), `default_pos_error_arcsec`, `epoch`, `epoch_column`, `epoch_unit`
 (`jyear`, `jd` or `mjd`), `observer` (`barycentric` or `earth`),
 `pm_ra_column`, `pm_dec_column`, `parallax_column`, `radial_velocity_column`,
-`frame` and `lr_magnitude_column` (on the CLI with dashes, plus `columns` for
-catalogues 1 and 2). They override YAML metadata and auto-detection for that
+`frame`, `columns` (the columns to keep) and `lr_magnitude_column`, on the CLI
+with dashes. They override YAML metadata and auto-detection for that
 catalogue only. In the Python multi-catalogue methods (`crossmatch_multi`,
 `union_match`, `fof_match`) the same keys are keyword arguments with a
 catalogue suffix, e.g. `ra_err_column_3="e_ra"`.
@@ -547,6 +554,24 @@ req = MatchRequest(
 )
 result = cm.crossmatch_request(req)
 ```
+
+The same match on the command line:
+
+```bash
+xmatcher match historical_survey_1995.csv gaia_dr3.parquet -r 1.0 --target-epoch 2016.0 \
+    --epoch-1 1995.0 --pm-ra-column-1 pmra --pm-dec-column-1 pmdec \
+    --epoch-2 2016.0 --pm-ra-column-2 pmra --pm-dec-column-2 pmdec -o matches.parquet
+```
+
+The entries of `gaia` and `gaia_dr4` declare their epoch and motions; a file
+does not. When its motion columns are not named, even if they are called `pmra`
+and `pmdec`, it is not moved: `xmatcher` warns, and the match misses fast stars.
+
+To use positional errors as well, choose `error-ellipse`: it needs only the
+error columns of §B and C. `scaled-positional-errors` at a target epoch is an
+error unless every catalogue that moves declares its full five-parameter
+covariance (`astrometric_covariance_columns`, in Python or YAML), as the entries
+of `gaia_esa` and `gaia_noirlab` do.
 
 Rows away from the target epoch need a known reference epoch (`epoch` or a
 per-row `epoch_column`) and finite proper motions, unless the `pm_prior` model
@@ -885,6 +910,27 @@ spec = MatchSpec(
 )
 ```
 
+### K. How likely is a chance match? (`diagnostics`)
+
+`diagnostics=True` (CLI `--diagnostics`) adds four columns to each pair:
+`n_within` (the candidates of its primary), `second_sep_arcsec` (the separation
+of the nearest other candidate), `shared_right_count` (the primaries that admit
+the same counterpart) and `chance_match_prob` (the probability that an unrelated
+source lies this close, from the density around the primary).
+
+```python
+pairs = cm.crossmatch("survey_a.parquet", "survey_b.parquet", radius_arcsec=1.0, diagnostics=True)
+clean = pairs.filter(
+    (pl.col("n_within") == 1)
+    & (pl.col("shared_right_count") == 1)
+    & (pl.col("chance_match_prob") < 0.01)
+)
+```
+
+`xmatcher qa-match pairs.parquet --radius-arcsec 1` summarises them for a
+result file. They are for in-memory matches of two catalogues
+([algorithms §4](algorithms.md#4-score-columns)).
+
 ---
 
 ## 5. Relational joins & multi-catalogue chains
@@ -1093,7 +1139,8 @@ the largest move of the partition's rows and of any right row: one streaming
 pass over each HATS tree measures these motion halos (and reports rows that
 cannot move, once); a local right catalogue is moved first and sharded by its
 moved positions. Each task moves its rows to the target epoch and matches them
-as the in-memory engines do, so the result is the global match's, row for row.
+as the in-memory engines do, so the result has the global match's rows. Left
+rows without a counterpart follow the pairs of their partition.
 
 Every join type and `matches` mode runs as partition tasks: `unique` and
 `mutual` reduce the pairs of every partition on the driver, and the outer
@@ -1102,7 +1149,9 @@ supported. Requests that need whole-catalogue statistics (the scoring
 matchers, priors, probabilistic scoring, extra-distance columns,
 diagnostics) or per-pair epochs, a non-HATS left input and RING-ordered
 trees run one global match of the materialised catalogues instead, which
-needs O(N) memory; the reason is logged. The driver also holds the result,
+needs O(N) memory; the reason is logged. For a non-HATS left input only the
+right partitions in its reach are read, unless the join keeps unmatched right
+rows. The driver also holds the result,
 and a local right catalogue, in memory: HATS partitioning bounds the
 matching work per task, not the whole run.
 
@@ -1112,8 +1161,8 @@ matching work per task, not the whole run.
 full-outer union to a HATS directory. It supports `angular-separation`,
 `scaled-positional-errors`, and `error-ellipse`; it rejects region-limited
 requests and unsupported filters, ID joins, scoring options, and extra columns.
-Compressed interval planning handles mixed HATS orders and RING ordering, and
-distributed tasks apply measured per-source uncertainty or epoch-motion halos.
+Compressed interval planning handles mixed HATS orders and RING ordering.
+`radius_arcsec` bounds every pair, whatever the positional errors.
 With `target_epoch`, planning reads each moving partition's propagation columns
 (as Ray tasks) to bound its largest move, which widens only that partition's
 reach. Rows that cannot move follow the alignment rules of
@@ -1181,6 +1230,10 @@ run whose largest reservation no worker can hold stops before any task starts.
 `resume.state` records per-task wall time and peak memory (`task_stats`) and a
 final summary (`qa`: rows by `_src_cats`, matched rows, and how many sources
 have several rows, `ambiguous_centre_rows`).
+
+Ray workers write files, so a `vos:` output is built in the shared cache
+(`.vos-staging`) and copied to VOSpace when it is complete. A failed run leaves
+its finished chunks there, and the same command continues from them.
 
 Resume state records the matching options and input partitions. A rerun with
 the same fingerprint reuses completed chunks, including empty ones. Use a

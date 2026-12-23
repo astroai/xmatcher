@@ -33,10 +33,13 @@ from .common import (
     Progress,
     add_global_options,
     bounded_float,
+    finite_float,
     guarded,
     load_crossmatch,
     make_console,
     new_parser,
+    non_negative_float,
+    non_negative_int,
     positive_int,
     reword_options,
     setup_logging,
@@ -49,11 +52,13 @@ if TYPE_CHECKING:
     from ..crossmatch import CrossMatch
 
 #: The per-catalogue settings, ``--KEY-N VALUE`` on the command line and
-#: ``KEY_N`` in Python, with the caster applied to the value.  ``columns`` is
+#: ``KEY_N`` in Python, with the argparse type of the value.  ``columns`` is
 #: the column selection; ``lr_magnitude_column`` is a secondary catalogue's
 #: magnitude for ``--match-method likelihood-ratio``.
 CATALOGUE_OPTIONS: dict[str, Callable[[str], object]] = {
     **{name: cast for name, cast in SIDE_SOURCE_OPTIONS.items() if cast is not None},
+    "epoch": finite_float,
+    "default_pos_error_arcsec": non_negative_float,
     "columns": str,
     "lr_magnitude_column": str,
 }
@@ -127,7 +132,7 @@ def _catalogue_options_full() -> str:
         "Set a column or property of catalogue N (1, 2, 3, ...) with --KEY-N VALUE,\n"
         "the Python keyword KEY_N with dashes (--ra-column-3 is ra_column_3). KEY:\n"
         + textwrap.fill(keys, width=76, initial_indent="  ", subsequent_indent="  ")
-        + "\n--columns-N (columns read from catalogue N) applies to catalogues 1 and 2.\n"
+        + "\n--columns-N selects the columns read from catalogue N (not from a HATS input).\n"
         "epoch-unit is jyear, jd or mjd; observer is barycentric or earth.\n"
         "Example: --ra-err-column-1 ra_err --pos-err-units-1 mas"
     )
@@ -154,6 +159,7 @@ def split_catalogue_options(
     """
     rest: list[str] = []
     options: dict[tuple[str, int], object] = {}
+    known = parser._option_string_actions
     tokens = list(argv)
     i = 0
     while i < len(tokens):
@@ -164,22 +170,23 @@ def split_catalogue_options(
         flag, eq, inline = token.partition("=")
         found = catalogue_option(flag) if flag.startswith("--") else None
         if found is None:
+            if flag not in known and flag.startswith("--") and catalogue_option(f"{flag}-1"):
+                parser.error(f"{flag} needs the number of its catalogue: {flag}-1, {flag}-2, ...")
             rest.append(token)
             i += 1
             continue
         if eq:
             raw = inline
             i += 1
-        elif i + 1 < len(tokens):
+        elif i + 1 < len(tokens) and not tokens[i + 1].startswith("--"):
             raw = tokens[i + 1]
             i += 2
         else:
             parser.error(f"argument {flag}: expected one argument")
-        key, n = found
         try:
-            options[found] = CATALOGUE_OPTIONS[key](raw)
-        except ValueError:
-            parser.error(f"argument {flag}: invalid value {raw!r}")
+            options[found] = CATALOGUE_OPTIONS[found[0]](raw)
+        except argparse.ArgumentTypeError as exc:
+            parser.error(f"argument {flag}: {exc}")
     return rest, options
 
 
@@ -541,13 +548,13 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     g_storage.add_argument(
         "--hats-split-rows",
         metavar="ROWS",
-        type=int,
+        type=positive_int,
         default=100_000,
         help=more("Subdivide a HEALPix cell above this row count when writing HATS."),
     )
     g_storage.add_argument(
         "--memory-budget-bytes",
-        type=int,
+        type=positive_int,
         help=more(
             "Memory budget in bytes for matching two local CSV or Parquet catalogues. "
             "Above this size, matching uses temporary files."
@@ -584,7 +591,7 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_ray.add_argument(
         "--rate-limit-rps",
-        type=float,
+        type=non_negative_float,
         help=more("Requests/sec rate limit for mirroring remote catalogues (default 1.0)."),
     )
     g_ray.add_argument(
@@ -596,18 +603,18 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_ray.add_argument(
         "--task-rows",
-        type=int,
+        type=positive_int,
         help=more("Target rows per Ray chunk task (default 2,000,000)."),
     )
     g_ray.add_argument(
         "--max-combinations-per-source",
         metavar="COUNT",
-        type=int,
+        type=positive_int,
         help=more("Maximum counterpart combinations per source with ray-union (default 10,000)."),
     )
     g_ray.add_argument(
         "--chunk-memory-gib",
-        type=float,
+        type=bounded_float(0.0, math.inf, low_open=True),
         help=more(
             "Largest estimated task memory in GiB: input pools and one output block, "
             "from the column types (default 8.0)."
@@ -631,12 +638,12 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_ray.add_argument(
         "--read-threads",
-        type=int,
+        type=positive_int,
         help=more("engine=ray-anchor: partition files read concurrently per task (default 8)."),
     )
     g_ray.add_argument(
         "--task-memory-scale",
-        type=float,
+        type=non_negative_float,
         help=more(
             "engine=ray-union and ray-anchor: reserve this multiple of each task's estimated peak "
             "memory as Ray memory (default 1.0; 0 schedules by CPU only)."
@@ -644,7 +651,7 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_ray.add_argument(
         "--retries",
-        type=int,
+        type=non_negative_int,
         default=0,
         help=more(
             "Driver-level retries for the distributed union: on failure, re-run "
@@ -654,7 +661,7 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     )
     g_ray.add_argument(
         "--fresh-after",
-        type=float,
+        type=non_negative_float,
         help=more(
             "Skip the mirror change-probe for copies fully synced within this many "
             "days (default: always probe)."
@@ -663,7 +670,7 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     g_ray.add_argument(
         "--min-free-gib",
         metavar="GIB",
-        type=float,
+        type=non_negative_float,
         help=more(
             "Fail fast when the cache root or output filesystem has less free space "
             "than this many GiB (default 10.0; env XMATCHER_MIN_FREE_GIB overrides)."
@@ -807,7 +814,7 @@ def _output_frame(output_file: str) -> pl.LazyFrame | None:
     """The written output, read lazily (``None`` when it is not a local file or tree)."""
     from .. import io_utils  # noqa: PLC0415 - keeps --help light
 
-    path = Path(output_file).expanduser()
+    path = io_utils.output_path(output_file)
     if path.is_dir() and io_utils.is_hats_dir(path):
         from ..hats_export import scan_hats  # noqa: PLC0415
 
@@ -823,16 +830,33 @@ def _print_csv(frame: pl.DataFrame) -> None:
     In blocks through Python: polars reports a closed pipe as a plain
     ``OSError``, which cannot be told from a failed write.
     """
+    from ..convert import format_problem  # noqa: PLC0415 - keeps --help light
+
+    problem = format_problem("csv", frame.head(0).to_arrow().schema)
+    if problem is not None:
+        raise InputError(problem)
     sys.stdout.write(frame.head(0).write_csv())
     for block in frame.iter_slices(50_000):
         sys.stdout.write(block.write_csv(include_header=False))
 
 
+def _output_exists(output_file: str) -> bool:
+    """Whether a file, a tree or a VOSpace node stands at ``output_file``."""
+    if not output_file.startswith("vos:"):
+        from ..io_utils import output_path  # noqa: PLC0415 - keeps --help light
+
+        return output_path(output_file).exists()
+    from ..storage import open_storage  # noqa: PLC0415 - keeps --help light
+
+    root, _, name = output_file.rstrip("/").rpartition("/")
+    return open_storage(root).exists(name)
+
+
 def _output_rows(output_file: str) -> int | None:
     """The rows of the written output (``None`` when it is not a local file or tree)."""
-    from ..io_utils import count_rows  # noqa: PLC0415 - keeps --help light
+    from ..io_utils import count_rows, output_path  # noqa: PLC0415 - keeps --help light
 
-    path = Path(output_file).expanduser()
+    path = output_path(output_file)
     return count_rows(path) if path.exists() else None
 
 
@@ -900,7 +924,7 @@ def _execute(
             print_plan(plan, console)
         return EXIT_OK
 
-    if args.no_clobber and args.output_file and Path(args.output_file).expanduser().exists():
+    if args.no_clobber and args.output_file and _output_exists(args.output_file):
         console.error(f"Error: {args.output_file} exists; --no-clobber refuses to replace it.")
         return EXIT_FAILURE
 
@@ -970,6 +994,10 @@ def parse_args(
         parser.error(f"{' and '.join(outputs)} are different outputs; choose one")
     if args.summary_json and args.summary_json != "-":
         summary = Path(args.summary_json).expanduser().resolve()
+        if summary.is_dir() or not summary.parent.is_dir():
+            parser.error(
+                f"--summary-json {args.summary_json} is not a file in a directory that exists"
+            )
         for what, name in (("-o", args.output_file), *(("the input", c) for c in args.catalogues)):
             if name and Path(name).expanduser().resolve() == summary:
                 parser.error(f"--summary-json would replace {what} {name}")

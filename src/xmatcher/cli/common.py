@@ -343,7 +343,10 @@ def setup_logging(verbose: int, *, reword: Callable[[str], str] = str) -> None:
 
 def bounded_float(low: float, high: float, *, low_open: bool = False) -> Callable[[str], float]:
     """Argparse type: a finite float in ``[low, high]`` (``(low, high]`` if *low_open*)."""
-    interval = f"{'(' if low_open else '['}{low:g}, {high:g}]"
+    if math.isinf(high):
+        wanted = f"a finite number {'above' if low_open else 'of at least'} {low:g}"
+    else:
+        wanted = f"a number in {'(' if low_open else '['}{low:g}, {high:g}]"
 
     def parse(raw: str) -> float:
         try:
@@ -352,7 +355,7 @@ def bounded_float(low: float, high: float, *, low_open: bool = False) -> Callabl
             raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
         too_low = value <= low if low_open else value < low
         if not math.isfinite(value) or too_low or value > high:
-            raise argparse.ArgumentTypeError(f"{raw!r} must be a finite number in {interval}")
+            raise argparse.ArgumentTypeError(f"{raw!r} must be {wanted}")
         return value
 
     return parse
@@ -366,6 +369,17 @@ def positive_int(raw: str) -> int:
         raise argparse.ArgumentTypeError(f"invalid int value: {raw!r}") from exc
     if value <= 0:
         raise argparse.ArgumentTypeError(f"{raw!r} must be a positive integer")
+    return value
+
+
+def non_negative_int(raw: str) -> int:
+    """Argparse type: an integer >= 0."""
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {raw!r}") from exc
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"{raw!r} must not be negative")
     return value
 
 
@@ -500,15 +514,17 @@ def reword_options(
     """``message`` from the library with its keywords written as ``parser``'s options.
 
     ``numbered`` are the keywords of one catalogue (``--ra-column-N``). A
-    keyword that is also a word (``matches``) is one only with a value.
+    keyword that is also a word (``matches``) is one with a value, or in lower
+    case as the first word of the message.
     """
     options = {a.dest: a.option_strings[-1] for a in parser._actions if a.option_strings}
 
     def option(found: re.Match[str]) -> str:
         name, n, value = found["name"], found["n"], found["value"]
-        if name in numbered and (n or ("_" in name and name not in options)):
+        plain = "_" in name or found.start() == 0
+        if name in numbered and (n or (plain and name not in options)):
             text = f"--{name.replace('_', '-')}-{'N' if n in (None, '<n>') else n}"
-        elif not n and name in options and ("_" in name or value):
+        elif not n and name in options and (plain or value):
             text = options[name]
         else:
             return found[0]

@@ -1,7 +1,9 @@
 from unittest import mock
 
+import numpy as np
 import polars as pl
 import pytest
+from astropy.io import fits
 
 from xmatcher import io_utils
 from xmatcher.exceptions import InputError
@@ -382,7 +384,6 @@ def test_supported_suffixes_includes_hats():
 
 def test_write_hats_collects_lazy_frame(tmp_path):
     """write_hats collects a LazyFrame and writes a native HATS directory."""
-    pytest.importorskip("cdshealpix")
     from xmatcher.hats_export import scan_hats
 
     lf = pl.LazyFrame({"ra": [10.0, 20.0], "dec": [5.0, 10.0]})
@@ -402,6 +403,7 @@ def test_write_hats_collects_lazy_frame(tmp_path):
         ("busy.hats", None, "contains other files"),
         ("file.csv/out.csv", None, "is not writable"),
         ("out.csv", {"shape": pl.List(pl.Float64)}, "CSV cannot hold column 'shape'"),
+        ("out.csv", {"exposure": pl.Duration("us")}, "CSV cannot hold column 'exposure'"),
         ("out.fits", {"shape": pl.List(pl.Float64)}, "FITS cannot hold column 'shape'"),
         ("out.fits", {"α": pl.Float64}, "FITS cannot hold the column name 'α'"),
         ("out.parquet", {"id": pl.Int128}, "Column 'id' has type Int128"),
@@ -482,3 +484,20 @@ def test_unreadable_inputs_are_input_errors(tmp_path):
     twice.write_bytes(twice.read_bytes().replace(b"'zz      '", b"'id      '"))
     with pytest.raises(InputError, match="several columns named 'id'"):
         io_utils.scan_frame(twice)
+
+
+def test_a_string_column_without_width_is_read_as_nulls(tmp_path):
+    """TFORM ``0A`` is valid FITS, which neither Torchfits reads nor Astropy writes."""
+    rows = np.array([(1.0, 2.0), (3.0, 4.0)], dtype=[("ra", ">f8"), ("dec", ">f8")])
+    header = fits.BinTableHDU(rows).header.copy()
+    header["TFIELDS"] = 3
+    header["TTYPE3"], header["TFORM3"] = "note", "0A"
+    parts = (fits.PrimaryHDU().header.tostring().encode(), header.tostring().encode())
+    path = tmp_path / "t.fits"
+    path.write_bytes(b"".join(parts) + rows.tobytes().ljust(2880, b"\0"))
+    frame = io_utils.scan_frame(path).collect()
+    assert frame.to_dict(as_series=False) == {
+        "ra": [1.0, 3.0],
+        "dec": [2.0, 4.0],
+        "note": [None, None],
+    }

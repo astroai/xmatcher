@@ -2,12 +2,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 import pytest
 
+from xmatcher import CrossMatch
 from xmatcher.cli import main
 from xmatcher.exceptions import CrossMatchError, InputError
 from xmatcher.hats_export import export_hats, scan_hats
+from xmatcher.healpix import healpix29
 from xmatcher.io_utils import scan_frame
 from xmatcher.mirror import _write_hats_native
 from xmatcher.sources import CatalogueSource
@@ -87,6 +90,13 @@ def test_scan_hats_lazy_row_count(tiny_hats: Path) -> None:
     assert int(lf.select(pl.len()).collect().item()) == 3
 
 
+def test_brackets_in_a_path_are_part_of_its_name(tiny_hats: Path, tmp_path: Path) -> None:
+    tree = tiny_hats.rename(tmp_path / "tiny [v1]")
+    (tree / "partition_info.csv").unlink()  # the partitions are then those of dataset/_metadata
+    assert scan_hats(tree).collect().height == 3
+    assert export_hats(tree, tmp_path / "flat [v1].parquet")["rows"] == 3
+
+
 def test_cli_export_hats(tiny_hats: Path, tmp_path: Path, capsys) -> None:
     out = tmp_path / "cli.parquet"
     assert main(["export-hats", str(tiny_hats), str(out), "--columns", "id,ra,dec"]) == 0
@@ -121,7 +131,8 @@ def test_export_hats_drops_healpix29_unless_kept(tmp_path: Path) -> None:
 
 
 def test_export_hats_fits_is_standard_table_with_nulls(tmp_path: Path) -> None:
-    torchfits_table = pytest.importorskip("torchfits.table")
+    import torchfits.table as torchfits_table
+
     frame = pl.DataFrame(
         {
             "id": [1, 2, 3],
@@ -232,3 +243,54 @@ def test_unmirrored_remote_hint_fits_the_command(tmp_path: Path, monkeypatch) ->
         export_hats(remote, tmp_path / "x.parquet")
     assert "xmatcher sync hats:https://example.invalid/far" in str(exc.value)
     assert "ray-union" not in str(exc.value)
+
+
+def test_the_index_of_a_row_is_that_of_its_stored_position(tmp_path: Path) -> None:
+    """A 32-bit RA of -10 is stored as 350, some milliarcseconds from it: another small cell."""
+    rng = np.random.default_rng(0)
+    frame = pl.DataFrame(
+        {
+            "id": np.arange(20_000),
+            "ra": rng.uniform(-10.001, -9.999, 20_000).astype("f4"),
+            "dec": rng.uniform(-0.001, 0.001, 20_000).astype("f4"),
+            "_healpix_29": np.zeros(20_000, dtype="i8"),
+        }
+    )
+    _write_hats_native(frame, tmp_path / "t.hats", ra_column="ra", dec_column="dec", threshold=20)
+    stored = scan_hats(_source(tmp_path / "t.hats")).collect()
+    assert stored["ra"].is_between(349.9, 350.1).all()
+    index = healpix29(stored["ra"].cast(pl.Float64), stored["dec"].cast(pl.Float64))
+    assert (stored["_healpix_29"].to_numpy() == index).all()
+
+
+def test_trees_in_a_directory_named_with_brackets_match_their_own_rows(tmp_path: Path) -> None:
+    """``run [1]`` read the files of ``run 1``."""
+    for name, shift in (("run 1", 1.0), ("run [1]", 0.0)):
+        for tree in ("a", "b"):
+            frame = pl.DataFrame({"ra": [10.0, 200.0], "dec": [5.0, -5.0]})
+            frame = frame.with_columns(pl.col("dec") + shift, side=pl.lit(tree + name))
+            _write_hats_native(
+                frame, tmp_path / name / f"{tree}.hats", ra_column="ra", dec_column="dec"
+            )
+    root = tmp_path / "run [1]"
+    matched = CrossMatch().crossmatch(root / "a.hats", root / "b.hats", radius_arcsec=1.0)
+    assert set(matched["side"]) == {"arun [1]"} and set(matched["side_2"]) == {"brun [1]"}
+    target = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
+    assert CrossMatch().crossmatch(root / "a.hats", target, radius_arcsec=1.0).height == 1
+
+
+def test_a_partition_listed_without_rows_is_not_reported_as_unlisted(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    tree = tmp_path / "t.hats"
+    frame = pl.DataFrame({"ra": [10.0, 100.0, 200.0], "dec": [5.0, -5.0, 45.0]})
+    _write_hats_native(frame, tree, ra_column="ra", dec_column="dec")
+    emptied = min(tree.rglob("Npix=*.parquet"))
+    pl.read_parquet(emptied).head(0).write_parquet(emptied)
+    order, pix = (int(part.partition("=")[2]) for part in (emptied.parts[-3], emptied.stem))
+    index = pl.read_csv(tree / "partition_info.csv")
+    here = (pl.col("Norder") == order) & (pl.col("Npix") == pix)
+    index = index.with_columns(pl.when(here).then(0).otherwise("count").alias("count"))
+    index.write_csv(tree / "partition_info.csv")
+    assert scan_hats(_source(tree)).collect().height == 2
+    assert not caplog.records

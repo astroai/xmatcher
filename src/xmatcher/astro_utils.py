@@ -76,7 +76,7 @@ def validate_coordinates(ra: np.ndarray, dec: np.ndarray) -> None:
         raise ValueError("Dec values outside [-90, 90].")
 
 
-def require_finite_coordinates(ra, dec, *, label: str) -> None:
+def require_finite_coordinates(ra, dec, *, label: str, rows: np.ndarray | None = None) -> None:
     """Raise :class:`CrossMatchError` when RA/Dec are non-finite or Dec is invalid.
 
     A single non-finite latitude makes ``cdshealpix`` (the ``zone``/``ray``
@@ -87,6 +87,7 @@ def require_finite_coordinates(ra, dec, *, label: str) -> None:
 
     RA is only required to be finite (longitude is accepted any modulo-360
     value and wraps inside cdshealpix); Dec must lie in ``[-90, 90]``.
+    ``rows`` are the row numbers to report, when not every row is given.
     """
     ra_arr = np.asarray(ra, dtype=float)
     dec_arr = np.asarray(dec, dtype=float)
@@ -95,7 +96,8 @@ def require_finite_coordinates(ra, dec, *, label: str) -> None:
         first = int(np.flatnonzero(bad)[0])
         raise CrossMatchError(
             f"{label} has {int(bad.sum())} row(s) with non-finite or out-of-range "
-            f"coordinates (first at row {first}); clean the input coordinates "
+            f"coordinates (first at row {first if rows is None else int(rows[first])}: "
+            f"RA {ra_arr[first]}, Dec {dec_arr[first]}); clean the input coordinates "
             "before matching"
         )
 

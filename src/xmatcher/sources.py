@@ -141,7 +141,7 @@ class CatalogueSource:
     # archive cannot be reached.
     also_at: list[str] = field(default_factory=list)
 
-    # The units an in-memory table declares for its columns.
+    # The units that a table, or its archive, declares for its columns.
     column_units: dict[str, str] = field(default_factory=dict, repr=False)
 
     # The configuration's ``cache:`` block: where mirrored copies are.

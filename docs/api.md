@@ -66,15 +66,16 @@ and `fof_match` take matching options as `**params`:
 - every `MatchSpec` field (`radius_arcsec`, `match_method`, `matches`, ...);
 - the `MatchRequest` options `engine`, `id_join`, `cone_ra_deg`, `cone_dec_deg`,
   `cone_radius_deg`, `memory_budget_bytes`, `scratch_dir`, `partition_order`,
-  plus `endpoint`, `columns_1`, `columns_2` and `hats_split_rows`;
-- per-catalogue overrides as `<key>_<n>`, where `<key>` is a column or
-  astrometry field of `SideOverrides` and `n` is the 1-based catalogue
-  position (`ra_column_1`, `pos_err_units_3`); `n` may not exceed the number
-  of catalogues;
+  plus `endpoint` and `hats_split_rows`;
+- per-catalogue overrides as `<key>_<n>`, where `<key>` is a field of
+  `SideOverrides` other than `endpoint`, or `lr_magnitude_column`, and `n` is
+  the 1-based catalogue position (`ra_column_1`, `columns_3`); `n` may not
+  exceed the number of catalogues;
 - options of the distributed `ray-union` and `ray-anchor` routes (`no_sync`,
   `force_sync`, `rate_limit_rps`, `sync_workers`, `task_rows`, `cache_root`,
   `max_combinations_per_source`, `chunk_memory_gib`, `anchor_id_name`,
-  `retries`, `fresh_after`, `min_free_gib`).
+  `anchor_partitions`, `read_threads`, `task_memory_scale`, `retries`,
+  `fresh_after`, `min_free_gib`).
 
 Any other keyword raises `TypeError` with close-match suggestions, so a
 misspelling (`radius=5`) does not silently run with the default.
@@ -135,11 +136,12 @@ PyArrow table, a NumPy structured array, a dictionary of columns, or a
 `SkyCoord`. Builds a `MatchRequest` from the arguments and runs it. There is no `spec=` parameter;
 pass a `MatchSpec` through `crossmatch_request`.
 
-- `catalogue_1`, `catalogue_2`: a local file (`.parquet`, `.csv`,
-  `.tsv`, `.tab`, `.fits`, `.fit`), a local HATS directory, a configured
-  catalogue name or alias (`"gaia"`, `"des"`), a remote HATS URI, an explicit
-  `vizier:<id>` / `tap:<endpoint>/<table>` / `hats:<url-or-name>` identifier,
-  or a Polars frame. See [naming.md](naming.md) for the resolution order.
+- `catalogue_1`, `catalogue_2`: a table as above, a local file (`.parquet`,
+  `.csv`, `.tsv`, `.tab`, `.fits`, `.fit`, `.fts`; text and FITS files also with
+  `.gz`), a local HATS directory, a configured catalogue name or alias (`"gaia"`,
+  `"des"`), a remote HATS URI, or an explicit `vizier:<id>` /
+  `tap:<endpoint>/<table>` / `hats:<url-or-name>` identifier. See
+  [naming.md](naming.md) for the resolution order.
 - `output_file`: destination file or tree; the format follows the suffix
   (see `write_frame`). Writing may stream, but the match itself is in memory
   unless the spill path below applies.
@@ -230,34 +232,37 @@ contributing catalogues (`"1+2+3"`).
 - With `engine="auto"`, no cone (`cone_ra_deg`, `cone_dec_deg`,
   `cone_radius_deg`), and every input remote, the call routes to
   `engine="ray-union"` and writes a full-sky HATS tree. An `output_file` is
-  then required; without one the call raises `CrossMatchError`.
+  then required; without one the call raises `OptionError`.
 - `engine="ray-union"` supports `angular-separation`,
   `scaled-positional-errors` and `error-ellipse`, full-outer join types only,
   and HATS output only. It rejects regions, filters, ID joins, probabilistic
   scores and extra distance columns. Interval planning handles mixed-order and
-  RING inputs; distributed tasks widen the search by measured per-source
-  uncertainty and epoch-motion halos, so planning may read additional
-  partitions.
+  RING inputs. With `target_epoch`, planning also reads the columns that move
+  the sources, and a partition's search widens by the largest move in it.
+  Positional errors never widen it: `radius_arcsec` bounds every pair.
 - `engine="ray"` with a full-outer join, `matches="all"`, a `.hats` or `vos:`
   output, an `angular-separation`/`scaled-positional-errors`/`error-ellipse` matcher, and
   compatible inputs and options is also routed to `ray-union`. Otherwise
   `engine="ray"` distributes only the pairwise candidate search; inputs are
   materialized and the result is collected on the coordinator.
-- The pairwise native HATS path materializes both catalogues for adaptive,
-  RING, mixed-order and epoch-aligned cases.
+- A pairwise match of a HATS left input runs partition by partition, with mixed
+  partition orders and `target_epoch` too. RING trees and requests that need
+  whole-catalogue statistics materialize both catalogues
+  ([user guide](usage.md#hats-native-matching)).
 - HATS union outputs carry non-null `_union_ra` and `_union_dec` routing
   coordinates taken from the lowest-indexed catalogue in each row (at
   `target_epoch` when one is given); the tree
   metadata declares NESTED ordering and these columns as the spatial
   coordinates. In-memory unions (`crossmatch` with an outer or right join,
-  `crossmatch_multi`, `union_match`) written to `.hats` do the same.
+  `crossmatch_multi`, `union_match`) written to `.hats` do the same, with the
+  catalogues' own positions also when `target_epoch` is given.
 - Valid zero-row HATS inputs keep their advertised schema. The first nonempty
   input supplies the output tiling without changing catalogue order or column
   suffixes; if every input is empty, the result is a readable zero-row HATS
   catalogue.
 - With `memory_budget_bytes`, a two-catalogue union of local CSV/Parquet
   files may use the spill path; more than two catalogues raises
-  `CrossMatchError`.
+  `OptionError`.
 
 ---
 
@@ -292,7 +297,7 @@ survey do not create rows.
 - Only `match_method="angular-separation"` and `matches="best"` are supported.
   ID joins, filters, probabilistic scores, `prior_columns`, `pm_prior`,
   regions, extra distance columns, `columns_1`/`columns_2`,
-  `memory_budget_bytes` and a `vos:` output raise `CrossMatchError`. The output
+  `memory_budget_bytes` and a `vos:` output raise `OptionError`. The output
   is always a left join from the anchor: `keep_rows` can only be
   `"all-from-1"`.
 - `pm_warn` flags anchor motion over the anchor-survey epoch baseline.
@@ -353,7 +358,7 @@ returns each primary's maximum a posteriori (MAP) hypothesis. See
 
 Any other keyword set to a non-default value (`match_method`, `keep_rows`,
 `post_match_filter`, `extra_distance_columns`, `probabilistic`, `columns_<n>`, Ray
-options, ...) raises `CrossMatchError`: N-way association does not use it.
+options, ...) raises `OptionError`: N-way association does not use it.
 On the CLI: `xmatcher match CAT1 CAT2 CAT3 --nway [--prior-columns COLS]`.
 
 **Output columns**, after every catalogue's columns (suffixed `_2`, `_3`, ...
@@ -478,10 +483,10 @@ archive sessions' pooled connections.
 | `scratch_dir` | `str \| Path \| None` | `None` | Parent directory for spill partitions; a spill there is checkpointed and resumes when the same request is rerun. |
 | `partition_order` | `str \| int` | `"auto"` | Sky-zone order of the spill path. |
 | `engine` | `str` | `"auto"` | Engine name (see [Execution engines](#execution-engines)). |
-| `id_join` | `bool` | `False` | Relational join on ID columns instead of a positional match. |
+| `id_join` | `bool` | `False` | Relational join on ID columns instead of a positional match. A null or NaN ID matches nothing. Leave `engine` at `"auto"`: naming another is an error. |
 | `id_column_1`, `id_column_2` | `str \| None` | `None` | ID columns for `id_join`. |
 | `side1`, `side2` | `SideOverrides` | `SideOverrides()` | Per-side column and astrometry overrides. |
-| `cone_ra_deg`, `cone_dec_deg`, `cone_radius_deg` | `float \| None` | `None` | Cone for remote TAP/CDS downloads; give all three or none. Required when both inputs are remote (except the same-service TAP join used for `angular-separation`, `matches="all"`, `keep_rows="matched"`) and for remote `scaled-positional-errors`, `error-ellipse` or `target_epoch` requests, whose uncertainty or motion halo cannot be inferred. |
+| `cone_ra_deg`, `cone_dec_deg`, `cone_radius_deg` | `float \| None` | `None` | Cone for remote TAP/CDS downloads; give all three or none. Without one, the region is derived from the local catalogue, the radius and the motions. Required when both inputs are remote (except the same-service TAP join used for `angular-separation`, `matches="all"`, `keep_rows="matched"`), and for an epoch match with a remote catalogue whose epoch is not declared; see the [user guide](usage.md#matching-against-a-remote-tap-catalogue). |
 | `probabilistic` | `bool` | `False` | Add positional `p_match` scoring. Both catalogues need declared positional errors or an explicit `default_pos_error_arcsec`. Not valid with `id_join`. |
 
 Invalid field values raise `ValueError` at construction.
@@ -505,7 +510,7 @@ non-finite or out-of-range numbers) raise `ValueError` at construction.
 | `xgb_model_path` | `str \| None` | `None` | As `ml_model_path`, for the XGBoost model. |
 | `macauff_magnitude_columns` | `list[str]` | `[]` | Magnitude columns of `macauff`, each holding the same band in both catalogues (`<column>_err` gives its errors). |
 | `keep_rows` | `str` | `"matched"` | `"matched"`, `"all-sources"`, `"all-from-1"`, `"all-from-2"`, `"unmatched-1"`, `"unmatched-2"`. |
-| `matches` | `str` | `"best"` | `"best"`, `"all"`, `"unique"` (one-to-one) or `"mutual"` (mutual best pairs); see [algorithms §3](algorithms.md#one-to-one-matching-matchesunique-matchesmutual). Not available for the $N$-way association, `ray-union`, `ray-anchor` or the bounded-memory path. |
+| `matches` | `str` | `"best"` | `"best"`, `"all"`, `"unique"` (one-to-one) or `"mutual"` (mutual best pairs); see [algorithms §3](algorithms.md#one-to-one-matching-matchesunique-matchesmutual). The $N$-way association, `ray-union`, `ray-anchor` and the bounded-memory path take neither `"unique"` nor `"mutual"`. |
 | `prior_columns` | `list[str]` | `[]` | Nonempty: Bayesian `p_match` scoring with a magnitude-difference likelihood ratio per column. Columns must exist in both catalogues and hold the same quantity; a pair missing a value gets no evidence from it. |
 | `probabilistic` | `bool` | `False` | Positional `p_match` scoring (also settable on `MatchRequest`). |
 | `target_epoch` | `float \| None` | `None` | Julian-year epoch for proper-motion propagation. |
@@ -517,12 +522,13 @@ non-finite or out-of-range numbers) raise `ValueError` at construction.
 | `diagnostics` | `bool` | `False` | Add `n_within`, `second_sep_arcsec`, `shared_right_count` and `chance_match_prob` to each pair, counted over every admitted candidate ([algorithms §4](algorithms.md#4-score-columns)). Two-catalogue in-memory matches only (`crossmatch`, `crossmatch_request`). |
 | `require_motion` | `bool` | `False` | Fail when a row cannot be moved to `target_epoch` (no proper motion or no epoch), instead of matching it at its catalogue position with a warning. |
 
-Result columns: every positional match adds `sep_arcsec` (great-circle
-separation). Scoring adds `p_match` (`probabilistic` or `prior_columns`),
+Result columns: every positional match of two catalogues adds `sep_arcsec`
+(great-circle separation); one of three or more adds `sep_arcsec_<k>` for each
+later catalogue `k`. Scoring adds `p_match` (`probabilistic` or `prior_columns`),
 `log_lr` and `reliability` (`likelihood-ratio`), `ml_score` (`ml`), `xgb_score`
 (`xgb`), `auf_prob` (`auf`) or `macauff_prob` (`macauff`); `diagnostics=True`
 adds `n_within`, `second_sep_arcsec`, `shared_right_count` and
-`chance_match_prob`, which `xmatcher.match_qa.summarize_match(result,
+`chance_match_prob`, which `xmatcher.match_qa.summarize_match(result, *,
 radius_arcsec=None)` (CLI `xmatcher qa-match`) summarises and checks.
 Right-side columns that collide with left-side names get the suffix `_2`.
 
@@ -538,13 +544,13 @@ decides.
 | `ra_err_column`, `dec_err_column` | `str \| None` | Per-axis positional uncertainty columns. |
 | `corr_column` | `str \| None` | RA/Dec uncertainty correlation column. |
 | `astrometric_covariance_columns` | `dict[str, str] \| None` | Astrometric covariance column mapping for epoch propagation. |
-| `pos_err_units` | `str \| None` | Unit of the error columns (registry default `"arcsec"`). |
+| `pos_err_units` | `str \| None` | Unit of the error columns: `"arcsec"`, `"mas"`, `"arcmin"` or `"deg"`. Default: the unit the columns declare, else the registry entry's, else `"arcsec"`. |
 | `default_pos_error_arcsec` | `float \| None` | Positional error to assume when no error column exists. |
 | `epoch`, `epoch_column` | `float \| None`, `str \| None` | Reference epoch, as a constant (Julian year) or a column. |
 | `epoch_unit` | `str \| None` | What `epoch_column` holds: `"jyear"` (default), `"jd"` or `"mjd"`. |
 | `observer` | `str \| None` | `"barycentric"` (default) or `"earth"`: positions seen from the Earth at each row's epoch, which `pairwise_epochs` corrects for annual parallax. |
 | `pm_ra_column`, `pm_dec_column`, `parallax_column`, `radial_velocity_column` | `str \| None` | Astrometry columns for epoch propagation. |
-| `columns` | `list[str] \| None` | Columns to read and return (a list or a comma-separated string). The columns the match reads (coordinates, the errors, epochs and motions it uses, scoring columns) are always kept; names absent from the input raise `InputError`. Applied lazily to local and downloaded inputs; not yet to HATS inputs, where it raises `CrossMatchError`. |
+| `columns` | `list[str] \| None` | Columns to read and return (a list or a comma-separated string). The columns the match reads (coordinates, the errors, epochs and motions it uses, scoring columns) are always kept; names absent from the input raise `InputError`. Applied lazily to local and downloaded inputs; not yet to HATS inputs, where it raises `OptionError`. |
 | `endpoint` | `str \| None` | TAP endpoint for a bare table id. |
 | `frame` | `str \| None` | Declared coordinate frame (registry default `"icrs"`). |
 
@@ -578,11 +584,11 @@ counterparts.
 |---|---|---|---|
 | `auto` | Same as `fast` | Same as `fast` | The default. Never selects STILTS, so results do not depend on what is installed. |
 | `fast` | torchsky `SkyIndex` (`match_within`, `match_nearest`): exact declination-zone index | In process; both sides materialized as CPU tensors; torch intra-op threads | All matchers; `extra_distance_columns` ranking. |
-| `torchsky` | `torchsky.catalogs.crossmatch_sky` | In process | `angular-separation` and `scaled-positional-errors` only; `extra_distance_columns` or another matcher raises `CrossMatchError`. |
-| `astropy` | Astropy `match_to_catalog_sky` (`angular-separation`, `matches="best"`) or `search_around_sky` | In process | `angular-separation`, `scaled-positional-errors`, `error-ellipse`, and candidates for the scoring matchers; `extra_distance_columns` ranking as `fast`. |
+| `torchsky` | `torchsky.catalogs.crossmatch_sky` | In process | `angular-separation` and `scaled-positional-errors` only; `extra_distance_columns` or another matcher raises `OptionError`. |
+| `astropy` | Astropy `match_to_catalog_sky` (`angular-separation`, `matches="best"`) or `search_around_sky` | In process | All pairwise matchers but `likelihood-ratio`, which raises `OptionError`; `extra_distance_columns` ranking as `fast`. |
 | `stilts` | STILTS `tmatch2` | Java subprocess; needs a working `stilts` command | Explicit reference engine. `angular-separation` and `scaled-positional-errors`. Other matchers, `pairwise_epochs` and `extra_distance_columns` raise `OptionError`; a failed STILTS run is an error. |
-| `ray` | Depth-5 HEALPix pixel batches (cdshealpix); each Ray task queries a torchsky `SkyIndex` over its pixel's neighbours | Ray tasks; inputs materialized and results collected on the coordinator | All pairwise matchers and `extra_distance_columns`. An error when Ray is missing or no cluster can be started or joined; see [Running on a Ray cluster](ray-cluster.md). |
-| `ray-union` | Mirrored HATS partitions; per-chunk neighbourhoods with torchsky's sky index | Ray tasks; HATS output | `angular-separation`, `scaled-positional-errors`, `error-ellipse`; full-outer joins only; handles mixed-order and RING inputs and uncertainty/epoch halos. |
+| `ray` | Depth-5 HEALPix pixel batches (cdshealpix); each Ray task queries a torchsky `SkyIndex` over its pixel's neighbours | Ray tasks; inputs materialized and results collected on the coordinator | All pairwise matchers but `likelihood-ratio`, which raises `OptionError`, and `extra_distance_columns`. An error when Ray is missing or no cluster can be started or joined; see [Running on a Ray cluster](ray-cluster.md). |
+| `ray-union` | Mirrored HATS partitions; per-chunk neighbourhoods with torchsky's sky index | Ray tasks; HATS output | `angular-separation`, `scaled-positional-errors`, `error-ellipse`; full-outer joins only; handles mixed-order and RING inputs and `target_epoch` motion. |
 | `ray-anchor` | Mirrored HATS partitions; per anchor partition a torchsky `SkyIndex` (`match_nearest` with `k=2`, `count_within`) | One Ray task per anchor partition; resumable; HATS output | `angular-separation` only; best counterpart per survey plus `sep_second`, `n_within`, `crowded`, `pm_warn`, `quality`. |
 
 `engine="auto"` resolves as follows:
@@ -677,9 +683,9 @@ from xmatcher.io_utils import FrameLike, check_output, is_hats_dir
 
 | Name | Signature | Description |
 |---|---|---|
-| `scan_frame` | `(path: str \| Path) -> pl.LazyFrame` | Lazy scan of `.parquet`, `.csv`, `.tsv` and `.tab`. `.fits`/`.fit`/`.fts` files are read eagerly through `xmatcher.io_utils.read_fits_batches` (torchfits; Astropy for Astropy-serialized masks or a table torchfits rejects), with NaN floats and blank strings read as nulls as Astropy does, and returned as a lazy frame; a file with several tables is refused. CSV and FITS files may be gzip-compressed (`.csv.gz`, `.fits.gz`). Other suffixes, including HATS directories, raise `InputError`; use `scan_hats` for HATS. |
+| `scan_frame` | `(path: str \| Path) -> pl.LazyFrame` | Lazy scan of `.parquet`, `.csv`, `.tsv` and `.tab`. `.fits`/`.fit`/`.fts` files are read eagerly through `xmatcher.io_utils.read_fits_batches` (torchfits; Astropy for Astropy-serialized masks or a table torchfits rejects), with NaN floats and blank strings read as nulls as Astropy does, and returned as a lazy frame; a file with several tables is refused. Text and FITS files may be gzip-compressed (`.csv.gz`, `.tsv.gz`, `.fits.gz`). Other suffixes, including HATS directories, raise `InputError`; use `scan_hats` for HATS. |
 | `check_output` | `(path: str \| Path, schema: pl.Schema \| None = None) -> None` | Raises `InputError` when `write_frame` could not write `path`: an unknown or `.gz` suffix, a destination it would not replace, or (with `schema`) a column the format cannot hold. Call it before a long computation; `write_frame` calls it first. In `xmatcher.io_utils`. |
-| `write_frame` | `(frame: FrameLike, output_file: str \| Path, *, ra_column: str = "ra", dec_column: str = "dec", hats_split_rows: int = 100_000, fallback_positions: Sequence[tuple[str, str]] = ()) -> None` | Format by suffix. `.parquet` and `.csv` use Polars streaming sinks; `.tsv`/`.tab` are tab-separated; `.fits`/`.fit`/`.fts` are standard binary tables streamed by the `convert` writer (`TNULL` integer nulls, NaN float nulls, blank string nulls) from a staged Parquet copy. A single-file output goes to a temporary file beside it and is renamed into place, so an interrupted write leaves the previous file. `.hats` writes a HATS tree partitioned on `ra_column`/`dec_column` with at most `hats_split_rows` rows per pixel. With `fallback_positions` (other catalogues' `(ra, dec)` columns), a `.hats` output adds `_union_ra`/`_union_dec`, the first non-null position per row, and partitions on them. A `vos:` output is staged locally and uploaded. |
+| `write_frame` | `(frame: FrameLike, output_file: str \| Path, *, ra_column: str = "ra", dec_column: str = "dec", hats_split_rows: int = 100_000, fallback_positions: Sequence[tuple[str, str]] = (), epoch: float \| None = None) -> None` | Format by suffix. `.parquet` and `.csv` use Polars streaming sinks; `.tsv`/`.tab` are tab-separated; `.fits`/`.fit`/`.fts` are standard binary tables streamed by the `convert` writer (`TNULL` integer nulls, NaN float nulls, blank string nulls) from a staged Parquet copy. A single-file output goes to a temporary file beside it and is renamed into place, so an interrupted write leaves the previous file. `.hats` writes a HATS tree partitioned on `ra_column`/`dec_column` with at most `hats_split_rows` rows per pixel. With `fallback_positions` (other catalogues' `(ra, dec)` columns), a `.hats` output adds `_union_ra`/`_union_dec`, the first non-null position per row, and partitions on them. `epoch` is written to a `.hats` output as the epoch of its positions (`hats_coordinate_epoch`). A `vos:` output is staged locally and uploaded. |
 | `astropy_table_to_polars` | `(table) -> pl.DataFrame` | Converts through Arrow/NumPy buffers. Array columns become `pl.Array` columns, byte-string columns decoded as UTF-8, masked values become nulls. |
 | `polars_to_astropy` | `(frame: FrameLike) -> astropy.table.Table` | Collects a lazy frame; nullable columns become `MaskedColumn`. |
 
@@ -817,7 +823,8 @@ def convert(
   column with nulls, as a value the column does not use (a column with nulls
   that uses both extremes of its type raises `InputError`). String widths
   and integer null values take one extra pass over those columns.
-- A HATS input is read from `Npix=N.parquet` files or `Npix=N/` directories.
+- A HATS input is read from `Npix=N.parquet` files or `Npix=N/` directories; a
+  partition whose columns differ from the first one's raises `InputError`.
   A CSV input takes its columns from the header, so a header-only file keeps
   them.
 - A HATS output is written in three passes: count rows per HEALPix cell at
@@ -1011,8 +1018,7 @@ from xmatcher.storage import open_storage
   URI. Its `parquet_footers(rel)`, `parquet_row_count(rel)` and
   `parquet_schema(rel)` read only the Parquet footers of a file or an
   `Npix=N/` partition: on `vos:` through HTTP range requests of the python
-  `vos` client (one or two per file), or, with the `vos` command-line tools,
-  which cannot read a range, by staging the file once.
+  `vos` client (one or two per file).
 - **Cache root.** `XMATCHER_CACHE_ROOT`, then `cache.root`, then
   `~/.cache/xmatcher`. A catalogue is stored under
   `<cache>/<name>/<version>/`.
@@ -1056,9 +1062,11 @@ from xmatcher.storage import open_storage
   read-only; a gated or private dataset is reported as denied.
   `XMATCHER_HF_ENDPOINT` selects a Hub-compatible endpoint.
 - **TAP tables.** Downloaded in keyset pages with a resume manifest
-  (`sync.json`); a stable, unique, non-null key is required. Re-sync uses
-  `COUNT(*)` probes, which detect row-count changes but not same-count value
-  edits (use `--force`), and fetches appended higher keys from the tail.
+  (`sync.json`); a stable, unique, non-null key is required. The mirror holds
+  `default_columns` and every column that the entry names (errors, motions,
+  epoch). Re-sync counts the rows of each stored key range (`COUNT(*)`) and
+  fetches the ranges whose count changed; an edit that keeps the count needs
+  `--force`.
 - **Rate limiting.** `TokenBucket(rps, burst=10)` is a thread-safe per-host
   token bucket (`rps=0` disables it). Mirror HTTP requests retry 429, 502,
   503 and 504 responses, truncated bodies and transient network errors,

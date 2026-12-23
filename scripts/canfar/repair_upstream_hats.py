@@ -250,7 +250,7 @@ def run_batch_a(
                     staged,
                     target,
                     qa_output_dir=qa_dir,
-                    gaia_ref=gaia_ref if (gaia_ref and gaia_ref.is_dir()) else None,
+                    gaia_ref=gaia_ref,
                     id_cols=spec["id_cols"],
                     epoch=spec["epoch"],
                     chmod_public=True,
@@ -295,7 +295,7 @@ def run_batch_a(
                     staged,
                     target,
                     qa_output_dir=qa_dir,
-                    gaia_ref=gaia_ref if (gaia_ref and gaia_ref.is_dir()) else None,
+                    gaia_ref=gaia_ref,
                     id_cols=spec["id_cols"],
                     epoch=spec["epoch"],
                     chmod_public=True,
@@ -431,7 +431,6 @@ def run_re_qa(
         }
     )
     results: list[dict[str, Any]] = []
-    g_ref = gaia_ref if (gaia_ref and gaia_ref.is_dir()) else None
     for rel in targets:
         if not _matches_only(rel, only):
             continue
@@ -452,7 +451,7 @@ def run_re_qa(
                 out_dir,
                 id_columns=spec.get("id_cols"),
                 epoch=spec.get("epoch"),
-                gaia_ref=g_ref,
+                gaia_ref=gaia_ref,
                 sample_parts=sample_parts,
                 expect_acl="public",
             )
@@ -502,7 +501,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--gaia-ref",
         default="/arc/projects/hats/gaia/dr4",
-        help="Local Gaia DR4 reference HATS tree for Layer 4/5 QA.",
+        help="Local Gaia DR4 reference HATS tree for Layer 4/5 QA ('': skip those checks).",
     )
     parser.add_argument(
         "--sample-parts",
@@ -536,6 +535,8 @@ def main(argv: list[str] | None = None) -> int:
     staging_root = Path(args.staging_root)
     qa_root = Path(args.qa_root)
     gaia_ref = Path(args.gaia_ref) if args.gaia_ref else None
+    if gaia_ref is not None and not gaia_ref.is_dir():
+        parser.error(f"--gaia-ref {gaia_ref} is not a directory; --gaia-ref '' skips its checks")
     only = {s.strip() for s in args.only.split(",") if s.strip()} if args.only else None
 
     summary: dict[str, Any] = {

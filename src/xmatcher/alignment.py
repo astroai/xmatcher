@@ -367,7 +367,9 @@ def _pm_drift_arcsec(
     dec = df[src.dec_column].cast(pl.Float64).to_numpy()
     sigma_mu = 3.0 + 7.0 * np.exp(-np.abs(_galactic_latitude(ra, dec)) / 20.0)
     if magnitude_column and magnitude_column in df.columns:
-        mag = np.nan_to_num(df[magnitude_column].cast(pl.Float64).to_numpy(), nan=15.0)
+        mag = df[magnitude_column].cast(pl.Float64).to_numpy()
+        # Null, NaN and the codes for a missing magnitude (99, -999) scale nothing.
+        mag = np.where((mag > -30.0) & (mag < 50.0), mag, 15.0)
         sigma_mu = sigma_mu * np.clip(10.0 ** (-0.2 * (mag - 15.0)), 0.3, 3.0)
     drift = sigma_mu * np.abs(delta_t) / 1000.0
     if drift.size:
@@ -401,10 +403,14 @@ def _sigma_expr(src: CatalogueSource, alias: str) -> pl.Expr:
         errors = [src.astrometric_covariance_columns[k] for k in ("ra_error", "dec_error")]
         factor = position_error_to_arcsec_factor("mas")
     if len(errors) == 2:
-        ra_error, dec_error = (pl.col(name).cast(pl.Float64) * factor for name in errors)
+        # A negative error is a code for a missing one (-999), which its square would hide.
+        values = [pl.col(name).cast(pl.Float64) for name in errors]
+        ra_error, dec_error = (
+            pl.when(value.is_finite() & (value >= 0.0)).then(value * factor) for value in values
+        )
         sigma = (ra_error**2 + dec_error**2).sqrt()
         if floor is not None:
-            sigma = sigma.fill_nan(floor).fill_null(floor).clip(lower_bound=floor)
+            sigma = sigma.fill_null(floor).clip(lower_bound=floor)
         return sigma.alias(alias)
     if floor is not None:
         return pl.lit(floor, dtype=pl.Float64).alias(alias)
@@ -729,7 +735,10 @@ def _require_epoch_covariance(rows: pl.DataFrame, src: CatalogueSource) -> None:
     covariance = _astrometric_covariance_mas(rows, src)
     if covariance is None:
         raise CrossMatchError(
-            f"'{src.name}' needs measured astrometric covariance for target-epoch scaled-positional-errors."
+            f"'{src.name}' declares no astrometric covariance (astrometric_covariance_columns), "
+            "which match_method='scaled-positional-errors' needs at target_epoch. "
+            "match_method='error-ellipse' moves the positional errors without it; for Gaia, the "
+            "catalogues gaia_esa and gaia_noirlab have the covariance."
         )
     _, valid_physical, valid_angular = covariance
     complete = np.zeros(rows.height, dtype=bool)

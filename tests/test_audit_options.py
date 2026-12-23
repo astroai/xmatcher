@@ -32,9 +32,9 @@ def _status(argv):
     ("options", "message"),
     [
         ("--epoch-unit-1 mdj", "--epoch-unit-N must be one of jyear, jd, mjd"),
-        ("--observer-1 mars", "observer must be one of"),
+        ("--observer-1 mars", "--observer-N must be one of"),
         ("--pos-err-units-1 arcsecs", "Unsupported positional-error unit"),
-        ("--default-pos-error-arcsec-1 -5", "--default-pos-error-arcsec-N must be a non-negative"),
+        ("--default-pos-error-arcsec-1 -5", "must be a finite number of at least 0"),
         ("-o o.parquet --memory-budget-bytes 1000", "--memory-budget-bytes must be at least"),
         ("--match-method likelihood-ratio", "requires --lr-magnitude-column"),
         ("--match-method ml", "requires --ml-color-columns"),
@@ -45,6 +45,8 @@ def _status(argv):
         ("--endpoint vizier", "--endpoint vizier has no effect here"),
         ("--cone-ra-deg 1 --cone-dec-deg 1 --cone-radius-deg 1", "no catalogue here is one"),
         ("-o a.csv", "is catalogue 1: the match would replace it"),
+        ("-o new/../a.csv", "is catalogue 1: the match would replace it"),
+        ("--require-motion", "nothing is moved without --target-epoch or --pairwise-epochs"),
         ("-o o.csv --summary-json o.csv", "--summary-json would replace -o o.csv"),
         ("-o o.csv --summary-json b.csv", "--summary-json would replace the input b.csv"),
     ],
@@ -115,6 +117,14 @@ def test_convert_refuses_an_option_of_another_format(files, output, options, mes
     with pytest.raises(OptionError, match=message):
         convert(files / "a.csv", files / output, **options)
     assert not (files / output).exists()
+
+
+def test_convert_does_not_replace_a_file_reached_through_a_new_directory(files):
+    """The directory was made after the check, and ``b.csv`` replaced."""
+    before = (files / "b.csv").read_bytes()
+    with pytest.raises(InputError, match="exists; pass overwrite=True"):
+        convert(files / "a.csv", files / "new" / ".." / "b.csv")
+    assert (files / "b.csv").read_bytes() == before and not (files / "new").exists()
 
 
 def test_a_request_checks_its_options_too(files):

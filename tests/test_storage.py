@@ -25,6 +25,7 @@ from xmatcher.storage import (
     assert_headroom,
     default_cache_root,
     default_output_root,
+    min_free_gib,
     open_storage,
 )
 
@@ -552,6 +553,30 @@ def test_all_cache_roots_precedence_and_dedup(monkeypatch) -> None:
         "/env/root",
         "vos:rep-a",
     ]
+
+
+def test_an_explicit_cache_root_replaces_the_default_one(monkeypatch) -> None:
+    """The default root stayed behind it as a replica, and got a copy of each mirror."""
+    monkeypatch.setenv("XMATCHER_CACHE_ROOT", "/env/root")
+    replicas = {"root": "/cfg/root", "replica_roots": ["vos:rep-a", "~/rep"]}
+    home = str(Path.home())
+    assert all_cache_roots(replicas, "~/mine") == [f"{home}/mine", "vos:rep-a", f"{home}/rep"]
+    assert all_cache_roots({"replica_roots": "/a:vos:b/c:/d"}, "/e") == [
+        "/e",
+        "/a",
+        "vos:b/c",
+        "/d",
+    ]
+
+
+def test_the_least_free_space_is_the_first_one_given(monkeypatch) -> None:
+    monkeypatch.delenv("XMATCHER_MIN_FREE_GIB", raising=False)
+    assert min_free_gib(None) == 10.0
+    assert min_free_gib(None, {"min_free_gib": 3}) == 3.0
+    monkeypatch.setenv("XMATCHER_MIN_FREE_GIB", "5")
+    assert min_free_gib(None, {"min_free_gib": 3}) == 5.0
+    # 0 turns the check off; it was read as "not given".
+    assert min_free_gib(0.0, {"min_free_gib": 3}) == 0.0
 
 
 def test_default_output_root_uses_explicit_env(monkeypatch) -> None:

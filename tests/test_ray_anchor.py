@@ -167,6 +167,20 @@ def test_anchor_joins_the_cluster_before_it_plans(survey_tree: Path, monkeypatch
     assert planned == []
 
 
+@pytest.mark.parametrize("option", ["task_rows", "chunk_memory_gib", "read_threads"])
+def test_a_limit_of_zero_is_refused(survey_tree: Path, monkeypatch, option: str) -> None:
+    """Zero stood for the default, without a word."""
+    monkeypatch.setitem(sys.modules, "ray", None)
+    with pytest.raises(CrossMatchError, match=option):
+        ray_anchor_match(
+            _source("anchor", survey_tree / "anchor"),
+            [_source("a", survey_tree / "a", id_column="sid")],
+            sep_arcsec=1.5,
+            output_file=str(survey_tree / "out"),
+            **{option: 0},
+        )
+
+
 def test_anchor_tasks_check_the_worker_and_limit_threads(monkeypatch) -> None:
     from xmatcher import ray_anchor, ray_cluster
 
@@ -455,9 +469,9 @@ def test_anchor_cones_are_per_partition_and_select_by_overlap(mixed_order_trees:
             for idx in cand[tag]:
                 sp = survey.partitions[idx]
                 s_ra, s_dec = _pixel_center_deg(sp.order, sp.pix)
-                # every selected survey cell overlaps the anchor partition's cone
-                # (cdshealpix's cone cover may add cells just beyond its edge)
-                reach = cone + 2.0 * _cell_radii_deg([sp])[0]
+                # every selected survey cell overlaps the anchor partition's cone,
+                # or the cells of an eighth of its radius that cover its edge
+                reach = 1.25 * cone + _cell_radii_deg([sp])[0]
                 assert _ang_deg(a_ra, a_dec, s_ra, s_dec) <= reach
         if part.order >= 3:
             # a deep anchor partition never reads the whole sky

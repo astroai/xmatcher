@@ -715,16 +715,9 @@ def test_hats_loader_retains_zero_row_partition_schema(tmp_path):
     assert hats_native.load_hats_all(src).schema == empty.schema
 
 
-def test_sparse_deep_cone_does_not_expand_full_sky(monkeypatch):
+def test_sparse_deep_cone_does_not_expand_full_sky():
     # A full-sky cone at order 29 covers >10^18 cells, but only three exist.
     # The covering must stay compressed and intersect actual partitions.
-    class Cover:
-        @staticmethod
-        def cone_search(*args):
-            return np.arange(12), np.zeros(12, dtype=int), np.ones(12, dtype=bool)
-
-    monkeypatch.setattr(ray_union, "_cdshealpix", lambda: Cover())
-    monkeypatch.setattr(ray_union, "_pixel_center_deg", lambda *args: (0.0, 0.0))
     cat = ray_union.CataloguePlan(
         "sparse",
         "",
@@ -1203,6 +1196,32 @@ def test_ray_engine_splits_a_dense_pixel_and_keeps_every_pair(monkeypatch):
     assert sorted(sizes) == [2, 4, 4]
     expected_l, expected_r, _ = matchers._local_match(left, right, src, src, spec)
     assert li.tolist() == expected_l.tolist() and rj.tolist() == expected_r.tolist()
+
+
+def test_ray_engine_reads_the_pixels_at_the_corner_of_a_batch(monkeypatch):
+    """The batch's cone reaches the counterpart's pixel only with a corner:
+    ``cdshealpix.cone_search`` left that pixel out and the pair was lost."""
+    from types import SimpleNamespace
+
+    import ray
+
+    from tests.test_ray_cluster import FakeRay
+    from xmatcher import ray_cluster, ray_engine
+    from xmatcher.sources import CatalogueSource
+
+    fake = FakeRay()
+    real_fn = ray_engine._get_ray_pixel_batch()._function
+    monkeypatch.setattr(ray, "get", lambda value: value)
+    monkeypatch.setattr(ray_engine, "_get_ray_pixel_batch", lambda: fake.remote(real_fn))
+    left = pl.DataFrame({"ra": [302.344216, 302.73499], "dec": [40.227349, 38.2295]})
+    right = pl.DataFrame({"ra": [302.34394], "dec": [40.228449]})
+    src = CatalogueSource(name="l", is_local=True, ra_column="ra", dec_column="dec")
+    session = SimpleNamespace(
+        settings=ray_cluster.RaySettings(), expected=None, target=ray_cluster.LOCAL
+    )
+    spec = matchers.MatchSpec(radius_arcsec=10.0, matches="all")
+    li, rj, _ = ray_engine._ray_zone_dispatch(fake, session, left, right, src, src, spec)
+    assert (li.tolist(), rj.tolist()) == ([0], [0])
 
 
 def test_native_hats_ray_worker_limits_tree_threads(monkeypatch):

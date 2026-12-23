@@ -77,7 +77,7 @@ flowchart LR
 ## Release notes and reports
 
 - [0.8.0](https://github.com/astroai/xmatcher/blob/main/docs/archive/release-0.8.0.md):
-  one set of names for Python and the command line, the fixes of two audits,
+  one set of names for Python and the command line, the fixes of three audits,
   and how to upgrade from 0.7.
 - [0.7.3](https://github.com/astroai/xmatcher/blob/main/docs/archive/release-0.7.3.md):
   one-to-one matching, pairwise epochs with annual parallax, HATS checks and

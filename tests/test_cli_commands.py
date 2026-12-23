@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import math
 import threading
-import time
 from pathlib import Path
 
 import polars as pl
@@ -18,7 +17,7 @@ import yaml
 
 import xmatcher.cli.catalogues as cli
 import xmatcher.discovery as discovery
-from xmatcher import CatalogueResolver
+from xmatcher import CatalogueResolver, io_utils
 from xmatcher.cli import COMMANDS, completion, main, split_subcommand
 from xmatcher.cli.common import Console
 from xmatcher.sources import CatalogueSource
@@ -198,10 +197,18 @@ def test_sync_output_dir_skips_replicas_and_labels_the_target(tmp_path, monkeypa
     assert seen["cache_root"] is None
 
 
-def test_sync_output_dir_takes_one_catalogue(capsys):
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["a", "b"], "a single catalogue at a time"),
+        (["a", "--cache-root", "cache"], "--cache-root has no effect with --output-dir"),
+    ],
+)
+def test_sync_output_dir_usage_errors(argv, message, capsys):
     with pytest.raises(SystemExit) as exc:
-        main(["sync", "a", "b", "--output-dir", "out"])
+        main(["sync", *argv, "--output-dir", "out"])
     assert exc.value.code == 2
+    assert message in capsys.readouterr().err
 
 
 def test_sync_catalogue_output_dir_headroom_names_the_output_directory(tmp_path, monkeypatch):
@@ -395,6 +402,72 @@ def test_discover_and_adopt_query_an_endpoint_with_the_same_credentials(resolver
     assert probes == [(url, session)] * 3
 
 
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"catalogue_name": "gaia"}, "'gaia' is already an alias of 'gaia_dr3_cds'"),
+        (
+            {"catalogue_name": "GAIA_DR3_CDS"},
+            "'GAIA_DR3_CDS' is already a catalogue ('gaia_dr3_cds')",
+        ),
+        ({"catalogue_name": "t2", "alias": "t2"}, "'t2' is already the name of the new catalogue"),
+        (
+            {"catalogue_name": "t2", "alias": "gaia_dr3_cds"},
+            "'gaia_dr3_cds' is already a catalogue",
+        ),
+        ({"catalogue_name": "t2", "alias": "Gaia"}, "'Gaia' is already an alias of 'gaia_dr3_cds'"),
+    ],
+)
+@pytest.mark.parametrize("endpoint", ["noirlab", "hats"])
+def test_adopt_refuses_a_name_in_use(
+    resolver, monkeypatch, no_overlays, tmp_path, capsys, endpoint, options, message
+):
+    """A name that is both a catalogue and an alias left a configuration no command could load."""
+    monkeypatch.setattr(cli, "get_table_schema", lambda url, table, **_: _schema(table))
+    table = "nsc_dr2.object"
+    if endpoint == "hats":
+        table = str(tmp_path / "t.hats")
+        io_utils.write_hats(pl.DataFrame({"id": [1], "ra": [1.0], "dec": [2.0]}), table)
+    console = Console(enabled=False)
+    assert cli.handle_adopt(resolver, endpoint, table, console, **options) == 1
+    assert message in capsys.readouterr().err
+    assert not no_overlays.exists()
+
+
+def test_adopt_hats_uses_the_bundled_archive_when_the_configuration_has_none(
+    monkeypatch, no_overlays, tmp_path, capsys
+):
+    config = tmp_path / "own.yaml"
+    config.write_text("archives: {}\ncatalogues: {}\n")
+    tree = tmp_path / "t.hats"
+    io_utils.write_hats(pl.DataFrame({"id": [1], "ra": [1.0], "dec": [2.0]}), tree)
+    argv = ["adopt", "hats", str(tree), "--name", "mine", "--alias", "Me", "--config", str(config)]
+    assert main(argv) == 0
+    assert "Alias me → mine" in capsys.readouterr().out
+    assert CatalogueResolver().resolve_name("me") == "mine"
+
+
+def test_qa_match_prints_valid_json_and_reports_an_interrupt(tmp_path, monkeypatch, capsys):
+    import xmatcher.match_qa as match_qa
+
+    path = tmp_path / "matches.parquet"
+    pl.DataFrame({"sep_arcsec": [math.nan, 1.0]}).write_parquet(path)
+    assert main(["qa-match", str(path), "--json"]) == 1
+
+    def refuse(name):
+        raise AssertionError(f"{name} is not JSON")
+
+    summary = json.loads(capsys.readouterr().out, parse_constant=refuse)
+    assert summary["median_sep_arcsec"] is None and summary["max_sep_arcsec"] == 1.0
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(match_qa, "summarize_match", interrupted)
+    assert main(["qa-match", str(path)]) == 130
+    assert capsys.readouterr().err.strip() == "Interrupted."
+
+
 def test_adopt_rejects_an_unknown_endpoint(resolver, capsys):
     assert cli.handle_adopt(resolver, "nowhere", "t", Console(enabled=False)) == 1
     assert "Unknown TAP endpoint 'nowhere'" in capsys.readouterr().err
@@ -414,6 +487,22 @@ def test_discover_json_lists_tables(resolver, monkeypatch, capsys):
     assert payload["tables"] == [
         {"schema_name": "nsc_dr2", "table_name": "object", "description": "NSC"}
     ]
+
+
+def test_discover_and_search_print_table_names_that_adopt_accepts(resolver, monkeypatch, capsys):
+    """Most services store whole names; the schema was put before those too."""
+    tables = pl.DataFrame(
+        {
+            "schema_name": ["nsc_dr2", "vizls", "gaiadr3", None],
+            "table_name": ["nsc_dr2.object", '"II/246/out"', "gaia_source", "bare"],
+        }
+    )
+    monkeypatch.setattr(cli, "discover_tables", lambda url, **_: tables)
+    names = ["nsc_dr2.object", "II/246/out", "gaiadr3.gaia_source", "bare"]
+    for argv in (["discover", "noirlab"], ["search", "a"]):
+        assert main(argv) == 0
+        lines = capsys.readouterr().out.splitlines()
+        assert [line.strip() for line in lines if line.startswith("  ")][:4] == names
 
 
 def test_discover_json_schema_includes_a_suggested_entry(resolver, monkeypatch, capsys):
@@ -448,6 +537,27 @@ def test_describe_accepts_explicit_identifiers(resolver, monkeypatch, capsys):
     assert "Catalogue: gaia_dr3_cds" in out
 
 
+def test_a_password_in_an_endpoint_is_not_shown(resolver, monkeypatch, capsys):
+    import xmatcher.resolver as resolver_module
+
+    tables = pl.DataFrame({"schema_name": ["s"], "table_name": ["t"], "description": [""]})
+    monkeypatch.setattr(cli, "discover_tables", lambda url, **_: tables)
+    for module in (cli, resolver_module):
+        monkeypatch.setattr(module, "get_table_schema", lambda url, table, **_: _schema(table))
+    url = "https://me:secret@example.org/tap"
+    cone = ["--cone-ra-deg", "1", "--cone-dec-deg", "1", "--cone-radius-deg", "0.1"]
+    for argv in (
+        ["discover", url],
+        ["discover", url, "--json"],
+        ["adopt", url, "s.t", "--dry-run"],
+        ["match", "s.t", "s.t", "--endpoint", url, *cone, "--plan", "--summary-json", "-"],
+    ):
+        main(argv)
+        captured = capsys.readouterr()
+        shown = captured.out + captured.err
+        assert "example.org/tap" in shown and "secret" not in shown, argv
+
+
 def _only_endpoints(monkeypatch, resolver, public: dict, archives: dict) -> None:
     monkeypatch.setattr(discovery, "_PUBLIC_TAP_ENDPOINTS", public)
     monkeypatch.setattr(resolver, "archives_config", archives)
@@ -464,25 +574,25 @@ def test_search_reports_failed_endpoints_and_bounds_the_wait(resolver, monkeypat
         {"broken": {"tap_service": {"access_url": "https://broken/tap"}}},
     )
     release = threading.Event()
-    timeouts = []
+    timeouts, late = [], []
 
     def fake_discover(url, name_filter=None, auth_session=None, timeout_seconds=None):
         timeouts.append(timeout_seconds)
         if url == "https://slow/tap":
-            release.wait(5)
+            release.wait(30)
+            late.append(url)
         if url == "https://broken/tap":
             raise RuntimeError("HTTP 500 from broken")
         return pl.DataFrame({"schema_name": ["s"], "table_name": ["gaia"], "description": [""]})
 
     monkeypatch.setattr(cli, "discover_tables", fake_discover)
-    started = time.monotonic()
     try:
         rc = cli.handle_search(
             resolver, "gaia", Console(enabled=False), as_json=True, timeout_s=0.3
         )
+        assert late == []  # the command did not wait for the slow endpoint
     finally:
         release.set()
-    assert time.monotonic() - started < 3.0
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     by_name = {entry["name"]: entry for entry in payload["endpoints"]}

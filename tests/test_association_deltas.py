@@ -337,3 +337,17 @@ def test_component_delta_verifier_rejects_row_and_manifest_tampering(tmp_path) -
 
     with pytest.raises(ValueError, match="delta_release_id does not match"):
         verify_association_component_delta_release(clean)
+
+
+@pytest.mark.parametrize("endpoints", [(), ("parent",), ("current",)])
+def test_delta_verification_refuses_a_crosswalk_it_would_not_read(tmp_path, endpoints) -> None:
+    *_, parent_directory, current_directory, _, _ = _component_endpoints(tmp_path)
+    target = tmp_path / "deltas"
+    write_association_component_delta_release(parent_directory, current_directory, target)
+    directories = {"parent": parent_directory, "current": current_directory}
+    with pytest.raises(ValueError, match="requires both component releases"):
+        verify_association_component_delta_release(
+            target,
+            member_equivalence_directory=tmp_path / "missing",
+            **{f"{name}_component_directory": directories[name] for name in endpoints},
+        )

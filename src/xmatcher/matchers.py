@@ -59,12 +59,14 @@ from .astro_utils import (
     validate_observer,
 )
 from .exceptions import CrossMatchError, InputError, OptionError
-from .inputs import check_units, number
+from .inputs import check_units, column_names, number
 from .io_utils import close_columns
 from .options import KEEP_ROWS, MATCH_METHODS, MATCHES
 from .positions import (
     _MAX_RADIUS_ARCSEC,
+    _MIN_RADIUS_ARCSEC,
     _chord_to_arcsec,
+    _exact_zeros,
     _first_occurrence_indices,
     _pos_covariance,
     _pos_sigma_arcsec,
@@ -79,6 +81,7 @@ from .results import (
     SCORE_COLUMNS,
     SEP_COLUMN,
     build_result,
+    filter_error,
     pair_columns,
     result_names,
 )
@@ -250,12 +253,17 @@ class MatchSpec:
             )
         if self.matches not in MATCHES:
             raise OptionError(f"matches must be one of {', '.join(MATCHES)}, got {self.matches!r}")
-        if not isinstance(self.probabilistic, bool):
-            raise OptionError("probabilistic must be a boolean")
-        if not isinstance(self.pairwise_epochs, bool):
-            raise OptionError("pairwise_epochs must be a boolean")
-        if not isinstance(self.diagnostics, bool):
-            raise OptionError("diagnostics must be a boolean")
+        for name in (
+            "probabilistic",
+            "pairwise_epochs",
+            "diagnostics",
+            "pm_prior",
+            "require_motion",
+        ):
+            if not isinstance(getattr(self, name), bool):
+                raise OptionError(f"{name} must be a boolean")
+        for name in ("prior_columns", "ml_color_columns", "macauff_magnitude_columns"):
+            setattr(self, name, column_names(getattr(self, name), name) or [])
         if self.pairwise_epochs:
             if self.target_epoch is not None:
                 raise OptionError(
@@ -326,6 +334,11 @@ def require_used_options(spec: MatchSpec, *, id_join: bool = False) -> None:
                 + " and ".join(f"match_method={m!r}" for m in matchers)
                 + "."
             )
+    if spec.require_motion and spec.target_epoch is None and not spec.pairwise_epochs:
+        raise OptionError(
+            "require_motion refuses rows that cannot be moved, and nothing is moved without "
+            "target_epoch or pairwise_epochs."
+        )
     if spec.extra_distance_columns and spec.matches == "all":
         raise OptionError(
             "extra_distance_columns ranks the candidates of a source, and matches='all' keeps them "
@@ -390,20 +403,27 @@ def _has_error_info(src: CatalogueSource) -> bool:
 def require_error_columns(
     spec: MatchSpec, left_src: CatalogueSource, right_src: CatalogueSource
 ) -> None:
-    """Raise when the catalogues lack the positional errors ``spec.match_method`` needs.
+    """Raise when the catalogues lack the positional errors ``spec`` needs.
 
-    ``scaled-positional-errors`` and ``error-ellipse`` need positional errors (error columns, an
-    astrometric covariance or a default error) on both catalogues.  Every
-    path checks them here once.
+    ``scaled-positional-errors``, ``error-ellipse``, ``likelihood-ratio`` and the match
+    probability need positional errors (error columns, an astrometric covariance or
+    a default error) on both catalogues.  Every path checks them here once, whether
+    or not a pair is found.
     """
-    if spec.match_method not in ("scaled-positional-errors", "error-ellipse"):
+    if spec.match_method in ("scaled-positional-errors", "error-ellipse", "likelihood-ratio"):
+        needs = f"match_method={spec.match_method!r} needs"
+    elif spec.probabilistic:
+        needs = "probabilistic=True needs"
+    elif spec.prior_columns:
+        needs = "prior_columns need"
+    else:
         return
     missing = [
         (n, src) for n, src in enumerate((left_src, right_src), start=1) if not _has_error_info(src)
     ]
     if missing:
         raise OptionError(
-            f"match_method={spec.match_method!r} needs the positional errors of both catalogues; "
+            f"{needs} the positional errors of both catalogues; "
             f"{' and '.join(f'catalogue {n} ({src.name!r})' for n, src in missing)} "
             f"{'has' if len(missing) == 1 else 'have'} none. Set "
             + "; ".join(
@@ -557,7 +577,7 @@ def _skyellipse_search_radius(
     search_radius_arcsec = max_normalized_offset * math.sqrt(max(max_eig, 0.0))
     if radius_arcsec is not None:
         search_radius_arcsec = min(search_radius_arcsec, float(radius_arcsec))
-    return _search_radius(search_radius_arcsec)
+    return _search_radius(max(search_radius_arcsec, _MIN_RADIUS_ARCSEC))
 
 
 def _mahalanobis_pairwise(
@@ -575,7 +595,8 @@ def _mahalanobis_pairwise(
     For each pair with combined covariance C = C_left + C_right, computes
     ``d² = Δᵀ·C⁻¹·Δ`` where Δ = (delta_ra, delta_dec) in arcsec.
 
-    Returns an array of d² values.  Pairs with singular covariance get inf.
+    Returns an array of d² values.  Pairs with singular covariance get inf,
+    or 0 at exactly the same position.
     """
     # Combined covariance parameters.
     sra2 = sra2_l + sra2_r
@@ -592,7 +613,8 @@ def _mahalanobis_pairwise(
 
     d2 = inv11 * delta_ra**2 + 2.0 * inv12 * delta_ra * delta_dec + inv22 * delta_dec**2
     d2[np.isfinite(d2) & (d2 < 0)] = 0.0  # clamp tiny negatives from floating point
-    return np.where((det > 1e-30) & np.isfinite(d2), d2, np.inf)
+    d2 = np.where((det > 1e-30) & np.isfinite(d2), d2, np.inf)
+    return np.where((delta_ra == 0.0) & (delta_dec == 0.0), 0.0, d2)
 
 
 def _local_basis(ra_deg: np.ndarray, dec_deg: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -1143,9 +1165,7 @@ def _local_match(
         if spec.radius_arcsec is not None:
             # The N-sigma criterion may only narrow the requested radius.
             search_radius = min(search_radius, float(spec.radius_arcsec))
-        radius = _search_radius(max(search_radius, 0.0))
-    if radius <= 0:
-        return empty
+        radius = _search_radius(max(search_radius, _MIN_RADIUS_ARCSEC))
 
     search = _SkySearch(r_ra, r_dec)
     # Likelihood Ratio / ML / XGB / AUF / macauff: retrieve ALL candidates so
@@ -1239,9 +1259,9 @@ def _torchsky_match(
         "angular-separation",
         "scaled-positional-errors",
     }:
-        raise CrossMatchError(
-            "engine='torchsky' currently supports only match_method='angular-separation' or 'scaled-positional-errors' "
-            "and no extra_distance_columns"
+        raise OptionError(
+            "engine='torchsky' supports only match_method='angular-separation' or "
+            "'scaled-positional-errors', and no extra_distance_columns."
         )
     empty = (
         np.array([], dtype=np.int64),
@@ -1273,7 +1293,7 @@ def _torchsky_match(
                 "engine='torchsky' match_method='scaled-positional-errors' requires positional errors on both sides"
             )
         radius = spec.max_normalized_offset * (lsig + float(rsig.max(initial=0.0)))
-        radius = np.maximum(radius, 1e-12)
+        radius = np.maximum(radius, _MIN_RADIUS_ARCSEC)
         # Pre-query clamp: N-sigma may only narrow the hard radius ceiling.
         # Without this, a corrupt σ can OOM the torchsky neighbour search.
         if spec.radius_arcsec is not None:
@@ -1301,6 +1321,16 @@ def _torchsky_match(
     left_idx = as_numpy(result.left_index, np.int64)
     right_idx = as_numpy(result.right_index, np.int64)
     seps = as_numpy(result.separation_arcsec, float)
+    # torchsky orders the pairs of a left row by separation; every engine by right row.
+    order = np.lexsort((right_idx, left_idx))
+    left_idx, right_idx, seps = left_idx[order], right_idx[order], seps[order]
+    seps = _exact_zeros(
+        seps,
+        left_ra_t.numpy()[left_idx],
+        left_dec_t.numpy()[left_idx],
+        right_ra_t.numpy()[right_idx],
+        right_dec_t.numpy()[right_idx],
+    )
     if spec.match_method == "scaled-positional-errors" and left_idx.size:
         # Same per-row criterion and normalised-separation ranking as every
         # other engine, so `scaled-positional-errors` pair sets are engine-independent.
@@ -1315,41 +1345,6 @@ def _torchsky_match(
             radius_arcsec=spec.radius_arcsec,
         )
     return left_idx, right_idx, seps
-
-
-# --------------------------------------------------------------------------- #
-# Tier 2 — HEALPix zone engine
-# --------------------------------------------------------------------------- #
-def _cone_search_pixels(
-    hp_module,
-    lon_rad: float,
-    lat_rad: float,
-    radius_rad: float,
-    depth: int,
-) -> np.ndarray:
-    """Depth-``depth`` pixels covered by a cone (cdshealpix >= 0.8 API).
-
-    ``cone_search`` returns *parent* cells for fully-contained subtrees, so
-    parents are expanded to all children at the requested depth — callers get
-    a flat set of same-depth pixels.
-    """
-    from astropy.coordinates import Angle, Latitude, Longitude
-
-    ipix, depths, _ = hp_module.cone_search(
-        Longitude(lon_rad, unit="rad"),
-        Latitude(lat_rad, unit="rad"),
-        Angle(radius_rad, unit="rad"),
-        np.uint8(depth),
-    )
-    out: list[int] = []
-    for ipx, d in zip(np.asarray(ipix).tolist(), np.asarray(depths).tolist(), strict=True):
-        dif = depth - int(d)
-        if dif <= 0:
-            out.append(int(ipx))
-            continue
-        base = int(ipx) << (2 * dif)
-        out.extend(range(base, base + (1 << (2 * dif))))
-    return np.asarray(out, dtype=np.int64)
 
 
 def _astropy_match(
@@ -1432,8 +1427,6 @@ def _astropy_match(
         search_radius_arcsec = _skyellipse_search_radius(
             cov_l, cov_r, spec.max_normalized_offset, spec.radius_arcsec
         )
-        if search_radius_arcsec <= 0:
-            return empty
         left_idx, right_idx, seps = pairs_within(search_radius_arcsec)
         return _skyellipse_pair_filter(
             left_idx,
@@ -1462,9 +1455,7 @@ def _astropy_match(
     if spec.radius_arcsec is not None:
         # The N-sigma criterion may only narrow the requested radius.
         search_radius = min(search_radius, float(spec.radius_arcsec))
-    if search_radius <= 0:
-        return empty
-    left_idx, right_idx, seps = pairs_within(search_radius)
+    left_idx, right_idx, seps = pairs_within(max(search_radius, _MIN_RADIUS_ARCSEC))
     return _skyerr_pair_filter(
         left_idx,
         right_idx,
@@ -2001,7 +1992,10 @@ def _positioned(
         positions["ra"].alias(src.ra_column), positions["dec"].alias(src.dec_column)
     )
     require_finite_coordinates(
-        positions["ra"].to_numpy(), positions["dec"].to_numpy(), label=f"catalogue '{src.name}'"
+        positions["ra"].to_numpy(),
+        positions["dec"].to_numpy(),
+        label=f"catalogue '{src.name}'",
+        rows=rows,
     )
     if spec.target_epoch is None:
         return frame, rows, src
@@ -2101,7 +2095,7 @@ def id_join(
     Rows and columns are laid out as in a positional match (matched pairs in
     catalogue-1 order, then the rows without a counterpart that ``keep_rows``
     keeps), but there is no pair column, and the ID appears once, under
-    ``id_left``, whichever catalogue a row comes from. A null ID matches
+    ``id_left``, whichever catalogue a row comes from. A null or NaN ID matches
     nothing. ``post_match_filter`` keeps the pairs that satisfy it.
     """
     left_schema, right_schema = left_lf.collect_schema(), right_lf.collect_schema()
@@ -2123,15 +2117,43 @@ def id_join(
                 f"'{names[1]}' has {right_type} in '{id_right}'. Convert one of them.",
                 source=names[1],
             )
-        left_lf = left_lf.with_columns(pl.col(id_left).cast(pl.Int64))
-        right_lf = right_lf.with_columns(pl.col(id_right).cast(pl.Int64))
+        unsigned = left_type.is_unsigned_integer() and right_type.is_unsigned_integer()
+        for lf, column, dtype, name in (
+            (left_lf, id_left, left_type, names[0]),
+            (right_lf, id_right, right_type, names[1]),
+        ):
+            if dtype != pl.UInt64 or unsigned:
+                continue
+            too_large = pl.col(column) > np.iinfo(np.int64).max
+            if lf.select(too_large.any()).collect(engine="streaming").item():
+                raise InputError(
+                    f"The IDs cannot be compared: '{name}' has unsigned IDs above 2^63 - 1 in "
+                    f"'{column}', and the other catalogue signed ones. Convert those to UInt64.",
+                    source=name,
+                )
+        common = pl.UInt64 if unsigned else pl.Int64
+        left_lf = left_lf.with_columns(pl.col(id_left).cast(common))
+        right_lf = right_lf.with_columns(pl.col(id_right).cast(common))
+
+    def known(lf: pl.LazyFrame, column: str) -> pl.LazyFrame:
+        """The rows of ``lf`` with an ID: a join takes NaN, a missing ID, as equal to NaN."""
+        return lf.filter(pl.col(column).is_not_nan()) if left_type.is_float() else lf
+
     if keep_rows == "unmatched-1" and not post_match_filter:
         return left_lf.join(
-            right_lf, left_on=id_left, right_on=id_right, how="anti", maintain_order="left"
+            known(right_lf, id_right),
+            left_on=id_left,
+            right_on=id_right,
+            how="anti",
+            maintain_order="left",
         )
     if keep_rows == "unmatched-2" and not post_match_filter:
         return right_lf.join(
-            left_lf, left_on=id_right, right_on=id_left, how="anti", maintain_order="left"
+            known(left_lf, id_left),
+            left_on=id_right,
+            right_on=id_left,
+            how="anti",
+            maintain_order="left",
         )
     left_row, right_row = "_xmatcher_id_row_1", "_xmatcher_id_row_2"
     left, right = left_lf.with_row_index(left_row), right_lf.with_row_index(right_row)
@@ -2139,17 +2161,16 @@ def id_join(
         left_schema.names(), [c for c in right_schema.names() if c != id_right], (), suffix
     )
     named = right.rename({**renames, id_right: id_left})
-    pairs = left.join(named, on=id_left, how="inner", maintain_order="left_right")
+    pairs = left.join(known(named, id_left), on=id_left, how="inner", maintain_order="left_right")
     if post_match_filter:
+        columns = pairs.collect_schema().names()
         try:
             pairs = pl.SQLContext(pairs=pairs).execute(
                 f"SELECT * FROM pairs WHERE {post_match_filter}"
             )
             pairs.collect_schema()
         except (pl.exceptions.PolarsError, TypeError, ValueError) as exc:
-            raise OptionError(
-                f"post_match_filter {post_match_filter!r} cannot be applied: {str(exc).splitlines()[0]}"
-            ) from exc
+            raise filter_error(post_match_filter, columns, exc) from exc
 
     def others(rows: pl.LazyFrame, row: str) -> pl.LazyFrame:
         return rows.join(pairs.select(row).unique(), on=row, how="anti", maintain_order="left")

@@ -35,10 +35,11 @@ from typing import Any
 import numpy as np
 import polars as pl
 
-from . import _torchsky, alignment, capabilities
+from . import _torchsky, alignment, capabilities, positions
 from .alignment import align_to_epoch, drop_epoch_columns, epoch_source
 from .exceptions import CrossMatchError, InputError
 from .hats_properties import _pixel_parquet_files, reading_partitions
+from .io_utils import parquet_schema
 from .matchers import (
     _ONE_TO_ONE_MATCHES,
     MatchSpec,
@@ -173,7 +174,7 @@ _LISTED = 5
 def read_partition_index(path: Path) -> pl.DataFrame:
     """The rows of one partition index: its known columns (any case) under their HATS names."""
     try:
-        raw = pl.read_parquet(path) if path.suffix == ".parquet" else pl.read_csv(path)
+        raw = pl.read_parquet(path, glob=False) if path.suffix == ".parquet" else pl.read_csv(path)
     except Exception as exc:
         raise InputError(f"Unreadable partition index {path}: {exc}") from exc
     names = {column.lower(): column for column in raw.columns}
@@ -198,14 +199,15 @@ def _listed_partitions(root: Path) -> tuple[str, dict[tuple[int, int], int | Non
 
     From its preferred partition index, else the file paths in
     ``dataset/_metadata``, as HATS readers do; ``None`` without either.
-    A partition listed with ``count`` 0 needs no file and is left out.
+    A partition listed with ``count`` 0 needs no file: its file count is 0.
     """
     for rel in PARTITION_INDEXES:
         if (root / rel).is_file():
             index = read_partition_index(root / rel)
-            if "count" in index.columns:
-                index = index.filter(pl.col("count").is_null() | (pl.col("count") > 0))
-            files = index["Nfiles"] if "Nfiles" in index.columns else [None] * index.height
+            unknown: list[int | None] = [None] * index.height
+            files = index["Nfiles"].to_list() if "Nfiles" in index.columns else unknown
+            counts = index["count"].to_list() if "count" in index.columns else unknown
+            files = [0 if count == 0 else n for count, n in zip(counts, files, strict=True)]
             rows = zip(index["Norder"], index["Npix"], files, strict=True)
             return rel, {(order, pix): n for order, pix, n in rows}
     metadata = root / "dataset" / "_metadata"
@@ -289,7 +291,7 @@ def list_hats_pixels(root: Path) -> list[tuple[int, int, Path]]:
         )
         raise InputError(
             f"HATS catalogue '{root}' is incomplete: it is missing files of {len(missing)} of "
-            f"the {len(wanted)} partitions listed in {source} ({names}{more}){unread}. "
+            f"the {len(wanted) - list(wanted.values()).count(0)} partitions listed in {source} ({names}{more}){unread}. "
             "Finish copying it, or copy it again.",
             source=str(root),
         )
@@ -312,7 +314,7 @@ def _load_pixel_path(path: Path) -> pl.DataFrame:
     if not files:
         return pl.DataFrame()
     with reading_partitions(files):
-        return pl.read_parquet(files)
+        return pl.read_parquet(files, glob=False)
 
 
 def _empty_hats_metadata(root: Path) -> Path:
@@ -339,14 +341,14 @@ def _empty_hats_metadata(root: Path) -> Path:
 
 def _empty_hats_frame(root: Path) -> pl.DataFrame:
     """A zero-partition catalogue's schema as an empty frame (see above)."""
-    return pl.DataFrame(schema=pl.read_parquet_schema(_empty_hats_metadata(root)))
+    return pl.DataFrame(schema=parquet_schema(_empty_hats_metadata(root)))
 
 
 def _pixel_schema(root: Path, pixels: Sequence[tuple[int, int, Path]]) -> pl.Schema:
     for _, _, path in pixels:
         if files := _pixel_parquet_files(path):
             with reading_partitions(files[:1]):
-                return pl.Schema(pl.read_parquet_schema(files[0]))
+                return parquet_schema(files[0])
     return _empty_hats_frame(root).schema
 
 
@@ -362,22 +364,51 @@ def _load_hats_pixels(root: Path, pixels: Sequence[tuple[int, int, Path]]) -> pl
     return pl.concat(frames, how="diagonal_relaxed") if frames else _empty_hats_frame(root)
 
 
-def _healpix_neighbors(order: int, center_pix: int, *, radius_arcsec: float = 0.0) -> list[int]:
-    """Return nested HEALPix pixels covering a cap around ``center_pix``."""
-    pix = int(center_pix)
-    nside = 2 ** int(order)
+def cone_cells(order: int, ra_deg: float, dec_deg: float, radius_deg: float) -> np.ndarray:
+    """The NESTED cells at ``order`` that can hold a point of a cone, a few more included.
+
+    No point of a cell lies further from its centre than ``max_pixel_radius``,
+    so these are the cells whose centre is within the cone's radius and that
+    distance.  The ready-made covers do not serve: ``cdshealpix.cone_search``
+    (0.9.0) leaves out some cells of which only a corner lies in the cone, and
+    the time and memory of torchsky's ``cap_covering_pixels`` grow eightfold
+    with every cell of radius.
+    """
     import torch  # noqa: PLC0415 - a dependency of torchsky
 
-    ts_healpix = _torchsky.require("sphere.healpix", "HATS margins")
-    cap_covering_pixels = _torchsky.require("catalogs", "HATS margins").cap_covering_pixels
-    center = torch.tensor([pix], dtype=torch.int64)
-    lon, lat = ts_healpix.pix2ang(nside, center, nest=True, lonlat=True)
-    pixrad = ts_healpix.max_pixel_radius(nside, degrees=False)
-    radius_rad = min(
-        math.pi, math.radians(max(float(radius_arcsec), 0.0) / 3600.0) + (2.0 * pixrad)
+    healpix = _torchsky.require("sphere.healpix", "HATS margins")
+    centre = positions._radec_to_xyz(np.array([ra_deg]), np.array([dec_deg]))[0]
+
+    def reach(level: int) -> float:
+        return min(math.pi, math.radians(radius_deg) + healpix.max_pixel_radius(2**level))
+
+    # query_disc visits every ring of the sphere: beyond order 8 it costs more
+    # than looking at the children of the cells found so far.
+    level = min(int(order), 8)
+    disc = healpix.query_disc(2**level, torch.from_numpy(centre), reach(level), nest=True)
+    cells = disc.numpy()
+    while level < order:
+        level += 1
+        cells = (4 * cells[:, None] + np.arange(4)).ravel()
+        lon, lat = healpix.pix2ang(2**level, torch.from_numpy(cells), nest=True, lonlat=True)
+        chord = np.linalg.norm(positions._radec_to_xyz(lon.numpy(), lat.numpy()) - centre, axis=1)
+        # The slack is for rounding: a chord of 2 (the antipode) may exceed it.
+        cells = cells[chord <= 2.0 * math.sin(reach(level) / 2.0) + 1e-12]
+    return cells
+
+
+def _healpix_neighbors(order: int, center_pix: int, *, radius_arcsec: float = 0.0) -> list[int]:
+    """The NESTED pixels at ``order`` within ``radius_arcsec`` of any point of a pixel."""
+    import torch  # noqa: PLC0415 - a dependency of torchsky
+
+    healpix = _torchsky.require("sphere.healpix", "HATS margins")
+    nside = 2 ** int(order)
+    center = torch.tensor([int(center_pix)], dtype=torch.int64)
+    lon, lat = healpix.pix2ang(nside, center, nest=True, lonlat=True)
+    radius_deg = max(float(radius_arcsec), 0.0) / 3600.0 + healpix.max_pixel_radius(
+        nside, degrees=True
     )
-    covered = cap_covering_pixels(nside, lon, lat, radius_rad, nest=True)
-    return sorted({int(p) for p in covered.tolist()})
+    return sorted(cone_cells(order, float(lon), float(lat), radius_deg).tolist())
 
 
 def margin_pixels(
@@ -443,7 +474,7 @@ def _unique_over_pixels(
         mutual=spec.matches == "mutual",
     )
     kept = pairs[keep]
-    if spec.post_match_filter and kept.height:
+    if spec.post_match_filter:
         kept = kept[filter_pairs(kept, spec.post_match_filter)]
     order = [_LPIX, _LROW]
     if keep_rows == "matched":
@@ -591,10 +622,24 @@ def _pixel_halos(
     ]
     ra, dec = src.ra_column or "ra", src.dec_column or "dec"
     pix, file_column = "__xm_halo_pix", "__xm_halo_file"
-    columns = _alignment_columns(_pixel_schema(root, pixels).names(), src, spec, side=side)
+    schema = _pixel_schema(root, pixels)
+    columns = _alignment_columns(schema.names(), src, spec, side=side)
     if files:
+        # Partitions may differ in their columns and number types, as in the
+        # tasks that read them; the alignment computes in Float64 anyway.
+        numbers = {c: pl.Float64() for c in columns if schema[c].is_numeric()}
         lf = (
-            pl.scan_parquet([file for _, file in files], include_file_paths=file_column)
+            pl.scan_parquet(
+                [file for _, file in files],
+                schema={c: numbers.get(c, schema[c]) for c in columns},
+                cast_options=pl.ScanCastOptions(
+                    integer_cast=["upcast", "allow-float"], float_cast="upcast"
+                ),
+                missing_columns="insert",
+                extra_columns="ignore",
+                include_file_paths=file_column,
+                glob=False,
+            )
             .select(*columns, file_column)
             .with_columns(
                 pl.col(file_column)
@@ -604,7 +649,7 @@ def _pixel_halos(
             .drop(file_column)
         )
     else:
-        lf = pl.DataFrame(schema=_pixel_schema(root, pixels)).lazy().select(columns)
+        lf = pl.DataFrame(schema=schema).lazy().select(columns)
     aligned = align_to_epoch(
         lf,
         src,

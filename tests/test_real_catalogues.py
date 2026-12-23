@@ -332,8 +332,8 @@ def _usno_source(csv: pathlib.Path) -> CatalogueSource:
 # --------------------------------------------------------------------------- #
 @pytest.mark.skipif(not _HAVE_ASTROQUERY, reason="astroquery not installed")
 def test_real_gaia_self_tier1_fast_finds_all_pairs(gaia_csv):
-    """Tier 1 (scipy cKDTree) on real Gaia DR3 self-match: every row
-    self-pairs at sep ``~ 0``."""
+    """The fast engine on a real Gaia DR3 self-match: every row pairs with
+    itself at sep ``~ 0``."""
     src = _gaia_source(gaia_csv)
     lf = src.lazy()
     spec = MatchSpec(radius_arcsec=0.01, matches="best")
@@ -359,9 +359,8 @@ def test_real_gaia_self_fast_matches_astropy_to_one_microarcsec(gaia_csv):
 
 @pytest.mark.skipif(not _HAVE_ASTROQUERY, reason="astroquery not installed")
 def test_real_gaia_x_allwise_zone_matches_fast(gaia_csv, allwise_csv):
-    """Tier 2 produces the same matched-pair shape and separations as Tier 1
-    against a real cross-catalogue (Gaia × AllWISE). The fallback path is
-    exercised transparently if ``cdshealpix`` is missing."""
+    """The astropy engine finds the pairs and separations of the fast engine
+    between two real catalogues (Gaia × AllWISE)."""
     left_src = _gaia_source(gaia_csv)
     right_src = _allwise_source(allwise_csv)
     lf_l = left_src.lazy()
@@ -437,11 +436,9 @@ def test_real_gaia_skyerr_self_passes_strict_sigma(gaia_csv):
 
 @pytest.mark.skipif(not _HAVE_ASTROQUERY, reason="astroquery not installed")
 def test_real_usno_skyerr_self_tier1(usno_csv):
-    """``scaled-positional-errors`` on USNO-B1.0 through the Tier 1 (cKDTree) engine. The
-    catalogue declares ``pmRA``/``pmDE`` columns; current
-    ``_pos_sigma_arcsec`` only consumes the per-axis errors, so the PM
-    columns are preserved on the row but not propagated. PM-to-position
-    propagation is a known future task."""
+    """``scaled-positional-errors`` on USNO-B1.0 through the fast engine. Without
+    ``target_epoch`` the declared proper motions move nothing, and their
+    columns are kept."""
     src = _usno_source(usno_csv)
     lf = src.lazy()
     spec = MatchSpec(
@@ -475,8 +472,8 @@ def test_real_allwise_tier1_self_matches(allwise_csv):
     reason="astroquery or STILTS Java not installed",
 )
 def test_real_gaia_stilts_parity_with_fast(gaia_csv):
-    """STILTS ↔ scipy cKDTree parity on real Gaia — both engines must agree
-    on the same row count and separations to ≤1 µas."""
+    """STILTS and the fast engine agree on real Gaia: the same row count, and
+    separations to ≤1 µas."""
     src = _gaia_source(gaia_csv)
     lf = src.lazy()
     spec = MatchSpec(radius_arcsec=0.01, matches="best")
@@ -548,10 +545,9 @@ def test_skyellipse_vs_sky_on_gaia_self_match(gaia_csv):
 def test_nway_rejects_photometric_prior_missing_from_catalogue(gaia_csv, allwise_csv, usno_csv):
     """A heterogeneous 3-survey set cannot reuse Gaia's magnitude as a prior.
 
-    The n-way photometric KDE model requires one semantically common scalar in
-    every catalogue. AllWISE and USNO-B1.0 lack Gaia's ``phot_g_mean_mag``;
-    silently treating that missing feature as a uniform prior would misstate
-    the requested scoring model.
+    ``prior_columns`` name bands measured in every catalogue. AllWISE and
+    USNO-B1.0 lack Gaia's ``phot_g_mean_mag``; silently leaving the missing
+    band out would misstate the requested scoring model.
     """
     from pathlib import Path
 
@@ -561,10 +557,9 @@ def test_nway_rejects_photometric_prior_missing_from_catalogue(gaia_csv, allwise
     config = Path(__file__).parent.parent / "src" / "xmatcher" / "xmatcher.yaml"
     cm = CrossMatch(config_file=config)
 
-    with pytest.raises(CrossMatchError, match="must exist in every catalogue"):
+    with pytest.raises(CrossMatchError, match=r"no column 'phot_g_mean_mag' \(prior_columns\)"):
         cm.nway_match(
             [str(gaia_csv), str(allwise_csv), str(usno_csv)],
             radius_arcsec=2.0,
             prior_columns=["phot_g_mean_mag"],
-            max_combinations_per_source=5_000,
         )

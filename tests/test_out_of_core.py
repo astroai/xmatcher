@@ -809,3 +809,83 @@ def test_spill_writes_a_hats_tree(tmp_path, keep_rows):
     )
     if keep_rows == "all-sources":
         assert expected.filter(pl.col("id").is_null()).height > 0
+
+
+@pytest.mark.parametrize("keep_rows", ["matched", "all-sources"])
+@pytest.mark.parametrize("target_epoch", [None, 2000.0])
+def test_a_spilled_hats_tree_records_the_epoch_of_its_positions(tmp_path, keep_rows, target_epoch):
+    """The positions written are the catalogue's, whatever epoch the match was made at."""
+    p1, p2 = _catalogues(tmp_path)
+    recorded = []
+    for budget in (None, 4096):
+        out = tmp_path / f"out-{budget}.hats"
+        cm = CrossMatch()
+        cm.crossmatch(
+            p1,
+            p2,
+            output_file=out,
+            radius_arcsec=1.0,
+            keep_rows=keep_rows,
+            epoch_1=2016.0,
+            epoch_2=2016.0,
+            target_epoch=target_epoch,
+            memory_budget_bytes=budget,
+        )
+        assert (cm.last_spill_stats is not None) == (budget is not None)
+        lines = (out / "hats.properties").read_text().splitlines()
+        recorded.append([line for line in lines if line.startswith("hats_coordinate_epoch")])
+    assert recorded[0] == recorded[1]
+    assert len(recorded[1]) == (keep_rows == "matched")
+
+
+def test_spill_expands_the_home_directory(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "home").mkdir()
+    p1, p2 = _catalogues(tmp_path)
+    cm = CrossMatch()
+    cm.crossmatch(
+        p1,
+        p2,
+        output_file="~/out.parquet",
+        radius_arcsec=1.0,
+        memory_budget_bytes=4096,
+        scratch_dir="~/scratch",
+    )
+    assert cm.last_spill_stats is not None
+    assert pl.read_parquet(tmp_path / "home" / "out.parquet").height == 24
+    assert (tmp_path / "home" / "scratch").is_dir()
+    assert not (tmp_path / "~").exists()
+
+
+def test_spilled_union_keeps_an_input_column_named_src_cats(tmp_path):
+    """The result of an earlier union has a ``_src_cats`` of its own."""
+    p1, p2 = _catalogues(tmp_path)
+    pl.read_csv(p1).with_columns(_src_cats=pl.lit("earlier")).write_csv(p1)
+    cm = CrossMatch()
+    expected = cm.union_match([p1, p2], radius_arcsec=1.0)
+    out = tmp_path / "union.parquet"
+    cm.union_match([p1, p2], out, radius_arcsec=1.0, memory_budget_bytes=4096)
+    assert cm.last_spill_stats is not None
+    assert expected["_src_cats_1"].to_list() == ["earlier"] * 24
+    assert pl.read_parquet(out).equals(expected)
+
+
+@pytest.mark.parametrize("rows", [0, 3])
+def test_spill_without_any_positional_error_matches_the_eager_path(tmp_path, rows):
+    """The search halo is 0 then: no radius to search with was an error."""
+    left = pl.DataFrame(
+        {"ra": [10.0, 20.0, 30.0], "dec": [1.0, 2.0, 3.0], "e": [0.0] * 3, "pad": ["o" * 600] * 3}
+    )
+    p1, p2 = tmp_path / "left.parquet", tmp_path / "right.parquet"
+    left.write_parquet(p1)
+    left.head(rows).with_columns(pl.col("dec") + 0.1).write_parquet(p2)
+    options = {f"{axis}_err_column_{side}": "e" for axis in ("ra", "dec") for side in (1, 2)}
+    options |= {"match_method": "scaled-positional-errors", "keep_rows": "all-sources"}
+    cm = CrossMatch()
+    expected = cm.crossmatch(p1, p2, **options)
+    assert expected.height == 3 + rows
+    out = tmp_path / "out.parquet"
+    cm.crossmatch(p1, p2, output_file=out, memory_budget_bytes=1024, **options)
+    assert cm.last_spill_stats is not None
+    assert pl.read_parquet(out).equals(expected)

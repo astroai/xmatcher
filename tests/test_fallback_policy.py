@@ -146,7 +146,6 @@ def test_stilts_rejects_unsupported_match_semantics(
 def test_torchsky_engine_adapts_nearest_match_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    pytest.importorskip("torch")
     captured = {}
 
     def fake_crossmatch(left_ra, left_dec, right_ra, right_dec, *, radius_arcsec, find, **_kwargs):
@@ -185,7 +184,6 @@ def test_torchsky_engine_adapts_nearest_match_result(
 def test_torchsky_skyerr_nan_sigma_is_not_accepted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    pytest.importorskip("torch")
 
     def fake_crossmatch(left_ra, left_dec, right_ra, right_dec, *, radius_arcsec, find, **_kwargs):
         return SimpleNamespace(
@@ -218,7 +216,7 @@ def test_torchsky_rejects_unsupported_semantics(spec: MatchSpec) -> None:
     left = pl.DataFrame({"ra": [10.0], "dec": [5.0], "mag": [15.0]})
     right = pl.DataFrame({"ra": [10.00005], "dec": [5.00005], "mag": [15.1]})
 
-    with pytest.raises(CrossMatchError, match="currently supports only"):
+    with pytest.raises(CrossMatchError, match="supports only"):
         sky_match(
             _source("left", default_pos_error_arcsec=0.1),
             _source("right", default_pos_error_arcsec=0.1),

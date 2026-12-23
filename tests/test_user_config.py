@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import polars as pl
 import pytest
 import yaml
 
@@ -80,8 +81,6 @@ def test_catalogue_entry_from_schema_builds_yaml_ready_dict():
 
 
 def test_detect_radec_columns_uses_tap_ucd_when_names_are_uninformative():
-    import polars as pl
-
     from xmatcher.discovery import detect_radec_columns
 
     columns = pl.DataFrame(
@@ -94,8 +93,6 @@ def test_detect_radec_columns_uses_tap_ucd_when_names_are_uninformative():
 
 
 def test_detect_radec_columns_handles_empty_tap_schema():
-    import polars as pl
-
     from xmatcher.discovery import detect_radec_columns
 
     assert detect_radec_columns(pl.DataFrame()) == (None, None)
@@ -267,8 +264,33 @@ def test_append_catalogue_to_user_config(tmp_path):
     data = yaml.safe_load(dest.read_text())
     assert "ps1_local" in data["catalogues"]
     assert data["catalogue_aliases"]["ps1x"] == "ps1_local"
-    with pytest.raises(ConfigError, match="already exists"):
+    with pytest.raises(ConfigError, match="is already a catalogue"):
         append_catalogue_to_user_config("ps1_local", entry, path=dest, archives=archives)
+
+
+@pytest.mark.parametrize(
+    "name, alias, message",
+    [
+        ("gaia", None, "'gaia' is already an alias of 'gaia_dr3_cds'"),
+        ("Gaia_ESA", None, "already a catalogue"),
+        ("mine", "gaia_esa", "already a catalogue"),
+        ("mine", "GAIA", "already an alias"),
+        ("mine", "Mine", "already the name of the new catalogue"),
+    ],
+)
+def test_adopting_a_name_in_use_is_refused(tmp_path, name, alias, message):
+    """Every later command refused the configuration it wrote, or ``gaia`` meant the new entry."""
+    dest = tmp_path / "xmatcher.yaml"
+    entry = {
+        "archive": "cds",
+        "service_id": "tap_service",
+        "access_identifier": "II/999/test",
+        "ra_column": "RAJ2000",
+        "dec_column": "DEJ2000",
+    }
+    with pytest.raises(ConfigError, match=message):
+        append_catalogue_to_user_config(name, entry, path=dest, alias=alias)
+    assert not dest.exists()
 
 
 def test_failed_user_config_serialization_preserves_previous_file(tmp_path, monkeypatch):
@@ -329,7 +351,7 @@ def test_source_from_table_id_uses_mock_schema(monkeypatch):
 
     def fake_schema(tap_url, table_id, auth_session=None):
         return {
-            "columns": None,
+            "columns": pl.DataFrame({"column_name": ["RAJ2000", "DEJ2000"], "unit": ["deg", None]}),
             "columns_count": 5,
             "ra_column": "RAJ2000",
             "dec_column": "DEJ2000",
@@ -347,3 +369,32 @@ def test_source_from_table_id_uses_mock_schema(monkeypatch):
 
     with pytest.raises(InputError):
         resolver.resolve_source("not_a_catalogue_or_table")
+
+
+def test_the_default_endpoint_comes_before_the_guess(monkeypatch):
+    """``CatalogueResolver(endpoint=...)`` had no effect: a guess is made for every table id."""
+    asked = []
+
+    def fake_schema(tap_url, table_id, auth_session=None):
+        asked.append(tap_url)
+        return {
+            "columns": pl.DataFrame({"column_name": ["ra", "dec"], "unit": ["deg", "deg"]}),
+            "columns_count": 2,
+            "ra_column": "ra",
+            "dec_column": "dec",
+            "columns_list": ["ra", "dec"],
+            "access_identifier": table_id,
+        }
+
+    monkeypatch.setattr("xmatcher.resolver.get_table_schema", fake_schema)
+    urls = [
+        CatalogueResolver(endpoint=default).resolve_source("cfht.object", overrides).tap_url
+        for default, overrides in (
+            (None, {}),
+            ("cadc", {}),
+            ("cadc", {"endpoint": "gaia"}),
+        )
+    ]
+    assert urls == asked
+    hosts = ("datalab.noirlab.edu", "cadc-ccda", "gea.esac.esa.int")
+    assert all(host in url for host, url in zip(hosts, urls, strict=True))

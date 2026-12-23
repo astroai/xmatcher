@@ -30,7 +30,7 @@ import polars as pl
 from .exceptions import CrossMatchError, InputError
 from .hats_native import _empty_hats_frame, _hats_root, _pixel_parquet_files, list_hats_pixels
 from .hats_properties import reading_partitions
-from .io_utils import resolve_local_hats_root, select_columns, write_frame
+from .io_utils import output_path, resolve_local_hats_root, select_columns, write_frame
 from .sources import CatalogueSource
 
 HEALPIX29 = "_healpix_29"
@@ -69,7 +69,7 @@ def scan_hats(
     if not files:
         return _empty_hats_lazy(root, columns=columns)
 
-    lf = pl.scan_parquet(files)
+    lf = pl.scan_parquet(files, glob=False)  # brackets in a path are part of its name
     if columns is not None:
         selected = select_columns(lf.collect_schema(), columns, source=source.name)
         lf = lf.select(selected)
@@ -96,7 +96,7 @@ def export_hats(
 
     Returns a dict with ``rows``, ``columns``, ``partitions``, and ``output``.
     """
-    out = Path(output)
+    out = output_path(output)
     suffix = out.suffix.lower()
     if suffix not in _EXPORT_SUFFIXES:
         raise InputError(f"export-hats output must end in .parquet or .fits (got '{out.name}')")
@@ -121,7 +121,7 @@ def export_hats(
         }
 
     with reading_partitions(files[:1]):
-        schema = pl.read_parquet_schema(files[0])
+        schema = pl.scan_parquet(files[0], glob=False).collect_schema()
     selected = (
         select_columns(schema, columns, source=source.name)
         if columns is not None
@@ -130,8 +130,8 @@ def export_hats(
 
     if suffix == ".parquet":
         with reading_partitions(files):
-            write_frame(pl.scan_parquet(files).select(selected), out)
-        rows = int(pl.scan_parquet(out).select(pl.len()).collect().item())
+            write_frame(pl.scan_parquet(files, glob=False).select(selected), out)
+        rows = int(pl.scan_parquet(out, glob=False).select(pl.len()).collect().item())
     else:
         from .convert import convert  # noqa: PLC0415 - FITS path only
 
