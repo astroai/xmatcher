@@ -89,7 +89,7 @@ SURVEY_METADATA_UPGRADES: dict[str, dict[str, Any]] = {
     "hsc/pdr3/forced_nb0816": {"epoch": 2017.3, "id_cols": ["id"]},
     "hsc/pdr3/forced_nb0921": {"epoch": 2017.3, "id_cols": ["id"]},
     "hsc/pdr3/forced_nb1010": {"epoch": 2017.2, "id_cols": ["id"]},
-    "hubble/hsc_v4": {"epoch": 2004.4, "id_cols": ["MatchID"]},
+    "hubble/hsc_v4": {"epoch": 2008.9, "id_cols": ["MatchID"]},
     "kids/dr5": {"epoch": 2016.1},
     "legacysurvey/dr11": {"epoch": 2016.0, "id_cols": ["RELEASE", "BRICKID", "OBJID"]},
     "lotss/dr3": {"epoch": 2019.0, "id_cols": ["Source_Name"]},
