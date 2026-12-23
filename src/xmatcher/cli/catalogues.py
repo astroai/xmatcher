@@ -575,7 +575,7 @@ def _describe_entry(
 
 def _describe_local(source: CatalogueSource, name: str, console: Console) -> None:
     """Describe a local table or HATS tree: its rows, coordinates and columns."""
-    from ..io_utils import count_rows  # noqa: PLC0415 - keeps --help light
+    from ..io_utils import count_rows, file_suffix  # noqa: PLC0415 - keeps --help light
 
     assert source.path is not None
     if source.is_local:
@@ -588,7 +588,7 @@ def _describe_local(source: CatalogueSource, name: str, console: Console) -> Non
         schema = scan_hats(source.path).collect_schema()
         ra, dec = _position_columns(source)
     console.header(f"Catalogue: {name}")
-    _kv(console, "Format", "HATS" if not source.is_local else source.path.suffix[1:].upper())
+    _kv(console, "Format", file_suffix(source.path)[1:].upper() if source.is_local else "HATS")
     _kv(console, "Rows", f"{count_rows(source.path):,}")
     _kv(console, "RA column", ra or "not found: name it with --ra-column-N")
     _kv(console, "Dec column", dec or "not found: name it with --dec-column-N")
@@ -665,8 +665,11 @@ def _table_records(tables: pl.DataFrame) -> list[dict[str, str]]:
 
 def _write_tables(records: list[dict[str, str]], *, name_width: int, desc_width: int) -> None:
     for record in records:
-        schema, table, desc = record["schema_name"], record["table_name"], record["description"]
-        full = f"{schema}.{table}" if schema else table
+        schema, desc = record["schema_name"], record["description"]
+        full = record["table_name"].strip('"')
+        # Most services store the whole identifier (nsc_dr2.object, "II/246/out").
+        if schema and "/" not in full and not full.startswith(f"{schema}."):
+            full = f"{schema}.{full}"
         desc_short = (desc[:desc_width] + "…") if len(desc) > desc_width else desc
         sys.stdout.write(f"  {pad(full, name_width)} {desc_short}\n")
 
@@ -897,6 +900,36 @@ def handle_discover(
     return 0
 
 
+def _name_taken(resolver: CatalogueResolver, name: str, alias: str | None) -> str | None:
+    """Why the configuration has no room for a catalogue ``name`` with ``alias``, if it has none.
+
+    Names are matched without regard to case, and one that is both a catalogue
+    and an alias makes the whole configuration invalid.
+    """
+    catalogues = {key.casefold() for key in resolver.catalogues_config}
+    aliases = {key.casefold(): target for key, target in resolver.aliases_config.items()}
+    if name.casefold() in catalogues:
+        return (
+            f"Catalogue '{name}' already exists in the active config. "
+            "Pass --name to choose a different key."
+        )
+    if name.casefold() in aliases:
+        return (
+            f"'{name}' is already an alias of '{aliases[name.casefold()]}'. "
+            "Pass --name to choose a different key."
+        )
+    if not alias:
+        return None
+    alias = alias.lower()
+    if alias in catalogues or alias == name.casefold():
+        return (
+            f"Alias '{alias}' collides with an existing catalogue name. Choose a different --alias."
+        )
+    if alias in aliases:
+        return f"Alias '{alias}' already points at '{aliases[alias]}'. Choose a different --alias."
+    return None
+
+
 def handle_adopt_hats(
     resolver: CatalogueResolver,
     location: str,
@@ -923,20 +956,20 @@ def handle_adopt_hats(
         if alias:
             sys.stdout.write(f"  # alias: {alias.lower()} -> {name}\n")
         return 0
-    if name in resolver.catalogues_config:
-        console.error(
-            f"Catalogue '{name}' already exists in the active config. "
-            "Pass --name to choose a different key."
-        )
+    problem = _name_taken(resolver, name, alias)
+    if problem is not None:
+        console.error(problem)
         return 1
+    # A --config file without the hats archive leaves it to the bundled one.
+    archives = {k: v for k, v in resolver.archives_config.items() if k == "hats"}
     try:
-        path = append_catalogue_to_user_config(
-            name, entry, alias=alias, archives={"hats": resolver.archives_config["hats"]}
-        )
-    except (ConfigError, KeyError) as exc:
+        path = append_catalogue_to_user_config(name, entry, alias=alias, archives=archives)
+    except ConfigError as exc:
         console.error(str(exc))
         return 1
     console.info(f"Adopted {console.bold(name)} → {path}")
+    if alias:
+        console.info(f"Alias {console.cyan(alias.lower())} → {name}")
     for note in notes:
         console.hint(f"  unverified: {note}")
     console.hint(f"Try: xmatcher describe {alias or name}")
@@ -999,27 +1032,10 @@ def handle_adopt(
             sys.stdout.write(f"  # alias: {alias.lower()} -> {name}\n")
         return 0
 
-    if name in resolver.catalogues_config:
-        console.error(
-            f"Catalogue '{name}' already exists in the active config. "
-            "Pass --name to choose a different key."
-        )
+    problem = _name_taken(resolver, name, alias)
+    if problem is not None:
+        console.error(problem)
         return 1
-
-    if alias:
-        alias_key = alias.lower()
-        if alias_key in resolver.catalogues_config:
-            console.error(
-                f"Alias '{alias_key}' collides with an existing catalogue name. "
-                "Choose a different --alias."
-            )
-            return 1
-        existing = resolver.aliases_config.get(alias_key)
-        if existing is not None and existing != name:
-            console.error(
-                f"Alias '{alias_key}' already points at '{existing}'. Choose a different --alias."
-            )
-            return 1
 
     try:
         path = append_catalogue_to_user_config(
@@ -1050,6 +1066,8 @@ def run_sync(argv: Sequence[str]) -> int:
     args = parser.parse_args(list(argv))
     if args.output_dir and len(args.catalogues) > 1:
         parser.error("--output-dir accepts a single catalogue at a time")
+    if args.output_dir and args.cache_root:
+        parser.error("--cache-root has no effect with --output-dir, which uses no cache")
     setup_logging(args.verbose)
     console = make_console(no_color=bool(args.no_color))
     resolver = load_catalogues(args.config_file, console)
@@ -1059,7 +1077,7 @@ def run_sync(argv: Sequence[str]) -> int:
     def body() -> int:
         from ..community import resolve_in_place
         from ..mirror import SyncStats, sync_catalogue
-        from ..storage import all_cache_roots, community_roots
+        from ..storage import all_cache_roots, community_roots, replica_roots
 
         cache_cfg = resolver.cache_config()
         cache_root: str | None = None
@@ -1067,10 +1085,9 @@ def run_sync(argv: Sequence[str]) -> int:
         read_roots: list[str] = []
         if not args.output_dir:
             # A direct --output-dir sync touches no cache, replica or community root.
-            roots = all_cache_roots(cache_cfg)
-            if args.cache_root:
-                roots = [args.cache_root, *(r for r in roots if r != args.cache_root)]
-            cache_root, replicas = roots[0], roots[1:]
+            # --cache-root replaces the default root: only configured replicas get a copy.
+            cache_root = args.cache_root or all_cache_roots(cache_cfg)[0]
+            replicas = [root for root in replica_roots(cache_cfg) if root != cache_root]
             read_roots = community_roots(cache_cfg)
         rate_limit = args.rate_limit_rps
         if rate_limit is None:

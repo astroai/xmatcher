@@ -1,5 +1,7 @@
+import gzip
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -1117,6 +1119,10 @@ def test_describe_a_local_file(local_files, capsys):
     assert f"Columns ({len(schema)}):" in out
     assert all(name in out for name in schema)
     assert re.search(r"RA column:\s+ra\n", out) and re.search(r"Format:\s+CSV\n", out)
+    packed = a.with_name("packed.csv.gz")
+    packed.write_bytes(gzip.compress(a.read_bytes()))
+    assert main(["describe", str(packed)]) == 0
+    assert re.search(r"Format:\s+CSV\n", capsys.readouterr().out)
 
 
 def test_a_closed_output_pipe_ends_quietly(tmp_path):
