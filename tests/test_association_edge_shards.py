@@ -33,3 +33,17 @@ def test_construct_from_edge_shards(tmp_path: Path):
     assert {"b", "2"} in member_sets
     assert {"c", "3"} in member_sets
     assert {"orphan"} in member_sets
+
+
+def test_edge_shard_name_with_brackets_is_not_a_pattern(tmp_path: Path):
+    """``tile[1].parquet`` read ``tile1.parquet``, and its edges, instead."""
+    named, other = tmp_path / "tile[1].parquet", tmp_path / "tile1.parquet"
+    pl.DataFrame({"source_id": ["a"], "candidate_id": ["b"]}).write_parquet(named)
+    pl.DataFrame({"source_id": ["x"], "candidate_id": ["y"]}).write_parquet(other)
+    (component,) = construct_association_components_from_edge_shards(
+        [named],
+        association_release_id=f"{ASSOCIATION_RELEASE_SCHEMA_VERSION}:{'a' * 64}",
+        source_input_release_id="gaia",
+        candidate_input_release_id="ps1",
+    )
+    assert [member.member_id for member in component.members] == ["a", "b"]

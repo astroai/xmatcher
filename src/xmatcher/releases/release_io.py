@@ -245,6 +245,11 @@ def file_sha256(path: Path) -> str:
     return f"sha256:{digest.hexdigest()}"
 
 
+def scan_table(path: Path) -> pl.LazyFrame:
+    """Scan one Parquet file; ``[``, ``*`` and ``?`` in its path are part of the name."""
+    return pl.scan_parquet(path, glob=False)
+
+
 def table_digest(path: Path, *, omit: Collection[str] = ()) -> str:
     """``xmatch.table.v1:<hex>`` of a Parquet table's columns, types and values.
 
@@ -400,7 +405,7 @@ def verify_table(
     try:
         if file_sha256(path) != sha256:
             raise ReleaseError(f"checksum mismatch for {name}")
-        table = pl.scan_parquet(path)
+        table = scan_table(path)
         schema = table.collect_schema()
         if list(schema) != list(columns) or any(
             schema[column] != dtype for column, dtype in columns.items()

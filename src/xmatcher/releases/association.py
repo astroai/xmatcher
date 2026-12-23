@@ -24,6 +24,7 @@ from .release_io import (
     is_sha256_hex,
     json_text,
     publish_directory,
+    scan_table,
     sha256_hex,
     write_durable,
 )
@@ -2146,7 +2147,7 @@ def construct_association_components_from_edge_shards(
         shard = Path(path)
         if not shard.is_file():
             raise ReleaseError(f"edge shard not found: {shard}")
-        frame = pl.scan_parquet(shard)
+        frame = scan_table(shard)
         schema = frame.collect_schema()
         for column in (src_col, cand_col):
             if column not in schema:

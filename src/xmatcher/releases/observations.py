@@ -29,6 +29,7 @@ from .release_io import (
     off_sky,
     publish_directory,
     read_manifest,
+    scan_table,
     sha256_hex,
     table_digest,
     verify_table,
@@ -672,7 +673,7 @@ def _check_ids(path: Path, column: str, scratch: Path) -> None:
 
 def _check_positions(inventory: Path, namespace: str) -> None:
     """Refuse a source whose coordinates are given but are no sky position."""
-    off = count_rows(pl.scan_parquet(inventory), off_sky().fill_null(False))
+    off = count_rows(scan_table(inventory), off_sky().fill_null(False))
     if off:
         raise ReleaseError(
             f"{namespace} has {off:,} sources with impossible coordinates: right ascension must be "
@@ -708,7 +709,7 @@ def _write_source_shards(source: CatalogueSource, shard: Path) -> dict[str, Path
     validate_source_inventory(paths["inventory"])
     _check_positions(paths["inventory"], str(source.release_namespace))
     if photometry or evidence:
-        base = pl.scan_parquet(measured)
+        base = scan_table(measured)
         _concat(base, photometry, _PHOTOMETRY_SCHEMA).sink_parquet(
             paths["photometry"], engine="streaming"
         )
@@ -799,7 +800,7 @@ def write_observation_release(
             shard = temporary / f"source-{index:04d}"
             shard.mkdir()
             for kind, destination in _write_source_shards(source, shard).items():
-                count = pl.scan_parquet(destination).select(pl.len()).collect().item()
+                count = scan_table(destination).select(pl.len()).collect().item()
                 entry[f"{kind}_path"] = str(destination.relative_to(temporary))
                 entry[f"{kind}_count"] = count
                 entry[f"{kind}_content"] = table_digest(destination)
@@ -904,7 +905,7 @@ def _verify_source(shard: Path, source: dict[str, Any]) -> None:
     namespace, count = source["release_namespace"], source["inventory_count"]
     if source["source_count"] != count:
         raise ReleaseError("observation release source_count mismatch")
-    inventory = pl.scan_parquet(shard / "inventory.parquet")
+    inventory = scan_table(shard / "inventory.parquet")
     _check_positions(shard / "inventory.parquet", namespace)
     if count_rows(inventory, pl.col("native_id").is_null()):
         raise ReleaseError(f"{namespace} has a source without a native ID")
@@ -922,10 +923,10 @@ def _verify_source(shard: Path, source: dict[str, Any]) -> None:
                 raise ReleaseError(f"{namespace} must have one {kind} row per source and mapping")
             _check_ids(path, column, Path(scratch))
             known = inventory.select("source_id")
-            orphans = pl.scan_parquet(path).join(known, on="source_id", how="anti")
+            orphans = scan_table(path).join(known, on="source_id", how="anti")
             if orphans.select(pl.len()).collect(engine="streaming").item():
                 raise ReleaseError(f"{namespace} has {kind} rows of unknown sources")
     for kind in _SHARDS:
-        rows = pl.scan_parquet(shard / f"{kind}.parquet")
+        rows = scan_table(shard / f"{kind}.parquet")
         if count_rows(rows, pl.col("release_namespace") != namespace):
             raise ReleaseError(f"{kind} rows of {namespace} name another release_namespace")

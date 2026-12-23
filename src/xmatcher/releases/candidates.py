@@ -33,6 +33,7 @@ from .release_io import (
     off_sky,
     publish_directory,
     read_manifest,
+    scan_table,
     strictly_sorted,
     table_digest,
     verify_table,
@@ -171,7 +172,7 @@ def write_candidate_release(
             validate_source_inventory(hashed)
             inventories.append(pl.scan_parquet(hashed).select(*_INVENTORY_SCHEMA))
             path = scratch / f"input-{index}.parquet"
-            pl.scan_parquet(hashed).select(
+            scan_table(hashed).select(
                 "source_id",
                 "release_namespace",
                 "ra_deg",
@@ -214,7 +215,7 @@ def write_candidate_release(
             )
             statistics.append(match_to_output(request, left, right, resumable=False))
             pair_path = scratch / f"pairs-{index}.parquet"
-            pl.scan_parquet(raw_path).select(
+            scan_table(raw_path).select(
                 "source_id",
                 pl.col("source_id_2").alias("candidate_id"),
                 pl.col("release_namespace").alias("source_namespace"),
@@ -224,14 +225,14 @@ def write_candidate_release(
             ).sink_parquet(pair_path, engine="streaming")
             pair_paths.append(pair_path)
         pairs = (
-            pl.concat([pl.scan_parquet(path) for path in pair_paths])
+            pl.concat([scan_table(path) for path in pair_paths])
             if pair_paths
             else pl.LazyFrame(schema=_PAIR_SCHEMA)
         )
         pairs.sort("source_id", "candidate_id").sink_parquet(
             temporary / "candidates.parquet", engine="streaming"
         )
-        pairs = pl.scan_parquet(temporary / "candidates.parquet")
+        pairs = scan_table(temporary / "candidates.parquet")
         endpoints = (
             pl.concat(
                 [pairs.select("source_id"), pairs.select(pl.col("candidate_id").alias("source_id"))]
@@ -245,7 +246,7 @@ def write_candidate_release(
         files = {
             name: {
                 "content": table_digest(temporary / name, omit=_OUTSIDE_IDENTITY[name]),
-                "rows": pl.scan_parquet(temporary / name)
+                "rows": scan_table(temporary / name)
                 .select(pl.len())
                 .collect(engine="streaming")
                 .item(),
@@ -409,8 +410,8 @@ def verify_candidate_release(directory: str | Path) -> dict:
             "candidates.parquet must be sorted by (source_id, candidate_id), each pair present once"
         )
     sources, pairs = (
-        pl.scan_parquet(root / "sources.parquet"),
-        pl.scan_parquet(root / "candidates.parquet"),
+        scan_table(root / "sources.parquet"),
+        scan_table(root / "candidates.parquet"),
     )
     if count_rows(sources, pl.col("native_id").is_null() | pl.col("native_id_type").is_null()):
         raise ReleaseError("candidate release source has no native ID")

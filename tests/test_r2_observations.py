@@ -332,3 +332,12 @@ def test_verification_leaves_a_read_only_release_alone(two_source_release, monke
 
     monkeypatch.setattr(release_io.DistinctKeys, "__init__", spill)
     verify_observation_release(two_source_release)
+
+
+def test_release_path_with_brackets_is_not_a_pattern(tmp_path) -> None:
+    source = _source(
+        pl.DataFrame({"id": [1], "g": [1.0]}), photometry=_BANDS[:1], property_evidence=_EVIDENCE
+    )
+    target = tmp_path / "field[1]" / "release"
+    manifest = write_observation_release(target, [source], provenance={})
+    assert verify_observation_release(target) == manifest
