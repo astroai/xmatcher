@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import sys
+import types
 from pathlib import Path
 
 import polars as pl
@@ -214,6 +216,7 @@ def test_no_clobber_refuses_an_existing_vospace_node(inputs, monkeypatch, capsys
         def exists(self, name):
             return name == "out.parquet"
 
+    monkeypatch.setitem(sys.modules, "vos", types.SimpleNamespace())
     monkeypatch.setattr(storage, "open_storage", lambda root: {"vos:me/cat": Container()}[root])
     written = []
     monkeypatch.setattr(io_utils, "_write_frame_vospace", lambda _, out, **kw: written.append(out))
