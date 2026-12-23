@@ -512,7 +512,7 @@ def publish_directory(target: str | os.PathLike[str], *, what: str) -> Iterator[
     build) or another local writer holds its lock.  On any exception the
     temporary directory is removed and nothing is published.
     """
-    target = Path(target)
+    target = Path(target).expanduser()
 
     def refuse_existing() -> None:
         if target.exists() or target.is_symlink():

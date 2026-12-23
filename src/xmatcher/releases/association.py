@@ -512,7 +512,7 @@ def load_association_release_manifest(
     directory: str | os.PathLike[str],
 ) -> AssociationReleaseManifest:
     """Load and validate a release manifest without reading its records."""
-    path = Path(directory) / _RELEASE_MANIFEST
+    path = Path(directory).expanduser() / _RELEASE_MANIFEST
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -575,7 +575,7 @@ def iter_association_release(
     directory: str | os.PathLike[str],
 ) -> Iterator[AssociationRecord]:
     """Stream validated records; checksum/count validation completes at EOF."""
-    path = Path(directory)
+    path = Path(directory).expanduser()
     manifest = load_association_release_manifest(path)
     yield from _validated_release_records(path, manifest)
 
@@ -584,7 +584,7 @@ def verify_association_release(
     directory: str | os.PathLike[str],
 ) -> AssociationReleaseManifest:
     """Stream through every record and return the validated manifest."""
-    path = Path(directory)
+    path = Path(directory).expanduser()
     manifest = load_association_release_manifest(path)
     for _ in _validated_release_records(path, manifest):
         pass
@@ -898,7 +898,7 @@ def load_association_member_equivalence_release_manifest(
     directory: str | os.PathLike[str],
 ) -> AssociationMemberEquivalenceReleaseManifest:
     """Load an equivalence manifest without reading its crosswalk rows."""
-    path = Path(directory) / _RELEASE_MANIFEST
+    path = Path(directory).expanduser() / _RELEASE_MANIFEST
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -975,7 +975,7 @@ def iter_association_member_equivalence_release(
     directory: str | os.PathLike[str],
 ) -> Iterator[AssociationMemberEquivalence]:
     """Stream equivalences; checksum, ordering, and bijection validate at EOF."""
-    path = Path(directory)
+    path = Path(directory).expanduser()
     manifest = load_association_member_equivalence_release_manifest(path)
     yield from _validated_member_equivalences(path, manifest)
 
@@ -987,7 +987,7 @@ def verify_association_member_equivalence_release(
     current_association_release_directory: str | os.PathLike[str] | None = None,
 ) -> AssociationMemberEquivalenceReleaseManifest:
     """Stream-verify a member crosswalk and optional association endpoints."""
-    path = Path(directory)
+    path = Path(directory).expanduser()
     manifest = load_association_member_equivalence_release_manifest(path)
     parent_manifest: AssociationReleaseManifest | None = None
     current_manifest: AssociationReleaseManifest | None = None
@@ -1132,7 +1132,7 @@ def _equivalence_crosswalk(
     current_input_release_ids: tuple[str, ...],
 ) -> pl.DataFrame:
     """Verified current-to-parent member crosswalk, one row per equivalence."""
-    path = Path(directory)
+    path = Path(directory).expanduser()
     manifest = load_association_member_equivalence_release_manifest(path)
     if (
         manifest.parent_association_release_id != parent_association_release_id
@@ -1471,7 +1471,7 @@ def load_association_component_release_manifest(
     directory: str | os.PathLike[str],
 ) -> AssociationComponentReleaseManifest:
     """Load a component release manifest without reading its membership rows."""
-    path = Path(directory) / _RELEASE_MANIFEST
+    path = Path(directory).expanduser() / _RELEASE_MANIFEST
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -1673,7 +1673,7 @@ def _validated_component_memberships(
 def _verified_parent_component_ids(
     directory: str | os.PathLike[str],
 ) -> tuple[AssociationComponentReleaseManifest, set[str]]:
-    path = Path(directory)
+    path = Path(directory).expanduser()
     manifest = load_association_component_release_manifest(path)
     component_ids = {
         membership.component_id for membership in _validated_component_memberships(path, manifest)
@@ -1687,7 +1687,7 @@ def iter_association_component_release(
     parent_component_directory: str | os.PathLike[str] | None = None,
 ) -> Iterator[AssociationComponentMembership]:
     """Stream membership rows; checksum, counts, and component IDs validate at EOF."""
-    path = Path(directory)
+    path = Path(directory).expanduser()
     manifest = load_association_component_release_manifest(path)
     parent_component_ids: set[str] | None = None
     if parent_component_directory is not None:
@@ -1710,7 +1710,7 @@ def verify_association_component_release(
     parent_component_directory: str | os.PathLike[str] | None = None,
 ) -> AssociationComponentReleaseManifest:
     """Verify a component release and its optional association/parent inputs."""
-    path = Path(directory)
+    path = Path(directory).expanduser()
     manifest = load_association_component_release_manifest(path)
     association_manifest: AssociationReleaseManifest | None = None
     if association_release_directory is not None:
@@ -1857,7 +1857,7 @@ def _membership_table(
     ``input_release_id``, ``member_id``) and each component's declared
     ``parent_component_ids``.
     """
-    path = Path(directory)
+    path = Path(directory).expanduser()
     manifest = load_association_component_release_manifest(path)
     if (
         parent_manifest is not None
@@ -2140,7 +2140,7 @@ def construct_association_components_from_edge_shards(
 
     shards = []
     for path in edge_shard_paths:
-        shard = Path(path)
+        shard = Path(path).expanduser()
         if not shard.is_file():
             raise ReleaseError(f"edge shard not found: {shard}")
         frame = scan_table(shard)
@@ -2602,7 +2602,7 @@ def load_association_component_delta_release_manifest(
     directory: str | os.PathLike[str],
 ) -> AssociationComponentDeltaReleaseManifest:
     """Load a component delta manifest without reading its delta rows."""
-    path = Path(directory) / _RELEASE_MANIFEST
+    path = Path(directory).expanduser() / _RELEASE_MANIFEST
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -2674,7 +2674,7 @@ def iter_association_component_delta_release(
     directory: str | os.PathLike[str],
 ) -> Iterator[AssociationComponentDelta]:
     """Stream delta rows; checksum and count validation complete at EOF."""
-    path = Path(directory)
+    path = Path(directory).expanduser()
     manifest = load_association_component_delta_release_manifest(path)
     yield from _validated_component_deltas(path, manifest)
 
@@ -2695,7 +2695,7 @@ def verify_association_component_delta_release(
         parent_component_directory is None or current_component_directory is None
     ):
         raise ReleaseError("member equivalence requires both component releases")
-    path = Path(directory)
+    path = Path(directory).expanduser()
     manifest = load_association_component_delta_release_manifest(path)
     actual = list(_validated_component_deltas(path, manifest))
     expected: list[AssociationComponentDelta] | None = None

@@ -320,6 +320,79 @@ def _mapping(
     return result
 
 
+_PHOTOMETRY_FIELDS = {
+    "passband",
+    "passband_version",
+    "passband_uri",
+    "value_column",
+    "error_column",
+    "error_kind",
+    "unit",
+    "method",
+    "calibration_id",
+    "zeropoint_jy",
+    "flux_scale_jy",
+    "missing_values",
+    "status_column",
+    "status_char_index",
+    "status_values",
+    "quality_column",
+    "observation_time_column",
+    "observation_time",
+    "time_format",
+    "time_scale",
+    "limit_sigma",
+    "limit_confidence",
+    "limit_convention",
+}
+_EVIDENCE_FIELDS = {
+    "property",
+    "value_column",
+    "error_column",
+    "unit",
+    "category",
+    "method",
+    "quality_column",
+    "reference_frame",
+    "doppler_convention",
+    "observation_time_column",
+    "observation_time",
+    "time_format",
+    "time_scale",
+    "model_id",
+    "input_features",
+    "association_id_column",
+    "upstream_evidence_id_column",
+}
+
+
+def _photometry_mappings(source: CatalogueSource) -> list[dict[str, Any]]:
+    """The checked photometry mappings, as the measurement IDs hash them."""
+    required = ("passband", "value_column", "unit")
+    return [_mapping(raw, _PHOTOMETRY_FIELDS, required) for raw in source.photometry]
+
+
+def _evidence_mappings(source: CatalogueSource) -> list[dict[str, Any]]:
+    """The checked property evidence mappings, as the evidence IDs hash them."""
+    required = ("property", "value_column", "category", "method")
+    return [_mapping(raw, _EVIDENCE_FIELDS, required) for raw in source.property_evidence]
+
+
+def _json_value(value: Any) -> str:
+    """A nested value as JSON, which has no NaN or infinity (null) and no dates (ISO text)."""
+
+    def plain(item: Any) -> Any:
+        if isinstance(item, float):
+            return item if math.isfinite(item) else None
+        if isinstance(item, Mapping):
+            return {name: plain(part) for name, part in item.items()}
+        if isinstance(item, (list, pl.Series)):
+            return [plain(part) for part in item]
+        return item
+
+    return json.dumps(plain(value), default=str)
+
+
 def _time(schema: pl.Schema, mapping: Mapping[str, Any]) -> pl.Expr:
     return (
         _column(schema, mapping["observation_time_column"])
@@ -369,33 +442,7 @@ def _photometry(source: CatalogueSource, schema: pl.Schema, key: str) -> list[li
     """One validated select per photometry mapping, reading the source ID from ``key``."""
     rows = []
     seen = set()
-    allowed = {
-        "passband",
-        "passband_version",
-        "passband_uri",
-        "value_column",
-        "error_column",
-        "error_kind",
-        "unit",
-        "method",
-        "calibration_id",
-        "zeropoint_jy",
-        "flux_scale_jy",
-        "missing_values",
-        "status_column",
-        "status_char_index",
-        "status_values",
-        "quality_column",
-        "observation_time_column",
-        "observation_time",
-        "time_format",
-        "time_scale",
-        "limit_sigma",
-        "limit_confidence",
-        "limit_convention",
-    }
-    for raw in source.photometry:
-        mapping = _mapping(raw, allowed, ("passband", "value_column", "unit"))
+    for mapping in _photometry_mappings(source):
         mapping_id = _digest(mapping)
         if mapping_id in seen:
             raise ReleaseError(
@@ -596,27 +643,7 @@ def _evidence(source: CatalogueSource, schema: pl.Schema, key: str) -> list[list
     """One validated select per evidence mapping, reading the source ID from ``key``."""
     rows = []
     seen = set()
-    allowed = {
-        "property",
-        "value_column",
-        "error_column",
-        "unit",
-        "category",
-        "method",
-        "quality_column",
-        "reference_frame",
-        "doppler_convention",
-        "observation_time_column",
-        "observation_time",
-        "time_format",
-        "time_scale",
-        "model_id",
-        "input_features",
-        "association_id_column",
-        "upstream_evidence_id_column",
-    }
-    for raw in source.property_evidence:
-        mapping = _mapping(raw, allowed, ("property", "value_column", "category", "method"))
+    for mapping in _evidence_mappings(source):
         mapping_id = _digest(mapping)
         if mapping_id in seen:
             raise ReleaseError("duplicate property evidence mapping")
@@ -633,12 +660,7 @@ def _evidence(source: CatalogueSource, schema: pl.Schema, key: str) -> list[list
             nested = pl.col(value_column)
             if isinstance(dtype, pl.Array):
                 nested = nested.arr.to_list()  # map_elements passes an array as a bare handle
-            native_value = nested.map_elements(
-                lambda value: json.dumps(
-                    value.to_list() if isinstance(value, pl.Series) else value
-                ),
-                return_dtype=pl.String,
-            )
+            native_value = nested.map_elements(_json_value, return_dtype=pl.String)
         else:
             native_value = _column(schema, value_column, pl.String)
         rows.append(
@@ -683,7 +705,8 @@ def validate_source_inventory(path: str | Path) -> None:
     memory, and larger inventories are hash-partitioned into temporary spill
     files beside ``path`` (see :class:`~xmatcher.releases.release_io.DistinctKeys`).
     """
-    _check_ids(Path(path), "source_id", Path(path).parent)
+    path = Path(path).expanduser()
+    _check_ids(path, "source_id", path.parent)
 
 
 def _check_ids(path: Path, column: str, scratch: Path) -> None:
@@ -802,8 +825,8 @@ def _manifest_entry(source: CatalogueSource) -> dict[str, Any]:
         "release_namespace": source.release_namespace,
         "release_metadata": source.release_metadata,
         "source_metadata": metadata,
-        "photometry": source.photometry,
-        "property_evidence": source.property_evidence,
+        "photometry": _photometry_mappings(source),
+        "property_evidence": _evidence_mappings(source),
     }
     entry = json_object(entry, f"the metadata of source {source.release_namespace!r}")
     _photometry(source, schema, "source_id")
@@ -909,7 +932,7 @@ def verify_observation_release(path: str | Path) -> dict[str, Any]:
     per mapping of each source and no other. Raises
     :class:`~xmatcher.releases.release_io.ReleaseError`.
     """
-    root = Path(path).resolve()
+    root = Path(path).expanduser().resolve()
     manifest = read_manifest(
         root, OBSERVATION_RELEASE_SCHEMA_VERSION, _MANIFEST_KEYS, "observation release"
     )

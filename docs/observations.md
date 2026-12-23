@@ -189,7 +189,8 @@ Optional fields are `error_column`, `unit`, `quality_column`, `reference_frame`,
 `doppler_convention`, observation-time fields as above, `model_id`,
 `input_features`, `association_id_column`, and `upstream_evidence_id_column`.
 Values are retained as native strings with their dtype; nested arrays/structs
-use JSON so posterior samples or distributions are not collapsed to a scalar.
+use JSON so posterior samples or distributions are not collapsed to a scalar
+(NaN and infinity, which JSON lacks, become `null`; dates become ISO text).
 Each row's `evidence_id` is `xmatch.property.evidence.v1:` plus the SHA-256 of
 its `source_id` and the mapping; `input_features` is stored as
 `input_features_json`.
@@ -222,8 +223,9 @@ mapping, in mapping order. The release directory holds:
   source-0001/...              # one directory per input source, in input order
 ```
 
-The manifest records the supplied provenance and, per source, registry
-mappings, `release_metadata`, frame/motion/error metadata, and each shard's
+The manifest records the supplied provenance and, per source, the photometry
+and evidence mappings as they are hashed into the record IDs (numbers as floats,
+unset fields left out), `release_metadata`, frame/motion/error metadata, and each shard's
 `<kind>_path`, `<kind>_count`, `<kind>_content` (its content digest) and
 `<kind>_sha256` (the checksum of its bytes). Its `release_id` is derived from
 all of that except the byte checksums: see

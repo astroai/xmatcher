@@ -387,3 +387,52 @@ def test_release_refuses_epochs_that_are_no_julian_years(tmp_path) -> None:
         None,
         pytest.approx(2014.94, abs=1e-3),
     ]
+
+
+def test_mappings_that_mean_the_same_give_the_same_release(tmp_path) -> None:
+    """``limit_sigma: 5`` or ``5.0``, a field unset or ``None``: one release identity."""
+    frame = pl.DataFrame({"id": [1], "g": [1.0]})
+    same = (
+        {**_BANDS[0], "limit_sigma": 5, "missing_values": [-99]},
+        {**_BANDS[0], "limit_sigma": 5.0, "missing_values": [-99.0], "method": None},
+    )
+    manifests = [
+        write_observation_release(
+            tmp_path / f"release-{index}", [_source(frame, photometry=[mapping])], provenance={}
+        )
+        for index, mapping in enumerate(same)
+    ]
+    assert manifests[0]["release_id"] == manifests[1]["release_id"]
+    assert manifests[0]["sources"][0]["photometry"] == manifests[1]["sources"][0]["photometry"]
+
+
+def test_nested_evidence_is_valid_json(tmp_path) -> None:
+    import datetime as dt
+
+    frame = pl.DataFrame(
+        {
+            "id": [1, 2, 3],
+            "samples": [[0.5, float("nan")], [float("inf")], None],
+            "nights": [[dt.date(2026, 1, 2)], [], None],
+        }
+    )
+    evidence = [{**_EVIDENCE[0], "value_column": name} for name in ("samples", "nights")]
+    values = normalize_property_evidence(_source(frame, property_evidence=evidence)).collect()
+
+    def refuse(name: str) -> None:
+        raise ValueError(f"{name} is not JSON")
+
+    decoded = [
+        value and json.loads(value, parse_constant=refuse) for value in values["native_value"]
+    ]
+    assert decoded == [[0.5, None], [None], None, ["2026-01-02"], [], None]
+
+
+def test_releases_are_written_and_read_under_the_home_directory(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    source = _source(pl.DataFrame({"id": [1], "g": [1.0]}), photometry=_BANDS[:1])
+    manifest = write_observation_release("~/release", [source], provenance={})
+    assert (tmp_path / "release" / "manifest.json").is_file()
+    assert not (tmp_path / "~").exists()
+    assert verify_observation_release("~/release") == manifest

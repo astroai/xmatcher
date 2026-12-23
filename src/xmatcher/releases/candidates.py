@@ -92,7 +92,7 @@ def write_candidate_release(
     """
     from .observations import check_epochs, source_inventory, validate_source_inventory
 
-    output = Path(directory)
+    output = Path(directory).expanduser()
     if not sources or any(not source.is_local for source in sources):
         raise ReleaseError("sources must contain local CatalogueSource inputs")
     if any(source.frame.lower() != "icrs" for source in sources):
@@ -376,7 +376,7 @@ def verify_candidate_release(directory: str | Path) -> dict:
     epoch. Without a target epoch every separation is recomputed. Raises
     :class:`~xmatcher.releases.release_io.ReleaseError`.
     """
-    root = Path(directory)
+    root = Path(directory).expanduser()
     manifest = read_manifest(root, _SCHEMA, _MANIFEST_KEYS, "candidate release")
     files = manifest["files"]
     if (
