@@ -468,6 +468,34 @@ def test_tap_mirror_follows_a_change_of_columns(tmp_path: Path, tap_server) -> N
     assert _sync(src, cache).pages == 2
 
 
+def test_tap_mirror_holds_every_column_the_entry_names(tmp_path: Path, tap_server) -> None:
+    """An engine reading the mirror found no error column: only default columns were fetched."""
+    src = _tap_source(tap_server)
+    src.ra_err_column, src.dec_err_column, src.epoch_column = "e_ra", "e_dec", "obs"
+    _sync(src, str(tmp_path / "cache"))
+    pages = [query for query in tap_server.queries if "TOP" in query]
+    assert pages and all(
+        '"dec", "e_dec", "e_ra", "id", "obs", "ra" FROM' in query for query in pages
+    )
+
+
+def test_tap_mirror_directory_has_no_password(tap_server) -> None:
+    src = _tap_source(tap_server)
+    src.tap_url = "https://user:s3cret@tap.example.org:8443/tap"
+    assert mirror._version_dir(src).startswith("tap-tap.example.org_8443-tap.probe-")
+
+
+def test_tap_tables_of_one_name_do_not_sync_at_once(tmp_path: Path, tap_server) -> None:
+    """They share the page store: the one that ended first deleted the other's pages."""
+    src = _tap_source(tap_server)
+    cache = str(tmp_path / "cache")
+    with (
+        mirror._sync_lock(LocalStorage(cache), src),
+        pytest.raises(CrossMatchError, match="Another 'xmatcher sync'"),
+    ):
+        _sync(replace(src, access_identifier="tap.other"), cache)
+
+
 def test_tap_force_refetches(tmp_path: Path, tap_server) -> None:
     src = _tap_source(tap_server)
     cache = str(tmp_path / "cache")
@@ -1216,6 +1244,60 @@ def test_fresh_after_still_probes_when_stale(tmp_path: Path, tap_server) -> None
     stats = _sync(src, cache, fresh_after=30)
     assert stats.pages == 0  # table unchanged: no page refetched
     assert len(tap_server.queries) > queries_before  # probe queries did run
+
+
+def test_fresh_after_holds_for_the_columns_that_were_mirrored(tmp_path: Path) -> None:
+    """The copy sorted by ``ra``/``dec`` was taken for one sorted by ``l``/``b``."""
+    rows = [{**row, "l": row["ra"] + 180.0, "b": -row["dec"]} for row in make_rows(20)]
+    server = FakeTAPServer(rows, cols=("id", "ra", "dec", "l", "b"))
+    try:
+        cache = str(tmp_path / "cache")
+        src = _tap_source(server)
+        src.default_columns = ["id", "ra", "dec", "l", "b"]
+        _sync(src, cache)
+        moved = replace(src, ra_column="l", dec_column="b")
+        with pytest.raises(CrossMatchError, match="sorted by ra, not l"):
+            mirror.locate_mirrored(moved, cache_root=cache)
+        assert _sync(moved, cache, fresh_after=30).converted
+        assert mirror.locate_mirrored(moved, cache_root=cache)
+        assert not _sync(moved, cache, fresh_after=30).converted
+        # Another table of this name shares the page store, not the freshness.
+        other = replace(src, access_identifier="tap.other")
+        _sync(other, cache)
+        assert _sync(moved, cache, fresh_after=30).pages == 1
+    finally:
+        server.shutdown()
+
+
+def test_fresh_after_does_not_vouch_for_another_catalogue(tmp_path: Path, http_tree) -> None:
+    """``sync B --output-dir D --fresh-after N`` succeeded over the copy of A in D."""
+    tree, src = http_tree
+    shutil.copytree(tree, tree.parent / "other")
+    out = tmp_path / "out"
+    options = {"output_dir": out, "rate_limit_rps": 0.0, "min_free_gib": 0.0, "fresh_after": 7.0}
+    mirror.sync_catalogue(src, **options)
+    assert mirror.sync_catalogue(src, **options).files_skipped == 0  # fresh: not even listed
+    other = replace(src, access_identifier=src.access_identifier.removesuffix("cat") + "other")
+    with pytest.raises(CrossMatchError, match="holds a mirror of"):
+        mirror.sync_catalogue(other, **options)
+
+
+def test_partitions_the_listing_lacks_do_not_stay_in_the_mirror(tmp_path: Path, http_tree) -> None:
+    """Readers take every partition file, so those of another tree added their rows."""
+    _, src = http_tree
+    out = tmp_path / "out"
+    stray = pl.DataFrame({"id": [999], "ra": [1.0], "dec": [-80.0]})
+    mirror._write_hats_native(stray, out, ra_column="ra", dec_column="dec")
+    options = {"output_dir": out, "rate_limit_rps": 0.0, "min_free_gib": 0.0}
+    with pytest.raises(CrossMatchError, match=r"1 partition file\(s\) that .* does not have"):
+        mirror.sync_catalogue(src, **options)
+    assert _tree_ids(out) == [999]
+    assert mirror.sync_catalogue(src, force=True, **options).failed == 0
+    assert _tree_ids(out) == list(range(120))
+    # One left by a killed sync of an earlier release, never recorded.
+    stray.write_parquet(out / "dataset" / "Norder=0" / "Dir=0" / "Npix=99.parquet")
+    assert mirror.sync_catalogue(src, **options).failed == 0
+    assert _tree_ids(out) == list(range(120))
 
 
 def test_headroom_gate_blocks_sync_when_disk_full(tmp_path: Path, tap_server, monkeypatch) -> None:

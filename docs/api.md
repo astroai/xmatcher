@@ -1056,9 +1056,11 @@ from xmatcher.storage import open_storage
   read-only; a gated or private dataset is reported as denied.
   `XMATCHER_HF_ENDPOINT` selects a Hub-compatible endpoint.
 - **TAP tables.** Downloaded in keyset pages with a resume manifest
-  (`sync.json`); a stable, unique, non-null key is required. Re-sync uses
-  `COUNT(*)` probes, which detect row-count changes but not same-count value
-  edits (use `--force`), and fetches appended higher keys from the tail.
+  (`sync.json`); a stable, unique, non-null key is required. The mirror holds
+  `default_columns` and every column that the entry names (errors, motions,
+  epoch). Re-sync counts the rows of each stored key range (`COUNT(*)`) and
+  fetches the ranges whose count changed; an edit that keeps the count needs
+  `--force`.
 - **Rate limiting.** `TokenBucket(rps, burst=10)` is a thread-safe per-host
   token bucket (`rps=0` disables it). Mirror HTTP requests retry 429, 502,
   503 and 504 responses, truncated bodies and transient network errors,

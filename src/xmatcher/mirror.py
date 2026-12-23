@@ -217,7 +217,8 @@ def _safe_name(name: str) -> str:
 def _version_dir(src: CatalogueSource) -> str:
     """Deterministic cache subdir for a remote source (stable across runs)."""
     if src.access_method == "tap":
-        host = urllib.parse.urlparse(src.tap_url or "").netloc or "tap"
+        # Without the user:password@ a URL can carry.
+        host = urllib.parse.urlparse(src.tap_url or "").netloc.rpartition("@")[2] or "tap"
         table = (src.access_identifier or "table").replace("/", ".")
         return f"tap-{_safe_name(host)}-{_safe_name(table)}-{_sha1_str(f'{src.tap_url}/{src.access_identifier}', 8)}"
     # A trailing slash names the same tree; it must not mirror it a second time.
@@ -1273,6 +1274,21 @@ def _is_partition(rel: str) -> bool:
     return "Norder=" in rel and Path(rel).name not in _HATS_METADATA_NAMES
 
 
+def _unlisted_partitions(cache: Storage, prefix: str, listed: set[str]) -> list[str]:
+    """Partition files of a local tree that are not in its remote listing.
+
+    Readers take every partition file of a tree, so one that another release
+    left behind (a killed sync, a directory that held another tree) would add
+    its rows to the catalogue.
+    """
+    if not isinstance(cache, LocalStorage):
+        return []
+    root = cache.root / prefix
+    files = [path for top in ("dataset", "Norder=*") for path in root.glob(f"{top}/**/*.parquet")]
+    rels = (path.relative_to(root).as_posix() for path in files)
+    return sorted(rel for rel in rels if _is_partition(rel) and rel not in listed)
+
+
 def _assert_every_row(
     name: str, url: str, remote: list[dict[str, Any]], held: dict[str, dict[str, Any]]
 ) -> None:
@@ -1331,9 +1347,21 @@ def _mirror_remote_hats(
         if rel not in seen_rels:
             seen_rels.add(rel)
             remote.append(entry)
+    remote_rels = {entry["rel"] for entry in remote}
     failed_before = stats.failed
     manifest_rel = _join_rel(prefix, _MANIFEST_NAME)
     manifest = _read_json(cache, manifest_rel)
+    if (
+        target_prefix is not None
+        and not force
+        and not manifest.get("source")
+        and (unlisted := _unlisted_partitions(cache, prefix, remote_rels))
+    ):
+        raise CrossMatchError(
+            f"{cache.root} holds {len(unlisted)} partition file(s) that "
+            f"{src.access_identifier} does not have (first: {unlisted[0]}), and no record of "
+            "their sync; choose another output directory, or pass --force to replace them."
+        )
     if target_prefix is not None and not force and manifest.get("files"):
         # The cache layout is namespaced by <name>/<version>; an explicit
         # output directory is not.  Files recorded for another catalogue (or
@@ -1568,8 +1596,8 @@ def _mirror_remote_hats(
     files_manifest = manifest.setdefault("files", {})
     pruned = False
     if stats.failed == failed_before:
-        remote_rels = {entry["rel"] for entry in remote}
-        for stale in sorted(set(files_manifest) - remote_rels):
+        unlisted = _unlisted_partitions(cache, prefix, remote_rels)
+        for stale in sorted((set(files_manifest) - remote_rels) | set(unlisted)):
             try:
                 cache.rm(_join_rel(prefix, stale))
             except Exception as exc:  # noqa: BLE001
@@ -1662,7 +1690,8 @@ def _sync_lock(
     last ``sync.json`` write wins, so a mirror can be marked complete over
     the other run's half-written files.  The lock is a ``flock`` on
     ``<name>/.<version>.lock`` (or beside an explicit ``output_dir``),
-    released by the kernel if the process dies.
+    released by the kernel if the process dies.  TAP tables of one name share
+    the page store ``<name>/raw``, and so the lock ``<name>/.raw.lock``.
     VOSpace has no lock primitive, so ``vos:`` caches are not locked.
     """
     if not isinstance(cache, LocalStorage):
@@ -1677,7 +1706,8 @@ def _sync_lock(
         else:
             path = cache.root / ".xmatcher-sync.lock"
     else:
-        path = cache.root / _safe_name(src.name) / f".{_version_dir(src)}.lock"
+        tree = "raw" if src.access_method == "tap" else _version_dir(src)
+        path = cache.root / _safe_name(src.name) / f".{tree}.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a") as handle:
         try:
@@ -1758,6 +1788,35 @@ def _tap_key(src: CatalogueSource) -> str:
     return src.id_column or src.ra_column or "ra"
 
 
+def _tap_select(src: CatalogueSource) -> str:
+    """The columns a mirror of ``src`` holds: the default ones and all that ``src`` names.
+
+    An engine that reads the mirror needs its error, motion and epoch columns,
+    which an entry need not list in ``default_columns``.
+    """
+    from .ray_anchor import required_columns  # noqa: PLC0415 - avoid an import cycle
+
+    if src.default_columns is None:
+        return _select_columns(src, None)
+    return _select_columns(src, [*src.default_columns, *required_columns(src)])
+
+
+def _tap_content(src: CatalogueSource) -> dict[str, Any]:
+    """What the stored pages of ``src`` hold, as their manifest records it."""
+    return {
+        "layout": _TAP_PAGES_LAYOUT,
+        "version": _version_dir(src),
+        "source": src.access_identifier,
+        "columns": _tap_select(src),
+        "ordering": _tap_key(src),
+    }
+
+
+def _tap_tree(src: CatalogueSource) -> list[Any]:
+    """How the HATS tree is made from the pages, as their manifest records it."""
+    return [_HATS_LAYOUT, src.ra_column, src.dec_column, src.epoch, src.id_column]
+
+
 def _tap_range(src: CatalogueSource, after: Any, upto: Any) -> str:
     """``FROM`` and ``WHERE`` clauses of the rows with ``after < key <= upto``."""
     key = f"t.{_quote_id(_tap_key(src))}"
@@ -1779,7 +1838,7 @@ def _tap_page_query(
     name without its table.
     """
     return (
-        f"SELECT TOP {limit} {_select_columns(src, None)} "
+        f"SELECT TOP {limit} {_tap_select(src)} "
         f"{_tap_range(src, after, upto)} ORDER BY {_quote_id(_tap_key(src))}"
     )
 
@@ -1850,15 +1909,8 @@ def _mirror_tap(
     manifest_rel = f"{raw}/{_MANIFEST_NAME}"
     key = _tap_key(src)
     service = _tap_service(fetch, auth_session)
-    # What the stored pages hold: pages of another table, column selection or
-    # key are not reused.
-    content = {
-        "layout": _TAP_PAGES_LAYOUT,
-        "version": _version_dir(src),
-        "source": src.access_identifier,
-        "columns": _select_columns(src, None),
-        "ordering": key,
-    }
+    # Pages of another table, column selection or key are not reused.
+    content = _tap_content(src)
     stored = _read_json(cache, manifest_rel)
     if any(stored.get(field) != value for field, value in content.items()):
         stored = {}
@@ -1955,7 +2007,7 @@ def _mirror_tap(
             "(set id_column to one), or the table changed meanwhile (sync again)."
         )
 
-    tree = [_HATS_LAYOUT, src.ra_column, src.dec_column, src.epoch, src.id_column]
+    tree = _tap_tree(src)
     if changed or force or stored.get("tree") != tree or not _has_hats_properties(cache, prefix):
         _rebuild_tap_hats(
             cache,
@@ -2500,11 +2552,12 @@ def sync_catalogue(
     mirrored HATS tree are written onto each replica root (the union's
     ``--no-sync`` reader probes every root in order and uses the first
     surviving copy).  ``fresh_after`` (days): when the stored mirror
-    completed a full sync less than this many days ago (and the HATS
-    catalogue exists), skip the change-probe network round-trips entirely
-    and trust the copy — the day-scale re-union pattern ("synced Monday,
-    union Tuesday…") never re-pays the probe hours.  Replica roots apply to
-    the cache only; combining them with ``output_dir`` is a :class:`ValueError`.
+    completed a full sync of this catalogue, with these columns, less than
+    this many days ago (and the HATS catalogue exists), skip the change-probe
+    network round-trips entirely and trust the copy — the day-scale re-union
+    pattern ("synced Monday, union Tuesday…") never re-pays the probe hours.
+    Replica roots apply to the cache only; combining them with ``output_dir``
+    is a :class:`ValueError`.
     ``min_free_gib`` floors the free space on the cache root or output
     directory before any fetch begins (default 10 GiB; env
     ``XMATCHER_MIN_FREE_GIB`` or config ``cache.min_free_gib`` override), and
@@ -2567,8 +2620,16 @@ def sync_catalogue(
                 else f"{name}/raw/{_MANIFEST_NAME}"
             )
             manifest = _read_json(cache, manifest_rel)
-            fetched = manifest.get("fetched_at") if manifest else None
-            if fetched and _has_hats_properties(cache, prefix):
+            # An output directory or a page store can hold another catalogue, and
+            # a table can be read with other columns than its mirror was.
+            wanted: dict[str, Any] = {}
+            if src.access_method == "tap":
+                wanted = {**_tap_content(src), "tree": _tap_tree(src)}
+            elif target_prefix is not None:
+                wanted = {"source": src.access_identifier, "version": _version_dir(src)}
+            same = all(manifest.get(field) == value for field, value in wanted.items())
+            fetched = manifest.get("fetched_at")
+            if same and fetched and _has_hats_properties(cache, prefix):
                 try:
                     fetched_ts = float(
                         calendar.timegm(time.strptime(fetched, "%Y-%m-%dT%H:%M:%SZ"))
@@ -2623,10 +2684,12 @@ def locate_mirrored(
     one holding the copy, and ``read_roots`` are its community roots.  Raises
     :class:`CrossMatchError`
     when no mirror exists on any probed root (run ``xmatcher sync`` or drop
-    ``--no-sync``), or when a remote HATS mirror's last sync did not complete
-    (no ``fetched_at`` in its manifest).
+    ``--no-sync``), when a remote HATS mirror's last sync did not complete
+    (no ``fetched_at`` in its manifest), or when a TAP mirror was partitioned
+    by other position columns than those of ``src``.
     """
     from .community import resolve_in_place
+    from .ray_union import _read_hats_properties
 
     if cache_roots is None:
         cache_roots = [cache_root] if cache_root else all_cache_roots(src.cache_config)
@@ -2667,6 +2730,16 @@ def locate_mirrored(
             # last sync failed or was interrupted and may mix two upstream builds.
             incomplete.append(root)
             continue
+        if src.access_method == "tap":
+            # Rows are looked up in the partitions of the columns they were sorted by.
+            props = _read_hats_properties(cache, rel)
+            for key, column in (("hats_col_ra", src.ra_column), ("hats_col_dec", src.dec_column)):
+                if column and props.get(key, column) != column:
+                    raise CrossMatchError(
+                        f"The mirror of '{src.name}' on {root} is sorted by {props[key]}, not "
+                        f"{column}: it cannot serve a match at other position columns. Drop "
+                        "--no-sync to mirror the table again."
+                    )
         return root, rel
     if incomplete:
         raise CrossMatchError(
