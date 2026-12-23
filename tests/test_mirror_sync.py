@@ -1001,7 +1001,7 @@ class _FaultingStorage(Storage):
         self._local.stage_out(local, rel)
 
     def rename(self, src: str, dst: str) -> None:
-        if self.fail_publish and src.endswith(".tmp") and dst == "catalogue":
+        if self.fail_publish and src.endswith("-new") and dst == "catalogue":
             self.fail_publish = False
             raise OSError("simulated promotion failure")
         self._local.rename(src, dst)
@@ -1036,17 +1036,17 @@ def test_remote_tree_publish_failure_preserves_previous_tree(tmp_path: Path, fai
         mirror._copy_tree_up(cache, local, "catalogue")
 
     assert {rel: (live / rel).read_text() for rel in old} == old
-    assert not (tmp_path / "remote" / "catalogue.tmp").exists()
-    assert not (tmp_path / "remote" / "catalogue.old").exists()
+    assert not (tmp_path / "remote" / ".catalogue.xmatcher-new").exists()
+    assert not (tmp_path / "remote" / ".catalogue.xmatcher-old").exists()
 
 
 def test_remote_tree_publish_recovers_backup_before_transfer(tmp_path: Path) -> None:
     """An interrupted prior promotion leaves the old tree recoverable."""
     old = {"properties": "old metadata", "dataset/part.parquet": "old partition"}
     new = {"properties": "new metadata", "dataset/part.parquet": "new partition"}
-    backup = tmp_path / "remote" / "catalogue.old"
+    backup = tmp_path / "remote" / ".catalogue.xmatcher-old"
     _tree_with_files(backup, old)
-    _tree_with_files(tmp_path / "remote" / "catalogue.tmp", {"partial": "stale"})
+    _tree_with_files(tmp_path / "remote" / ".catalogue.xmatcher-new", {"partial": "stale"})
     local = tmp_path / "new-tree"
     _tree_with_files(local, new)
     cache = _FaultingStorage(tmp_path / "remote", fail_transfer=True)
@@ -1057,7 +1057,7 @@ def test_remote_tree_publish_recovers_backup_before_transfer(tmp_path: Path) -> 
     live = tmp_path / "remote" / "catalogue"
     assert {rel: (live / rel).read_text() for rel in old} == old
     assert not backup.exists()
-    assert not (tmp_path / "remote" / "catalogue.tmp").exists()
+    assert not (tmp_path / "remote" / ".catalogue.xmatcher-new").exists()
 
 
 def test_remote_tree_publish_replaces_complete_tree(tmp_path: Path) -> None:
@@ -1073,8 +1073,8 @@ def test_remote_tree_publish_replaces_complete_tree(tmp_path: Path) -> None:
     live = tmp_path / "remote" / "catalogue"
     assert {rel: (live / rel).read_text() for rel in new} == new
     assert not (live / "dataset/old.parquet").exists()
-    assert not (tmp_path / "remote" / "catalogue.tmp").exists()
-    assert not (tmp_path / "remote" / "catalogue.old").exists()
+    assert not (tmp_path / "remote" / ".catalogue.xmatcher-new").exists()
+    assert not (tmp_path / "remote" / ".catalogue.xmatcher-old").exists()
 
 
 def test_replica_drops_pixels_removed_from_primary(tmp_path: Path) -> None:

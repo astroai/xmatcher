@@ -369,6 +369,17 @@ class _RangedVOSFile(io.RawIOBase):
         return n
 
 
+def require_vos() -> Any:
+    """The python ``vos`` package, which every ``vos:`` address needs."""
+    try:
+        import vos  # type: ignore
+    except ImportError as exc:
+        raise ConfigError(
+            f"A vos: address needs the python 'vos' package (pip install vos) ({exc})."
+        ) from exc
+    return vos
+
+
 class VOSpaceStorage(Storage):
     """VOSpace :class:`Storage` through the python ``vos`` client.
 
@@ -385,14 +396,11 @@ class VOSpaceStorage(Storage):
         self.root = root.rstrip("/")
         #: Set when ``root`` lies under a configured read-only community root.
         self.read_only_root = _vos_read_only_root(self.root)
+        vos = require_vos()
         try:
-            import vos  # type: ignore
-
             self._client = vos.Client()
         except Exception as exc:
-            raise ConfigError(
-                f"A vos: root needs the python 'vos' package (pip install vos) ({exc})."
-            ) from exc
+            raise ConfigError(f"Cannot start the vos client: {exc}") from exc
         self._ensure_root()
 
     def _uri(self, rel: str) -> str:

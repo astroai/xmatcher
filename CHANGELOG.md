@@ -237,7 +237,8 @@ Files:
 - Every column and hive key of a Parquet directory is read.
 - CSV types are read from the whole file, and the usual spellings of a missing
   value are nulls. Integers with leading zeros (`00123`) stay strings, spaces
-  around values are ignored, and a comment line below the header is refused.
+  around values are ignored, and a comment line below the header is refused. A
+  file separated by semicolons is an error that says so.
 - An undefined logical value of a FITS table is null. It was false.
 - `convert` checks the units of the positions of a HATS output, and a Parquet
   file made from a FITS table keeps the units of its columns, which a match
@@ -248,6 +249,11 @@ Files:
   replaced an input, or an existing file without `--overwrite`.
 - `convert`, `export-hats`, `project-hats` and matches refuse an output they cannot
   write, such as `s3://…`. They wrote to a local directory of that name.
+- A HATS tree written to `vos:` replaces the one that stands there. The
+  partitions that only the old one had stayed among the new ones. A container
+  with other files is refused, as a local directory is.
+- A `vos:` output without the `vos` package is an error before the match, not
+  after it.
 - CSV output refuses durations by name. `convert` wrote them as bare numbers.
 - Files and directories whose name holds brackets (`tile[1].parquet`) are read
   under that name.
@@ -300,6 +306,7 @@ Remote catalogues:
   mas/yr are refused.
 - A mirror holds the error, motion and epoch columns of its catalogue, not only
   its `default_columns`, and keeps no partition the source no longer has.
+- Two catalogues that are each other's `fallback:` ended in a `RecursionError`.
 - A mirror completed from a fallback server is accepted, and one sorted by other
   position columns than those of the match is not searched, which lost rows.
 - Two syncs of different tables under one catalogue name deleted each other's

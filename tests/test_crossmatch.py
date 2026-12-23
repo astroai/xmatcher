@@ -1,7 +1,10 @@
+import sys
+import types
 from pathlib import Path
 
 import polars as pl
 import pytest
+import yaml
 
 from xmatcher import CatalogueResolver, CrossMatch, scan_hats
 from xmatcher.exceptions import ConfigError, CrossMatchError, InputError, OptionError
@@ -39,8 +42,6 @@ def test_alias_chain_to_a_former_key_still_resolves(tmp_path, resolver):
     """An overlay written before the rename keeps working after upgrading."""
     import copy
 
-    import yaml
-
     config = copy.deepcopy(resolver.config)
     config["catalogue_aliases"]["my_gaia"] = "gaia_cds"  # former canonical key
     path = tmp_path / "pre-rename-overlay.yaml"
@@ -53,8 +54,6 @@ def test_alias_chain_to_a_former_key_still_resolves(tmp_path, resolver):
 
 def test_config_rejects_alias_cycles(tmp_path, resolver):
     import copy
-
-    import yaml
 
     config = copy.deepcopy(resolver.config)
     config["catalogue_aliases"]["loop_a"] = "loop_b"
@@ -125,8 +124,6 @@ def test_get_catalogue_config_resolves_mixed_case_alias_key(resolver):
 def test_config_rejects_catalogue_names_ambiguous_by_case(tmp_path, resolver):
     import copy
 
-    import yaml
-
     config = copy.deepcopy(resolver.config)
     config["catalogues"]["Odd_Case_Catalogue_One"] = config["catalogues"]["gaia_esa"]
     config["catalogues"]["odd_case_catalogue_one"] = config["catalogues"]["gaia_esa"]
@@ -140,8 +137,6 @@ def test_config_rejects_catalogue_names_ambiguous_by_case(tmp_path, resolver):
 def test_config_rejects_alias_names_ambiguous_by_case(tmp_path, resolver):
     import copy
 
-    import yaml
-
     config = copy.deepcopy(resolver.config)
     config["catalogue_aliases"]["Alias_Case_Collision"] = "gaia_esa"
     config["catalogue_aliases"]["alias_case_collision"] = "gaia_dr3_cds"
@@ -152,11 +147,53 @@ def test_config_rejects_alias_names_ambiguous_by_case(tmp_path, resolver):
         CrossMatch(config_file=path)
 
 
+def _with_fallbacks(path: Path, **fallbacks) -> CatalogueResolver:
+    service = {"archive": "x", "ra_column": "ra", "dec_column": "dec"}
+    hats = {"access_method": "hats"}
+    tap = {"access_method": "tap", "access_url": "https://x.org/tap"}
+    catalogues = {
+        "one": service | {"service_id": "hats", "access_identifier": "https://x.org/one"},
+        "two": service | {"service_id": "hats", "access_identifier": "https://y.org/two"},
+        "table": service | {"service_id": "tap", "access_identifier": "s.table"},
+    }
+    for name, fallback in fallbacks.items():
+        catalogues[name]["fallback"] = fallback
+    config = {
+        "archives": {"x": {"hats": hats, "tap": tap}},
+        "catalogues": catalogues,
+        "catalogue_aliases": {"second": "two"},
+    }
+    (path / "x.yaml").write_text(yaml.safe_dump(config))
+    return CatalogueResolver(path / "x.yaml")
+
+
+def test_config_fallbacks(tmp_path):
+    def names(resolver: CatalogueResolver, name: str) -> list[str]:
+        found = resolver.resolve_source(name).fallbacks
+        return [fb if isinstance(fb, str) else fb.name for fb in found]
+
+    several = ["second", "https://z.org/one"]
+    assert names(_with_fallbacks(tmp_path, one=several), "one") == ["two", "https://z.org/one"]
+    # Two copies that name each other ended in a RecursionError.
+    each_other = _with_fallbacks(tmp_path, one="two", two="one")
+    assert names(each_other, "one") == ["two"] and names(each_other, "two") == ["one"]
+
+
+@pytest.mark.parametrize(
+    ("name", "fallback", "message"),
+    [
+        ("one", "three", "fallback 'three' for 'one' is not a known catalogue"),
+        ("table", "https://z.org/one", "raw URLs are only valid for HATS catalogues"),
+    ],
+)
+def test_config_rejects_a_wrong_fallback(tmp_path, name, fallback, message):
+    with pytest.raises(CrossMatchError, match=message):
+        _with_fallbacks(tmp_path, **{name: fallback}).resolve_source(name)
+
+
 def test_config_rejects_alias_shadowing_a_catalogue(tmp_path, resolver):
     """An alias must never silently redirect a canonical catalogue name."""
     import copy
-
-    import yaml
 
     config = copy.deepcopy(resolver.config)
     config["catalogue_aliases"]["gaia_dr3_cds"] = "gaia_esa"
@@ -1267,6 +1304,7 @@ def test_io_vos_output_staged_upload(monkeypatch, tmp_path):
 
     fake = LocalStorage(tmp_path / "vosroot")
     monkeypatch.setattr("xmatcher.storage.open_storage", lambda root: fake)
+    monkeypatch.setitem(sys.modules, "vos", types.SimpleNamespace())
 
     io_utils.write_frame(
         pl.DataFrame({"ra": [1.0], "dec": [2.0], "m": [3.0]}),

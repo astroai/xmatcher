@@ -1129,6 +1129,15 @@ def _write_json(cache: Storage, rel: str, obj: dict[str, Any]) -> None:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def _side_tree(rel: str, kind: str) -> str:
+    """A tree beside ``rel`` for the time of a replacement.
+
+    What stands at that name is deleted, so it is none that a user would give.
+    """
+    parent, slash, name = rel.rstrip("/").rpartition("/")
+    return f"{parent}{slash}.{name}.xmatcher-{kind}"
+
+
 def _copy_tree_up(cache: Storage, local_dir: Path, rel: str) -> None:
     """Copy a local directory tree into the cache root at ``rel``.
 
@@ -1141,8 +1150,8 @@ def _copy_tree_up(cache: Storage, local_dir: Path, rel: str) -> None:
     files = [p for p in sorted(local_dir.rglob("*")) if p.is_file()]
     if isinstance(cache, LocalStorage):
         target = Path(cache.root) / rel
-        tmp = Path(cache.root) / (rel.rstrip("/") + ".tmp")
-        backup = Path(cache.root) / (rel.rstrip("/") + ".old")
+        tmp = Path(cache.root) / _side_tree(rel, "new")
+        backup = Path(cache.root) / _side_tree(rel, "old")
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True, exist_ok=True)
         for p in files:
@@ -1162,8 +1171,8 @@ def _copy_tree_up(cache: Storage, local_dir: Path, rel: str) -> None:
         shutil.rmtree(backup, ignore_errors=True)
     else:
         target_rel = rel.rstrip("/")
-        tmp_rel = target_rel + ".tmp"
-        backup_rel = target_rel + ".old"
+        tmp_rel = _side_tree(rel, "new")
+        backup_rel = _side_tree(rel, "old")
 
         # Recover a crash between moving the target aside and promoting the
         # completed staging tree. If both paths exist, publication completed
@@ -2306,21 +2315,13 @@ def _replicate_tree(src_storage: Storage, dst_storage: Storage, rel: str) -> Non
     tmpdir = Path(tempfile.mkdtemp(prefix="xmatcher-repl-"))
     try:
         for r in rels:
-            prefix = rel.rstrip("/")
-            relative = r[len(prefix) :].lstrip("/") if prefix else r
-            local = Path(relative)
+            local = Path(r[len(rel.rstrip("/")) :].lstrip("/"))
             if local.is_absolute() or ".." in local.parts:
                 raise ValueError(f"replica source contains an unsafe path: {r!r}")
             local = tmpdir / local
             local.parent.mkdir(parents=True, exist_ok=True)
             src_storage.stage_in(r, local)
-        if rel:
-            _copy_tree_up(dst_storage, tmpdir, rel)
-        else:
-            # Empty rel means the caller intentionally targets a storage root;
-            # replacing that root could remove unrelated data.
-            for local in sorted(path for path in tmpdir.rglob("*") if path.is_file()):
-                dst_storage.stage_out(local, local.relative_to(tmpdir).as_posix())
+        _copy_tree_up(dst_storage, tmpdir, rel)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -2388,8 +2389,6 @@ def _replicate_to_roots(
     cache: Storage,
     src: CatalogueSource,
     replica_roots: list[str],
-    *,
-    prefix: str | None = None,
 ) -> None:
     """Best-effort copy of a synced mirror tree onto each replica root.
 
@@ -2400,9 +2399,7 @@ def _replicate_to_roots(
     """
     if not replica_roots:
         return
-    rel_prefix = (
-        f"{_safe_name(src.name)}/{_version_dir(src)}" if prefix is None else prefix.strip("/")
-    )
+    rel_prefix = f"{_safe_name(src.name)}/{_version_dir(src)}"
     if not _has_hats_properties(cache, rel_prefix) and not cache.exists(
         _join_rel(rel_prefix, "dataset/partition_info.parquet")
     ):
