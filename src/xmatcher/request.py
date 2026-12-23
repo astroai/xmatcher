@@ -24,14 +24,14 @@ from __future__ import annotations
 import difflib
 import inspect
 import re
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import MISSING, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, TypeVar, get_type_hints
 
 from . import capabilities
 from .exceptions import OptionError, UnknownOptionError
-from .inputs import number
+from .inputs import column_names, number
 from .matchers import MatchSpec, require_used_options
 from .options import ENGINES, SIDE_SOURCE_OPTIONS
 from .resolver import FrameInput
@@ -148,6 +148,14 @@ def check_split_rows(
         )
 
 
+def check_engine(engine: str | None) -> str:
+    """The engine's name in lower case, ``auto`` for ``None``; raise for an unknown one."""
+    name = str(engine or "auto").lower()
+    if name not in ENGINES:
+        raise OptionError(f"engine must be one of {', '.join(ENGINES)}, got {engine!r}")
+    return name
+
+
 def check_match_params(
     params: dict[str, Any],
     *,
@@ -159,8 +167,10 @@ def check_match_params(
 
     ``**params`` would otherwise swallow a misspelling (``radius=5`` instead of
     ``radius_arcsec=5``) and run with the default. Per-catalogue keys must name
-    an existing catalogue (``ra_column_3`` needs three inputs).
+    an existing catalogue (``ra_column_3`` needs three inputs), and a switch
+    must be a boolean: the string ``"false"`` is true.
     """
+    check_engine(params.get("engine"))
     if method == "crossmatch_multi" and n_catalogues == 2:
         path = capabilities.method_path("crossmatch", params.get("engine"))  # one pairwise match
     else:
@@ -178,6 +188,9 @@ def check_match_params(
             continue
         unknown.append(key)
     if not unknown:
+        for key, value in params.items():
+            if MATCH_OPTIONS.get(key, (None,))[0] is bool and not isinstance(value, bool | None):
+                raise OptionError(f"{key} must be a boolean, got {value!r}")
         _check_spill_options(
             params.get("memory_budget_bytes"),
             params.get("scratch_dir"),
@@ -277,7 +290,7 @@ class SideOverrides:
         """The ``<key>_<side>`` keyword parameters of one catalogue."""
         return cls(
             **{name: params.get(f"{name}_{side}") for name in SIDE_SOURCE_OPTIONS},
-            columns=_parse_columns(params.get(f"columns_{side}"), f"columns_{side}"),
+            columns=column_names(params.get(f"columns_{side}"), f"columns_{side}"),
             endpoint=params.get("endpoint"),
         )
 
@@ -366,10 +379,7 @@ class MatchRequest:
                     f"cone_radius_deg must be in (0, 180], got {self.cone_radius_deg:g}"
                 )
         _check_spill_options(self.memory_budget_bytes, self.scratch_dir, self.partition_order)
-        engine = str(self.engine or "auto").lower()
-        if engine not in ENGINES:
-            raise OptionError(f"engine must be one of {', '.join(ENGINES)}, got {self.engine!r}")
-        self.engine = engine
+        self.engine = engine = check_engine(self.engine)
         if self.id_join and engine not in ("auto", "ray-union", "ray-anchor"):
             raise OptionError(
                 f"engine={engine!r} has no effect with id_join, which matches identifiers."
@@ -409,7 +419,6 @@ class MatchRequest:
         **params: Any,
     ) -> MatchRequest:
         """:meth:`from_params` for keywords a multi-catalogue caller already checked."""
-        prior: list[str] = list(params.get("prior_columns") or [])
         extra_distance: dict[str, float] = dict(params.get("extra_distance_columns") or {})
         # Normalise extra_distance_columns values to float (may arrive as str/int).
         if extra_distance:
@@ -420,7 +429,7 @@ class MatchRequest:
             max_normalized_offset=params.get("max_normalized_offset", 3.0),
             keep_rows=params.get("keep_rows", "matched"),
             matches=params.get("matches", "best"),
-            prior_columns=prior,
+            prior_columns=params.get("prior_columns") or [],
             probabilistic=params.get("probabilistic", False),
             target_epoch=params.get("target_epoch"),
             pairwise_epochs=params.get("pairwise_epochs", False),
@@ -431,10 +440,10 @@ class MatchRequest:
             or params.get("lr_magnitude_column"),
             lr_primary_magnitude_column=params.get("lr_primary_magnitude_column"),
             lr_counterpart_fraction=params.get("lr_counterpart_fraction"),
-            ml_color_columns=list(params.get("ml_color_columns") or []),
+            ml_color_columns=params.get("ml_color_columns") or [],
             ml_model_path=params.get("ml_model_path"),
             xgb_model_path=params.get("xgb_model_path"),
-            macauff_magnitude_columns=list(params.get("macauff_magnitude_columns") or []),
+            macauff_magnitude_columns=params.get("macauff_magnitude_columns") or [],
             pm_prior=bool(params.get("pm_prior")),
             pm_prior_magnitude_column=params.get("pm_prior_magnitude_column"),
             require_motion=params.get("require_motion", False),
@@ -458,18 +467,3 @@ class MatchRequest:
             cone_radius_deg=params.get("cone_radius_deg"),
             probabilistic=params.get("probabilistic", False),
         )
-
-
-def _parse_columns(value: Any, name: str = "columns") -> list[str] | None:
-    """Normalise a ``columns_*`` parameter: a comma-separated string or names."""
-    if value is None:
-        return None
-    if isinstance(value, str):
-        items = [c.strip() for c in value.split(",") if c.strip()]
-    elif isinstance(value, Iterable):
-        items = list(value)
-    else:
-        raise OptionError(f"{name} must be a comma-separated string or a list of column names")
-    if not all(isinstance(item, str) and item for item in items):
-        raise OptionError(f"{name} must name columns with nonempty strings")
-    return items or None

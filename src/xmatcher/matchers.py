@@ -59,7 +59,7 @@ from .astro_utils import (
     validate_observer,
 )
 from .exceptions import CrossMatchError, InputError, OptionError
-from .inputs import check_units, number
+from .inputs import check_units, column_names, number
 from .io_utils import close_columns
 from .options import KEEP_ROWS, MATCH_METHODS, MATCHES
 from .positions import (
@@ -252,12 +252,17 @@ class MatchSpec:
             )
         if self.matches not in MATCHES:
             raise OptionError(f"matches must be one of {', '.join(MATCHES)}, got {self.matches!r}")
-        if not isinstance(self.probabilistic, bool):
-            raise OptionError("probabilistic must be a boolean")
-        if not isinstance(self.pairwise_epochs, bool):
-            raise OptionError("pairwise_epochs must be a boolean")
-        if not isinstance(self.diagnostics, bool):
-            raise OptionError("diagnostics must be a boolean")
+        for name in (
+            "probabilistic",
+            "pairwise_epochs",
+            "diagnostics",
+            "pm_prior",
+            "require_motion",
+        ):
+            if not isinstance(getattr(self, name), bool):
+                raise OptionError(f"{name} must be a boolean")
+        for name in ("prior_columns", "ml_color_columns", "macauff_magnitude_columns"):
+            setattr(self, name, column_names(getattr(self, name), name) or [])
         if self.pairwise_epochs:
             if self.target_epoch is not None:
                 raise OptionError(
@@ -559,7 +564,7 @@ def _skyellipse_search_chord_max(
     search_radius_arcsec = max_normalized_offset * math.sqrt(max(max_eig, 0.0))
     if radius_arcsec is not None:
         search_radius_arcsec = min(search_radius_arcsec, float(radius_arcsec))
-    return _arcsec_to_chord(search_radius_arcsec)
+    return _arcsec_to_chord(max(search_radius_arcsec, _MIN_RADIUS_ARCSEC))
 
 
 def _mahalanobis_pairwise(
@@ -577,7 +582,8 @@ def _mahalanobis_pairwise(
     For each pair with combined covariance C = C_left + C_right, computes
     ``d² = Δᵀ·C⁻¹·Δ`` where Δ = (delta_ra, delta_dec) in arcsec.
 
-    Returns an array of d² values.  Pairs with singular covariance get inf.
+    Returns an array of d² values.  Pairs with singular covariance get inf,
+    or 0 at exactly the same position.
     """
     # Combined covariance parameters.
     sra2 = sra2_l + sra2_r
@@ -594,7 +600,8 @@ def _mahalanobis_pairwise(
 
     d2 = inv11 * delta_ra**2 + 2.0 * inv12 * delta_ra * delta_dec + inv22 * delta_dec**2
     d2[np.isfinite(d2) & (d2 < 0)] = 0.0  # clamp tiny negatives from floating point
-    return np.where((det > 1e-30) & np.isfinite(d2), d2, np.inf)
+    d2 = np.where((det > 1e-30) & np.isfinite(d2), d2, np.inf)
+    return np.where((delta_ra == 0.0) & (delta_dec == 0.0), 0.0, d2)
 
 
 def _local_basis(ra_deg: np.ndarray, dec_deg: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -1145,9 +1152,7 @@ def _local_match(
         if spec.radius_arcsec is not None:
             # The N-sigma criterion may only narrow the requested radius.
             search_radius = min(search_radius, float(spec.radius_arcsec))
-        chord_max = _arcsec_to_chord(max(search_radius, 0.0))
-    if chord_max <= 0:
-        return empty
+        chord_max = _arcsec_to_chord(max(search_radius, _MIN_RADIUS_ARCSEC))
 
     search = _SkySearch(r_ra, r_dec)
     radius = float(_chord_to_arcsec(chord_max))
@@ -1242,9 +1247,9 @@ def _torchsky_match(
         "angular-separation",
         "scaled-positional-errors",
     }:
-        raise CrossMatchError(
-            "engine='torchsky' currently supports only match_method='angular-separation' or 'scaled-positional-errors' "
-            "and no extra_distance_columns"
+        raise OptionError(
+            "engine='torchsky' supports only match_method='angular-separation' or "
+            "'scaled-positional-errors', and no extra_distance_columns."
         )
     empty = (
         np.array([], dtype=np.int64),
@@ -1442,8 +1447,6 @@ def _astropy_match(
                 cov_l, cov_r, spec.max_normalized_offset, spec.radius_arcsec
             )
         )
-        if search_radius_arcsec <= 0:
-            return empty
         left_idx, right_idx, sep2d, _ = search_around_sky(
             lcoord,
             rcoord,
@@ -1476,8 +1479,7 @@ def _astropy_match(
     if spec.radius_arcsec is not None:
         # The N-sigma criterion may only narrow the requested radius.
         search_radius = min(search_radius, float(spec.radius_arcsec))
-    if search_radius <= 0:
-        return empty
+    search_radius = max(search_radius, _MIN_RADIUS_ARCSEC)
     left_idx, right_idx, sep2d, _ = search_around_sky(lcoord, rcoord, search_radius * u.arcsec)
     return _skyerr_pair_filter(
         left_idx,

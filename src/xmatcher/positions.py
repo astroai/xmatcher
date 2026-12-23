@@ -53,8 +53,8 @@ def _first_occurrence_indices(sorted_array: np.ndarray) -> np.ndarray:
 
 def _positional_error_arrays(
     df: pl.DataFrame, src: CatalogueSource
-) -> tuple[np.ndarray, np.ndarray]:
-    """The declared RA/Dec errors in arcsec.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The declared RA/Dec errors in arcsec, and the rows that have none.
 
     A missing (null, NaN) or negative error is the catalogue's default error,
     and an error without one.
@@ -83,7 +83,7 @@ def _positional_error_arrays(
             default,
         )
         ra_err[bad] = dec_err[bad] = default
-    return ra_err, dec_err
+    return ra_err, dec_err, bad
 
 
 def _default_pos_error(src: CatalogueSource) -> float | None:
@@ -143,7 +143,7 @@ def _pos_sigma_values(df: pl.DataFrame, src: CatalogueSource) -> np.ndarray | No
         sigma = df[_EPOCH_SIGMA].to_numpy().astype(float)
         return np.hypot(sigma, drift) if drift is not None else sigma
     if src.ra_err_column in df.columns and src.dec_err_column in df.columns:
-        ra_e, de_e = _positional_error_arrays(df, src)
+        ra_e, de_e, _missing = _positional_error_arrays(df, src)
         sigma = np.sqrt(ra_e**2 + de_e**2)
         if floor is not None:
             sigma = np.maximum(sigma, floor)
@@ -194,7 +194,7 @@ def _pos_covariance(
 
     result = None
     if src.ra_err_column in df.columns and src.dec_err_column in df.columns:
-        ra_e, de_e = _positional_error_arrays(df, src)
+        ra_e, de_e, missing = _positional_error_arrays(df, src)
         sigma_sq_ra = ra_e**2
         sigma_sq_dec = de_e**2
         if floor is not None:
@@ -205,7 +205,8 @@ def _pos_covariance(
             sigma_sq_ra = sigma_sq_ra + drift_sq
             sigma_sq_dec = sigma_sq_dec + drift_sq
         if src.corr_column and src.corr_column in df.columns:
-            rho = df[src.corr_column].to_numpy().astype(float)
+            rho = df[src.corr_column].cast(pl.Float64).to_numpy(writable=True)
+            rho[missing] = 0.0  # the default error is that of a circle
             bad = ~np.isfinite(rho) | (np.abs(rho) > 1.0)
             if bad.any():
                 row = int(np.flatnonzero(bad)[0])

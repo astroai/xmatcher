@@ -13,7 +13,7 @@ from xmatcher.astro_utils import (
     propagate_proper_motion_with_jacobian,
     propagate_space_motion_with_jacobian,
 )
-from xmatcher.exceptions import CrossMatchError
+from xmatcher.exceptions import CrossMatchError, OptionError
 from xmatcher.matchers import MatchSpec, sky_match
 from xmatcher.sources import CatalogueSource
 
@@ -262,8 +262,18 @@ def test_coincident_duplicates_tie_whatever_their_errors(engine: str) -> None:
     assert got.select("right_id", "sep_arcsec").rows() == [(0, 0.0)]
 
 
-@pytest.mark.parametrize("engine", ["torchsky", "fast", "astropy"])
-def test_coincident_sources_without_errors_match(engine: str) -> None:
+@pytest.mark.parametrize("rows", [3, 4], ids=["no-errors", "one-error"])
+@pytest.mark.parametrize(
+    "engine, match_method",
+    [
+        ("torchsky", "scaled-positional-errors"),
+        ("fast", "scaled-positional-errors"),
+        ("astropy", "scaled-positional-errors"),
+        ("fast", "error-ellipse"),
+        ("astropy", "error-ellipse"),
+    ],
+)
+def test_coincident_sources_without_errors_match(engine: str, match_method: Any, rows: int) -> None:
     """Their limit is 0 arcsec, and torchsky's arcs are rounded at about 1e-11."""
     left = pl.DataFrame(
         {
@@ -276,8 +286,19 @@ def test_coincident_sources_without_errors_match(engine: str) -> None:
         f"{axis}_err_column_{side}": "e" for axis in ("ra", "dec") for side in (1, 2)
     }
     got = CrossMatch().crossmatch(
-        left, left.head(3), match_method="scaled-positional-errors", engine=engine, **errors
+        left.head(rows), left.head(3), match_method=match_method, engine=engine, **errors
     )
     assert got.select("ra", "ra_2", "sep_arcsec").rows() == [
         (ra, ra, 0.0) for ra in (10.0, 20.0, 359.9999)
     ]
+
+
+def test_an_unsupported_method_of_the_torchsky_engine_is_a_usage_error() -> None:
+    frame = pl.DataFrame({"ra": [1.0], "dec": [2.0], "e": [0.1]})
+    errors: dict[str, Any] = {
+        f"{axis}_err_column_{side}": "e" for axis in ("ra", "dec") for side in (1, 2)
+    }
+    with pytest.raises(OptionError, match="engine='torchsky' supports only"):
+        CrossMatch().crossmatch(
+            frame, frame, match_method="error-ellipse", engine="torchsky", **errors
+        )

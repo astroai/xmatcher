@@ -216,7 +216,7 @@ def test_torchsky_rejects_unsupported_semantics(spec: MatchSpec) -> None:
     left = pl.DataFrame({"ra": [10.0], "dec": [5.0], "mag": [15.0]})
     right = pl.DataFrame({"ra": [10.00005], "dec": [5.00005], "mag": [15.1]})
 
-    with pytest.raises(CrossMatchError, match="currently supports only"):
+    with pytest.raises(CrossMatchError, match="supports only"):
         sky_match(
             _source("left", default_pos_error_arcsec=0.1),
             _source("right", default_pos_error_arcsec=0.1),

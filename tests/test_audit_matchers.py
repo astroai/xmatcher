@@ -457,3 +457,33 @@ def test_target_epoch_errors_take_the_radial_velocity_as_exact():
         **_COVARIANCE,
     )
     assert out.height == 2
+
+
+def test_a_row_without_errors_takes_the_default_circle_whatever_its_correlation():
+    """Its correlation is missing too: NaN stopped the match, and 0.9 tilted the default."""
+    rows = {"ra": [10.0], "dec": [0.0], "e_ra": [None], "e_dec": [None]}
+    offset = 1.0 / 3600.0
+    results = []
+    for rho in (float("nan"), 0.9, 0.0):
+        left = pl.DataFrame(rows | {"rho": [rho]}).cast(pl.Float64)
+        right = pl.DataFrame({"ra": [10.0 + offset, 10.0 + offset], "dec": [offset, -offset]})
+        src = _src("a", **ERRORS, default_pos_error_arcsec=0.4)
+        other = _src("b", default_pos_error_arcsec=0.1)
+        spec = MatchSpec(match_method="error-ellipse", matches="all", radius_arcsec=5.0)
+        spec.max_normalized_offset = 3.5
+        results.append(sky_match(src, other, left.lazy(), right.lazy(), spec).collect().height)
+    assert results == [2, 2, 2]
+
+
+@pytest.mark.parametrize("code", [99.0, -999.0, None, float("nan")])
+def test_a_missing_magnitude_does_not_scale_the_drift_prior(code):
+    from xmatcher.alignment import _pm_drift_arcsec
+
+    frame = pl.DataFrame(
+        {"ra": [10.0], "dec": [5.0], "mag": [code]}, schema_overrides={"mag": float}
+    )
+    years = np.array([16.0])
+    plain = _pm_drift_arcsec(frame, _src("a"), years)
+    np.testing.assert_allclose(_pm_drift_arcsec(frame, _src("a"), years, "mag"), plain)
+    bright = frame.with_columns(mag=pl.lit(13.0))
+    assert _pm_drift_arcsec(bright, _src("a"), years, "mag") > plain

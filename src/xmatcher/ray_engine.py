@@ -159,7 +159,13 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
         _skyellipse_search_chord_max,
         _skyerr_pair_filter,
     )
-    from .positions import _arcsec_to_chord, _pos_covariance, _pos_sigma_arcsec, _radec_to_xyz
+    from .positions import (
+        _MIN_RADIUS_ARCSEC,
+        _arcsec_to_chord,
+        _pos_covariance,
+        _pos_sigma_arcsec,
+        _radec_to_xyz,
+    )
 
     empty = (np.array([], int), np.array([], int), np.array([], float))
     if left.height == 0 or right.height == 0:
@@ -216,10 +222,9 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
         if spec.radius_arcsec is not None:
             # Pre-query clamp: N-sigma may only narrow the hard radius ceiling.
             search_radius = min(search_radius, float(spec.radius_arcsec))
-        radius_deg = max(search_radius, 0.0) / 3600.0
-        chord_max = _arcsec_to_chord(max(search_radius, 0.0))
-    if radius_deg <= 0 or chord_max <= 0:
-        return empty
+        search_radius = max(search_radius, _MIN_RADIUS_ARCSEC)
+        radius_deg = search_radius / 3600.0
+        chord_max = _arcsec_to_chord(search_radius)
 
     import cdshealpix as hp
 

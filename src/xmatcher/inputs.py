@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 import math
 import sys
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -34,6 +34,21 @@ ACCEPTED = (
     "astropy Table or SkyCoord, a PyArrow table, a NumPy structured array, a dict of columns, "
     "or a CatalogueSource"
 )
+
+
+def column_names(value: Any, name: str = "columns") -> list[str] | None:
+    """The columns an option names: a comma-separated string or names; ``None`` for none."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        items = [c.strip() for c in value.split(",") if c.strip()]
+    elif isinstance(value, Iterable):
+        items = list(value)
+    else:
+        raise OptionError(f"{name} must be a comma-separated string or a list of column names")
+    if not all(isinstance(item, str) and item for item in items):
+        raise OptionError(f"{name} must name columns with nonempty strings")
+    return items or None
 
 
 def number(value: Any, name: str, unit: str | None = None) -> float:

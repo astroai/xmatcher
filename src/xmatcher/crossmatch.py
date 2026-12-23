@@ -40,7 +40,7 @@ from .astro_utils import (
     sky_extent,
 )
 from .exceptions import CrossMatchError, InputError, OptionError
-from .inputs import number
+from .inputs import column_names, number
 from .matchers import (
     _local_match,
     _positioned,
@@ -55,7 +55,6 @@ from .request import (
     MATCH_OPTIONS,
     MatchRequest,
     MatchSpec,
-    _parse_columns,
     check_match_params,
     check_split_rows,
     takes_match_options,
@@ -1118,6 +1117,9 @@ class CrossMatch:
         This is a distributed HATS pipeline: inputs are mirrored on demand and
         the output is a HATS directory.  It requires an output path.
         """
+        engine = str(params.get("engine") or "auto").lower()
+        if engine not in ("auto", "ray-anchor"):
+            raise OptionError(f"anchor_match runs with engine='ray-anchor', not {engine!r}.")
         check_match_params(
             params, method="anchor_match", n_catalogues=len(catalogues), output_file=output_file
         )
@@ -1937,7 +1939,7 @@ class CrossMatch:
         )
 
         columns = [
-            _parse_columns(params.get(f"columns_{i}"), f"columns_{i}")
+            column_names(params.get(f"columns_{i}"), f"columns_{i}")
             for i in range(1, len(sources) + 1)
         ]
         keep_all = union_match or req.spec.keep_rows == "all-sources"
@@ -2123,7 +2125,7 @@ class CrossMatch:
             catalogues,
             output_file,
             radius_arcsec=radius_arcsec,
-            same_band_columns=list(prior_columns or []),
+            same_band_columns=column_names(prior_columns, "prior_columns") or [],
             matches=params.get("matches") or "all",
             keep_unmatched=False,
             score_column=PMATCH_COLUMN,

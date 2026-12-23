@@ -11,6 +11,7 @@ import pytest
 
 from xmatcher import CatalogueResolver, CrossMatch, MatchRequest, SideOverrides, write_frame
 from xmatcher.exceptions import InputError, OptionError
+from xmatcher.matchers import MatchSpec
 from xmatcher.options import SIDE_SOURCE_OPTIONS
 
 
@@ -169,7 +170,7 @@ def test_tap_identifiers_resolve_configured_archives_and_their_credentials(monke
         "get_table_schema",
         lambda url, table, auth_session=None: {
             "columns_count": 3,
-            "columns": ["objid", "ra", "dec"],
+            "columns": pl.DataFrame({"column_name": ["objid", "ra", "dec"], "unit": [None] * 3}),
             "ra_column": "ra",
             "dec_column": "dec",
             "id_column": "objid",
@@ -196,6 +197,25 @@ def test_an_unknown_engine_is_refused_before_the_inputs_are_read():
         CrossMatch().crossmatch("missing-1.csv", "missing-2.csv", radius_arcsec=1, engine="bogus")
     assert MatchRequest.from_params("a", "b", radius_arcsec=1, engine="FAST").engine == "fast"
     assert MatchRequest.from_params("a", "b", radius_arcsec=1, engine=None).engine == "auto"
+
+
+def test_a_multi_catalogue_match_refuses_an_engine_it_does_not_run(tmp_path):
+    with pytest.raises(OptionError, match="engine must be one of auto, fast.*got 'bogus'"):
+        CrossMatch().union_match(["missing-1.csv", "missing-2.csv"], engine="bogus")
+    with pytest.raises(
+        OptionError, match="anchor_match runs with engine='ray-anchor', not 'stilts'"
+    ):
+        CrossMatch().anchor_match(["a.hats", "b.hats"], tmp_path / "out.hats", engine="stilts")
+
+
+def test_column_lists_are_names_and_switches_are_booleans():
+    """``prior_columns="mag"`` was read as three columns, and ``"false"`` as true."""
+    spec = MatchRequest.from_params("a", "b", radius_arcsec=1, prior_columns="mag, g").spec
+    assert spec.prior_columns == ["mag", "g"]
+    assert MatchSpec(match_method="ml", ml_color_columns="g").ml_color_columns == ["g"]  # type: ignore[arg-type]
+    for switch in ("id_join", "no_sync", "pm_prior", "require_motion"):
+        with pytest.raises(OptionError, match=f"{switch} must be a boolean, got 'false'"):
+            MatchRequest.from_params("a", "b", radius_arcsec=1, **{switch: "false"})
 
 
 @pytest.mark.parametrize("engine", ["fast", "stilts", "ray"])

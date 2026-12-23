@@ -367,7 +367,9 @@ def _pm_drift_arcsec(
     dec = df[src.dec_column].cast(pl.Float64).to_numpy()
     sigma_mu = 3.0 + 7.0 * np.exp(-np.abs(_galactic_latitude(ra, dec)) / 20.0)
     if magnitude_column and magnitude_column in df.columns:
-        mag = np.nan_to_num(df[magnitude_column].cast(pl.Float64).to_numpy(), nan=15.0)
+        mag = df[magnitude_column].cast(pl.Float64).to_numpy()
+        # Null, NaN and the codes for a missing magnitude (99, -999) scale nothing.
+        mag = np.where((mag > -30.0) & (mag < 50.0), mag, 15.0)
         sigma_mu = sigma_mu * np.clip(10.0 ** (-0.2 * (mag - 15.0)), 0.3, 3.0)
     drift = sigma_mu * np.abs(delta_t) / 1000.0
     if drift.size:
