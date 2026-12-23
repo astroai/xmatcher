@@ -459,7 +459,8 @@ catalogues:
     ra_column: "ra"
     dec_column: "dec"
     id_column: "source_id"
-    epoch: 2010.0
+    # epoch: mean of the survey, from the motion of Gaia stars; areas differ by 0.2 yr (1 sigma)
+    epoch: 2010.5
     default_columns: ["source_id", "ra", "dec", "w1mpro", "w2mpro", "w3mpro", "w4mpro", "w1sigmpro", "w2sigmpro", "w3sigmpro", "w4sigmpro", "ph_qual", "ext_flg", "var_flg", "pmra", "pmdec", "sigpmra", "sigpmdec"]
     # pmra/pmdec are carried as data but NOT wired as motion columns: the
     # AllWISE motion fit is not astrometry (the Explanatory Supplement warns
@@ -486,7 +487,8 @@ catalogues:
     ra_column: "raj2000"
     dec_column: "dej2000"
     id_column: "object_id"
-    epoch: 2015.0
+    # epoch: mean of 32,134 areas of the survey, from the motion of Gaia stars; areas differ by 1.2 yr (1 sigma)
+    epoch: 2018.2
     default_columns: ["object_id", "raj2000", "dej2000", "u_psf", "v_psf", "g_psf", "r_psf", "i_psf", "z_psf", "e_u_psf", "e_v_psf", "e_g_psf", "e_r_psf", "e_i_psf", "e_z_psf", "class_star", "flags", "mean_epoch"]
     ra_err_column: "e_raj2000"
     dec_err_column: "e_dej2000"
@@ -505,7 +507,7 @@ catalogues:
     dec_column: "DE_ICRS"
     id_column: "objID"
     # Each row is at the date of its imaging (1998-2009); `epoch` is typical of them.
-    epoch: 2005.0
+    epoch: 2004.5
     epoch_column: "rMJD"
     epoch_unit: "mjd"
     default_columns: ["objID", "RA_ICRS", "DE_ICRS", "mode", "class", "clean", "flags", "upmag", "gpmag", "rpmag", "ipmag", "zpmag", "e_upmag", "e_gpmag", "e_rpmag", "e_ipmag", "e_zpmag", "uMJD", "gMJD", "rMJD", "iMJD", "zMJD", "pmRA", "pmDE", "Q"]
@@ -545,7 +547,7 @@ catalogues:
     ra_column: "RAJ2000"
     dec_column: "DEJ2000"
     id_column: "SrcID"
-    epoch: 2014.0  # approximate survey mid-point, as vhs_dr7
+    epoch: 2014.0  # approximate survey mid-point
     default_columns: ["SrcID", "RAJ2000", "DEJ2000", "Yap3", "e_Yap3", "Jap3", "e_Jap3", "Hap3", "e_Hap3", "Ksap3", "e_Ksap3", "YMJD", "JMJD", "HMJD", "KsMJD", "pStar", "pGal", "PriOrSec"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.3
@@ -560,7 +562,7 @@ catalogues:
     ra_column: "RAJ2000"
     dec_column: "DEJ2000"
     id_column: "objID"
-    epoch: 2012.0
+    epoch: 2012.7  # as ps1_otmo
     default_columns: ["objID", "RAJ2000", "DEJ2000", "gmag", "e_gmag", "rmag", "e_rmag", "imag", "e_imag", "zmag", "e_zmag", "ymag", "e_ymag", "Qual", "Epoch"]
     ra_err_column: "e_RAJ2000"
     dec_err_column: "e_DEJ2000"
@@ -592,8 +594,8 @@ catalogues:
     ra_column: "RAJ2000"
     dec_column: "DEJ2000"
     id_column: "ID"
-    # epoch: mean of 59 fields, from the motion of Gaia stars; fields differ by 1.2 yr (1 sigma)
-    epoch: 2019.1
+    # epoch: mean of 1,412 fields, from the motion of Gaia stars; fields differ by 1.2 yr (1 sigma)
+    epoch: 2019.2
     default_columns: ["ID", "RAJ2000", "DEJ2000", "umag", "e_umag", "gmag", "e_gmag", "rmag", "e_rmag", "imag", "e_imag", "zmag", "e_zmag"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.1
@@ -621,7 +623,7 @@ catalogues:
     ra_column: "ra"
     dec_column: "dec"
     id_column: "object_id"
-    # epoch: mean of 34 fields, from the motion of Gaia stars; fields differ by 1.6 yr (1 sigma)
+    # epoch: mean of 6,728 areas, from the motion of Gaia stars; areas differ by 1.6 yr (1 sigma), and sources brighter than i = 18.5 are older by up to 2 yr
     epoch: 2017.7
     estimated_size: 'huge'
 
@@ -634,7 +636,7 @@ catalogues:
     ra_column: "ra"
     dec_column: "dec"
     id_column: "source_id"
-    # epoch: mean of 59 fields, from the motion of Gaia stars; fields differ by 0.6 yr (1 sigma)
+    # epoch: mean of 262,848 frame sets, from the motion of Gaia stars; frame sets differ by 1.0 yr (1 sigma)
     epoch: 2017.6
     estimated_size: 'huge'
 
@@ -699,7 +701,6 @@ catalogues:
   sdss_dr16_photoprimary:
     # id is THING_ID and can repeat. Imaging keys may use RERUN/RUN/CAMCOL/FIELD/ID.
     # Fluxes are nanomaggies, IVAR in nmgy^-2.
-    # epoch: imaging spans 1998-2009 and the tree has no per-row epoch; 2005.0 as sdss_dr16_hats
     # no positional-error columns in this tree
     description: "SDSS DR16 photoPrimary imaging (community tree; directory says dr13, properties and build record say DR16)"
     archive: hats
@@ -712,13 +713,13 @@ catalogues:
     ra_column: "RA"
     dec_column: "DEC"
     id_column: "id"
-    epoch: 2005.0
+    # epoch: mean of the survey, from the motion of Gaia stars; 1998-2009, areas differ by 2.7 yr (1 sigma), and the tree has no per-row epoch
+    epoch: 2004.5
     default_columns: ["id", "RA", "DEC", "OBJC_TYPE", "OBJC_FLAGS", "OBJC_FLAGS2", "RESOLVE_STATUS", "PSFFLUX_u", "PSFFLUX_g", "PSFFLUX_r", "PSFFLUX_i", "PSFFLUX_z", "PSFFLUX_IVAR_u", "PSFFLUX_IVAR_g", "PSFFLUX_IVAR_r", "PSFFLUX_IVAR_i", "PSFFLUX_IVAR_z", "MODELFLUX_u", "MODELFLUX_g", "MODELFLUX_r", "MODELFLUX_i", "MODELFLUX_z", "MODELFLUX_IVAR_u", "MODELFLUX_IVAR_g", "MODELFLUX_IVAR_r", "MODELFLUX_IVAR_i", "MODELFLUX_IVAR_z", "EXTINCTION_u", "EXTINCTION_g", "EXTINCTION_r", "EXTINCTION_i", "EXTINCTION_z"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.1
 
   ps1_otmo:
-    # epochMean is an MJD, not a Julian year, so it is projected but not used as epoch_column
     # pmra/pmdec exist in the tree but are not wired as motion columns (units unverified)
     # unverified: raMeanErr/decMeanErr taken as arcsec (PS1 convention)
     # probe could not confirm every data partition (listing truncated); verify_tree checks metadata only
@@ -733,7 +734,8 @@ catalogues:
     ra_column: "raMean"
     dec_column: "decMean"
     id_column: "objID"
-    epoch: 2012.0
+    # epoch: mean of the survey, from the motion of Gaia stars; areas differ by 0.4 yr (1 sigma). epochMean is an MJD, not a Julian year, so it is projected but not used as epoch_column
+    epoch: 2012.7
     default_columns: ["objID", "raMean", "decMean", "raMeanErr", "decMeanErr", "epochMean", "nDetections", "qualityFlag", "objInfoFlag", "gMeanPSFMag", "gMeanPSFMagErr", "gMeanKronMag", "gMeanKronMagErr", "gFlags", "rMeanPSFMag", "rMeanPSFMagErr", "rMeanKronMag", "rMeanKronMagErr", "rFlags", "iMeanPSFMag", "iMeanPSFMagErr", "iMeanKronMag", "iMeanKronMagErr", "iFlags", "zMeanPSFMag", "zMeanPSFMagErr", "zMeanKronMag", "zMeanKronMagErr", "zFlags", "yMeanPSFMag", "yMeanPSFMagErr", "yMeanKronMag", "yMeanKronMagErr", "yFlags"]
     ra_err_column: "raMeanErr"
     dec_err_column: "decMeanErr"
@@ -741,7 +743,6 @@ catalogues:
     default_pos_error_arcsec: 0.1
 
   vhs_dr7:
-    # epoch: approximate survey mid-point (2010-2019); no per-row epoch column
     description: "VISTA Hemisphere Survey DR7 vhsSource (VSA, priOrSec seamless)"
     archive: hats
     service_id: hats_service
@@ -753,7 +754,8 @@ catalogues:
     ra_column: "ra"
     dec_column: "dec"
     id_column: "sourceid"
-    epoch: 2014.0
+    # epoch: mean of 12,941 fields, from the motion of Gaia stars; fields differ by 3.1 yr (1 sigma), and the tree has no per-row epoch
+    epoch: 2014.6
     default_columns: ["sourceid", "ra", "dec", "mergedclass", "priorsec", "japermag3", "japermag3err", "hapermag3", "hapermag3err", "ksapermag3", "ksapermag3err"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.3
@@ -780,7 +782,6 @@ catalogues:
     default_pos_error_arcsec: 0.1
 
   des_y6_gold:
-    # epoch: approximate (2013-2019); no per-row epoch column
     description: "DES Y6 Gold (QA soft-fail: a few out-of-range coordinates; ray-anchor drops them)"
     archive: hats
     service_id: hats_service
@@ -792,7 +793,8 @@ catalogues:
     ra_column: "RA"
     dec_column: "DEC"
     id_column: "COADD_OBJECT_ID"
-    epoch: 2016.0
+    # epoch: mean of 10,169 tiles, from the motion of Gaia stars; tiles differ by 0.4 yr (1 sigma)
+    epoch: 2016.3
     default_columns: ["COADD_OBJECT_ID", "RA", "DEC", "FLAGS_GOLD", "FLAGS_FOOTPRINT", "FLAGS_FOREGROUND", "EXT_MASH", "EXT_XGB", "EBV_SFD98", "WAVG_MAG_PSF_G", "WAVG_MAG_PSF_R", "WAVG_MAG_PSF_I", "WAVG_MAG_PSF_Z", "WAVG_MAG_PSF_Y", "WAVG_MAGERR_PSF_G", "WAVG_MAGERR_PSF_R", "WAVG_MAGERR_PSF_I", "WAVG_MAGERR_PSF_Z", "WAVG_MAGERR_PSF_Y", "BDF_MAG_G_CORRECTED", "BDF_MAG_R_CORRECTED", "BDF_MAG_I_CORRECTED", "BDF_MAG_Z_CORRECTED", "BDF_MAG_Y_CORRECTED", "BDF_MAG_ERR_G", "BDF_MAG_ERR_R", "BDF_MAG_ERR_I", "BDF_MAG_ERR_Z", "BDF_MAG_ERR_Y"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.1
@@ -809,8 +811,8 @@ catalogues:
     ra_column: "RA"
     dec_column: "DEC"
     id_column: "COADD_OBJECT_ID"
-    # epoch: mean of 36 fields, from the motion of Gaia stars; fields differ by 1.8 yr (1 sigma)
-    epoch: 2018.2
+    # epoch: mean of 41,916 tiles, from the motion of Gaia stars; tiles differ by 1.8 yr (1 sigma)
+    epoch: 2018.1
     default_columns: ["COADD_OBJECT_ID", "RA", "DEC", "FLAGS_GOLD", "FLAGS_FOOTPRINT", "FLAGS_FOREGROUND", "EXT_MASH", "EXT_XGB", "EBV_SFD98", "WAVG_MAG_PSF_G", "WAVG_MAG_PSF_R", "WAVG_MAG_PSF_I", "WAVG_MAG_PSF_Z", "WAVG_MAGERR_PSF_G", "WAVG_MAGERR_PSF_R", "WAVG_MAGERR_PSF_I", "WAVG_MAGERR_PSF_Z", "BDF_MAG_G_CORRECTED", "BDF_MAG_R_CORRECTED", "BDF_MAG_I_CORRECTED", "BDF_MAG_Z_CORRECTED", "BDF_MAG_ERR_G", "BDF_MAG_ERR_R", "BDF_MAG_ERR_I", "BDF_MAG_ERR_Z"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.1
@@ -826,7 +828,7 @@ catalogues:
     ra_column: "ra"
     dec_column: "dec"
     id_column: "sourceid"
-    # epoch: mean of 59 fields, from the motion of Gaia stars; fields differ by 0.6 yr (1 sigma)
+    # epoch: mean of 262,848 frame sets, from the motion of Gaia stars; frame sets differ by 1.0 yr (1 sigma)
     epoch: 2017.6
     default_columns: ["sourceid", "ra", "dec", "mergedclass", "priorsec", "japermag3", "japermag3err", "hapermag3", "hapermag3err", "kapermag3", "kapermag3err"]
     pos_err_units: "arcsec"
@@ -844,8 +846,8 @@ catalogues:
     ra_column: "ra"
     dec_column: "dec"
     id_column: "sourceid"
-    # epoch: mean of 60 fields, from the motion of Gaia stars; fields differ by 1.0 yr (1 sigma)
-    epoch: 2008.9
+    # epoch: mean of 82,646 frame sets, from the motion of Gaia stars; frame sets differ by 1.2 yr (1 sigma)
+    epoch: 2009.2
     default_columns: ["sourceid", "ra", "dec", "mergedclass", "priorsec", "yapermag3", "yapermag3err", "japermag3", "japermag3err", "hapermag3", "hapermag3err", "kapermag3", "kapermag3err"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.3
@@ -862,8 +864,8 @@ catalogues:
     ra_column: "ra"
     dec_column: "dec"
     id_column: "sourceid"
-    # epoch: mean of 59 fields, from the motion of Gaia stars; fields differ by 1.9 yr (1 sigma)
-    epoch: 2009.3
+    # epoch: mean of 26,031 frame sets, from the motion of Gaia stars; frame sets differ by 2.1 yr (1 sigma)
+    epoch: 2009.1
     default_columns: ["sourceid", "ra", "dec", "mergedclass", "priorsec", "zapermag3", "zapermag3err", "yapermag3", "yapermag3err", "japermag3", "japermag3err", "hapermag3", "hapermag3err", "kapermag3", "kapermag3err"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.3
@@ -880,8 +882,8 @@ catalogues:
     ra_column: "ra"
     dec_column: "dec"
     id_column: "sourceid"
-    # epoch: mean of 52 fields, from the motion of Gaia stars; fields differ by 1.7 yr (1 sigma)
-    epoch: 2013.5
+    # epoch: mean of 935 tiles, from the motion of Gaia stars; tiles differ by 1.9 yr (1 sigma)
+    epoch: 2013.6
     default_columns: ["sourceid", "ra", "dec", "mergedclass", "priorsec", "zapermag3", "zapermag3err", "yapermag3", "yapermag3err", "japermag3", "japermag3err", "hapermag3", "hapermag3err", "ksapermag3", "ksapermag3err"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.3
@@ -898,14 +900,13 @@ catalogues:
     ra_column: "ra"
     dec_column: "dec"
     id_column: "sourceid"
-    # epoch: mean of 59 fields, from the motion of Gaia stars; fields differ by 0.4 yr (1 sigma)
-    epoch: 2017.2
+    # epoch: mean of 993 tiles, from the motion of Gaia stars; tiles differ by 0.6 yr (1 sigma)
+    epoch: 2017.4
     default_columns: ["sourceid", "ra", "dec", "mergedclass", "priorsec", "japermag3", "japermag3err", "hapermag3", "hapermag3err", "ksapermag3", "ksapermag3err"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.3
 
   vmc_dr7:
-    # epoch: approximate
     description: "VISTA Magellanic Clouds survey DR7 vmcSource (VSA, seamless)"
     archive: hats
     service_id: hats_service
@@ -917,7 +918,8 @@ catalogues:
     ra_column: "ra"
     dec_column: "dec"
     id_column: "sourceid"
-    epoch: 2014.0
+    # epoch: mean of 113 fields, from the motion of Gaia stars; fields differ by 2.2 yr (1 sigma)
+    epoch: 2014.5
     default_columns: ["sourceid", "ra", "dec", "mergedclass", "priorsec", "yapermag3", "yapermag3err", "japermag3", "japermag3err", "ksapermag3", "ksapermag3err"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.3
@@ -953,8 +955,8 @@ catalogues:
     ra_column: "ra"
     dec_column: "dec"
     id_column: "id"
-    # epoch: mean of 59 fields, from the motion of Gaia stars; fields differ by 1.2 yr (1 sigma)
-    epoch: 2019.1
+    # epoch: mean of 1,412 fields, from the motion of Gaia stars; fields differ by 1.2 yr (1 sigma)
+    epoch: 2019.2
     default_columns: ["id", "ra", "dec", "field", "class_star", "u_auto", "e_u_auto", "g_auto", "e_g_auto", "r_auto", "e_r_auto", "i_auto", "e_i_auto", "z_auto", "e_z_auto", "j0378_auto", "e_j0378_auto", "j0395_auto", "e_j0395_auto", "j0410_auto", "e_j0410_auto", "j0430_auto", "e_j0430_auto", "j0515_auto", "e_j0515_auto", "j0660_auto", "e_j0660_auto", "j0861_auto", "e_j0861_auto"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.1
@@ -974,7 +976,8 @@ catalogues:
     estimated_size: 'medium'
     ra_column: "ALPHA_J2000"
     dec_column: "DELTA_J2000"
-    epoch: 2018.0
+    # epoch: mean of 1,642 tiles, from the motion of Gaia stars; tiles differ by 1.7 yr (1 sigma)
+    epoch: 2019.4
     default_columns: ["TILE_ID", "NUMBER", "ALPHA_J2000", "DELTA_J2000", "CLASS_STAR", "FLAGS", "MASK_FLAGS", "MAG_AUTO", "MAG_ERR_AUTO", "MAG_PSFCOR", "MAG_ERR_PSFCOR", "MAG_APER_3_0", "MAG_ERR_APER_3_0"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.1
@@ -994,7 +997,8 @@ catalogues:
     estimated_size: 'medium'
     ra_column: "ALPHA_J2000"
     dec_column: "DELTA_J2000"
-    epoch: 2018.0
+    # epoch: mean of 566 tiles, from the motion of Gaia stars; tiles differ by 0.2 yr (1 sigma)
+    epoch: 2024.1
     default_columns: ["TILE_ID", "NUMBER", "ALPHA_J2000", "DELTA_J2000", "CLASS_STAR", "FLAGS", "MASK_FLAGS", "MAG_AUTO", "MAG_ERR_AUTO", "MAG_APER_COR_3_0", "MAG_ERR_APER_COR_3_0", "MAG_APER_3_0", "MAG_ERR_APER_3_0"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.1
@@ -1054,7 +1058,7 @@ catalogues:
     ra_column: "coord_ra"
     dec_column: "coord_dec"
     id_column: "id"
-    # epoch: mean of 34 fields, from the motion of Gaia stars; fields differ by 1.6 yr (1 sigma)
+    # epoch: mean of 6,728 areas, from the motion of Gaia stars; areas differ by 1.6 yr (1 sigma), and sources brighter than i = 18.5 are older by up to 2 yr
     epoch: 2017.7
     default_columns: ["id", "coord_ra", "coord_dec", "parent", "deblend_nChild", "base_PsfFlux_instFlux", "base_PsfFlux_instFluxErr", "modelfit_CModel_instFlux", "modelfit_CModel_instFluxErr", "base_ClassificationExtendedness_value"]
     pos_err_units: "arcsec"
@@ -1075,7 +1079,7 @@ catalogues:
     ra_column: "coord_ra"
     dec_column: "coord_dec"
     id_column: "id"
-    # epoch: mean of 34 fields, from the motion of Gaia stars; fields differ by 1.6 yr (1 sigma)
+    # epoch: mean of 6,728 areas, from the motion of Gaia stars; areas differ by 1.6 yr (1 sigma), and sources brighter than i = 18.5 are older by up to 2 yr
     epoch: 2017.7
     default_columns: ["id", "coord_ra", "coord_dec", "parent", "deblend_nChild", "base_PsfFlux_instFlux", "base_PsfFlux_instFluxErr", "modelfit_CModel_instFlux", "modelfit_CModel_instFluxErr", "base_ClassificationExtendedness_value"]
     pos_err_units: "arcsec"
@@ -1096,7 +1100,7 @@ catalogues:
     ra_column: "coord_ra"
     dec_column: "coord_dec"
     id_column: "id"
-    # epoch: mean of 34 fields, from the motion of Gaia stars; fields differ by 1.6 yr (1 sigma)
+    # epoch: mean of 6,728 areas, from the motion of Gaia stars; areas differ by 1.6 yr (1 sigma), and sources brighter than i = 18.5 are older by up to 2 yr
     epoch: 2017.7
     default_columns: ["id", "coord_ra", "coord_dec", "parent", "deblend_nChild", "base_PsfFlux_instFlux", "base_PsfFlux_instFluxErr", "modelfit_CModel_instFlux", "modelfit_CModel_instFluxErr", "base_ClassificationExtendedness_value"]
     pos_err_units: "arcsec"
@@ -1118,7 +1122,7 @@ catalogues:
     ra_column: "coord_ra"
     dec_column: "coord_dec"
     id_column: "id"
-    # epoch: mean of 34 fields, from the motion of Gaia stars; fields differ by 1.6 yr (1 sigma)
+    # epoch: mean of 6,728 areas, from the motion of Gaia stars; areas differ by 1.6 yr (1 sigma), and sources brighter than i = 18.5 are older by up to 2 yr
     epoch: 2017.7
     default_columns: ["id", "coord_ra", "coord_dec", "parent", "deblend_nChild", "base_PsfFlux_instFlux", "base_PsfFlux_instFluxErr", "modelfit_CModel_instFlux", "modelfit_CModel_instFluxErr", "base_ClassificationExtendedness_value"]
     pos_err_units: "arcsec"
@@ -1139,7 +1143,7 @@ catalogues:
     ra_column: "coord_ra"
     dec_column: "coord_dec"
     id_column: "id"
-    # epoch: mean of 34 fields, from the motion of Gaia stars; fields differ by 1.6 yr (1 sigma)
+    # epoch: mean of 6,728 areas, from the motion of Gaia stars; areas differ by 1.6 yr (1 sigma), and sources brighter than i = 18.5 are older by up to 2 yr
     epoch: 2017.7
     default_columns: ["id", "coord_ra", "coord_dec", "parent", "deblend_nChild", "base_PsfFlux_instFlux", "base_PsfFlux_instFluxErr", "modelfit_CModel_instFlux", "modelfit_CModel_instFluxErr", "base_ClassificationExtendedness_value"]
     pos_err_units: "arcsec"
@@ -1147,7 +1151,6 @@ catalogues:
 
   euclid_dr1_mer_wide:
     # the tree is partitioned on ra/dec_from_object_id (the properties' coordinates), which match ra/dec to ~1e-7 deg
-    # epoch approximate (2023-2024)
     description: "Euclid DR1 MER catalogue, wide survey (IRSA reformatted HATS)"
     archive: hats
     service_id: hats_service
@@ -1159,7 +1162,8 @@ catalogues:
     ra_column: "ra_from_object_id"
     dec_column: "dec_from_object_id"
     id_column: "object_id"
-    epoch: 2024.0
+    # epoch: mean of 8,851 tiles, from the motion of Gaia stars; tiles differ by 0.3 yr (1 sigma)
+    epoch: 2024.8
     default_columns: ["object_id", "ra_from_object_id", "dec_from_object_id", "ra", "dec", "flux_vis_psf", "fluxerr_vis_psf", "flux_y_templfit", "fluxerr_y_templfit", "flux_j_templfit", "fluxerr_j_templfit", "flux_h_templfit", "fluxerr_h_templfit", "point_like_prob", "spurious_flag", "det_quality_flag", "gaia_id"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.05
@@ -1187,7 +1191,7 @@ catalogues:
     release: "dr5"
     access_identifier: "II/367/vhs_dr5"
     table_name: "II/367/vhs_dr5"
-    epoch: 2014.0  # approximate survey mid-point, as vhs_dr7
+    epoch: 2014.0  # approximate survey mid-point
     estimated_size: 'huge' # ~1.3 billion
     ra_column: "RAJ2000"
     dec_column: "DEJ2000"
@@ -1262,7 +1266,7 @@ catalogues:
     access_identifier: "V/154/sdss16"
     table_name: "V/154/sdss16"
     # Each row is at the date of its imaging (1998-2009); `epoch` is typical of them.
-    epoch: 2005.0
+    epoch: 2004.5
     epoch_column: "MJD"
     epoch_unit: "mjd"
     estimated_size: 'huge'
@@ -1280,7 +1284,8 @@ catalogues:
     release: "dr4"
     access_identifier: "II/379/smssdr4"
     table_name: "II/379/smssdr4"
-    epoch: 2015.0
+    # epoch: mean of 32,134 areas of the survey, from the motion of Gaia stars; areas differ by 1.2 yr (1 sigma)
+    epoch: 2018.2
     estimated_size: 'huge'
     ra_column: "RAICRS"
     dec_column: "DEICRS"
@@ -1419,7 +1424,7 @@ catalogues:
     release: "dr2"
     access_identifier: "des_dr2.main"
     table_name: "des_dr2.main"
-    epoch: 2016.0  # approximate (2013-2019), as des_y6_gold
+    epoch: 2016.3  # as des_y6_gold, made from the same images
     estimated_size: 'huge'  # ~690 million
     ra_column: "ra"
     dec_column: "dec"
@@ -1469,7 +1474,8 @@ catalogues:
     release: "allwise"
     access_identifier: "allwise.source"
     table_name: "allwise.source"
-    epoch: 2010.0
+    # epoch: mean of the survey, from the motion of Gaia stars; areas differ by 0.2 yr (1 sigma)
+    epoch: 2010.5
     estimated_size: 'huge'  # ~747 million
     ra_column: "ra"
     dec_column: "dec"
@@ -1487,7 +1493,7 @@ catalogues:
     release: "dr2"
     access_identifier: "delve_dr2.objects"
     table_name: "delve_dr2.objects"
-    epoch: 2018.0  # approximate, as delve_dr3_gold
+    epoch: 2018.0  # approximate
     estimated_size: 'huge' # ~2.2 billion
     ra_column: "ra"
     dec_column: "dec"
@@ -1579,8 +1585,8 @@ catalogues:
     release: "dr11plus"
     access_identifier: "ukidss_dr11plus.lassource"
     table_name: "ukidss_dr11plus.lassource"
-    # epoch: mean of 60 fields, from the motion of Gaia stars; fields differ by 1.0 yr (1 sigma)
-    epoch: 2008.9
+    # epoch: mean of 82,646 frame sets, from the motion of Gaia stars; frame sets differ by 1.2 yr (1 sigma)
+    epoch: 2009.2
     estimated_size: 'large' # ~88 million
     ra_column: "ra"
     dec_column: "dec"
@@ -1614,8 +1620,8 @@ catalogues:
     release: "dr3"
     access_identifier: "delve_dr3.coadd_objects"
     table_name: "delve_dr3.coadd_objects"
-    # epoch: mean of 36 fields, from the motion of Gaia stars; fields differ by 1.8 yr (1 sigma)
-    epoch: 2018.2
+    # epoch: mean of 41,916 tiles, from the motion of Gaia stars; tiles differ by 1.8 yr (1 sigma)
+    epoch: 2018.1
     estimated_size: 'huge'
     ra_column: "ra"
     dec_column: "dec"
@@ -1645,8 +1651,8 @@ catalogues:
     release: "dr4"
     access_identifier: "splus_dr4.psf"
     table_name: "splus_dr4.psf"
-    # epoch: mean of 59 fields, from the motion of Gaia stars; fields differ by 1.2 yr (1 sigma)
-    epoch: 2019.1
+    # epoch: mean of 1,412 fields, from the motion of Gaia stars; fields differ by 1.2 yr (1 sigma)
+    epoch: 2019.2
     estimated_size: 'large'
     ra_column: "ra"
     dec_column: "dec"

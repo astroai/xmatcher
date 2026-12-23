@@ -17,11 +17,11 @@ It breaks code written for 0.7: see [Upgrading](#upgrading-from-07).
   `pairwise_epochs`, hardly moved their stars. They no longer have motions.
 - **`pairwise_epochs` with DES DR2, DELVE, VHS DR5, GALEX or UKIDSS.** Their
   epoch was given as 2000.0, the equinox, and moving stars were lost.
-- **Fast stars of nine surveys, at a `target_epoch` or with
-  `pairwise_epochs`.** The epochs of DELVE DR3, HSC PDR3, Legacy Survey DR11,
-  S-PLUS DR4, UHS DR3, UKIDSS LAS and GCS, VIKING DR5 and VVVX DR1 were guesses,
-  up to 3.6 years off. They are now measured from the motion of Gaia stars. One
-  epoch stands for a whole survey, and fields differ from it by 0.4 to 2 years
+- **Fast stars of 19 surveys, at a `target_epoch` or with `pairwise_epochs`.**
+  Their epochs were guesses, up to 6.1 years off (J-PAS; UHS DR3, SkyMapper DR4
+  and HSC PDR3 by about 3 years). They are now measured from the
+  motion of Gaia DR4 stars in every field; the changelog lists the surveys. One
+  epoch stands for a whole survey, and fields differ from it by 0.2 to 3 years
   (Legacy Survey: 2016.0 for every source in Gaia).
 - **HATS results written over an earlier one on VOSpace.** `-o vos:….hats` kept
   the partitions that only the earlier result had, so its rows stayed.
