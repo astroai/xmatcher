@@ -69,7 +69,7 @@ from .hats_properties import hats_properties, partition_rel, write_hats_metadata
 from .hf import HFRemote, is_hf_uri
 from .http_retry import DEFAULT_DELAY_S, backoff_sleep, retry_after_seconds
 from .remote_tap import _quote_id, _select_columns, _table_ref
-from .s3 import S3Remote, is_s3_uri, split_s3_uri
+from .s3 import S3Remote, is_s3_uri
 from .sources import CatalogueSource, is_remote_hats_uri
 from .storage import LocalStorage, Storage, all_cache_roots, community_roots, open_storage
 
@@ -190,19 +190,6 @@ class SyncStats:
 # --------------------------------------------------------------------------- #
 def _is_remote_hats(src: CatalogueSource) -> bool:
     return src.access_method == "hats" and is_remote_hats_uri(src.access_identifier)
-
-
-def _rate_host(src: CatalogueSource) -> str | None:
-    if src.access_method == "tap":
-        return urllib.parse.urlparse(src.tap_url or "").netloc or None
-    ident = src.access_identifier or ""
-    if ident.startswith(("http://", "https://")):
-        return urllib.parse.urlparse(ident).netloc or None
-    if is_s3_uri(ident):
-        return f"{split_s3_uri(ident)[0]}.s3.amazonaws.com"
-    if is_hf_uri(ident):
-        return urllib.parse.urlparse(HFRemote(ident).endpoint).netloc or None
-    return None
 
 
 def _sha1_str(text: str, n: int = 12) -> str:
@@ -504,13 +491,16 @@ def resolve_hats_tree_root(url: str, *, bucket: TokenBucket | None = None) -> st
     when it already is a tree, when neither source names a tree, or when the
     listing holds several catalogues — guessing between them would match
     the wrong sky, so the caller gets the normal "no HATS partitions" error
-    instead.
+    instead.  A server that does not answer leaves the URL unchanged too: its
+    tree may be mirrored already, and a sync reports the failure.
     """
     root = url.rstrip("/")
-    if is_s3_uri(root):
-        return _resolve_reader_tree_root(root, S3Remote(root, limiter=bucket))
-    if is_hf_uri(root):
-        return _resolve_reader_tree_root(root, HFRemote(root, limiter=bucket))
+    if is_s3_uri(root) or is_hf_uri(root):
+        try:
+            return _resolve_reader_tree_root(root, _remote_reader(root, bucket))
+        except OSError as exc:
+            logger.warning("Could not look into %s: %s", root, exc)
+            return root
     if not root.startswith(("http://", "https://")):
         return root
     bucket = bucket or TokenBucket(1.0)

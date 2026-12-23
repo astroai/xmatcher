@@ -15,7 +15,7 @@ import io
 import threading
 import urllib.parse
 from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import polars as pl
@@ -337,6 +337,34 @@ def test_s3_tree_root_is_returned_unchanged(monkeypatch) -> None:
         assert mirror.resolve_hats_tree_root("s3://catalogue/hats/catalogue") == (
             "s3://catalogue/hats/catalogue"
         )
+
+
+def test_s3_missing_bucket_is_named(tmp_path: Path) -> None:
+    """A private exception that held only the request URL reached the caller."""
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", 0), functools.partial(SimpleHTTPRequestHandler, directory=str(tmp_path))
+    )
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        remote = S3Remote("s3://typo/cat", endpoint=f"http://127.0.0.1:{server.server_port}")
+        for listing in (remote.list, remote.index):
+            with pytest.raises(FileNotFoundError, match="no S3 bucket 'typo'"):
+                listing()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("root", ["s3://catalogue/hats/cat", "hf://datasets/owner/name/cat"])
+def test_a_server_that_does_not_answer_leaves_the_url(monkeypatch, caplog, root: str) -> None:
+    """A mirrored s3:// or hf:// tree could not be matched offline, unlike an http one."""
+    from xmatcher import http_retry
+
+    monkeypatch.setattr(http_retry.time, "sleep", lambda _s: None)
+    for variable in ("XMATCHER_S3_ENDPOINT", "XMATCHER_HF_ENDPOINT"):
+        monkeypatch.setenv(variable, "http://127.0.0.1:9")
+    assert mirror.resolve_hats_tree_root(root) == root
+    assert f"Could not look into {root}" in caplog.text
 
 
 # --------------------------------------------------------------------------- #
