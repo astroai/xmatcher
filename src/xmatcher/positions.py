@@ -418,4 +418,6 @@ class _SkySearch:
         )
         idx = res.index[:, 0].numpy().astype(np.int64)
         found = np.flatnonzero(idx >= 0)
-        return found, idx[found], res.separation_arcsec[:, 0].numpy()[found].astype(float)
+        rj, sep = idx[found], res.separation_arcsec[:, 0].numpy()[found].astype(float)
+        r_ra, r_dec = self._r_ra.numpy(), self._r_dec.numpy()
+        return found, rj, _exact_zeros(sep, l_ra[found], l_dec[found], r_ra[rj], r_dec[rj])
