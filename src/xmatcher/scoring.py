@@ -521,7 +521,13 @@ def _ml_score(
         )
 
         primaries = np.unique(left_idx)
-        trainable = primaries.size >= _ML_MIN_PRIMARIES and (X_neg.shape[0] > 0 or (y == 0).any())
+        fold_of = np.empty(left.height, dtype=np.int64)
+        fold_of[rng.permutation(primaries)] = np.arange(primaries.size) % _ML_FOLDS
+        pair_fold = fold_of[left_idx]
+        # Every fold's model needs a negative from the other folds, or a random one.
+        trainable = primaries.size >= _ML_MIN_PRIMARIES and (
+            X_neg.shape[0] > 0 or np.unique(pair_fold[y == 0]).size > 1
+        )
         if not trainable:
             raise CrossMatchError(
                 f"match_method={match_method!r} cannot train: {primaries.size} primaries with candidates "
@@ -529,9 +535,6 @@ def _ml_score(
                 "negatives. Match more sources, or load a trained model."
             )
 
-        fold_of = np.empty(left.height, dtype=np.int64)
-        fold_of[rng.permutation(primaries)] = np.arange(primaries.size) % _ML_FOLDS
-        pair_fold = fold_of[left_idx]
         scores = np.empty(left_idx.size, dtype=float)
         for fold in range(_ML_FOLDS):
             held = pair_fold == fold
