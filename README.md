@@ -115,7 +115,7 @@ xmatcher match targets.csv gaia --radius-arcsec 1 --keep-rows all-from-1 -o targ
 | Use each counterpart at most once | `--matches unique` |
 | Match old positions with Gaia, proper motions included | `--target-epoch 2000.0 --epoch-1 2000.0` |
 | Use each source's positional errors | `--match-method scaled-positional-errors --ra-err-column-1 e_ra --dec-err-column-1 e_dec ...` |
-| Tell crowded candidates apart by magnitude | `--match-method likelihood-ratio --lr-magnitude-column mag` |
+| Tell crowded candidates apart by magnitude (needs positional errors) | `--match-method likelihood-ratio --lr-magnitude-column mag` |
 | Know how likely each match is a chance one | `--diagnostics` |
 | Match by identifier | `--id-join --id-column-1 source_id --id-column-2 source_id` |
 | Merge surveys and keep every source | `xmatcher match a b c --union` |

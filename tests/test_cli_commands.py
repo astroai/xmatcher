@@ -18,7 +18,7 @@ import yaml
 
 import xmatcher.cli.catalogues as cli
 import xmatcher.discovery as discovery
-from xmatcher import CatalogueResolver
+from xmatcher import CatalogueResolver, io_utils
 from xmatcher.cli import COMMANDS, completion, main, split_subcommand
 from xmatcher.cli.common import Console
 from xmatcher.sources import CatalogueSource
@@ -198,10 +198,18 @@ def test_sync_output_dir_skips_replicas_and_labels_the_target(tmp_path, monkeypa
     assert seen["cache_root"] is None
 
 
-def test_sync_output_dir_takes_one_catalogue(capsys):
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["a", "b"], "a single catalogue at a time"),
+        (["a", "--cache-root", "cache"], "--cache-root has no effect with --output-dir"),
+    ],
+)
+def test_sync_output_dir_usage_errors(argv, message, capsys):
     with pytest.raises(SystemExit) as exc:
-        main(["sync", "a", "b", "--output-dir", "out"])
+        main(["sync", *argv, "--output-dir", "out"])
     assert exc.value.code == 2
+    assert message in capsys.readouterr().err
 
 
 def test_sync_catalogue_output_dir_headroom_names_the_output_directory(tmp_path, monkeypatch):
@@ -395,6 +403,66 @@ def test_discover_and_adopt_query_an_endpoint_with_the_same_credentials(resolver
     assert probes == [(url, session)] * 3
 
 
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"catalogue_name": "gaia"}, "'gaia' is already an alias of 'gaia_dr3_cds'"),
+        ({"catalogue_name": "GAIA_DR3_CDS"}, "Catalogue 'GAIA_DR3_CDS' already exists"),
+        ({"catalogue_name": "t2", "alias": "t2"}, "Alias 't2' collides"),
+        ({"catalogue_name": "t2", "alias": "gaia_dr3_cds"}, "Alias 'gaia_dr3_cds' collides"),
+        ({"catalogue_name": "t2", "alias": "Gaia"}, "Alias 'gaia' already points at"),
+    ],
+)
+@pytest.mark.parametrize("endpoint", ["noirlab", "hats"])
+def test_adopt_refuses_a_name_in_use(
+    resolver, monkeypatch, no_overlays, tmp_path, capsys, endpoint, options, message
+):
+    """A name that is both a catalogue and an alias left a configuration no command could load."""
+    monkeypatch.setattr(cli, "get_table_schema", lambda url, table, **_: _schema(table))
+    table = "nsc_dr2.object"
+    if endpoint == "hats":
+        table = str(tmp_path / "t.hats")
+        io_utils.write_hats(pl.DataFrame({"id": [1], "ra": [1.0], "dec": [2.0]}), table)
+    console = Console(enabled=False)
+    assert cli.handle_adopt(resolver, endpoint, table, console, **options) == 1
+    assert message in capsys.readouterr().err
+    assert not no_overlays.exists()
+
+
+def test_adopt_hats_uses_the_bundled_archive_when_the_configuration_has_none(
+    monkeypatch, no_overlays, tmp_path, capsys
+):
+    config = tmp_path / "own.yaml"
+    config.write_text("archives: {}\ncatalogues: {}\n")
+    tree = tmp_path / "t.hats"
+    io_utils.write_hats(pl.DataFrame({"id": [1], "ra": [1.0], "dec": [2.0]}), tree)
+    argv = ["adopt", "hats", str(tree), "--name", "mine", "--alias", "Me", "--config", str(config)]
+    assert main(argv) == 0
+    assert "Alias me → mine" in capsys.readouterr().out
+    assert CatalogueResolver().resolve_name("me") == "mine"
+
+
+def test_qa_match_prints_valid_json_and_reports_an_interrupt(tmp_path, monkeypatch, capsys):
+    import xmatcher.match_qa as match_qa
+
+    path = tmp_path / "matches.parquet"
+    pl.DataFrame({"sep_arcsec": [math.nan, 1.0]}).write_parquet(path)
+    assert main(["qa-match", str(path), "--json"]) == 1
+
+    def refuse(name):
+        raise AssertionError(f"{name} is not JSON")
+
+    summary = json.loads(capsys.readouterr().out, parse_constant=refuse)
+    assert summary["median_sep_arcsec"] is None and summary["max_sep_arcsec"] == 1.0
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(match_qa, "summarize_match", interrupted)
+    assert main(["qa-match", str(path)]) == 130
+    assert capsys.readouterr().err.strip() == "Interrupted."
+
+
 def test_adopt_rejects_an_unknown_endpoint(resolver, capsys):
     assert cli.handle_adopt(resolver, "nowhere", "t", Console(enabled=False)) == 1
     assert "Unknown TAP endpoint 'nowhere'" in capsys.readouterr().err
@@ -414,6 +482,22 @@ def test_discover_json_lists_tables(resolver, monkeypatch, capsys):
     assert payload["tables"] == [
         {"schema_name": "nsc_dr2", "table_name": "object", "description": "NSC"}
     ]
+
+
+def test_discover_and_search_print_table_names_that_adopt_accepts(resolver, monkeypatch, capsys):
+    """Most services store whole names; the schema was put before those too."""
+    tables = pl.DataFrame(
+        {
+            "schema_name": ["nsc_dr2", "vizls", "gaiadr3", None],
+            "table_name": ["nsc_dr2.object", '"II/246/out"', "gaia_source", "bare"],
+        }
+    )
+    monkeypatch.setattr(cli, "discover_tables", lambda url, **_: tables)
+    names = ["nsc_dr2.object", "II/246/out", "gaiadr3.gaia_source", "bare"]
+    for argv in (["discover", "noirlab"], ["search", "a"]):
+        assert main(argv) == 0
+        lines = capsys.readouterr().out.splitlines()
+        assert [line.strip() for line in lines if line.startswith("  ")][:4] == names
 
 
 def test_discover_json_schema_includes_a_suggested_entry(resolver, monkeypatch, capsys):

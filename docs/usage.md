@@ -59,9 +59,10 @@ How values are read, the same in a match and in `xmatcher convert`:
 
 - **CSV and TSV**: a column's type is the narrowest that holds every value of
   the file. Integers written with leading zeros (`00123`) are identifiers and
-  stay strings. Spaces around a value are ignored. Lines that start with `#`
-  are skipped above the header; below it they are refused, since they would be
-  read as rows.
+  stay strings. In a file written with spaces after its separators, column
+  names included (`id, ra, dec`), the spaces around the names and values are
+  ignored; under a plain header they are part of the values. Comment lines that
+  start with `#` are refused, above the header and below it: remove them first.
 - **FITS**: an undefined logical value is null, not false.
 - **Units**: positions in radians or hours, or positional errors in another
   unit than `pos_err_units`, are refused when a FITS table, an astropy table or
