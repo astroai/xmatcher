@@ -218,7 +218,8 @@ def test_one_release_has_one_epoch_in_every_entry():
     config = CatalogueResolver().catalogues_config
     for names in (
         ("des_dr2", "des_y6_gold"),
-        ("vhs_dr5", "vhs_dr5_hats", "vhs_dr7"),
+        ("vhs_dr5", "vhs_dr5_hats"),
+        ("vhs_dr7",),
         ("galex_ais", "galex_gr67_hats", "galex_guvcat_ais"),
         ("delve",),
         ("delve3", "delve_dr3_gold"),
@@ -229,6 +230,10 @@ def test_one_release_has_one_epoch_in_every_entry():
         ("ukidss_las", "ukidss_dr11_las"),
         ("ukidss_dr11_gcs",),
         ("ukidss_gps",),
+        ("skymapper", "skymapper_dr4_hats"),
+        ("allwise", "allwise_hats"),
+        ("ps1_otmo", "ps1_dr2_hats"),
+        ("sdss", "sdss_dr16_hats", "sdss_dr16_photoprimary"),
     ):
         assert len({config[name]["epoch"] for name in names}) == 1, names
         assert config[names[0]]["epoch"] != 2000.0

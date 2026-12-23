@@ -730,8 +730,8 @@ def test_filled_motion_moves_rows_at_target_epoch():
     [
         ("twomass_psc", 2000.0, "JD", "jd", "earth"),
         ("ps1_dr1", 2012.0, "Epoch", "mjd", "barycentric"),
-        ("sdss", 2005.0, "MJD", "mjd", "barycentric"),
-        ("sdss_dr16_hats", 2005.0, "rMJD", "mjd", "barycentric"),
+        ("sdss", 2004.5, "MJD", "mjd", "barycentric"),
+        ("sdss_dr16_hats", 2004.5, "rMJD", "mjd", "barycentric"),
         ("catwise_2020", 2015.4, None, "jyear", "barycentric"),
         ("catwise2020_hats", 2015.4, None, "jyear", "barycentric"),
     ],
