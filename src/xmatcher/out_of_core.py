@@ -27,7 +27,7 @@ from .matchers import (
     require_positions,
     sky_match,
 )
-from .positions import _pos_sigma_values, _SkySearch
+from .positions import _MIN_RADIUS_ARCSEC, _pos_sigma_values, _SkySearch
 from .request import MatchRequest, SideOverrides
 from .results import result_names
 from .sources import CatalogueSource
@@ -178,7 +178,7 @@ def match_to_output(
             "A bounded-memory match requires output_file so results can be streamed without "
             "materialising the final table."
         )
-    out = Path(req.output_file)
+    out = Path(req.output_file).expanduser()
     if out.suffix.lower() not in _SUPPORTED_OUTPUT_SUFFIXES:
         raise CrossMatchError(
             f"Bounded-memory output supports .parquet, .csv and .hats only; got '{out.suffix}'."
@@ -194,7 +194,7 @@ def match_to_output(
     n_dec = 1 << order
     n_ra = 1 << (order + 1)
 
-    scratch_parent = Path(req.scratch_dir) if req.scratch_dir else None
+    scratch_parent = Path(req.scratch_dir).expanduser() if req.scratch_dir else None
     resume_root = None
     if scratch_parent is not None:
         scratch_parent.mkdir(parents=True, exist_ok=True)
@@ -483,7 +483,8 @@ def _prepare_inputs(
     # Hard ceiling: scaled-positional-errors may only narrow the requested radius (matches fast/torchsky/zone).
     if spec.radius_arcsec is not None:
         max_halo = min(max_halo, float(spec.radius_arcsec))
-    return spec, lf1, lf2, max_halo
+    # The halo is 0 without rows or with every error 0, and a radius is positive.
+    return spec, lf1, lf2, max(max_halo, _MIN_RADIUS_ARCSEC)
 
 
 def _with_sigma(
@@ -979,8 +980,9 @@ def _write_hats(
         batch_rows=batch_rows,
         spill_rows=max(batch_rows, budget // (2 * row)),
         overwrite=True,
-        # Positions moved to a target epoch are at that epoch.
-        epoch=req.spec.target_epoch,
+        # The positions are the catalogue's, also after a match at a target epoch;
+        # those of an outer join are at the epochs of both catalogues.
+        epoch=None if req.spec.keep_rows == "all-sources" else src1.epoch,
     )
 
 
@@ -1053,7 +1055,9 @@ def _outer_result(
     ]
     result = pl.concat(parts, how="diagonal_relaxed")
     if source_tags:
-        result = result.with_columns(
+        # An input's own column of that name (an earlier union) is kept, renamed.
+        renamed, _ = result_names(result.collect_schema().names(), [], ("_src_cats",))
+        result = result.rename(renamed).with_columns(
             pl.when(pl.col(_RESULT_GROUP) == 0)
             .then(pl.lit("1+2"))
             .when(pl.col(_RESULT_GROUP) == 1)
