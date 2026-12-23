@@ -109,7 +109,7 @@ torchsky's exact zone index (`torchsky.catalogs.SkyIndex`): one query returns
 the two nearest survey sources and the count inside the radius, under a single
 inclusive rule (separation ≤ radius), with ties going to the lowest survey
 row. `sep_arcsec`, `sep_second` and `n_within` therefore agree with each
-other. Torchsky (`>=0.6.0`) is a core dependency of `xmatcher`.
+other. Torchsky (`>=0.7.0`) is a core dependency of `xmatcher`.
 
 ## Epochs and proper motion
 

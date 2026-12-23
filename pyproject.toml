@@ -37,7 +37,7 @@ dependencies = [
     "pyyaml >= 6.0.3",
     "pyvo >= 1.8",
     # Matching, association statistics, epoch propagation and HEALPix.
-    "torchsky >= 0.6.0",
+    "torchsky >= 0.7.0",
     # The HEALPix rule of HATS (_healpix_29, partitions): every writer, repair and QA check.
     "cdshealpix >= 0.8",
     # FITS tables (torchsky depends on it as well).

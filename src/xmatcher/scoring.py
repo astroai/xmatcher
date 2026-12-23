@@ -205,15 +205,6 @@ def _magnitudes(frame: pl.DataFrame, column: str, name: str) -> np.ndarray:
     return values
 
 
-def _lr_histogram_edges(lo: float, hi: float, n_values: int):
-    """Fixed bins of a photometric term: ``min(50, sqrt(n))`` bins over ``[lo, hi]``."""
-    import torch  # noqa: PLC0415 - loads with torchsky
-
-    n_bins = min(50, int(np.sqrt(n_values)))
-    hi = hi if hi - lo >= 1e-6 else lo + 1.0
-    return torch.linspace(lo, hi + 1e-9 * max(1.0, abs(hi)), n_bins + 1, dtype=torch.float64)
-
-
 def _lr_photometric_term(
     catalogs,
     right: pl.DataFrame,
@@ -249,10 +240,7 @@ def _lr_photometric_term(
         )
         return None
     if color_column is None:
-        edges = _lr_histogram_edges(
-            float(finite_right.min()), float(finite_right.max()), finite_right.size
-        )
-        return catalogs.HistogramRatio(_ts_tensor(right_values), [edges])
+        return catalogs.HistogramRatio.from_values(_ts_tensor(right_values))
     assert left is not None
     left_values = _magnitudes(left, color_column, left_label)
     finite_left = left_values[np.isfinite(left_values)]
@@ -265,14 +253,8 @@ def _lr_photometric_term(
             label,
         )
         return None
-    # Every pair colour lies in [min(right) - max(left), max(right) - min(left)].
-    edges = _lr_histogram_edges(
-        float(finite_right.min() - finite_left.max()),
-        float(finite_right.max() - finite_left.min()),
-        min(finite_right.size, finite_left.size),
-    )
-    return catalogs.HistogramRatio(
-        _ts_tensor(right_values), [edges], left_values=_ts_tensor(left_values)
+    return catalogs.HistogramRatio.from_values(
+        _ts_tensor(right_values), left_values=_ts_tensor(left_values)
     )
 
 

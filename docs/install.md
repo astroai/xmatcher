@@ -5,14 +5,14 @@ automatically:
 
 | Package | Used for |
 |---|---|
-| [torchsky](https://github.com/astroai/torchsky) (>=0.6.0, with PyTorch) | Candidate search (exact declination-zone index), association statistics, epoch propagation, HEALPix |
+| [torchsky](https://github.com/astroai/torchsky) (>=0.7.0, with PyTorch) | Candidate search (exact declination-zone index), association statistics, epoch propagation, HEALPix |
 | [torchfits](https://github.com/astroai/torchfits) (>=1.3.3) | FITS table reading and streaming FITS output |
 | Polars, PyArrow | In-memory and streamed tables, Parquet and HATS I/O |
 | Astropy, PyVO | Coordinate frames and units, TAP queries |
 | NumPy, SciPy, PyYAML | Numerics, spatial indexing and catalogue configuration |
 | cdshealpix | The HEALPix rule of HATS: every HATS writer, repair and QA check |
 
-An installed torchsky older than 0.6.0 is refused with an upgrade message.
+An installed torchsky older than 0.7.0 is refused with an upgrade message.
 
 ## pip
 

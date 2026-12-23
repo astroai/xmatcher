@@ -3,6 +3,7 @@
 Regression tests for the 2026-12-21 audit findings S1, S2, S6, S7 and S11.
 """
 
+import itertools
 import math
 import pickle
 
@@ -10,7 +11,7 @@ import numpy as np
 import polars as pl
 import pytest
 
-from xmatcher import bayes
+from xmatcher import CrossMatch, bayes
 from xmatcher.exceptions import CrossMatchError
 from xmatcher.matchers import MatchSpec, sky_match
 from xmatcher.scoring import _ml_feature_names, _ml_features, _phot_log_ratio
@@ -290,8 +291,6 @@ def test_scoring_matcher_without_pairs_keeps_its_score_column(match_method, colu
 
 @pytest.mark.parametrize("match_method, column", [("auf", "auf_prob"), ("macauff", "macauff_prob")])
 def test_each_step_of_a_scored_chain_keeps_its_score(tmp_path, match_method, column):
-    from xmatcher import CrossMatch
-
     left, right = _field(400, 0.2, 0.3, seed=1)
     third = right.with_columns(pl.col("dec") + 0.2 / 3600.0, pl.col("rid") + 1000)
     paths = []
@@ -311,3 +310,60 @@ def test_each_step_of_a_scored_chain_keeps_its_score(tmp_path, match_method, col
         assert out[f"{column}_{step}"].is_not_null().all()
     # Catalogue 3 is catalogue 2 moved by 0.2".
     assert out["sep_arcsec_3"].median() > out["sep_arcsec_2"].median() > 0
+
+
+def test_reliabilities_of_competing_primaries_are_exact():
+    """Primaries that share candidates: a sum over every one-to-one assignment."""
+    rng = np.random.default_rng(11)
+    n_left, n_right = 4, 5
+    arcsec = 1.0 / 3600.0
+    left = pl.DataFrame(
+        {
+            "id": np.arange(n_left),
+            "ra": 10.0 + rng.normal(0, 0.6, n_left) * arcsec,
+            "dec": rng.normal(0, 0.6, n_left) * arcsec,
+        }
+    )
+    # The cluster, and distant sources that set the background density.
+    right = pl.DataFrame(
+        {
+            "id": np.arange(n_right + 40),
+            "ra": np.append(
+                10.0 + rng.normal(0, 0.6, n_right) * arcsec, rng.uniform(10.01, 10.1, 40)
+            ),
+            "dec": np.append(rng.normal(0, 0.6, n_right) * arcsec, rng.uniform(0.01, 0.1, 40)),
+        }
+    )
+    # Without magnitudes the likelihood ratio is positional.
+    right = right.with_columns(pl.lit(None, pl.Float64).alias("mag"))
+    fraction = 0.7
+    out = CrossMatch().crossmatch(
+        left,
+        right,
+        match_method="likelihood-ratio",
+        lr_magnitude_column="mag",
+        radius_arcsec=10.0,
+        matches="all",
+        lr_counterpart_fraction=fraction,
+        default_pos_error_arcsec_1=0.5,
+        default_pos_error_arcsec_2=0.5,
+    )
+    assert out is not None and out.height == n_left * n_right  # everyone competes
+    lr = np.full((n_left, n_right), np.nan)
+    lr[out["id"].to_numpy(), out["id_2"].to_numpy()] = np.exp(out["log_lr"].to_numpy())
+    prior = fraction * (1.0 - 1e-4)
+    total, taken = 0.0, np.zeros_like(lr)
+    for chosen in itertools.product(range(-1, n_right), repeat=n_left):
+        used = [j for j in chosen if j >= 0]
+        if len(set(used)) < len(used):
+            continue
+        weight = math.prod(
+            prior * lr[i, j] if j >= 0 else 1.0 - prior for i, j in enumerate(chosen)
+        )
+        total += weight
+        for i, j in enumerate(chosen):
+            if j >= 0:
+                taken[i, j] += weight
+    got = np.zeros_like(lr)
+    got[out["id"].to_numpy(), out["id_2"].to_numpy()] = out["reliability"].to_numpy()
+    np.testing.assert_allclose(got, taken / total, rtol=1e-9)

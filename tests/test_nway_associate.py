@@ -296,8 +296,7 @@ def _crowded_scene(n_cats: int = 4, per_circle: float = 20.0, n: int = 12):
 
 
 def test_nway_in_a_crowded_field_ranks_every_combination():
-    """Above 10,000 combinations of a source torchsky 0.6.0 searched them one
-    by one and stopped with "OverflowError: math range error"."""
+    """Above 10,000 combinations of a source too, all are returned."""
     frames, errors = _crowded_scene()
     result = CrossMatch().nway_match(frames, radius_arcsec=3.0, matches="all", **errors)
     assert result is not None

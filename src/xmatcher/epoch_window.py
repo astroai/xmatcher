@@ -50,7 +50,6 @@ an error; ``mu_max`` must hold for the partitions that are not read too.
 from __future__ import annotations
 
 import logging
-import math
 import multiprocessing
 from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
@@ -67,76 +66,7 @@ from .hats_properties import properties_epoch
 
 logger = logging.getLogger(__name__)
 
-_MAS = math.radians(1.0 / 3.6e6)
-_ARCSEC = 180.0 * 3600.0 / math.pi
 _OUT = ("row", "sep_arcsec", "sep_max_arcsec", "epoch_closest", "rank")
-
-
-def _unit(ra: np.ndarray, dec: np.ndarray) -> np.ndarray:
-    a, d = np.radians(ra), np.radians(dec)
-    return np.stack((np.cos(d) * np.cos(a), np.cos(d) * np.sin(a), np.sin(d)), axis=1)
-
-
-def _velocity(ra: np.ndarray, dec: np.ndarray, pmra: np.ndarray, pmdec: np.ndarray) -> np.ndarray:
-    """Proper motion (mas/yr, ``pmra`` with cos dec) as a tangent vector in rad/yr."""
-    a, d = np.radians(ra), np.radians(dec)
-    east = np.stack((-np.sin(a), np.cos(a), np.zeros_like(a)), axis=1)
-    north = np.stack((-np.sin(d) * np.cos(a), -np.sin(d) * np.sin(a), np.cos(d)), axis=1)
-    return _MAS * (pmra[:, None] * east + pmdec[:, None] * north)
-
-
-def closest_approach(
-    q_ra: np.ndarray,
-    q_dec: np.ndarray,
-    ra: np.ndarray,
-    dec: np.ndarray,
-    pmra: np.ndarray,
-    pmdec: np.ndarray,
-    dt0: np.ndarray,
-    dt1: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Closest and largest separation (arcsec) of moving sources from fixed points.
-
-    Source ``k`` is at ``(ra, dec)`` at its reference epoch and moves with
-    ``(pmra, pmdec)`` (mas/yr, ``pmra`` including cos dec); a source with
-    either component not finite has no proper motion and stays put. The
-    window is ``[dt0, dt1]`` years from that epoch. Returns
-    ``(sep_min, sep_max, dt_min)``, ``dt_min`` the time of the closest approach.
-    """
-    q = _unit(np.asarray(q_ra, float), np.asarray(q_dec, float))
-    ra, dec = np.asarray(ra, float), np.asarray(dec, float)
-    p = _unit(ra, dec)
-    v = _velocity(ra, dec, *_static_if_missing(np.asarray(pmra, float), np.asarray(pmdec, float)))
-    dt0, dt1 = np.asarray(dt0, float), np.asarray(dt1, float)
-    a = np.einsum("ij,ij->i", p, q)
-    b = np.einsum("ij,ij->i", v, q)
-    e = np.einsum("ij,ij->i", v, v)
-
-    def sep(dt: np.ndarray) -> np.ndarray:
-        m = p + dt[:, None] * v
-        return (
-            np.arctan2(np.linalg.norm(np.cross(m, q), axis=1), np.einsum("ij,ij->i", m, q))
-            * _ARCSEC
-        )
-
-    # u(t).q = (a + t b) / sqrt(1 + e t^2) has one interior extremum, at
-    # t* = b / (a e): its maximum (the closest approach) when a > 0, its
-    # minimum (the largest separation) when a < 0. Otherwise the separation
-    # is monotonic over the window and both extremes are at its ends.
-    s0, s1 = sep(dt0), sep(dt1)
-    turns = (e > 0) & (a != 0)
-    t_star = np.where(turns, b / np.where(turns, a * e, 1.0), 0.0)
-    inside = turns & (t_star > dt0) & (t_star < dt1)
-    s_star = sep(np.clip(t_star, dt0, dt1))
-    closest = inside & (a > 0)
-    farthest = inside & (a < 0)
-    sep_min = np.where(closest, np.minimum(s_star, np.minimum(s0, s1)), np.minimum(s0, s1))
-    sep_max = np.where(farthest, np.maximum(s_star, np.maximum(s0, s1)), np.maximum(s0, s1))
-    nearer_end = np.where(s1 < s0, dt1, dt0)
-    # A static source is equally far at every epoch: report the reference
-    # epoch, clipped to the window.
-    t_min = np.where(closest, t_star, np.where(e > 0, nearer_end, np.clip(0.0, dt0, dt1)))
-    return sep_min, sep_max, t_min
 
 
 def _static_if_missing(pmra: np.ndarray, pmdec: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -237,9 +167,18 @@ def _partition_candidates(task: tuple[Any, ...]) -> tuple[pl.DataFrame | None, i
         i_parts.append(found.left_index.cpu().numpy())
         j_parts.append(sub[found.right_index.cpu().numpy()])
     i, j = np.concatenate(i_parts), np.concatenate(j_parts)
-    s_min, s_max, t = closest_approach(
-        q_ra[i], q_dec[i], ra[j], dec[j], pmra[j], pmdec[j], t0[i] - epoch, t1[i] - epoch
+    passage = _torchsky.require("wcs", "epoch candidates").closest_approach(
+        ra[j],
+        dec[j],
+        pmra[j],
+        pmdec[j],
+        q_ra[i],
+        q_dec[i],
+        source_epoch_jyear=epoch,
+        start_epoch_jyear=t0[i],
+        end_epoch_jyear=t1[i],
     )
+    s_min, s_max, t = (value.cpu().numpy() for value in passage)
     keep = s_min <= r[i]
     i, j = i[keep], j[keep]
     if not i.size:
@@ -251,7 +190,7 @@ def _partition_candidates(task: tuple[Any, ...]) -> tuple[pl.DataFrame | None, i
                     "row": rows[i],
                     "sep_arcsec": s_min[keep],
                     "sep_max_arcsec": s_max[keep],
-                    "epoch_closest": epoch + t[keep],
+                    "epoch_closest": t[keep],
                 }
             ),
             ref.select(columns)[j],

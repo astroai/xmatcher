@@ -379,62 +379,6 @@ def epoch_jyear_expr(expr, unit: str):
     return expr
 
 
-def earth_barycentric_position_au(epoch_jyear) -> np.ndarray:
-    """The Earth's barycentric ICRS position in au at each Julian-year epoch.
-
-    Uses the SOFA/ERFA ``epv00`` ephemeris (about 5 km accuracy); the TT/TDB
-    and UTC difference of about a minute moves the Earth by ~2000 km, which is
-    1e-5 of the parallax and below every catalogue's precision.
-    """
-    import erfa  # noqa: PLC0415 - astropy's ERFA binding
-
-    epochs = np.asarray(epoch_jyear, dtype=float)
-    days = (epochs - 2000.0) * _DAYS_PER_JULIAN_YEAR
-    _, barycentric = erfa.epv00(_JD_J2000, days)
-    return np.asarray(barycentric["p"], dtype=float)
-
-
-def apply_annual_parallax(
-    ra: np.ndarray,
-    dec: np.ndarray,
-    parallax_mas: np.ndarray,
-    epoch_jyear: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Move barycentric directions to where they are seen from the Earth.
-
-    A star at barycentric unit direction ``u`` and parallax ``p`` (radians) is
-    seen from the Earth at barycentric position ``E`` (au) along
-    ``u - p E``.  Rows with a missing or non-positive parallax are returned
-    unchanged.  Aberration and light deflection are left out: a survey's
-    astrometric calibration against a reference catalogue removes them.
-    """
-    ra = np.asarray(ra, dtype=float)
-    dec = np.asarray(dec, dtype=float)
-    parallax = np.asarray(parallax_mas, dtype=float)
-    shift = np.isfinite(parallax) & (parallax > 0.0)
-    out_ra = ra.copy()
-    out_dec = dec.copy()
-    if not np.any(shift):
-        return out_ra, out_dec
-    ra_rad = np.radians(ra[shift])
-    dec_rad = np.radians(dec[shift])
-    direction = np.stack(
-        (
-            np.cos(dec_rad) * np.cos(ra_rad),
-            np.cos(dec_rad) * np.sin(ra_rad),
-            np.sin(dec_rad),
-        ),
-        axis=-1,
-    )
-    epochs = np.broadcast_to(np.asarray(epoch_jyear, dtype=float), ra.shape)[shift]
-    earth = earth_barycentric_position_au(epochs)
-    parallax_rad = np.radians(parallax[shift] / 3_600_000.0)
-    seen = direction - parallax_rad[:, None] * earth
-    out_ra[shift] = np.degrees(np.arctan2(seen[:, 1], seen[:, 0])) % 360.0
-    out_dec[shift] = np.degrees(np.arctan2(seen[:, 2], np.hypot(seen[:, 0], seen[:, 1])))
-    return out_ra, out_dec
-
-
 def _as_numpy(value) -> np.ndarray:
     """Materialise a Torch tensor (or compatible array) as a NumPy float array."""
     if hasattr(value, "detach"):

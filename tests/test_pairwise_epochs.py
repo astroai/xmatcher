@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import logging
 
+import astropy.units as u
 import numpy as np
 import polars as pl
 import pytest
+from astropy.coordinates import SkyCoord, get_body_barycentric
+from astropy.time import Time
 
 from xmatcher import CatalogueResolver, CrossMatch, MatchSpec, fill_missing_motion
 from xmatcher.alignment import _PM_DRIFT_COLUMN, align_to_epoch
 from xmatcher.astro_utils import (
-    apply_annual_parallax,
     epoch_to_jyear,
     propagate_proper_motion,
     propagate_space_motion,
@@ -63,6 +65,15 @@ def _fixed(data=None, **kw) -> CatalogueSource:
     return CatalogueSource(**base)
 
 
+def _seen_from_earth(ra, dec, parallax_mas, when):
+    """Where the Earth sees a star: its barycentric vector minus the Earth's (Astropy)."""
+    stars = SkyCoord(ra * u.deg, dec * u.deg, distance=(1000.0 / parallax_mas) * u.pc).cartesian
+    earth = get_body_barycentric("earth", Time(when, format="jyear", scale="tdb"))
+    seen = SkyCoord(stars - earth, representation_type="cartesian", frame="icrs")
+    seen = seen.represent_as("unitspherical")
+    return seen.lon.to_value(u.deg), seen.lat.to_value(u.deg)
+
+
 def _survey(n=400, n_fast=20, seed=3, parallax=True):
     """A Gaia-like catalogue and its 2MASS-like observation, one row each.
 
@@ -82,7 +93,7 @@ def _survey(n=400, n_fast=20, seed=3, parallax=True):
     when = rng.uniform(1997.5, 2001.2, n)
     obs_ra, obs_dec = propagate_proper_motion(ra, dec, pmra, pmdec, np.full(n, 2016.0), when)
     if parallax:
-        obs_ra, obs_dec = apply_annual_parallax(obs_ra, obs_dec, plx, when)
+        obs_ra, obs_dec = _seen_from_earth(obs_ra, obs_dec, plx, when)
     gaia = pl.DataFrame(
         {
             "source_id": np.arange(n),
@@ -119,37 +130,6 @@ def test_epoch_units_convert_to_julian_years():
         epoch_to_jyear([1.0], "days")
 
 
-def test_annual_parallax_matches_an_independent_geometric_model():
-    """The shift is the star's barycentric vector minus the Earth's, from astropy."""
-    import astropy.units as u
-    from astropy.coordinates import SkyCoord, get_body_barycentric
-    from astropy.time import Time
-
-    ra = np.array([217.42894, 217.42894, 10.0, 300.0])
-    dec = np.array([-62.67949, -62.67949, 60.0, -10.0])
-    plx = np.array([768.07, 768.07, 300.0, 50.0])
-    when = np.array([1998.2, 1998.7, 1999.9, 2000.5])
-    got_ra, got_dec = apply_annual_parallax(ra, dec, plx, when)
-
-    stars = SkyCoord(ra * u.deg, dec * u.deg, distance=(1000.0 / plx) * u.pc).cartesian
-    earth = get_body_barycentric("earth", Time(when, format="jyear", scale="tdb"))
-    seen = SkyCoord((stars - earth), representation_type="cartesian", frame="icrs")
-    seen = seen.represent_as("unitspherical")
-    expected = SkyCoord(seen.lon, seen.lat, frame="icrs")
-    offsets = SkyCoord(got_ra * u.deg, got_dec * u.deg).separation(expected).to(u.uarcsec)
-    assert np.all(offsets.value < 5.0)
-    # Proxima moves by up to its parallax over the year.
-    shift = SkyCoord(ra * u.deg, dec * u.deg).separation(SkyCoord(got_ra * u.deg, got_dec * u.deg))
-    assert 0.2 < shift.arcsec[0] < 0.78 and 0.2 < shift.arcsec[1] < 0.78
-
-
-def test_annual_parallax_leaves_rows_without_parallax_alone():
-    ra, dec = apply_annual_parallax(
-        np.array([1.0, 2.0, 3.0]), np.array([0.0, 0.0, 0.0]), np.array([np.nan, -1.0, 0.0]), 1998.0
-    )
-    assert ra.tolist() == [1.0, 2.0, 3.0] and dec.tolist() == [0.0, 0.0, 0.0]
-
-
 # --------------------------------------------------------------------------- #
 # Pairwise-epoch matching
 # --------------------------------------------------------------------------- #
@@ -180,6 +160,16 @@ def test_pairwise_epochs_add_parallax_only_for_earth_observers():
     near = pl.col("source_id").is_in(fast.tolist())
     assert earth.filter(near)["sep_arcsec"].max() < 1e-6
     assert barycentric.filter(near)["sep_arcsec"].max() > 0.1
+
+
+def test_a_row_without_a_positive_parallax_is_not_displaced():
+    gaia, twomass, _ = _survey(n=40, n_fast=4, parallax=False)
+    unknown = pl.Series("parallax", ([None, float("nan"), -300.0, 0.0] * 10), dtype=pl.Float64)
+    out = _match(
+        gaia.with_columns(unknown), twomass, MatchSpec(radius_arcsec=0.3, pairwise_epochs=True)
+    )
+    assert out["source_id"].to_list() == out["designation"].to_list() == list(range(40))
+    assert out["sep_arcsec"].max() < 1e-6
 
 
 def test_pairwise_epochs_without_parallax_column_warn(caplog):

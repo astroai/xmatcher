@@ -393,7 +393,7 @@ $$
 
 where $Q$ is the prior probability that a primary has a counterpart in the secondary catalogue: `lr_counterpart_fraction`, or fitted by EM when that is not given. torchsky's default exclusive model also discounts $LR_{ij}$ by the probability that no other primary takes $j$; this changes the result only where primaries share candidates. `matches="best"` keeps each primary's highest-reliability candidate.
 
-torchsky 0.6.0 computes that probability by belief propagation, which is exact where primaries share one candidate and approximate where they share two or more. In a simulated field with about one source per search circle, the reliabilities of competing primaries were off by a few per cent on average and by up to 0.4. Isolated pairs are exact.
+torchsky sums over every one-to-one assignment of each group of competing primaries, so these reliabilities are exact. A group that shares more than 62 candidates, or has too many assignments to sum over, uses belief propagation, which is an approximation; so does the EM fit of $Q$.
 
 ---
 
@@ -446,7 +446,7 @@ $$
 - $\nu_c$ is catalogue $c$'s background surface density over its footprint.
 - $\rho_c = q_c/b_c$ is the photometric ratio of the member (1 without terms): the secondary's magnitude (`lr_magnitude_column`, or `lr_magnitude_column_<n>` for catalogue $n$), the colour against `lr_primary_magnitude_column`, and, for `nway_match`, one colour term secondary − primary per `prior_columns` entry. Each is a histogram ratio learnt by EM, as in [section 6A](#a-sutherland--saunders-1992-likelihood-ratio-match_methodlikelihood-ratio).
 
-Candidates pass the same $\chi^2_2$ gate ($p = 10^{-4}$) and the `radius_arcsec` ceiling. A secondary catalogue with no gated pair is left out (completeness 0). Each secondary source is the counterpart of at most one primary. With torchsky 0.6.0 the posteriors under that constraint are approximate where primaries compete for the same sources, and in crowded fields can be far off (by up to 0.98 in a simulated field of four catalogues with about one source per search circle); a few such fields stop with "did not settle". Reduce `radius_arcsec`, or treat the probabilities of competing primaries as a ranking. Every hypothesis is enumerated; more than the computer's memory holds is an error.
+Candidates pass the same $\chi^2_2$ gate ($p = 10^{-4}$) and the `radius_arcsec` ceiling. A secondary catalogue with no gated pair is left out (completeness 0). Each secondary source is the counterpart of at most one primary. The posteriors are exact under that constraint, except in very large groups of competing primaries, as for [two catalogues](#a-sutherland--saunders-1992-likelihood-ratio-match_methodlikelihood-ratio). Every hypothesis is enumerated; more than the computer's memory holds is an error.
 
 `match_method="likelihood-ratio"` with three or more catalogues accepts `keep_rows="matched"` or `"all-from-1"` (which adds a null-score row for each primary without a counterpart) and rejects `post_match_filter`, `extra_distance_columns`, `prior_columns`, `probabilistic`, `diagnostics` and `columns_<n>`.
 

@@ -12,7 +12,6 @@ import pytest
 import torch
 
 from xmatcher import epoch_candidates
-from xmatcher.epoch_window import closest_approach
 from xmatcher.exceptions import CrossMatchError, InputError
 
 torchsky_catalogs = pytest.importorskip("torchsky.catalogs")
@@ -41,7 +40,34 @@ def _moved(ra, dec, pmra, pmdec, epoch):
     return lon.numpy(), lat.numpy()
 
 
-def test_closest_approach_matches_sampled_tracks():
+def _unit_and_velocity(ra, dec, pmra, pmdec):
+    a, d = np.radians(ra), np.radians(dec)
+    unit = np.stack((np.cos(d) * np.cos(a), np.cos(d) * np.sin(a), np.sin(d)), axis=1)
+    east = np.stack((-np.sin(a), np.cos(a), np.zeros_like(a)), axis=1)
+    north = np.stack((-np.sin(d) * np.cos(a), -np.sin(d) * np.sin(a), np.cos(d)), axis=1)
+    known = np.isfinite(pmra) & np.isfinite(pmdec)  # half a motion is none
+    pmra, pmdec = np.where(known, pmra, 0.0), np.where(known, pmdec, 0.0)
+    return unit, np.radians(1.0 / 3.6e6) * (pmra[:, None] * east + pmdec[:, None] * north)
+
+
+def _closest(q_ra, q_dec, ra, dec, pmra, pmdec, dt0, dt1):
+    """Reference in NumPy: ``(smallest, largest separation, years to the smallest)``."""
+    q, _ = _unit_and_velocity(q_ra, q_dec, np.zeros_like(q_ra), np.zeros_like(q_ra))
+    p, v = _unit_and_velocity(ra, dec, pmra, pmdec)
+    a, b, e = ((x * y).sum(1) for x, y in ((p, q), (v, q), (v, v)))
+
+    def sep(dt):
+        m = p + dt[:, None] * v
+        return np.degrees(np.arctan2(np.linalg.norm(np.cross(m, q), axis=1), (m * q).sum(1))) * 3600
+
+    turns = (e > 0) & (a != 0)
+    turn = np.clip(np.where(turns, b / np.where(turns, a * e, 1.0), dt0), dt0, dt1)
+    times = np.stack((dt0, turn, dt1))
+    seps = np.stack([sep(t) for t in times])
+    return seps.min(0), seps.max(0), times[seps.argmin(0), np.arange(q.shape[0])]
+
+
+def test_the_reference_matches_sampled_tracks():
     rng = np.random.default_rng(3)
     n = 300
     ra = rng.uniform(0, 360, n)
@@ -56,7 +82,7 @@ def test_closest_approach_matches_sampled_tracks():
     tq = rng.uniform(dt0 - 10, dt1 + 10)
     q_ra, q_dec = _moved(ra, dec, pmra, pmdec, T + tq)
     q_dec = np.clip(q_dec + rng.normal(0, 2, n) / 3600, -90, 90)
-    s_min, s_max, t_min = closest_approach(q_ra, q_dec, ra, dec, pmra, pmdec, dt0, dt1)
+    s_min, s_max, t_min = _closest(q_ra, q_dec, ra, dec, pmra, pmdec, dt0, dt1)
 
     def sampled(lo, hi, k=2001):
         tt = lo[:, None] + (hi - lo)[:, None] * np.linspace(0, 1, k)[None, :]
@@ -74,7 +100,7 @@ def test_closest_approach_matches_sampled_tracks():
     )  # the sampled minimum, refined (6"/yr x 1e-5 yr)
     assert np.all((t_min >= dt0) & (t_min <= dt1))
     # a known epoch: the separation at that epoch, as torchsky propagates it
-    s_at, s_at_max, _ = closest_approach(q_ra, q_dec, ra, dec, pmra, pmdec, dt0, dt0)
+    s_at, s_at_max, _ = _closest(q_ra, q_dec, ra, dec, pmra, pmdec, dt0, dt0)
     m_ra, m_dec = _moved(ra, dec, pmra, pmdec, T + dt0)
     assert np.allclose(s_at, _sep_arcsec(q_ra, q_dec, m_ra, m_dec), atol=1e-6) and np.array_equal(
         s_at, s_at_max
@@ -178,13 +204,19 @@ def _brute(ref: pl.DataFrame, meas: pl.DataFrame) -> pl.DataFrame:
     q_ra, q_dec, t0, t1, r = (
         meas[c].to_numpy().astype(float) for c in ("ra", "dec", "t0", "t1", "r")
     )
-    s_min, _, _ = closest_approach(
+    s_min, s_max, t_min = _closest(
         q_ra[i], q_dec[i], ref["ra"].to_numpy()[j], ref["dec"].to_numpy()[j], ref["pmra"].to_numpy()[j],
         ref["pmdec"].to_numpy()[j], t0[i] - T, t1[i] - T,
     )  # fmt: skip
     keep = s_min <= r[i]
     return pl.DataFrame(
-        {"row": i[keep], "source_id": ref["source_id"].to_numpy()[j[keep]], "brute": s_min[keep]}
+        {
+            "row": i[keep],
+            "source_id": ref["source_id"].to_numpy()[j[keep]],
+            "brute": s_min[keep],
+            "brute_max": s_max[keep],
+            "brute_epoch": T + t_min[keep],
+        }
     )
 
 
@@ -207,6 +239,14 @@ def test_partitioned_search_finds_exactly_the_brute_force_pairs(sky):
     both = got.join(want, on=["row", "source_id"], how="full", coalesce=True)
     assert both.height == got.height == want.height
     assert np.allclose(both["sep_arcsec"].to_numpy(), both["brute"].to_numpy(), atol=1e-9)
+    assert np.allclose(both["sep_max_arcsec"].to_numpy(), both["brute_max"].to_numpy(), atol=1e-9)
+    moving = both.join(ref, on="source_id", how="left").filter(
+        pl.sum_horizontal(pl.col("pmra", "pmdec").fill_nan(None).abs()) > 100.0
+    )
+    assert moving.height > 50
+    assert np.allclose(
+        moving["epoch_closest"].to_numpy(), moving["brute_epoch"].to_numpy(), atol=1e-4
+    )
     # pairs across partitions: the measurement's cell is not the source's
     plan = torchsky_catalogs.PartitionPlan.from_pixels(*zip(*_cells(root), strict=True))
     q = meas[got["row"].to_numpy()]
@@ -282,7 +322,7 @@ def test_errors_are_explicit(sky, tmp_path):
 
 def test_the_package_name_is_the_function_whatever_is_imported_first():
     code = (
-        "from xmatcher.epoch_window import closest_approach\n"
+        "import xmatcher.epoch_window\n"
         "from xmatcher import epoch_candidates\n"
         "assert callable(epoch_candidates), epoch_candidates\n"
     )
@@ -301,24 +341,6 @@ def test_no_positioned_rows_and_no_candidates(sky):
     far = epoch_candidates(meas.with_columns(pl.lit(-60.0).alias("dec")), root, radius="r", epoch=("t0", "t1"),
                            max_pm_mas_yr=20000)  # fmt: skip
     assert far.is_empty() and far.columns == none.columns
-
-
-def test_closest_approach_largest_separation_beyond_90_degrees():
-    # The source is 180 deg from the measurement at the reference epoch and
-    # moves away from it on both sides: the largest separation is interior.
-    s_min, s_max, t_min = closest_approach(
-        [0.0], [0.0], [180.0], [0.0], [0.0], [1e8], [-1.0], [1.0]
-    )
-    assert s_max[0] == pytest.approx(180.0 * 3600.0, rel=1e-9)
-    assert s_min[0] < s_max[0]
-    assert t_min[0] in (-1.0, 1.0)
-    # sampled along the track
-    tt = np.linspace(-1.0, 1.0, 2001)
-    m_ra, m_dec = _moved(
-        np.full(tt.size, 180.0), np.zeros(tt.size), np.zeros(tt.size), np.full(tt.size, 1e8), T + tt
-    )
-    seps = _sep_arcsec(0.0, 0.0, m_ra, m_dec)
-    assert s_min[0] == pytest.approx(seps.min(), rel=1e-9)
 
 
 def test_epoch_units_and_both_epoch_keys(sky, tmp_path):
@@ -347,15 +369,6 @@ def test_invalid_positions_are_errors(sky):
     kw = dict(radius="r", epoch=("t0", "t1"), max_pm_mas_yr=20000)
     with pytest.raises(InputError, match="dec"):
         epoch_candidates(meas.with_columns(pl.lit(95.0).alias("dec")), root, **kw)
-
-
-def test_one_missing_motion_component_leaves_the_source_static():
-    # pmra missing, pmdec known: the source has no proper motion, not a
-    # motion along Dec only (NaN must not read as a real 0)
-    s_min, s_max, _ = closest_approach(
-        [10.0], [20.0 + 5.0 / 3600], [10.0], [20.0], [np.nan], [1000.0], [-5.0], [5.0]
-    )
-    assert s_min[0] == pytest.approx(5.0, abs=1e-6) and s_max[0] == pytest.approx(5.0, abs=1e-6)
 
 
 def test_rows_without_motion_are_counted_and_reported_once(tmp_path, caplog):

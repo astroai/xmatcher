@@ -5,7 +5,7 @@ This page covers the public API of xmatcher 0.8.0, including the names in
 (`xmatcher.convert`, `xmatcher.mirror`, `xmatcher.releases`). Any other
 module or name is internal.
 
-xmatcher needs Python 3.12 or later. `torchsky>=0.6.0` (sky indexing and
+xmatcher needs Python 3.12 or later. `torchsky>=0.7.0` (sky indexing and
 association statistics) and `torchfits>=1.3.3` (FITS tables) are core
 dependencies, together with Polars, PyArrow, NumPy, SciPy, Astropy, PyVO and
 PyYAML and cdshealpix. Ray, hats, astroquery and the ML packages are extras.

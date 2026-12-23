@@ -84,7 +84,7 @@ come from the nodes' environment. Choose how they get there:
   ```
 
   with the file holding `{"uv": ["polars==2.1.0", "pyarrow==26.0.1",
-  "torchsky==0.6.0", "hats==0.12.0"]}` and the other checked libraries listed
+  "torchsky==0.7.0", "hats==0.12.0"]}` and the other checked libraries listed
   below.
 
 `XMATCHER_RAY_RUNTIME_ENV` holds a Ray `runtime_env` as JSON, or `@path` to a

@@ -1747,9 +1747,15 @@ def _pairwise_epoch_pairs(
     pair_state = state.take(m_all)
     pair_ra, pair_dec = pair_state.moved_to(targets)
     if earth and pair_state.parallax is not None:
-        from .astro_utils import apply_annual_parallax
-
-        pair_ra, pair_dec = apply_annual_parallax(pair_ra, pair_dec, pair_state.parallax, targets)
+        # A row without a positive parallax is not displaced.
+        parallax = np.asarray(pair_state.parallax, dtype=float)
+        seen = _torchsky.require("wcs", "observer='earth'").apply_annual_parallax(
+            pair_ra,
+            pair_dec,
+            np.where(np.isfinite(parallax) & (parallax > 0.0), parallax, 0.0),
+            epoch_jyear=targets,
+        )
+        pair_ra, pair_dec = (value.cpu().numpy() for value in seen)
     seps = _separation_arcsec(
         pair_ra,
         pair_dec,

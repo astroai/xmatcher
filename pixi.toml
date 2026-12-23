@@ -53,7 +53,7 @@ cdshealpix = "*"
 
 # xmatcher's matching and statistics engine. Its abi3 wheel does not link
 # libtorch, so it runs on the conda-forge PyTorch above.
-torchsky = ">=0.6.0"
+torchsky = ">=0.7.0"
 
 [activation.env]
 # Tests assert torchsky is importable instead of skipping its paths.

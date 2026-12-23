@@ -268,8 +268,8 @@ def nway_associate(
             max_radius_arcsec=float(radius_arcsec),
             completeness=comp,
             terms=terms if any(terms) else None,
-            # Beyond its budget torchsky searches one combination at a time, which
-            # overflows in 0.6.0 and is slower than enumerating them all.
+            # Every combination: beyond its budget torchsky returns only the most
+            # probable ones.
             budget=2**62,
         )
     sub = res.members.cpu().numpy().astype(np.int64)
