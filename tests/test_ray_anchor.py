@@ -167,6 +167,20 @@ def test_anchor_joins_the_cluster_before_it_plans(survey_tree: Path, monkeypatch
     assert planned == []
 
 
+@pytest.mark.parametrize("option", ["task_rows", "chunk_memory_gib", "read_threads"])
+def test_a_limit_of_zero_is_refused(survey_tree: Path, monkeypatch, option: str) -> None:
+    """Zero stood for the default, without a word."""
+    monkeypatch.setitem(sys.modules, "ray", None)
+    with pytest.raises(CrossMatchError, match=option):
+        ray_anchor_match(
+            _source("anchor", survey_tree / "anchor"),
+            [_source("a", survey_tree / "a", id_column="sid")],
+            sep_arcsec=1.5,
+            output_file=str(survey_tree / "out"),
+            **{option: 0},
+        )
+
+
 def test_anchor_tasks_check_the_worker_and_limit_threads(monkeypatch) -> None:
     from xmatcher import ray_anchor, ray_cluster
 

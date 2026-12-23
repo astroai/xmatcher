@@ -123,9 +123,12 @@ anchor's position at the target epoch is added as `ra_epoch` and `dec_epoch`
 `xmatcher_target_epoch` records the epoch. An anchor without motion metadata
 gets no extra columns. Surveys without motion metadata stay
 at their published coordinates; `pm_warn` still flags the anchor's motion over
-the anchor-survey epoch baseline. For a
+the anchor-survey epoch baseline. A catalogue with proper motions but no epoch
+cannot be moved either: a warning names it. For a
 reproducible run, set `--target-epoch` to the anchor epoch (2016.0 for Gaia
-DR3) and use `--require-motion`.
+DR3) and use `--require-motion`, which makes that warning an error, and stops the
+run when an anchor away from the target epoch has no proper motions or when a
+row of a moved catalogue has none.
 
 Each anchor cone reads survey candidates out to the cell radius plus the match
 radius plus, with `--target-epoch`, a motion halo. The halo lets the anchor and
@@ -139,12 +142,14 @@ invalid rows. This usually indicates wrong proper-motion columns or units.
 
 `pm_warn` compares the epochs the positions are actually at: the target epoch
 for a catalogue that was propagated, else its configured epoch (for the anchor,
-the anchor epoch). It is false when either is unknown or they are equal, so a
-survey propagated to `--target-epoch` alongside the anchor raises no flag. A
+the anchor epoch). It is false when either is unknown or they are equal, so an
+anchor row propagated to `--target-epoch` alongside the survey raises no flag. A
 row with a usable anchor proper motion is flagged when its drift over the
 baseline exceeds half the radius. A row without usable motion (a null proper
-motion, or an anchor with no proper-motion columns) is flagged when the
-baseline exceeds five years, rather than being treated as stationary.
+motion, or an anchor with no proper-motion columns) stays at its published
+position when the others are propagated: it is flagged when the years between
+the anchor's own epoch and the survey's exceed five, rather than being treated
+as stationary.
 
 ## Gaia XP sidecar
 
