@@ -835,8 +835,7 @@ def _match_survey(
         )
 
     pm_warn = _pm_warn(anchor_frame, plan, survey)
-    radius = float(plan.sep_arcsec)
-    positions._arcsec_to_chord(radius)  # rejects a non-finite or negative radius
+    radius = positions._search_radius(plan.sep_arcsec)
 
     if survey_frame.height == 0:
         best_rows = _null_frame(survey, height)

@@ -188,18 +188,18 @@ def test_skyerr_radius_bounds_the_sigma_criterion():
 
 
 @pytest.mark.parametrize("radius", [648_000.0, 1_000_000.0])
-def test_arcsec_to_chord_saturates_at_half_circumference(radius):
-    from xmatcher.positions import _arcsec_to_chord
+def test_search_radius_saturates_at_half_circumference(radius):
+    from xmatcher.positions import _search_radius
 
-    assert _arcsec_to_chord(radius) == pytest.approx(2.0)
+    assert _search_radius(radius) == 648_000.0
 
 
 @pytest.mark.parametrize("radius", [np.nan, np.inf, -np.inf, -1.0])
-def test_arcsec_to_chord_rejects_invalid_radius(radius):
-    from xmatcher.positions import _arcsec_to_chord
+def test_search_radius_rejects_invalid_radius(radius):
+    from xmatcher.positions import _search_radius
 
     with pytest.raises(ValueError, match="finite and nonnegative"):
-        _arcsec_to_chord(radius)
+        _search_radius(radius)
 
 
 @pytest.mark.parametrize("invalid", [-0.1, np.nan, np.inf, -np.inf])

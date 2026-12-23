@@ -64,12 +64,12 @@ from .io_utils import close_columns
 from .options import KEEP_ROWS, MATCH_METHODS, MATCHES
 from .positions import (
     _MAX_RADIUS_ARCSEC,
-    _arcsec_to_chord,
     _chord_to_arcsec,
     _first_occurrence_indices,
     _pos_covariance,
     _pos_sigma_arcsec,
     _radec_to_xyz,
+    _search_radius,
     _SkySearch,
 )
 from .results import (
@@ -532,13 +532,13 @@ def _require_declared_columns(
     )
 
 
-def _skyellipse_search_chord_max(
+def _skyellipse_search_radius(
     cov_l: tuple[np.ndarray, np.ndarray, np.ndarray],
     cov_r: tuple[np.ndarray, np.ndarray, np.ndarray],
     max_normalized_offset: float,
     radius_arcsec: float | None = None,
 ) -> float:
-    """Maximum chord distance for error-ellipse spatial pre-filter.
+    """Search radius (arcsec) that holds every pair the error-ellipse criterion can accept.
 
     The largest eigenvalue of any combined covariance bounds the search radius.
     We use the maximum across all rows as a conservative search bound, capped
@@ -557,7 +557,7 @@ def _skyellipse_search_chord_max(
     search_radius_arcsec = max_normalized_offset * math.sqrt(max(max_eig, 0.0))
     if radius_arcsec is not None:
         search_radius_arcsec = min(search_radius_arcsec, float(radius_arcsec))
-    return _arcsec_to_chord(search_radius_arcsec)
+    return _search_radius(search_radius_arcsec)
 
 
 def _mahalanobis_pairwise(
@@ -1114,11 +1114,11 @@ def _local_match(
     r_dec = right[right_src.dec_column].to_numpy()
 
     if spec.match_method == "angular-separation":
-        chord_max = _arcsec_to_chord(spec.radius_arcsec)
+        radius = _search_radius(spec.radius_arcsec)
     elif spec.match_method in ("likelihood-ratio", "ml", "xgb", "auf", "macauff"):
         # Likelihood Ratio / ML / XGB / AUF / macauff: retrieve ALL candidates
         # within radius_arcsec, then score with post-processing.
-        chord_max = _arcsec_to_chord(spec.radius_arcsec)
+        radius = _search_radius(spec.radius_arcsec)
     elif spec.match_method == "error-ellipse":
         # Full 2-D Mahalanobis distance with error ellipses.
         cov_l = _pos_covariance(left, left_src)
@@ -1127,7 +1127,7 @@ def _local_match(
             raise CrossMatchError(
                 f"match_method={spec.match_method!r} needs positional errors on both catalogues"
             )
-        chord_max = _skyellipse_search_chord_max(
+        radius = _skyellipse_search_radius(
             cov_l, cov_r, spec.max_normalized_offset, spec.radius_arcsec
         )
     else:
@@ -1143,12 +1143,11 @@ def _local_match(
         if spec.radius_arcsec is not None:
             # The N-sigma criterion may only narrow the requested radius.
             search_radius = min(search_radius, float(spec.radius_arcsec))
-        chord_max = _arcsec_to_chord(max(search_radius, 0.0))
-    if chord_max <= 0:
+        radius = _search_radius(max(search_radius, 0.0))
+    if radius <= 0:
         return empty
 
     search = _SkySearch(r_ra, r_dec)
-    radius = float(_chord_to_arcsec(chord_max))
     # Likelihood Ratio / ML / XGB / AUF / macauff: retrieve ALL candidates so
     # the scoring function can compute reliabilities across the full candidate set.
     # ND ranking also needs every in-radius candidate; a nearest-k cap can drop
@@ -1394,6 +1393,14 @@ def _astropy_match(
         right[right_src.dec_column].to_numpy() * u.deg,
     )
 
+    def pairs_within(radius: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        # Astropy compares chords, whose rounding drops pairs at the radius: search a
+        # little farther, then keep the separations that are within it.
+        radius = _search_radius(radius)
+        i, j, sep2d, _ = search_around_sky(lcoord, rcoord, (radius + 1e-6) * u.arcsec)
+        within = sep2d.arcsec <= radius
+        return i[within], j[within], sep2d.arcsec[within]
+
     # Plain radius match: fast nearest-neighbour path for matches="best".
     if spec.match_method not in {"scaled-positional-errors", "error-ellipse"}:
         if spec.match_method == "angular-separation" and spec.matches == "best":
@@ -1406,10 +1413,7 @@ def _astropy_match(
                 right[right_src.dec_column].to_numpy(),
             )
             return np.flatnonzero(within), right_idx, seps[within]
-        left_idx, right_idx, sep2d, _ = search_around_sky(
-            lcoord, rcoord, spec.radius_arcsec * u.arcsec
-        )
-        return left_idx, right_idx, sep2d.arcsec
+        return pairs_within(spec.radius_arcsec)
 
     # Error-based match: a pair matches iff within sigma criterion.
     if spec.match_method == "error-ellipse":
@@ -1419,28 +1423,22 @@ def _astropy_match(
             raise CrossMatchError(
                 f"match_method={spec.match_method!r} needs positional errors on both catalogues"
             )
-        # Same conservative chord bound as ``fast``/``torchsky``.
+        # Same conservative radius as ``fast``.
         # Taking ``max(sigma_ra^2, sigma_dec^2)`` per side under-estimates the
         # worst-case Mahalanobis radius whenever the ellipses are elongated
         # and/or correlated, so astropy silently dropped pairs the other
         # engines accept.  One shared bound keeps the engines on the same
         # *candidate* set; the d^2 filter below is the actual criterion.
-        search_radius_arcsec = _chord_to_arcsec(
-            _skyellipse_search_chord_max(
-                cov_l, cov_r, spec.max_normalized_offset, spec.radius_arcsec
-            )
+        search_radius_arcsec = _skyellipse_search_radius(
+            cov_l, cov_r, spec.max_normalized_offset, spec.radius_arcsec
         )
         if search_radius_arcsec <= 0:
             return empty
-        left_idx, right_idx, sep2d, _ = search_around_sky(
-            lcoord,
-            rcoord,
-            search_radius_arcsec * u.arcsec,
-        )
+        left_idx, right_idx, seps = pairs_within(search_radius_arcsec)
         return _skyellipse_pair_filter(
             left_idx,
             right_idx,
-            sep2d.arcsec,
+            seps,
             left[left_src.ra_column].to_numpy(),
             left[left_src.dec_column].to_numpy(),
             right[right_src.ra_column].to_numpy(),
@@ -1466,11 +1464,11 @@ def _astropy_match(
         search_radius = min(search_radius, float(spec.radius_arcsec))
     if search_radius <= 0:
         return empty
-    left_idx, right_idx, sep2d, _ = search_around_sky(lcoord, rcoord, search_radius * u.arcsec)
+    left_idx, right_idx, seps = pairs_within(search_radius)
     return _skyerr_pair_filter(
         left_idx,
         right_idx,
-        sep2d.arcsec,
+        seps,
         lsig,
         rsig,
         spec.max_normalized_offset,

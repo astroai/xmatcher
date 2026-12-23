@@ -382,3 +382,24 @@ def test_torchsky_pruned_hats_match_equals_brute_force(tmp_path: Path) -> None:
     )
     assert len(got) == len(set(got))
     assert set(got) == _brute_pairs(left, right, radius)
+
+
+@needs_torchsky
+@pytest.mark.parametrize("engine", ["fast", "torchsky", "astropy"])
+@pytest.mark.parametrize("matches", ["all", "best"])
+def test_a_pair_exactly_at_the_radius_matches(engine: str, matches: str) -> None:
+    """The radius is inclusive to the last bit: the separation a match reports finds the pair again."""
+    rng = np.random.default_rng(1)
+    for k in range(40):
+        ra, dec = rng.uniform(0, 360), rng.uniform(-80, 80)
+        left = pl.DataFrame({"id": [k], "ra": [ra], "dec": [dec]}).lazy()
+        step = rng.uniform(1e-4, 5e-4, 2)
+        right = pl.DataFrame({"id": [k], "ra": [ra + step[0]], "dec": [dec + step[1]]}).lazy()
+
+        def separations(radius: float, left=left, right=right) -> list[float]:
+            spec = MatchSpec(radius_arcsec=radius, matches=matches)
+            out = sky_match(_src("a"), _src("b"), left, right, spec, engine=engine).collect()
+            return out["sep_arcsec"].to_list()
+
+        (separation,) = separations(10.0)
+        assert separations(separation) == [separation]

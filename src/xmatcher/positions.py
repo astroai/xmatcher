@@ -323,13 +323,12 @@ def _chord_to_arcsec(chord: np.ndarray) -> np.ndarray:
     return np.degrees(2.0 * np.arcsin(chord * 0.5)) * 3600.0
 
 
-def _arcsec_to_chord(arcsec: float) -> float:
-    angle = float(arcsec)
-    if not np.isfinite(angle) or angle < 0.0:
+def _search_radius(arcsec: float) -> float:
+    """``arcsec`` as a search radius: at most 180 degrees, the farthest two points can be."""
+    radius = float(arcsec)
+    if not np.isfinite(radius) or radius < 0.0:
         raise ValueError("Angular search radius must be finite and nonnegative.")
-    # A spherical cap cannot extend beyond 180 degrees. Capping also prevents
-    # sin(angle/2) from shrinking again for larger uncertainty bounds.
-    return float(2.0 * np.sin(np.radians(min(angle, _MAX_RADIUS_ARCSEC) / 3600.0) * 0.5))
+    return min(radius, _MAX_RADIUS_ARCSEC)
 
 
 def _ts_tensor(values: np.ndarray):

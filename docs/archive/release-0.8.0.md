@@ -27,6 +27,10 @@ It breaks code written for 0.7: see [Upgrading](#upgrading-from-07).
 - `likelihood-ratio` writes `log_lr`, the natural logarithm of the ratio (the
   `lr` column overflowed), and fits the fraction of sources with a
   counterpart unless you give it.
+- The probabilities of `likelihood-ratio` and of the N-way association are exact
+  where sources compete for the same counterparts. They were approximate, by a
+  few per cent on average in a crowded field and much more for some sources
+  ([details](../algorithms.md#a-sutherland--saunders-1992-likelihood-ratio-match_methodlikelihood-ratio)).
 
 ## Remote catalogues
 
@@ -68,6 +72,7 @@ It breaks code written for 0.7: see [Upgrading](#upgrading-from-07).
 
 ## Installation
 
+- `torchsky` 0.7.0 or later is required.
 - `polars` 1.41.1 or later is required; 0.7.3 accepted versions with which
   every match failed.
 - `cdshealpix` is a core dependency. The `ml` extra no longer installs
@@ -78,11 +83,6 @@ It breaks code written for 0.7: see [Upgrading](#upgrading-from-07).
 
 ## Known limits
 
-- `likelihood-ratio` and the N-way association give approximate probabilities
-  to sources that compete for the same counterparts, and a few very crowded
-  N-way fields stop with "did not settle"
-  ([details](../algorithms.md#a-sutherland--saunders-1992-likelihood-ratio-match_methodlikelihood-ratio)).
-  Isolated sources are exact. The computation is torchsky's.
 - N-way associations and likelihood ratios run in memory. For catalogues larger
   than that, use a positional method with `memory_budget_bytes` or `ray-union`.
 

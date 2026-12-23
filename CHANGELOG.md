@@ -144,6 +144,7 @@ Releases (`xmatcher.releases`):
 
 ### Changed
 
+- `torchsky>=0.7.0` is required.
 - `polars>=1.41.1` is required: every match failed with older versions that
   0.7.3 allowed. `cdshealpix` is a core dependency, and the `hats` extra needs
   hats 0.12 or later.
@@ -176,6 +177,11 @@ Releases (`xmatcher.releases`):
 
 Matching:
 
+- The probabilities of `likelihood-ratio` and of the N-way association are exact
+  where sources compete for the same counterparts. They were off by up to 0.4
+  in a crowded field of two catalogues, and by more with four.
+- A pair exactly `radius_arcsec` apart is always found. About half of such pairs
+  were lost to rounding.
 - A result matched again, or a chain, kept the separation and scores of an
   earlier step on rows without a new counterpart.
 - STILTS with positional errors lost the unmatched rows of an outer join, and

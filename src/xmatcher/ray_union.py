@@ -1209,15 +1209,15 @@ def _pair_radius_arcsec(
         if np.isfinite(bound) and bound > 0.0:
             return min(base, bound)
     elif plan.match_method == "error-ellipse" and centre_err is not None:
-        chords = [
-            matchers._skyellipse_search_chord_max(
+        radii = [
+            matchers._skyellipse_search_radius(
                 centre_err, pe, float(plan.max_normalized_offset), float(plan.sep_arcsec)
             )
             for pe in pool_errs
             if pe is not None and len(pe[0])
         ]
-        if chords:
-            return min(base, float(positions._chord_to_arcsec(max(chords))))
+        if radii:
+            return min(base, max(radii))
     return base
 
 
