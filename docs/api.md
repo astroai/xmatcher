@@ -817,7 +817,8 @@ def convert(
   column with nulls, as a value the column does not use (a column with nulls
   that uses both extremes of its type raises `InputError`). String widths
   and integer null values take one extra pass over those columns.
-- A HATS input is read from `Npix=N.parquet` files or `Npix=N/` directories.
+- A HATS input is read from `Npix=N.parquet` files or `Npix=N/` directories; a
+  partition whose columns differ from the first one's raises `InputError`.
   A CSV input takes its columns from the header, so a header-only file keeps
   them.
 - A HATS output is written in three passes: count rows per HEALPix cell at

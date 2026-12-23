@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from pathlib import Path
 
+import astropy.table
 import numpy as np
+import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
 from xmatcher.convert import HEALPIX29, convert, detect_format
 from xmatcher.exceptions import InputError
+from xmatcher.hats_qa import qa_hats
 
 
 def _catalogue(n: int = 6000, seed: int = 3) -> pa.Table:
@@ -590,3 +594,143 @@ def test_convert_picks_one_of_several_fits_tables(tmp_path: Path) -> None:
     for hdu, expected in ((2, 1), ("STARS", 0)):
         convert(tmp_path / "a.fits", tmp_path / "a.parquet", hdu=hdu, overwrite=True)
         assert pq.read_table(tmp_path / "a.parquet")["id"].to_pylist() == [expected]
+
+
+# --------------------------------------------------------------------------- #
+# Review before 0.8.0
+# --------------------------------------------------------------------------- #
+def test_the_spatial_index_is_that_of_the_stored_position(tmp_path: Path) -> None:
+    """Wrapping a 32-bit RA rounds it: the index and partition follow the stored value."""
+    rng = np.random.default_rng(0)
+    n = 2000
+    table = pa.table(
+        {
+            "source_id": np.arange(n),
+            "ra": rng.uniform(-180, 180, n).astype("f4"),
+            "dec": rng.uniform(-80, 80, n).astype("f4"),
+        }
+    )
+    pq.write_table(table, tmp_path / "in.parquet")
+    convert(tmp_path / "in.parquet", tmp_path / "out.hats", hats_split_rows=100)
+    report = qa_hats(tmp_path / "out.hats")
+    assert report["overall_verdict"] == "PASS", report["layers"]["layer2_coordinates"]
+
+
+@pytest.mark.parametrize(
+    "values",
+    [pa.array(["10.5", "20.5"]), pa.array([Decimal("10.5"), Decimal("-20.5")])],
+    ids=["text", "decimal"],
+)
+def test_hats_positions_are_integers_or_floats(tmp_path: Path, values: pa.Array) -> None:
+    pq.write_table(pa.table({"ra": values, "dec": [1.0, 2.0]}), tmp_path / "in.parquet")
+    with pytest.raises(InputError, match="are not numbers in decimal degrees"):
+        convert(tmp_path / "in.parquet", tmp_path / "out.hats")
+
+
+def test_categories_that_change_between_batches_are_spilled(tmp_path: Path) -> None:
+    """Each batch of a dictionary column may have its own categories."""
+    ids = np.arange(60)
+    names = pa.chunked_array(
+        [
+            pa.array([f"{chunk}-{i % 3}" for i in range(20)]).dictionary_encode()
+            for chunk in range(3)
+        ]
+    )
+    table = pa.table({"id": ids, "ra": ids * 1.0, "dec": ids * 1.0 - 30, "name": names})
+    with pq.ParquetWriter(tmp_path / "in.parquet", table.schema) as writer:
+        writer.write_table(table, row_group_size=20)
+    convert(tmp_path / "in.parquet", tmp_path / "out.hats", batch_rows=20, spill_rows=40)
+    convert(tmp_path / "out.hats", tmp_path / "back.parquet")
+    back = pq.read_table(tmp_path / "back.parquet").sort_by("id")
+    assert back["name"].cast(pa.string()).to_pylist() == names.cast(pa.string()).to_pylist()
+
+
+def test_string_widths_follow_the_rows_not_an_earlier_fits_file(tmp_path: Path) -> None:
+    """Parquet files made from FITS keep its TFORM; put together, the first is too narrow."""
+    (tmp_path / "parts").mkdir()
+    for name in ("ab", "abcdef"):
+        pq.write_table(pa.table({"name": [name]}), tmp_path / "in.parquet")
+        convert(tmp_path / "in.parquet", tmp_path / f"{name}.fits")
+        convert(tmp_path / f"{name}.fits", tmp_path / "parts" / f"{name}.parquet")
+    convert(tmp_path / "parts", tmp_path / "all.fits")
+    assert _read_fits(tmp_path / "all.fits")["name"].to_pylist() == ["ab", "abcdef"]
+
+
+def test_input_and_output_directories_do_not_overlap(tmp_path: Path) -> None:
+    """The output would be read as input the next time, or replace the input."""
+    survey = tmp_path / "survey"
+    survey.mkdir()
+    pq.write_table(pa.table({"ra": [1.0, 2.0], "dec": [1.0, 2.0]}), survey / "part0.parquet")
+    for output in ("all.parquet", "sub/all.hats"):
+        with pytest.raises(InputError, match="is inside the input directory"):
+            convert(survey, survey / output)
+    convert(survey, survey / "all.csv")  # not read with the Parquet files
+    (survey / "all.csv").unlink()
+    tree = survey.rename(tmp_path / "survey.parquet")
+    with pytest.raises(InputError, match="is inside the output directory"):
+        convert(tree / "part0.parquet", tree, overwrite=True)
+    assert [f.name for f in tree.iterdir()] == ["part0.parquet"]
+
+
+@pytest.mark.parametrize("through", ["file", "directory"])
+def test_units_kept_from_fits_are_checked(tmp_path: Path, through: str) -> None:
+    table = astropy.table.Table({"ra": [1.0, 2.0], "dec": [0.1, 0.2]}, units=["rad", "rad"])
+    table.write(tmp_path / "in.fits")
+    source = tmp_path / "in.parquet"
+    if through == "directory":
+        source = tmp_path / "parts" / "in.parquet"
+        source.parent.mkdir()
+    convert(tmp_path / "in.fits", source)
+    given = source if through == "file" else source.parent
+    for path in (tmp_path / "in.fits", given):
+        with pytest.raises(InputError, match="is in rad; xmatcher reads it in deg"):
+            convert(path, tmp_path / "out.hats")
+
+
+def test_view_types_are_written_as_text_or_refused(tmp_path: Path) -> None:
+    text = pa.array(["a", None, "c"]).cast(pa.string_view())
+    pq.write_table(pa.table({"id": [1, 2, 3], "name": text}), tmp_path / "in.parquet")
+    for suffix in ("csv", "fits"):
+        convert(tmp_path / "in.parquet", tmp_path / f"out.{suffix}")
+        back = pl.from_arrow(_read_any(tmp_path / f"out.{suffix}"))
+        assert back["name"].fill_null("").to_list() == ["a", "", "c"]
+    raw = pa.array([b"a"]).cast(pa.binary_view())
+    pq.write_table(pa.table({"raw": raw}), tmp_path / "raw.parquet")
+    for suffix in ("csv", "fits"):
+        with pytest.raises(InputError, match="cannot hold column 'raw'"):
+            convert(tmp_path / "raw.parquet", tmp_path / f"raw.{suffix}")
+
+
+def _read_any(path: Path) -> pa.Table:
+    convert(path, path.with_suffix(".back.parquet"), overwrite=True)
+    return pq.read_table(path.with_suffix(".back.parquet"))
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        (lambda t: t.drop_columns(["mag"]), r"it lacks the columns \['mag'\]"),
+        (lambda t: t.append_column("new", t["mag"]), r"only it has the columns \['new'\]"),
+        (
+            lambda t: t.set_column(2, "mag", t["mag"].cast(pa.float64())),
+            "its column 'mag' is double, not float",
+        ),
+    ],
+)
+def test_partitions_that_differ_from_the_first_are_refused(
+    tmp_path: Path, change, message: str
+) -> None:
+    """Rather than losing the digits or the columns that the first partition does not have."""
+    table = pa.table(
+        {"ra": [10.0, 200.0], "dec": [45.0, -45.0], "mag": pa.array([1.5, 2.5], pa.float32())}
+    )
+    pq.write_table(table, tmp_path / "in.parquet")
+    tree = tmp_path / "tree.hats"
+    convert(tmp_path / "in.parquet", tree)
+    last = sorted(tree.rglob("Npix=*.parquet"))[-1]
+    pq.write_table(change(pq.read_table(last, partitioning=None)), last)
+    with pytest.raises(InputError, match=message):
+        convert(tree, tmp_path / "out.parquet")
+    assert not (tmp_path / "out.parquet").exists()
+    if "new" in message:  # not asked for, not lost
+        convert(tree, tmp_path / "out.parquet", columns=["ra", "mag"])

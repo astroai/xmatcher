@@ -698,7 +698,9 @@ directory of Parquet files), `.hats` (or any HATS directory as input), and
 `.csv`/`.tsv`. Rows stream in batches, so memory stays bounded whatever the
 catalogue size. An existing output is refused unless `--overwrite` is given;
 the source is read and the new output written in full before the old one is
-replaced, so a failed conversion leaves the old output in place.
+replaced, so a failed conversion leaves the old output in place. An output
+inside the directory of Parquet files it is made from, and an input inside the
+directory to replace, are refused.
 
 ```bash
 xmatcher convert <source> <output> [options]
@@ -735,10 +737,12 @@ xmatcher convert survey.hats survey.fits --overwrite
      followed by the metadata.
 
   The tree passes `hats` strict validation and also reads as a plain Parquet
-  dataset. Every row needs a finite position.
+  dataset. Every row needs a finite position, stored as a number.
 - **Reading a HATS tree.** Partitions are read in (order, pixel) order, from
   `Npix=N.parquet` files or `Npix=N/` directories of Parquet files. The
-  `_healpix_29` column is dropped unless `--keep-healpix29` is given.
+  `_healpix_29` column is dropped unless `--keep-healpix29` is given. A
+  partition that lacks columns of the first one, has others, or stores a
+  column in a wider floating type is an error.
 - **Reading a Parquet directory.** The columns are those of every file: a
   column a file lacks is null for its rows, a column stored in different
   numeric types takes the wider, and the keys of a hive layout
@@ -770,9 +774,9 @@ xmatcher convert survey.hats survey.fits --overwrite
     uses both extremes is refused: fill its nulls or cast it first.
   - Float nulls become NaN, because FITS has no other float null.
   - String nulls are written blank: a binary table has no string null.
-  - String widths come from the source FITS `TFORM`. Widths not known that
-    way, and the integer null values, take one extra pass over the string
-    and integer columns.
+  - String widths come from the `TFORM` of a FITS source. Other widths, and
+    the integer null values, take one extra pass over the string and integer
+    columns.
 
 ---
 
