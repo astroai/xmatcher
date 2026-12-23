@@ -178,6 +178,8 @@ def _atomic_write_index(frame: pl.DataFrame, target: Path) -> None:
             frame.write_parquet(tmp)
         else:
             frame.write_csv(tmp)
+        if target.exists():
+            os.chmod(tmp, stat.S_IMODE(os.stat(target).st_mode))
         _fsync_file(tmp)
         os.replace(tmp, target)
     except BaseException:
@@ -540,7 +542,16 @@ def _cast_strings(
                     "null_text if it means 'no value', or pass auto_detect_string_cols=False "
                     "and name only the columns to cast"
                 )
-        return frame.with_columns(exprs).to_arrow() if exprs else frame.to_arrow()
+        cast_table = frame.with_columns(exprs).to_arrow()
+        # Only the cast columns change: the others keep their Arrow type, and all their metadata.
+        fields = [
+            cast_table.schema.field(f.name).with_metadata(f.metadata) if f.name in col_kinds else f
+            for f in batch.schema
+        ]
+        return pa.table(
+            [cast_table[f.name] if f.name in col_kinds else batch[f.name] for f in fields],
+            schema=pa.schema(fields, metadata=batch.schema.metadata),
+        )
 
     return convert
 
@@ -1084,12 +1095,19 @@ def upgrade_hats_metadata_additive(
         if survey_id:
             wanted["hats_cols_survey_id"] = " ".join(c.strip() for c in survey_id if c.strip())
         for key, value in wanted.items():
-            declared = existing_map.get(key)
-            if not declared:
+            named = key
+            if key == "hats_coordinate_epoch" and not existing_map.get(key):
+                named = "hats_epoch"  # its name before HATS v1.0
+            declared = existing_map.get(named)
+            if declared and (
+                declared.removesuffix(".0").lstrip("J") != value.removesuffix(".0").lstrip("J")
+            ):
+                kept[named] = declared
+                logger.warning(
+                    "%s declares %s=%s; %s was not written", root, named, declared, value
+                )
+            elif not existing_map.get(key):
                 updates[key] = value
-            elif declared.removesuffix(".0").lstrip("J") != value.removesuffix(".0").lstrip("J"):
-                kept[key] = declared
-                logger.warning("%s declares %s=%s; %s was not written", root, key, declared, value)
 
         need_write = (not hats_props.is_file()) or bool(updates)
         if need_write and not dry_run:
@@ -1304,6 +1322,9 @@ def repair_partitions_surgical(
     disk, and a ``backup_dir`` whose files, if any, are copies of the current
     ones. A run that is interrupted after that leaves a marker file, and the
     next run finishes its work.
+
+    ``epoch`` replaces the coordinate epoch the tree declares, whether or not
+    a partition needs a repair.
     """
     root = Path(root_path).expanduser().resolve()
     if not root.is_dir():
@@ -1360,8 +1381,10 @@ def repair_partitions_surgical(
 
     marker = root / _REPAIR_MARKER
     unfinished = marker.is_file()
+    declared_epoch = props.get("hats_coordinate_epoch")
+    new_epoch = epoch is not None and declared_epoch != format_epoch(epoch)
     new_nrows: int | None = None
-    if (repairs or unfinished) and not dry_run:
+    if (repairs or unfinished or new_epoch) and not dry_run:
         if bdir is not None:
             data = [(r.path, bdir / r.path.relative_to(root)) for r in repairs]
             meta = [(root / m, bdir / m) for m in _METADATA_FILES if (root / m).is_file()]

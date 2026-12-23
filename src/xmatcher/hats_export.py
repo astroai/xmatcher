@@ -69,7 +69,7 @@ def scan_hats(
     if not files:
         return _empty_hats_lazy(root, columns=columns)
 
-    lf = pl.scan_parquet(files)
+    lf = pl.scan_parquet(files, glob=False)  # brackets in a path are part of its name
     if columns is not None:
         selected = select_columns(lf.collect_schema(), columns, source=source.name)
         lf = lf.select(selected)
@@ -121,7 +121,7 @@ def export_hats(
         }
 
     with reading_partitions(files[:1]):
-        schema = pl.read_parquet_schema(files[0])
+        schema = pl.scan_parquet(files[0], glob=False).collect_schema()
     selected = (
         select_columns(schema, columns, source=source.name)
         if columns is not None
@@ -130,8 +130,8 @@ def export_hats(
 
     if suffix == ".parquet":
         with reading_partitions(files):
-            write_frame(pl.scan_parquet(files).select(selected), out)
-        rows = int(pl.scan_parquet(out).select(pl.len()).collect().item())
+            write_frame(pl.scan_parquet(files, glob=False).select(selected), out)
+        rows = int(pl.scan_parquet(out, glob=False).select(pl.len()).collect().item())
     else:
         from .convert import convert  # noqa: PLC0415 - FITS path only
 

@@ -94,7 +94,10 @@ def _prepare_output(
                 f"project-hats output {out} is not a HATS tree, so it is not replaced; "
                 "write to a new directory"
             )
-        shutil.rmtree(out)
+        if out.is_symlink():  # the link is replaced, never the tree it points to
+            out.unlink()
+        else:
+            shutil.rmtree(out)
     if not out.exists():
         out.mkdir(parents=True, exist_ok=True)
     elif not out.is_dir():

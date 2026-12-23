@@ -7,10 +7,10 @@ catalogue.  It reports:
 
 * total rows, null IDs, and duplicate IDs within each partition;
 * per survey: matched rows, crowded rows, PM warnings, and quality counts;
-* the output ``hats_nrows`` from ``properties``.
+* the output ``hats_nrows`` from ``hats.properties``.
 
-The exit status is 1 when ``hats_nrows`` disagrees with the partitions, an ID
-is null, or an ID repeats within a partition (one row per anchor is the
+The exit status is 1 when ``hats_nrows`` is missing (the run writes it last)
+or disagrees with the partitions, an ID is null, or an ID repeats within a partition (one row per anchor is the
 defining contract of ``engine=ray-anchor``). ``--expected-rows`` also fails a
 master whose row count differs from the anchor's. Every failure is listed in
 the report's ``error`` field.
@@ -36,26 +36,18 @@ _META_RE = re.compile(r"^(?P<survey>.+)_n_within$")
 
 
 def _property_row_count(root: Path) -> int | None:
-    for name in ("properties", "hats.properties"):
-        path = root / name
-        if not path.is_file():
-            continue
-        for line in path.read_text().splitlines():
-            if "=" not in line:
-                continue
-            key, _, value = line.partition("=")
-            if key.strip() == "hats_nrows":
-                try:
-                    return int(value.strip())
-                except ValueError:
-                    return None
+    path = root / "hats.properties"
+    for line in path.read_text().splitlines() if path.is_file() else ():
+        key, _, value = line.partition("=")
+        if key.strip() == "hats_nrows" and value.strip().isdecimal():
+            return int(value)
     return None
 
 
 def _partitions(root: Path) -> list[Path]:
     dataset = root / "dataset"
     base = dataset if dataset.is_dir() else root
-    return sorted(base.glob("Norder=*/*/*.parquet"))
+    return sorted(base.glob("Norder=*/Dir=*/Npix=*.parquet"))
 
 
 def _discover_surveys(schema: list[str]) -> list[str]:
@@ -141,7 +133,9 @@ def validate(
             "quality": dict(quality[survey]),
         }
     errors = []
-    if advertised is not None and advertised != total:
+    if advertised is None:
+        errors.append("hats.properties gives no hats_nrows; did the run finish?")
+    elif advertised != total:
         errors.append(f"properties hats_nrows={advertised} but partitions sum to {total}")
     if null_ids:
         errors.append(f"{null_ids} anchor rows have a null {id_column}")
