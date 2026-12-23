@@ -492,7 +492,7 @@ No feature is rescaled per run, so a saved model applies to other data.
 - **Pseudo-labels**: per primary, the candidate with the smallest normalised separation is positive; every other candidate is negative. Up to 1000 random primary/secondary pairings separated by more than $10R$ (fixed seed) are added as further negatives.
 - **Out-of-fold scores**: the primaries are split into 5 folds (fixed seed), and each pair is scored by a model trained on the other four, never by one that saw its own label.
 - **Models**: `match_method="ml"` is scikit-learn's `RandomForestClassifier` (100 trees, depth 6, balanced class weights); `match_method="xgb"` is XGBoost's `XGBClassifier` (100 trees, depth 4).
-- **Too little to learn from**: fewer than 10 primaries with candidates, or no negatives, is an error: match more sources, or load a trained model.
+- **Too little to learn from**: fewer than 10 primaries with candidates, or a fold whose model would see no negative, is an error: match more sources, or load a trained model.
 - **Model files**: `ml_model_path` / `xgb_model_path` (CLI `--ml-model-path` / `--xgb-model-path`). An existing file is loaded and scores every pair; it must be an xmatcher model for the same matcher and feature list, or the match fails. Otherwise a model trained on all pairs is written there atomically, with its matcher, feature list, radius and xmatcher version. Model files are pickles: load only files you trust.
 
 Because the positive labels are nearest neighbours, a trained model learns the nearest-neighbour choice, corrected by the photometry and density.
@@ -561,9 +561,9 @@ Gaussian matchers (`scaled-positional-errors`, `error-ellipse`, `likelihood-rati
 
 ### 2. Differential chromatic refraction (DCR)
 
-Refraction is stronger in blue than in red, so at high airmass ($z > 45^\circ$) the $u$- and $z$-band centroids of one star can differ by a few tenths of an arcsecond.
+The atmosphere refracts blue light more than red: at $45^\circ$ from the zenith, the $u$- and $z$-band images of one star are about 2 arcsec apart. The astrometric calibration of each band removes the part common to all stars. What remains depends on the source's spectrum within the band: typically tens of milliarcseconds, most in the blue bands and for sources unlike the calibrating stars, such as quasars.
 > [!NOTE]
-> When matching blue surveys (GALEX, SDSS $u$) against red or infrared ones (WISE, 2MASS), keep search radii wider than the expected chromatic offset.
+> When matching a blue band observed from the ground (SDSS $u$) at high airmass, keep search radii wider than the expected chromatic offset. Space telescopes (GALEX, Gaia, WISE) have none.
 
 ### 3. Crowded fields
 
@@ -588,7 +588,7 @@ When $\pi R^2\rho \approx 1$, position alone does not identify counterparts.
 | `p_match` | $[0, 1]$ | Pairwise: posterior under equal prior odds and a uniform background in the search disc, not normalised over competing candidates. `nway_match`: posterior of the $N$-way hypothesis. |
 | `p_any` | $[0, 1]$ | $N$-way: probability that the primary has at least one counterpart. |
 | `nway_best` | boolean | $N$-way: the row is the primary's MAP hypothesis. |
-| `ml_score` / `xgb_score` | $[0, 1]$ or null | Out-of-fold classifier score from pseudo-labels; useful for ordering, not a calibrated probability. Null when the classifier could not be trained ([section 7](#7-machine-learning-matchers-match_methodml-match_methodxgb)). |
+| `ml_score` / `xgb_score` | $[0, 1]$ | Classifier score, out of fold unless a saved model is loaded; useful for ordering, not a calibrated probability ([section 7](#7-machine-learning-matchers-match_methodml-match_methodxgb)). |
 | `auf_prob` | $[0, 1]$ | `match_method="auf"` empirical score ([section 11](#11-empirical-separation-model-match_methodauf-match_methodmacauff)). |
 | `macauff_prob` | $[0, 1]$ | `match_method="macauff"` score combining `auf_prob` odds with magnitude-difference likelihood ratios. |
 
@@ -620,7 +620,7 @@ These matchers are named after the astrometric uncertainty function (AUF) of Wil
 
 1. The background density $n_{\text{bg}}$ (arcsec⁻²) is the number of secondary sources in the annulus $[R, \max(5R, R + 10'')]$ around every primary, divided by the annuli's total area. It follows the secondary's density inside the primary's footprint.
 2. The candidate separations are histogrammed in $\min(40, \max(4, \lfloor\sqrt{K}\rfloor))$ linear bins over $[0, R]$, for $K$ candidate pairs. The expected background count in a bin $[r_{\text{lo}}, r_{\text{hi}}]$ is $B = N_1\,n_{\text{bg}}\,\pi(r_{\text{hi}}^2 - r_{\text{lo}}^2)$.
-3. The fraction of counterparts in a bin with $H$ candidates is $(H - B)/H$, clipped to $[0, 1]$ and fitted non-increasing in $r$ (weighted isotonic regression), and each pair takes its bin's value as `auf_prob`.
+3. The fraction of counterparts in a bin with $H$ candidates is $(H - B)/H$, fitted non-increasing in $r$ (isotonic regression weighted by $H$) and then clipped to $[0, 1]$, and each pair takes its bin's value as `auf_prob`.
 
 A field with no excess of close pairs over the background scores near 0; no other score replaces it. Each candidate is scored on its own: one primary's probabilities are not normalised together.
 
