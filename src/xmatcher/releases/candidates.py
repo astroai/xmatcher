@@ -206,7 +206,7 @@ def write_candidate_release(
                     radius_arcsec=radius_arcsec,
                     matches="all",
                     target_epoch=target_epoch,
-                    require_motion=True,
+                    require_motion=target_epoch is not None,
                 ),
                 engine="fast",
                 output_file=raw_path,
