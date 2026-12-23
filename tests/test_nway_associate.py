@@ -185,6 +185,37 @@ def test_nway_with_two_catalogues_equals_pairwise_lr():
     np.testing.assert_allclose(many["sep_arcsec_2"], pair["sep_arcsec"], rtol=1e-9, atol=1e-9)
 
 
+@pytest.mark.parametrize("fraction", [None, 0.9])
+def test_a_sparse_catalogue_keeps_counterparts_across_a_cell_border(fraction):
+    # 1000 pairs 4 arcsec apart, 20 per square degree. The footprint was the HEALPix
+    # cells holding a secondary: a primary alone in the next cell got probability 0.
+    n = 1000
+    rng = np.random.default_rng(3)
+    ra, dec, angle = rng.uniform(100, 107, n), rng.uniform(-3.5, 3.5, n), rng.uniform(0, 6.28, n)
+    primary = pl.DataFrame({"id": np.arange(n), "ra": ra, "dec": dec, "err": 0.3})
+    other = primary.with_columns(
+        ra=ra + 4.0 / 3600 * np.cos(angle) / np.cos(np.radians(dec)),
+        dec=dec + 4.0 / 3600 * np.sin(angle),
+        err=3.0,
+        mag=rng.uniform(14, 20, n),
+    )
+    cm = CrossMatch()
+    kw = {"radius_arcsec": 30.0, "matches": "best", "lr_counterpart_fraction": fraction}
+    pairs = cm.crossmatch(
+        primary,
+        other,
+        match_method="likelihood-ratio",
+        lr_magnitude_column="mag",
+        **{name: column for name, column in _ERRORS.items() if not name.endswith("_3")},
+        **kw,
+    )
+    assert pairs is not None and pairs["id"].to_list() == list(range(n))
+    assert pairs["reliability"].min() > 0.99
+    groups = cm.nway_match([primary, other, other], **_ERRORS, **kw)
+    assert groups is not None and groups["id"].to_list() == list(range(n))
+    assert groups["id_2"].equals(groups["id"], check_dtypes=False) and groups["p_match"].min() > 0.9
+
+
 def _schema(frame: pl.DataFrame) -> dict[str, pl.DataType]:
     return dict(frame.schema)
 

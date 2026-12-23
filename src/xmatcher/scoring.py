@@ -111,6 +111,7 @@ def _likelihood_ratio_scoring(
             astrometry=catalogs.Astrometry.from_errors(axis, axis),
         )
 
+    primary, secondary = catalogue(left, left_src), catalogue(right, right_src)
     q = (
         "em"
         if spec.lr_counterpart_fraction is None
@@ -125,11 +126,12 @@ def _likelihood_ratio_scoring(
         )
     with _torchsky.association_errors():
         res = catalogs.associate(
-            catalogue(left, left_src),
-            catalogue(right, right_src),
+            primary,
+            secondary,
             gate_pvalue=1e-4,
             max_radius_arcsec=float(spec.radius_arcsec),
             epoch=None,
+            right_footprint=_footprint(catalogs, primary, secondary, float(spec.radius_arcsec)),
             completeness=q,
             terms=terms,
             assign="none",
@@ -158,6 +160,34 @@ def _likelihood_ratio_scoring(
         return li[best], rj[best], sep[best], log_lr[best], reliability[best]
     order = np.lexsort((rj, li))
     return li[order], rj[order], sep[order], log_lr[order], reliability[order]
+
+
+# HEALPix order of the footprints: cells of 3.4 arcmin.
+_FOOTPRINT_ORDER = 10
+
+
+def _footprint(catalogs, primary, secondary, radius_arcsec: float):
+    """The sky ``secondary`` covers, as a torchsky ``MOC``, for its background density.
+
+    The HEALPix cells that hold its rows, and those of the primary rows with one of its rows
+    within ``radius_arcsec``. torchsky gives a primary row outside the footprint no
+    counterpart, and a sparse catalogue's row can lie just across the border of a cell that
+    holds none.
+    """
+    import torch  # noqa: PLC0415 - loads with torchsky
+
+    moc = _torchsky.require("sphere", "the footprint of an association").MOC
+    footprint = moc.from_lonlat(secondary.lon, secondary.lat, _FOOTPRINT_ORDER)
+    outside = ~footprint.contains(primary.lon, primary.lat)
+    if not outside.any():
+        return footprint
+    lon, lat = primary.lon[outside], primary.lat[outside]
+    near = catalogs.match_within(lon, lat, secondary.lon, secondary.lat, radius_arcsec).left_index
+    return moc.from_lonlat(
+        torch.cat((secondary.lon, lon[near])),
+        torch.cat((secondary.lat, lat[near])),
+        _FOOTPRINT_ORDER,
+    )
 
 
 # Below this many sources (or candidate pairs), a fraction fitted to them is
