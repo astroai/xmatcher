@@ -513,5 +513,17 @@ def test_overwrite_replaces_a_projection_and_nothing_else(wide_hats: Path, tmp_p
         project_hats(wide_hats, out, ["ra", "dec"], resume=True, overwrite=True)
 
 
+def test_overwrite_replaces_a_link_and_keeps_the_tree_it_points_to(
+    wide_hats: Path, tmp_path: Path
+) -> None:
+    release = tmp_path / "release"
+    project_hats(wide_hats, release, ["id", "ra", "dec"])
+    out = tmp_path / "current"
+    out.symlink_to(release)
+    project_hats(wide_hats, out, ["ra", "dec", "mag"], overwrite=True)
+    assert not out.is_symlink() and _columns(out) == ["ra", "dec", "mag"]
+    assert _columns(release) == ["id", "ra", "dec"]
+
+
 def _columns(tree: Path) -> list[str]:
     return list(pl.read_parquet_schema(next(tree.glob("dataset/Norder=*/Dir=*/Npix=*.parquet"))))
