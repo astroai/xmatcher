@@ -401,10 +401,14 @@ def _sigma_expr(src: CatalogueSource, alias: str) -> pl.Expr:
         errors = [src.astrometric_covariance_columns[k] for k in ("ra_error", "dec_error")]
         factor = position_error_to_arcsec_factor("mas")
     if len(errors) == 2:
-        ra_error, dec_error = (pl.col(name).cast(pl.Float64) * factor for name in errors)
+        # A negative error is a code for a missing one (-999), which its square would hide.
+        values = [pl.col(name).cast(pl.Float64) for name in errors]
+        ra_error, dec_error = (
+            pl.when(value.is_finite() & (value >= 0.0)).then(value * factor) for value in values
+        )
         sigma = (ra_error**2 + dec_error**2).sqrt()
         if floor is not None:
-            sigma = sigma.fill_nan(floor).fill_null(floor).clip(lower_bound=floor)
+            sigma = sigma.fill_null(floor).clip(lower_bound=floor)
         return sigma.alias(alias)
     if floor is not None:
         return pl.lit(floor, dtype=pl.Float64).alias(alias)

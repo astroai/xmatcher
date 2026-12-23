@@ -541,6 +541,43 @@ def test_skyerr_drift_prior_matches_the_documented_radial_rms(monkeypatch):
     assert evaluated["_xmatcher_epoch_sigma"].item() == pytest.approx(np.sqrt(26))
 
 
+@pytest.mark.parametrize("missing", [-999.0, None, float("nan")])
+def test_a_missing_error_is_no_error_at_the_target_epoch(missing):
+    # A -999 error was squared: the row matched a source 60 arcsec away.
+    left = pl.DataFrame(
+        {"id": [0, 1], "ra": [10.0, 20.0], "dec": [0.0, 0.0], "e": [0.1, missing]},
+        schema_overrides={"e": pl.Float64},
+    )
+    right = pl.DataFrame(
+        {"rid": [0, 1], "ra": [10.0, 20.0], "dec": [0.2 / 3600, 60.0 / 3600], "e": [0.1, 0.1]}
+    )
+
+    def match(default, target_epoch):
+        first, second = (
+            CatalogueSource(
+                name=name,
+                is_local=True,
+                ra_column="ra",
+                dec_column="dec",
+                ra_err_column="e",
+                dec_err_column="e",
+                epoch=2000.0,
+                default_pos_error_arcsec=error,
+            )
+            for name, error in (("first", default), ("second", None))
+        )
+        spec = MatchSpec(
+            match_method="scaled-positional-errors", radius_arcsec=100.0, target_epoch=target_epoch
+        )
+        out = sky_match(first, second, left.lazy(), right.lazy(), spec).collect()
+        return out.select("id", "rid").rows()
+
+    assert match(0.1, 2000.0) == match(0.1, None) == [(0, 0)]
+    for target_epoch in (2000.0, None):
+        with pytest.raises(CrossMatchError, match="positional.(uncertainty|error)"):
+            match(None, target_epoch)
+
+
 def test_dated_catalogue_without_motion_aligns_at_its_nominal_epoch(monkeypatch):
     # 2MASS dates every row but is nominally J2000.0: a scaled-positional-errors match at J2000.0
     # keeps it as before; the drift prior uses each row's own date.
