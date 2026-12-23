@@ -78,7 +78,7 @@ each upstream rebuild.
 
 | Registry name | Catalogue | Resolved tree | Rows | Size |
 |---|---|---|---:|---:|
-| `gaia_dr3` | Gaia DR3 `gaia_source` | `https://data.lsdb.io/hats/gaia_dr3/gaia` | 1,812,731,847 | ~712 GiB |
+| `gaia_dr3` | Gaia DR3 `gaia_source` | `https://data.lsdb.io/hats/gaia_dr3/gaia` | 1,811,709,771 | ~457 GiB |
 | `two_mass` | 2MASS PSC | `https://data.lsdb.io/hats/two_mass/two_mass` | 470,992,970 | ~41 GiB |
 | `allwise` | AllWISE | `https://data.lsdb.io/hats/wise/allwise/allwise` | 747,634,026 | ~246 GiB |
 | `des_dr2` | DES DR2 | `https://data.lsdb.io/hats/des/des_dr2/des_dr2` | 662,428,385 | ~636 GiB |
@@ -121,8 +121,8 @@ or pass `hats:<url>` directly.
 
 The anchor also has an LSDB-pinned catalogue entry, `gaia_lsdb_hats`
 (aliases `gaia_lsdb`, `gaia_dr3_lsdb`;
-`https://data.lsdb.io/hats/gaia_dr3/gaia`, 1,812,731,847 rows, 153 columns,
-~712 GiB). It is the same tree as the registry's `gaia_dr3`, pinned so a run
+`https://data.lsdb.io/hats/gaia_dr3/gaia`, 1,811,709,771 rows, 153 columns,
+~457 GiB). It is the same tree as the registry's `gaia_dr3`, pinned so a run
 cannot silently follow a registry change, and it is the preferred anchor for
 [`ray-anchor`](ray-anchor.md) because the narrow schema needs less storage.
 

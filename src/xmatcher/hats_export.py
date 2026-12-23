@@ -30,7 +30,7 @@ import polars as pl
 from .exceptions import CrossMatchError, InputError
 from .hats_native import _empty_hats_frame, _hats_root, _pixel_parquet_files, list_hats_pixels
 from .hats_properties import reading_partitions
-from .io_utils import resolve_local_hats_root, select_columns, write_frame
+from .io_utils import output_path, resolve_local_hats_root, select_columns, write_frame
 from .sources import CatalogueSource
 
 HEALPIX29 = "_healpix_29"
@@ -96,7 +96,7 @@ def export_hats(
 
     Returns a dict with ``rows``, ``columns``, ``partitions``, and ``output``.
     """
-    out = Path(output)
+    out = output_path(output)
     suffix = out.suffix.lower()
     if suffix not in _EXPORT_SUFFIXES:
         raise InputError(f"export-hats output must end in .parquet or .fits (got '{out.name}')")
