@@ -1240,6 +1240,30 @@ def test_surgical_repair_checks_the_tree_before_it_writes(tmp_path: Path, proble
     assert _bytes(tree) == before
 
 
+def test_surgical_repair_of_a_tree_whose_first_partition_is_empty(tmp_path: Path) -> None:
+    """An empty directory, listed with no rows, came before the files with an ID column."""
+    tree = _tree_with_a_duplicate(tmp_path / "tree")
+    order, pix, first = hats_native.list_hats_pixels(tree)[0]
+    rows = pl.read_parquet(first).height
+    first.unlink()
+    first.with_suffix("").mkdir()
+    index = pl.read_csv(tree / "partition_info.csv")
+    here = (pl.col("Norder") == order) & (pl.col("Npix") == pix)
+    index = index.with_columns(pl.when(here).then(0).otherwise("count").alias("count"))
+    index.write_csv(tree / "partition_info.csv")
+    kept = _rows(tree)["object_id"].n_unique()
+    assert rows and repair_partitions_surgical(tree, dedup_id_cols=["object_id"])
+    assert _rows(tree).height == kept
+
+
+def test_a_missing_gaia_reference_stops_the_repairs(tmp_path: Path, capsys) -> None:
+    """Its checks were skipped without a word, and the staged trees swapped in."""
+    options = ["--batch", "re-qa", "--hats-root", str(tmp_path), "--qa-root", str(tmp_path / "qa")]
+    with pytest.raises(SystemExit):
+        _script("repair_upstream_hats").main([*options, "--gaia-ref", str(tmp_path / "gone")])
+    assert "--gaia-ref" in capsys.readouterr().err
+
+
 def test_an_interrupted_surgical_repair_is_finished_by_the_next_run(
     tmp_path: Path, monkeypatch
 ) -> None:

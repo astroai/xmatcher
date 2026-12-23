@@ -39,6 +39,7 @@ from . import _torchsky, alignment, capabilities
 from .alignment import align_to_epoch, drop_epoch_columns, epoch_source
 from .exceptions import CrossMatchError, InputError
 from .hats_properties import _pixel_parquet_files, reading_partitions
+from .io_utils import parquet_schema
 from .matchers import (
     _ONE_TO_ONE_MATCHES,
     MatchSpec,
@@ -173,7 +174,7 @@ _LISTED = 5
 def read_partition_index(path: Path) -> pl.DataFrame:
     """The rows of one partition index: its known columns (any case) under their HATS names."""
     try:
-        raw = pl.read_parquet(path) if path.suffix == ".parquet" else pl.read_csv(path)
+        raw = pl.read_parquet(path, glob=False) if path.suffix == ".parquet" else pl.read_csv(path)
     except Exception as exc:
         raise InputError(f"Unreadable partition index {path}: {exc}") from exc
     names = {column.lower(): column for column in raw.columns}
@@ -198,14 +199,15 @@ def _listed_partitions(root: Path) -> tuple[str, dict[tuple[int, int], int | Non
 
     From its preferred partition index, else the file paths in
     ``dataset/_metadata``, as HATS readers do; ``None`` without either.
-    A partition listed with ``count`` 0 needs no file and is left out.
+    A partition listed with ``count`` 0 needs no file: its file count is 0.
     """
     for rel in PARTITION_INDEXES:
         if (root / rel).is_file():
             index = read_partition_index(root / rel)
-            if "count" in index.columns:
-                index = index.filter(pl.col("count").is_null() | (pl.col("count") > 0))
-            files = index["Nfiles"] if "Nfiles" in index.columns else [None] * index.height
+            unknown: list[int | None] = [None] * index.height
+            files = index["Nfiles"].to_list() if "Nfiles" in index.columns else unknown
+            counts = index["count"].to_list() if "count" in index.columns else unknown
+            files = [0 if count == 0 else n for count, n in zip(counts, files, strict=True)]
             rows = zip(index["Norder"], index["Npix"], files, strict=True)
             return rel, {(order, pix): n for order, pix, n in rows}
     metadata = root / "dataset" / "_metadata"
@@ -289,7 +291,7 @@ def list_hats_pixels(root: Path) -> list[tuple[int, int, Path]]:
         )
         raise InputError(
             f"HATS catalogue '{root}' is incomplete: it is missing files of {len(missing)} of "
-            f"the {len(wanted)} partitions listed in {source} ({names}{more}){unread}. "
+            f"the {len(wanted) - list(wanted.values()).count(0)} partitions listed in {source} ({names}{more}){unread}. "
             "Finish copying it, or copy it again.",
             source=str(root),
         )
@@ -312,7 +314,7 @@ def _load_pixel_path(path: Path) -> pl.DataFrame:
     if not files:
         return pl.DataFrame()
     with reading_partitions(files):
-        return pl.read_parquet(files)
+        return pl.read_parquet(files, glob=False)
 
 
 def _empty_hats_metadata(root: Path) -> Path:
@@ -339,14 +341,14 @@ def _empty_hats_metadata(root: Path) -> Path:
 
 def _empty_hats_frame(root: Path) -> pl.DataFrame:
     """A zero-partition catalogue's schema as an empty frame (see above)."""
-    return pl.DataFrame(schema=pl.read_parquet_schema(_empty_hats_metadata(root)))
+    return pl.DataFrame(schema=parquet_schema(_empty_hats_metadata(root)))
 
 
 def _pixel_schema(root: Path, pixels: Sequence[tuple[int, int, Path]]) -> pl.Schema:
     for _, _, path in pixels:
         if files := _pixel_parquet_files(path):
             with reading_partitions(files[:1]):
-                return pl.Schema(pl.read_parquet_schema(files[0]))
+                return parquet_schema(files[0])
     return _empty_hats_frame(root).schema
 
 
@@ -594,7 +596,7 @@ def _pixel_halos(
     columns = _alignment_columns(_pixel_schema(root, pixels).names(), src, spec, side=side)
     if files:
         lf = (
-            pl.scan_parquet([file for _, file in files], include_file_paths=file_column)
+            pl.scan_parquet([file for _, file in files], include_file_paths=file_column, glob=False)
             .select(*columns, file_column)
             .with_columns(
                 pl.col(file_column)

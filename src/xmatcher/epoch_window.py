@@ -195,7 +195,7 @@ def _partition_candidates(task: tuple[Any, ...]) -> tuple[pl.DataFrame | None, i
     files, ra_col, dec_col, pm, columns, epoch, max_pm, rows, q_ra, q_dec, t0, t1, r = task
     catalogs = _torchsky.require("catalogs", "epoch candidates")
     read = list(dict.fromkeys([ra_col, dec_col, *pm, *columns]))
-    ref = pl.read_parquet(files, columns=read)
+    ref = pl.read_parquet(files, columns=read, glob=False)
     placed = ref.filter(pl.col(ra_col).is_not_null() & pl.col(dec_col).is_not_null())
     if placed.height < ref.height:
         logger.info(

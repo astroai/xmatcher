@@ -188,8 +188,11 @@ def _atomic_write_index(frame: pl.DataFrame, target: Path) -> None:
 
 
 def _read_index(path: Path, cells: Sequence[tuple[int, int]]) -> tuple[pl.DataFrame, pl.DataFrame]:
-    """A partition index and its ``Norder``/``Npix`` keys; it must list exactly ``cells``."""
-    index = pl.read_parquet(path) if path.suffix == ".parquet" else pl.read_csv(path)
+    """A partition index and its ``Norder``/``Npix`` keys.
+
+    It must list exactly ``cells``, besides partitions without rows (``count`` 0).
+    """
+    index = pl.read_parquet(path, glob=False) if path.suffix == ".parquet" else pl.read_csv(path)
     names = {c.lower(): c for c in index.columns}
     if "norder" not in names or "npix" not in names:
         raise CrossMatchError(f"{path} has no Norder/Npix columns; cannot update it")
@@ -197,7 +200,14 @@ def _read_index(path: Path, cells: Sequence[tuple[int, int]]) -> tuple[pl.DataFr
         pl.col(names["norder"]).cast(pl.Int64).alias("Norder"),
         pl.col(names["npix"]).cast(pl.Int64).alias("Npix"),
     )
-    if sorted(keys.rows()) != sorted(cells):
+    counts = index[names["count"]].to_list() if "count" in names else [None] * index.height
+    on_disk = set(cells)
+    listed = [
+        cell
+        for cell, count in zip(keys.rows(), counts, strict=True)
+        if count != 0 or cell in on_disk
+    ]
+    if sorted(listed) != sorted(cells):
         raise CrossMatchError(f"{path} does not list the partitions on disk; cannot update it")
     return index, keys
 
@@ -222,11 +232,13 @@ def _update_partition_indexes(root: Path, parts: list[tuple[int, int, Path]]) ->
     for rel in present:
         path = root / rel
         old, keys = _read_index(path, cells)
-        joined = keys.with_row_index("_row").join(stats, on=["Norder", "Npix"]).sort("_row")
+        joined = (
+            keys.with_row_index("_row").join(stats, on=["Norder", "Npix"], how="left").sort("_row")
+        )
         refreshed = {"nfiles": "Nfiles", "file_size": "file_size", "count": "count"}
         _atomic_write_index(
             old.with_columns(
-                joined[refreshed[c.lower()]].cast(old.schema[c]).alias(c)
+                pl.coalesce(joined[refreshed[c.lower()]].cast(old.schema[c]), old[c]).alias(c)
                 for c in old.columns
                 if c.lower() in refreshed
             ),
@@ -843,7 +855,7 @@ def _dedup_losers(
         within = cross = 0
         for path in sorted(work_dir.glob("*.parquet")):
             ranked = (
-                pl.read_parquet(path)
+                pl.read_parquet(path, glob=False)
                 .sort(
                     [*id_list, "__score__", "__part__", "__file__", "__row__"],
                     descending=[False] * len(id_list) + [True, False, False, False],
@@ -1354,8 +1366,11 @@ def repair_partitions_surgical(
     t0 = time.perf_counter()
 
     files = [_pixel_parquet_files(ppath) for _, _, ppath in parts]
-    _check_one_schema([f for fs in files for f in fs])
-    missing = [c for c in id_list if c not in pq.read_schema(files[0][0]).names]
+    every_file = [f for fs in files for f in fs]
+    if not every_file:
+        raise CrossMatchError(f"No Parquet file in the partitions of {root}")
+    _check_one_schema(every_file)
+    missing = [c for c in id_list if c not in pq.read_schema(every_file[0]).names]
     if missing:
         raise CrossMatchError(f"{root} has no ID column(s) {missing}")
     cells = [(order, pix) for (order, pix, _), fs in zip(parts, files, strict=True) if fs]
@@ -1396,7 +1411,7 @@ def repair_partitions_surgical(
         replaced = 0
         try:
             for r in repairs:
-                df = pl.read_parquet(r.path)
+                df = pl.read_parquet(r.path, glob=False)
                 if r.hp_bad:
                     df = df.with_columns(_healpix_fix(df, ra_col, dec_col, hp_col, hp_order)[1])
                 if r.drop.size:

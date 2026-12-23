@@ -696,7 +696,7 @@ def _try_mirrored_cone(
         first_files = next((files for _, _, files in partitions if files), None)
         if first_files is None:
             return None
-        schema = set(pl.scan_parquet(first_files[0]).collect_schema().names())
+        schema = set(io_utils.parquet_schema(first_files[0]).names())
         want = set(columns) if columns else schema
         if not want.issubset(schema):
             return None
@@ -714,9 +714,9 @@ def _try_mirrored_cone(
             if _angsep_deg(cen_ra, cen_dec, ra, dec) > radius_deg + _pixel_diagonal_deg(order, pix):
                 continue
             if files:
-                lazy_parts.append(pl.scan_parquet(files))
+                lazy_parts.append(pl.scan_parquet(files, glob=False))
         if not lazy_parts:
-            return pl.scan_parquet(first_files).head(0).collect()
+            return pl.scan_parquet(first_files, glob=False).head(0).collect()
         frame = pl.concat(lazy_parts, how="vertical").collect()
         out = _cone_filter_frame(frame, ra_col, dec_col, ra, dec, radius_deg)
         logger.info(

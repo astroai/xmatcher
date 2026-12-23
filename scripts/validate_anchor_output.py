@@ -32,6 +32,8 @@ from typing import Any
 
 import polars as pl
 
+from xmatcher.io_utils import parquet_schema
+
 _META_RE = re.compile(r"^(?P<survey>.+)_n_within$")
 
 
@@ -69,7 +71,7 @@ def validate(
     partitions = _partitions(root)
     if not partitions:
         raise SystemExit(f"no HATS partitions found under {root}")
-    schema = pl.read_parquet_schema(partitions[0])
+    schema = parquet_schema(partitions[0])
     names = list(schema)
     if id_column not in names:
         raise SystemExit(f"{id_column!r} not found in {partitions[0]} (columns: {names[:20]}…)")
@@ -92,7 +94,7 @@ def validate(
     quality: dict[str, Counter[str]] = defaultdict(Counter)
 
     for index, path in enumerate(partitions, start=1):
-        frame = pl.read_parquet(path, columns=columns)
+        frame = pl.read_parquet(path, columns=columns, glob=False)
         total += frame.height
         if frame.height:
             ids = frame[id_column]

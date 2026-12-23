@@ -2071,6 +2071,8 @@ def _write_hats_native(
         cell_column += "_"
     if not frame.is_empty():
         # Invalid coordinates raise here, before any partition is written.
+        # The index is that of the positions as they are written.
+        frame = frame.with_columns(pl.Series(ra_column, wrapped_ra(frame[ra_column].to_numpy())))
         frame = frame.with_columns(
             pl.Series(
                 index_column,
@@ -2079,8 +2081,7 @@ def _write_hats_native(
                     frame[dec_column].cast(pl.Float64).to_numpy(),
                     label=f"catalogue to mirror ({ra_column}/{dec_column})",
                 ),
-            ),
-            pl.Series(ra_column, wrapped_ra(frame[ra_column].to_numpy())),
+            )
         )
         if HEALPIX29 in frame.columns:
             # The index of an input catalogue's positions, null in the rows it

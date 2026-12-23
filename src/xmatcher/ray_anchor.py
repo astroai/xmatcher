@@ -666,7 +666,7 @@ def _read_frame(
     def read_one(index: int) -> tuple[int, pl.DataFrame, int]:
         part = cat.partitions[index]
         if isinstance(storage, LocalStorage):
-            frame = pl.read_parquet(Path(storage.root) / part.rel, columns=cat.cols)
+            frame = pl.read_parquet(Path(storage.root) / part.rel, columns=cat.cols, glob=False)
         else:
             frame = storage.read_parquet(part.rel, columns=cat.cols)
         frame = frame.rename(dict(zip(cat.cols, cat.final_cols, strict=True)))

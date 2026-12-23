@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     import pyarrow.parquet as pq
 
 from .exceptions import ConfigError, ReadOnlyRootError
+from .io_utils import parquet_schema
 
 logger = logging.getLogger(__name__)
 
@@ -207,10 +208,10 @@ class LocalStorage(Storage):
         return sorted(entry.name for entry in p.iterdir())
 
     def read_parquet(self, rel: str, columns: builtins.list[str] | None = None) -> pl.DataFrame:
-        return pl.read_parquet(self._path(rel), columns=columns)
+        return pl.read_parquet(self._path(rel), columns=columns, glob=False)
 
     def parquet_schema(self, rel: str) -> dict[str, object]:
-        return dict(pl.read_parquet_schema(self._path(rel)))
+        return dict(parquet_schema(self._path(rel)))
 
     def parquet_footers(self, rel: str) -> builtins.list[pq.FileMetaData]:
         import pyarrow.parquet as pq  # noqa: PLC0415
@@ -463,7 +464,7 @@ class VOSpaceStorage(Storage):
             self.stage_in(rel, local)
             if not local.exists():
                 raise FileNotFoundError(rel)
-            return pl.read_parquet(_parquet_files(local), columns=columns)
+            return pl.read_parquet(_parquet_files(local), columns=columns, glob=False)
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
 

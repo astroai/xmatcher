@@ -1,7 +1,9 @@
 from unittest import mock
 
+import numpy as np
 import polars as pl
 import pytest
+from astropy.io import fits
 
 from xmatcher import io_utils
 from xmatcher.exceptions import InputError
@@ -481,3 +483,20 @@ def test_unreadable_inputs_are_input_errors(tmp_path):
     twice.write_bytes(twice.read_bytes().replace(b"'zz      '", b"'id      '"))
     with pytest.raises(InputError, match="several columns named 'id'"):
         io_utils.scan_frame(twice)
+
+
+def test_a_string_column_without_width_is_read_as_nulls(tmp_path):
+    """TFORM ``0A`` is valid FITS, which neither Torchfits reads nor Astropy writes."""
+    rows = np.array([(1.0, 2.0), (3.0, 4.0)], dtype=[("ra", ">f8"), ("dec", ">f8")])
+    header = fits.BinTableHDU(rows).header.copy()
+    header["TFIELDS"] = 3
+    header["TTYPE3"], header["TFORM3"] = "note", "0A"
+    parts = (fits.PrimaryHDU().header.tostring().encode(), header.tostring().encode())
+    path = tmp_path / "t.fits"
+    path.write_bytes(b"".join(parts) + rows.tobytes().ljust(2880, b"\0"))
+    frame = io_utils.scan_frame(path).collect()
+    assert frame.to_dict(as_series=False) == {
+        "ra": [1.0, 3.0],
+        "dec": [2.0, 4.0],
+        "note": [None, None],
+    }

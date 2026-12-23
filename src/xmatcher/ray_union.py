@@ -84,6 +84,7 @@ from .hats_properties import (
     write_hats_metadata,
 )
 from .healpix import HEALPIX29, healpix29
+from .io_utils import parquet_schema
 from .matchers import MatchSpec
 from .options import SIDE_SOURCE_OPTIONS
 from .results import SEP_COLUMN
@@ -2160,7 +2161,7 @@ def _parquet_row_count(path: Path) -> int:
 
         return int(pq.ParquetFile(path).metadata.num_rows)
     except Exception:  # noqa: BLE001 - fall back to a real read
-        return pl.read_parquet(path).height
+        return pl.read_parquet(path, glob=False).height
 
 
 def _atomic_write_text(text: str, dest: Path) -> None:
@@ -2222,7 +2223,7 @@ def _assemble(plan: UnionPlan) -> dict[str, Any]:
     count_order = max(_OUTSIDE_COUNT_ORDER, *(order for order, _ in tiles))
     outside, outside_rows = np.zeros((2, 0), dtype=np.int64)
     for src in files:
-        placed = pl.read_parquet(src, columns=["_src_cats", "_union_ra", "_union_dec"])
+        placed = pl.read_parquet(src, columns=["_src_cats", "_union_ra", "_union_dec"], glob=False)
         for label, count in placed["_src_cats"].value_counts().iter_rows():
             by_sources[str(label)] += int(count)
         index = _union_index(placed)
@@ -2236,7 +2237,7 @@ def _assemble(plan: UnionPlan) -> dict[str, Any]:
     tiles += _outside_tiles(tiles, count_order, outside, outside_rows)
     route = _tile_router(tiles)
     for src in files:
-        for frame in pl.scan_parquet(src).collect_batches(
+        for frame in pl.scan_parquet(src, glob=False).collect_batches(
             chunk_size=_HUB_BLOCK, engine="streaming"
         ):
             index = _union_index(frame)
@@ -2251,7 +2252,7 @@ def _assemble(plan: UnionPlan) -> dict[str, Any]:
         # A zero-row catalogue still carries a readable schema and HATS metadata.
         stage(hub_parts[0].order, hub_parts[0].pix, _empty_union(plan))
 
-    schemas = {path: pl.read_parquet_schema(path) for paths in pieces.values() for path in paths}
+    schemas = {path: parquet_schema(path) for paths in pieces.values() for path in paths}
     target = _partition_schema(schemas.values(), plan)
     info: list[tuple[int, int, int]] = []
     for (order, pix), paths in sorted(pieces.items()):
@@ -2262,7 +2263,7 @@ def _assemble(plan: UnionPlan) -> dict[str, Any]:
             rows = _parquet_row_count(dest)
         else:
             frames = [
-                pl.scan_parquet(path).select(
+                pl.scan_parquet(path, glob=False).select(
                     pl.col(c).cast(dtype) if c in schemas[path] else pl.lit(None, dtype).alias(c)
                     for c, dtype in target.items()
                 )

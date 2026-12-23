@@ -335,12 +335,12 @@ def match_to_output(
             )
 
         report("Bounded-memory match: writing the output")
-        canonical = _canonical_pairs(pl.scan_parquet(fragments), effective_spec)
+        canonical = _canonical_pairs(pl.scan_parquet(fragments, glob=False), effective_spec)
         if effective_spec.keep_rows == "all-sources":
             canonical_path = root / "canonical.parquet"
             canonical.sink_parquet(canonical_path, engine="streaming")
             result_lf = _outer_result(
-                pl.scan_parquet(canonical_path),
+                pl.scan_parquet(canonical_path, glob=False),
                 left_lf,
                 right_lf,
                 left_dir,
@@ -600,7 +600,7 @@ def _zone_paths(root: Path, zone_column: str = _ZONE) -> dict[int, Path]:
 
 
 def _scan_partition(path: Path) -> pl.LazyFrame:
-    return pl.scan_parquet(path / "*.parquet")
+    return pl.scan_parquet(sorted(path.glob("*.parquet")), glob=False)
 
 
 def _row_count(path: Path) -> int:
@@ -969,7 +969,7 @@ def _write_hats(
         result_lf = io_utils.to_lazy(placed)
     io_utils.write_frame(result_lf, staged)
     budget = int(req.memory_budget_bytes or 0)
-    row = max(1, _row_bytes(pl.scan_parquet(staged)))
+    row = max(1, _row_bytes(pl.scan_parquet(staged, glob=False)))
     batch_rows = max(1, budget // (4 * row))
     convert(
         staged,
@@ -1116,4 +1116,4 @@ def _write_unmatched(
 
 def _scan_or_empty(root: Path, empty: pl.LazyFrame) -> pl.LazyFrame:
     paths = sorted(root.glob("*.parquet"))
-    return pl.scan_parquet(paths) if paths else empty
+    return pl.scan_parquet(paths, glob=False) if paths else empty
