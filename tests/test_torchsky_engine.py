@@ -246,6 +246,15 @@ def test_every_engine_orders_the_pairs_of_a_row_by_right_row(engine: str) -> Non
     assert got["right_id"].to_list() == [0, 1]
 
 
+@pytest.mark.parametrize("matches", ["best", "all"])
+@pytest.mark.parametrize("engine", ["torchsky", "fast", "astropy"])
+def test_the_same_position_is_no_distance_away(engine: str, matches: Any) -> None:
+    rng = np.random.default_rng(4)
+    frame = pl.DataFrame({"ra": rng.uniform(0, 360, 200), "dec": rng.uniform(-90, 90, 200)})
+    got = CrossMatch().crossmatch(frame, frame, radius_arcsec=1.0, matches=matches, engine=engine)
+    assert got["sep_arcsec"].to_list() == [0.0] * 200
+
+
 @pytest.mark.parametrize("engine", ["torchsky", "fast", "astropy"])
 def test_coincident_duplicates_tie_whatever_their_errors(engine: str) -> None:
     """A rounded 1e-12 arcsec over the error limit preferred the largest error."""
