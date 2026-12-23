@@ -2109,7 +2109,7 @@ def id_join(
     Rows and columns are laid out as in a positional match (matched pairs in
     catalogue-1 order, then the rows without a counterpart that ``keep_rows``
     keeps), but there is no pair column, and the ID appears once, under
-    ``id_left``, whichever catalogue a row comes from. A null ID matches
+    ``id_left``, whichever catalogue a row comes from. A null or NaN ID matches
     nothing. ``post_match_filter`` keeps the pairs that satisfy it.
     """
     left_schema, right_schema = left_lf.collect_schema(), right_lf.collect_schema()
@@ -2131,15 +2131,43 @@ def id_join(
                 f"'{names[1]}' has {right_type} in '{id_right}'. Convert one of them.",
                 source=names[1],
             )
-        left_lf = left_lf.with_columns(pl.col(id_left).cast(pl.Int64))
-        right_lf = right_lf.with_columns(pl.col(id_right).cast(pl.Int64))
+        unsigned = left_type.is_unsigned_integer() and right_type.is_unsigned_integer()
+        for lf, column, dtype, name in (
+            (left_lf, id_left, left_type, names[0]),
+            (right_lf, id_right, right_type, names[1]),
+        ):
+            if dtype != pl.UInt64 or unsigned:
+                continue
+            too_large = pl.col(column) > np.iinfo(np.int64).max
+            if lf.select(too_large.any()).collect(engine="streaming").item():
+                raise InputError(
+                    f"The IDs cannot be compared: '{name}' has unsigned IDs above 2^63 - 1 in "
+                    f"'{column}', and the other catalogue signed ones. Convert those to UInt64.",
+                    source=name,
+                )
+        common = pl.UInt64 if unsigned else pl.Int64
+        left_lf = left_lf.with_columns(pl.col(id_left).cast(common))
+        right_lf = right_lf.with_columns(pl.col(id_right).cast(common))
+
+    def known(lf: pl.LazyFrame, column: str) -> pl.LazyFrame:
+        """The rows of ``lf`` with an ID: a join takes NaN, a missing ID, as equal to NaN."""
+        return lf.filter(pl.col(column).is_not_nan()) if left_type.is_float() else lf
+
     if keep_rows == "unmatched-1" and not post_match_filter:
         return left_lf.join(
-            right_lf, left_on=id_left, right_on=id_right, how="anti", maintain_order="left"
+            known(right_lf, id_right),
+            left_on=id_left,
+            right_on=id_right,
+            how="anti",
+            maintain_order="left",
         )
     if keep_rows == "unmatched-2" and not post_match_filter:
         return right_lf.join(
-            left_lf, left_on=id_right, right_on=id_left, how="anti", maintain_order="left"
+            known(left_lf, id_left),
+            left_on=id_right,
+            right_on=id_left,
+            how="anti",
+            maintain_order="left",
         )
     left_row, right_row = "_xmatcher_id_row_1", "_xmatcher_id_row_2"
     left, right = left_lf.with_row_index(left_row), right_lf.with_row_index(right_row)
@@ -2147,7 +2175,7 @@ def id_join(
         left_schema.names(), [c for c in right_schema.names() if c != id_right], (), suffix
     )
     named = right.rename({**renames, id_right: id_left})
-    pairs = left.join(named, on=id_left, how="inner", maintain_order="left_right")
+    pairs = left.join(known(named, id_left), on=id_left, how="inner", maintain_order="left_right")
     if post_match_filter:
         try:
             pairs = pl.SQLContext(pairs=pairs).execute(
