@@ -64,8 +64,10 @@ from .io_utils import close_columns
 from .options import KEEP_ROWS, MATCH_METHODS, MATCHES
 from .positions import (
     _MAX_RADIUS_ARCSEC,
+    _MIN_RADIUS_ARCSEC,
     _arcsec_to_chord,
     _chord_to_arcsec,
+    _exact_zeros,
     _first_occurrence_indices,
     _pos_covariance,
     _pos_sigma_arcsec,
@@ -1274,7 +1276,7 @@ def _torchsky_match(
                 "engine='torchsky' match_method='scaled-positional-errors' requires positional errors on both sides"
             )
         radius = spec.max_normalized_offset * (lsig + float(rsig.max(initial=0.0)))
-        radius = np.maximum(radius, 1e-12)
+        radius = np.maximum(radius, _MIN_RADIUS_ARCSEC)
         # Pre-query clamp: N-sigma may only narrow the hard radius ceiling.
         # Without this, a corrupt σ can OOM the torchsky neighbour search.
         if spec.radius_arcsec is not None:
@@ -1302,6 +1304,16 @@ def _torchsky_match(
     left_idx = as_numpy(result.left_index, np.int64)
     right_idx = as_numpy(result.right_index, np.int64)
     seps = as_numpy(result.separation_arcsec, float)
+    # torchsky orders the pairs of a left row by separation; every engine by right row.
+    order = np.lexsort((right_idx, left_idx))
+    left_idx, right_idx, seps = left_idx[order], right_idx[order], seps[order]
+    seps = _exact_zeros(
+        seps,
+        left_ra_t.numpy()[left_idx],
+        left_dec_t.numpy()[left_idx],
+        right_ra_t.numpy()[right_idx],
+        right_dec_t.numpy()[right_idx],
+    )
     if spec.match_method == "scaled-positional-errors" and left_idx.size:
         # Same per-row criterion and normalised-separation ranking as every
         # other engine, so `scaled-positional-errors` pair sets are engine-independent.
