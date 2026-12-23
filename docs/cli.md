@@ -30,8 +30,8 @@ xmatcher match a.parquet b.csv -r 1.5
 
 Every subcommand accepts these options, before or after the subcommand name
 (except `--config`, as noted). A numeric option outside its range (a zero
-worker count, a negative rate limit, ...) is a usage error: the command prints
-the usage line and exits with status 2.
+worker count, a negative rate limit, ...) is a usage error: the command names
+the option and exits with status 2.
 
 | Option | Default | Description |
 |---|---|---|
@@ -273,26 +273,26 @@ where the table says otherwise.
 | Option | Default | Description |
 |---|---|---|
 | `--plan` | off | Resolve the inputs as the match would and print what it would read and write, without matching or downloading. A run that would be refused before it reads any rows (an output of unknown format, a remote catalogue without a region, a missing ID column) is refused here with the same message and status. |
-| `--summary-json FILE` | none | Write a JSON record of the run (or of the `--plan`) to `FILE`; `-` writes it to stdout, which needs `-o` or `--plan` (the matched rows go to stdout otherwise). `FILE` cannot be an input or the output. |
+| `--summary-json FILE` | none | Write a JSON record of the run (or of the `--plan`) to `FILE`; `-` writes it to stdout, which needs `-o` or `--plan` (the matched rows go to stdout otherwise). `FILE` cannot be an input or the output, and its directory must exist. |
 | `-q`, `--quiet` | off | Print no progress and no summary line. Errors and warnings still print. |
 | `--no-clobber` | off | Refuse to replace an existing output: exit 1 before matching. |
 | `--help-all` | | Print the help with every option and exit. |
 
-The summary line on stderr gives the elapsed time: `Results written to
-out.parquet in 2.4 s.` or, for CSV on stdout, `Matched 812 rows in 2.4 s.`
+The summary line on stderr gives the rows and the elapsed time: `812 rows
+written to out.parquet in 2.4 s.` or, for CSV on stdout, `812 rows in 2.4 s.`
 
 `--plan` reports the match method (`operation`), the engine and the route
-(`local`, `spill`, `hats-native`, `cds-xmatch`, `tap-self-join`, `download`
-for a pairwise match; `sequential`, `fof`, `nway`, `ray-union` or
-`ray-anchor` otherwise). For each input it reports the resolved source (kind,
-location, coordinate and id columns, frame, epoch), the columns the match
-reads and their role, the kept columns, the row count (from Parquet, FITS or
-HATS metadata; a CSV is counted) and the file size with the projected bytes
-read. It also reports the output path, format, whether it exists (`null` for a
-`vos:` output, which is not looked up) and the output schema. The schema comes from running the same match on empty copies
-of the local inputs, so it is the schema the run writes. It is `null`, with
-`columns_note` giving the reason, for remote or HATS inputs and for the
-distributed engines.
+(`local`, `spill`, `hats-native`, `cds-xmatch`, `tap-self-join`, `download` for
+a pairwise match; `sequential`, `fof`, `nway`, `ray-union` or `ray-anchor`
+otherwise). For each input it reports the resolved source (kind, location,
+coordinate and id columns, frame, epoch), the columns the match reads and their
+role, the kept columns, the row count (from Parquet, FITS or HATS metadata; a
+CSV is counted) and the file size with the projected bytes read. It also
+reports the output path, format, whether it exists (`null` for a `vos:` output,
+which is not looked up) and the output schema. The schema comes from running
+the same match on empty copies of the local inputs, so it is the schema the run
+writes. It is `null`, with `columns_note` giving the reason, for remote or HATS
+inputs and for the distributed engines.
 
 ```bash
 xmatcher match targets.csv gaia -r 1 -o out.parquet --plan

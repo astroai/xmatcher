@@ -161,6 +161,30 @@ def test_summary_json_counts_rows_without_separations_and_collects_warnings(
     assert any("1 of 2 rows have no position" in text for text in record["warnings"])
 
 
+def test_summary_json_needs_an_existing_directory(inputs, tmp_path, capsys):
+    """Refused before the match, not after it."""
+    out = tmp_path / "out.parquet"
+    for target in (tmp_path, tmp_path / "missing" / "run.json"):
+        with pytest.raises(SystemExit) as exc:
+            main(["match", *inputs[:2], "-o", str(out), "--summary-json", str(target)])
+        assert exc.value.code == 2
+        assert "in a directory that exists" in capsys.readouterr().err
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("dtype", [pl.List(pl.Int64), pl.Array(pl.Float32, 2), pl.Binary])
+def test_standard_output_refuses_a_column_that_csv_cannot_hold(tmp_path, capsys, dtype):
+    table = tmp_path / "vectors.parquet"
+    value = b"x" if dtype == pl.Binary else [1, 2]
+    frame = pl.DataFrame({"ra": [10.0], "dec": [5.0], "v": pl.Series([value], dtype=dtype)})
+    frame.write_parquet(table)
+    assert main(["match", str(table), str(table), "--columns-2", "ra", "-q"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Error: CSV cannot hold column 'v'" in captured.err
+    assert "Traceback" not in captured.err
+
+
 def test_quiet_prints_no_summary_line(inputs, tmp_path, capsys):
     out = tmp_path / "out.parquet"
     assert main(["match", *inputs[:2], "-o", str(out), "-q"]) == 0
@@ -181,6 +205,23 @@ def test_no_clobber_refuses_an_existing_output(inputs, tmp_path, capsys):
     assert "--no-clobber refuses it" in capsys.readouterr().err
     assert main(["match", *inputs[:2], "-o", str(out)]) == 0
     assert out.read_text() != "keep me\n"
+
+
+def test_no_clobber_refuses_an_existing_vospace_node(inputs, monkeypatch, capsys):
+    from xmatcher import io_utils, storage
+
+    class Container:
+        def exists(self, name):
+            return name == "out.parquet"
+
+    monkeypatch.setattr(storage, "open_storage", lambda root: {"vos:me/cat": Container()}[root])
+    written = []
+    monkeypatch.setattr(io_utils, "_write_frame_vospace", lambda _, out, **kw: written.append(out))
+    argv = ["match", *inputs[:2], "--no-clobber", "-q"]
+    assert main([*argv, "-o", "vos:me/cat/out.parquet"]) == 1
+    assert "exists; --no-clobber" in capsys.readouterr().err
+    assert main([*argv, "-o", "vos:me/cat/new.parquet"]) == 0
+    assert written == ["vos:me/cat/new.parquet"]
 
 
 def test_library_option_errors_are_usage_errors(inputs, capsys):

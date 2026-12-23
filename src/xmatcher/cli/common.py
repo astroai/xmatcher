@@ -369,6 +369,17 @@ def positive_int(raw: str) -> int:
     return value
 
 
+def non_negative_int(raw: str) -> int:
+    """Argparse type: an integer >= 0."""
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {raw!r}") from exc
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"{raw!r} must not be negative")
+    return value
+
+
 def bounded_int(low: int, high: int) -> Callable[[str], int]:
     """Argparse type: an integer in ``[low, high]``."""
 
@@ -500,15 +511,17 @@ def reword_options(
     """``message`` from the library with its keywords written as ``parser``'s options.
 
     ``numbered`` are the keywords of one catalogue (``--ra-column-N``). A
-    keyword that is also a word (``matches``) is one only with a value.
+    keyword that is also a word (``matches``) is one with a value, or in lower
+    case as the first word of the message.
     """
     options = {a.dest: a.option_strings[-1] for a in parser._actions if a.option_strings}
 
     def option(found: re.Match[str]) -> str:
         name, n, value = found["name"], found["n"], found["value"]
-        if name in numbered and (n or ("_" in name and name not in options)):
+        plain = "_" in name or found.start() == 0
+        if name in numbered and (n or (plain and name not in options)):
             text = f"--{name.replace('_', '-')}-{'N' if n in (None, '<n>') else n}"
-        elif not n and name in options and ("_" in name or value):
+        elif not n and name in options and (plain or value):
             text = options[name]
         else:
             return found[0]

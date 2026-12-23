@@ -353,8 +353,12 @@ def test_catalogue_options_are_python_keywords_for_any_catalogue():
     [
         (["--ra-column-3", "RA"], "there is no catalogue 3"),
         (["--columns-3", "x"], "there is no catalogue 3"),
-        (["--epoch-1", "soon"], "invalid value"),
+        (["--epoch-1", "soon"], "argument --epoch-1: invalid float value: 'soon'"),
+        (["--epoch-1", "nan"], "'nan' must be a finite number"),
+        (["--default-pos-error-arcsec-2", "-1"], "'-1' must be a finite number in [0, inf]"),
         (["--ra-column-1"], "expected one argument"),
+        (["--ra-column-1", "--dec-column-1", "DE"], "--ra-column-1: expected one argument"),
+        (["--ra-column", "RA"], "--ra-column needs the number of its catalogue: --ra-column-1"),
     ],
 )
 def test_catalogue_option_usage_errors(argv, message, capsys):
@@ -362,6 +366,38 @@ def test_catalogue_option_usage_errors(argv, message, capsys):
         parse_args(["a.csv", "b.csv", *argv])
     assert exc.value.code == 2
     assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("option", "values"),
+    [
+        ("--hats-split-rows", ["0", "-1", "1.5"]),
+        ("--memory-budget-bytes", ["0"]),
+        ("--task-rows", ["0"]),
+        ("--max-combinations-per-source", ["0"]),
+        ("--read-threads", ["0"]),
+        ("--retries", ["-1", "nan"]),
+        ("--rate-limit-rps", ["-1", "nan"]),
+        ("--chunk-memory-gib", ["0", "nan"]),
+        ("--task-memory-scale", ["-1", "nan"]),
+        ("--fresh-after", ["-1", "nan"]),
+        ("--min-free-gib", ["-1", "nan"]),
+    ],
+)
+def test_a_number_outside_its_range_is_a_usage_error(option, values, capsys):
+    for value in values:
+        with pytest.raises(SystemExit) as exc:
+            parse_args(["a.csv", "b.csv", option, value])
+        assert exc.value.code == 2
+        assert f"argument {option}: " in capsys.readouterr().err
+
+
+def test_a_keyword_that_opens_a_message_is_written_as_its_option():
+    from xmatcher.cli.match import as_options
+
+    assert as_options("retries has no effect here") == "--retries has no effect here"
+    assert as_options("observer must be one of earth") == "--observer-N must be one of earth"
+    assert as_options("Too many matches here") == "Too many matches here"
 
 
 def test_cli_nway_fits_completeness_unless_a_counterpart_fraction_is_given():
