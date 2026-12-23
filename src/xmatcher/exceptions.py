@@ -1,7 +1,7 @@
 """Custom exceptions raised by the xmatcher package.
 
-Every public exception is documented in :mod:`xmatcher.__init__` and inherits
-from :class:`CrossMatchError` so callers can catch the full family with a
+Every public exception is exported by :mod:`xmatcher` and inherits from
+:class:`CrossMatchError` so callers can catch the full family with a
 single ``except CrossMatchError``. Exceptions that are never raised by the
 current implementation have been pruned to keep the surface honest.
 

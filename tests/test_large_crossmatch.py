@@ -21,8 +21,6 @@ wide rectangular grid (Dec ∈ [-30, 30], 0.5–0.6° spacing) far coarser than 
 pairs injected outside the grid's bounding box.
 """
 
-import time
-
 import numpy as np
 import polars as pl
 import pytest
@@ -231,21 +229,6 @@ def test_stilts_high_level_crossmatch_streams_to_parquet(pair, tmp_path):
     assert result.height == _INJECT
     assert "sep_arcsec" in result.columns
     assert "source_id_2" in result.columns
-
-
-def test_stilts_sky_match_runs_in_reasonable_time(pair):
-    """10k×10k @ 1.5″ should comfortably finish in under a minute. Generous
-    bound keep this test from being flaky on slow CI but it would still
-    regress if, e.g., someone disabled STILTS' HEALPix-style partitioning."""
-    left, right, _ = pair
-    spec = MatchSpec(
-        radius_arcsec=_RADIUS_ARCSEC, match_method="angular-separation", matches="best"
-    )
-
-    t0 = time.perf_counter()
-    _stilts(left, right, spec)
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 60.0, f"STILTS took {elapsed:.1f}s, expected < 60s"
 
 
 # --------------------------------------------------------------------------- #

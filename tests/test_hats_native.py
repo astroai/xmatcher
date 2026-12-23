@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import cdshealpix.nested
 import polars as pl
 import pytest
 
@@ -173,8 +174,6 @@ def test_hats_native_inner_match(tmp_path: Path):
 
 
 def test_hats_native_torchsky_engine(tmp_path: Path):
-    pytest.importorskip("torch")
-    pytest.importorskip("torchsky")
     left = _write_hats(
         tmp_path / "left",
         [{"ra": 10.0, "dec": 5.0, "name": "a"}],
@@ -370,18 +369,12 @@ def test_ring_hats_inner_match_with_local_frame(tmp_path: Path) -> None:
 
 
 def test_margin_pixels_includes_healpix_neighbors():
-    pytest.importorskip("healpy")
-    import healpy as hp
-
-    order = 5
-    nside = 2**order
-    pix = 1000
-    neigh = [int(n) for n in hp.get_all_neighbours(nside, pix, nest=True) if n >= 0]
-    right = [pix] + neigh + [0, 1, 2, 9999]
-    marg = hats_native.margin_pixels(order, pix, 1.5, right)
-    assert pix in marg
-    assert any(n in marg for n in neigh)
-    assert 9999 not in marg
+    order, pix = 5, 1000
+    touching = {int(p) for p in cdshealpix.nested.neighbours([pix], order)[0]}
+    assert len(touching) == 9  # the pixel itself and its eight neighbours
+    margin = hats_native.margin_pixels(order, pix, 1.5, [*touching, 0, 1, 2, 9999])
+    assert touching <= set(margin)
+    assert 9999 not in margin
 
 
 @pytest.mark.parametrize("keep_rows", ["matched", "all-from-1", "unmatched-1", "all-sources"])

@@ -105,6 +105,28 @@ downloads the rows around your sources, and nothing else:
 xmatcher match targets.csv gaia --radius-arcsec 1 --keep-rows all-from-1 -o targets_gaia.parquet
 ```
 
+### Positional errors and proper motions
+
+A file does not say which columns hold its errors and proper motions, or when
+it was observed. Name them, for the first catalogue with options in `-1` and for
+the second in `-2`. Here a survey of 2000.0, with errors in arcseconds, meets a
+Gaia DR3 table on disk, whose positions are those of 2016.0 and whose errors are
+in milliarcseconds:
+
+```bash
+xmatcher match survey.csv gaia_dr3.parquet --radius-arcsec 2 \
+    --target-epoch 2000.0 --epoch-1 2000.0 \
+    --epoch-2 2016.0 --pm-ra-column-2 pmra --pm-dec-column-2 pmdec \
+    --match-method error-ellipse \
+    --ra-err-column-1 e_ra --dec-err-column-1 e_dec --pos-err-units-1 arcsec \
+    --ra-err-column-2 ra_error --dec-err-column-2 dec_error --pos-err-units-2 mas \
+    -o survey_gaia.parquet
+```
+
+Each Gaia source is moved to 2000.0, and a pair is kept when its offset is
+within 3 times its combined errors and 2 arcsec. A catalogue used by name, such
+as `gaia`, needs no `-2` option: its entry declares them.
+
 ## What do you want to do?
 
 | Task | Options |
@@ -113,16 +135,19 @@ xmatcher match targets.csv gaia --radius-arcsec 1 --keep-rows all-from-1 -o targ
 | Find the sources with no counterpart | `--keep-rows unmatched-1` |
 | See every candidate, not only the best | `--matches all` |
 | Use each counterpart at most once | `--matches unique` |
-| Match old positions with Gaia, proper motions included | `--target-epoch 2000.0 --epoch-1 2000.0` |
+| Match positions of 2000.0 with `gaia`, proper motions included | `--target-epoch 2000.0 --epoch-1 2000.0`; for a file, name its motions as above |
 | Use each source's positional errors | `--match-method scaled-positional-errors --ra-err-column-1 e_ra --dec-err-column-1 e_dec ...` |
-| Tell crowded candidates apart by magnitude (needs positional errors) | `--match-method likelihood-ratio --lr-magnitude-column mag` |
+| Tell crowded candidates apart by magnitude | `--match-method likelihood-ratio --lr-magnitude-column mag --ra-err-column-1 e_ra ...` |
 | Know how likely each match is a chance one | `--diagnostics` |
 | Match by identifier | `--id-join --id-column-1 source_id --id-column-2 source_id` |
 | Merge surveys and keep every source | `xmatcher match a b c --union` |
 | Join full-sky catalogues on a cluster | `--engine ray-union`, `--engine ray-anchor` |
 
-The [user guide](https://github.com/astroai/xmatcher/blob/main/docs/usage.md)
-has a worked example of each.
+Matching by errors or by magnitude needs the positional errors of both
+catalogues: their columns, or one value per catalogue
+(`--default-pos-error-arcsec-1 0.2`). The
+[user guide](https://github.com/astroai/xmatcher/blob/main/docs/usage.md)
+explains each task.
 
 ## Engines
 

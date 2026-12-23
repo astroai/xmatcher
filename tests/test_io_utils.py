@@ -382,7 +382,6 @@ def test_supported_suffixes_includes_hats():
 
 def test_write_hats_collects_lazy_frame(tmp_path):
     """write_hats collects a LazyFrame and writes a native HATS directory."""
-    pytest.importorskip("cdshealpix")
     from xmatcher.hats_export import scan_hats
 
     lf = pl.LazyFrame({"ra": [10.0, 20.0], "dec": [5.0, 10.0]})

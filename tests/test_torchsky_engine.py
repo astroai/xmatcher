@@ -1,4 +1,4 @@
-"""Cross-repository acceptance checks for the optional Torchsky engine."""
+"""Acceptance checks of torchsky's functions as xmatcher calls them."""
 
 from __future__ import annotations
 
@@ -17,9 +17,6 @@ from xmatcher.exceptions import CrossMatchError
 from xmatcher.matchers import MatchSpec, sky_match
 from xmatcher.sources import CatalogueSource
 
-pytest.importorskip("torch")
-pytest.importorskip("torchsky")
-
 
 def _source(name: str, id_column: str) -> CatalogueSource:
     return CatalogueSource(
@@ -32,10 +29,6 @@ def _source(name: str, id_column: str) -> CatalogueSource:
 
 
 def test_torchsky_space_motion_jacobian_adapter() -> None:
-    import torchsky.wcs
-
-    if not hasattr(torchsky.wcs, "propagate_space_motion_with_jacobian"):
-        pytest.skip("installed Torchsky predates the local phase-space Jacobian API")
     result = propagate_space_motion_with_jacobian(
         np.array([269.452075]),
         np.array([4.693391]),

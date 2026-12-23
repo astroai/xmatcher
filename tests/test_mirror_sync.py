@@ -96,7 +96,7 @@ def test_http_listing_uses_partition_info_csv_without_pixel_heads(monkeypatch) -
     )
     files = mirror._remote_hats_listing(src, mirror.TokenBucket(0))
     rels = {entry["rel"] for entry in files}
-    assert "dataset/partition_info.csv" in rels or "partition_info.csv" in rels
+    assert "dataset/partition_info.csv" in rels
     assert "properties" in rels
     assert "dataset/Norder=5/Dir=0/Npix=0.parquet" in rels
     assert "dataset/Norder=5/Dir=10000/Npix=10005.parquet" in rels
