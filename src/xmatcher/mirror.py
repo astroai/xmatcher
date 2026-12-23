@@ -1690,6 +1690,25 @@ def _sync_lock(
         yield
 
 
+@contextlib.contextmanager
+def _conversion_lock(cache: Storage, name: str) -> Iterator[None]:
+    """Hold the lock of the conversions of local file ``name``, waiting for another run's.
+
+    The converted tree is staged under one fixed name (:func:`_copy_tree_up`),
+    so two runs at once would publish each other's half-written files.
+    """
+    if not isinstance(cache, LocalStorage):
+        yield
+        return
+    import fcntl  # noqa: PLC0415 - POSIX only, like the supported platforms
+
+    path = cache.root / name / ".local.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
 def _remote_reader(
     ident: str, bucket: TokenBucket | None = None
 ) -> Storage | S3Remote | HFRemote | None:
@@ -2723,7 +2742,12 @@ def ensure_mirrored(
             )
         rel, outdated = _local_tree(src)
         cache = open_storage(root)
-        if force or not _has_hats_properties(cache, rel):
+        name = _safe_name(src.name)
+        if not force and _has_hats_properties(cache, rel):
+            return _mirrored_source(src, cache, rel, root)
+        with _conversion_lock(cache, name):
+            if not force and _has_hats_properties(cache, rel):
+                return _mirrored_source(src, cache, rel, root)  # by the run waited for
             frame = io_utils.scan_frame(src.path).collect()
             tmpdir = Path(tempfile.mkdtemp(prefix="xmatcher-hats-"))
             try:
@@ -2738,15 +2762,15 @@ def ensure_mirrored(
                 _copy_tree_up(cache, tmpdir / "cat", rel)
             finally:
                 shutil.rmtree(tmpdir, ignore_errors=True)
-            for sibling in cache.list(_safe_name(src.name)):
+            for sibling in cache.list(name):
                 if outdated(sibling):
-                    _remove_storage_tree(cache, f"{_safe_name(src.name)}/{sibling}")
-            logger.info(
-                "converted local input '%s' to HATS at %s (threshold=%d)",
-                src.name,
-                rel,
-                hats_split_rows,
-            )
+                    _remove_storage_tree(cache, f"{name}/{sibling}")
+        logger.info(
+            "converted local input '%s' to HATS at %s (threshold=%d)",
+            src.name,
+            rel,
+            hats_split_rows,
+        )
         return _mirrored_source(src, cache, rel, root)
     stats = sync_catalogue(
         src,

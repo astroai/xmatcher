@@ -19,8 +19,10 @@ import hashlib
 import http.client
 import shutil
 import threading
+import time
 import urllib.error
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1118,6 +1120,30 @@ def test_ensure_mirrored_converts_a_replaced_file_again(tmp_path: Path) -> None:
     assert sorted(mirror_rows(cache, second)["id"]) == [7, 8]
     # The tree of the replaced content is not kept.
     assert first.path is not None and not first.path.exists()
+
+
+def test_two_runs_convert_a_local_file_once(tmp_path: Path, monkeypatch) -> None:
+    """Both staged their tree under one name, and one published half of the other's files."""
+    path, cache = tmp_path / "cat.parquet", str(tmp_path / "cache")
+    pl.DataFrame({"id": [1, 2], "ra": [10.0, 200.0], "dec": [1.0, 2.0]}).write_parquet(path)
+    converted: list[str] = []
+    real_write = mirror._write_hats_native
+
+    def slow_write(*args, **kwargs):
+        converted.append(threading.current_thread().name)
+        time.sleep(0.5)  # the other run looks for the tree meanwhile
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(mirror, "_write_hats_native", slow_write)
+    with ThreadPoolExecutor(2) as pool:
+        runs = [
+            pool.submit(mirror.ensure_mirrored, _local_source(path), cache_root=cache)
+            for _ in range(2)
+        ]
+        trees = {run.result(timeout=60).path for run in runs}
+    assert len(converted) == 1
+    [tree] = trees
+    assert tree is not None and _tree_ids(tree) == [1, 2]
 
 
 def test_ensure_mirrored_tells_same_named_files_and_columns_apart(
