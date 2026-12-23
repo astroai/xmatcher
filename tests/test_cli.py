@@ -843,7 +843,7 @@ def test_cli_completion_bash_emits_script(capsys):
     assert rc == 0
     out = capsys.readouterr().out
     # Header / registration:
-    assert "complete -F _xmatcher xmatcher" in out
+    assert "complete -o filenames -F _xmatcher xmatcher" in out
     assert "_xmatcher()" in out
     # Embedded catalogue list (must include at least one real name):
     assert "_xmatcher_catalogues=" in out
@@ -852,6 +852,48 @@ def test_cli_completion_bash_emits_script(capsys):
     assert f"_xmatcher_subcommands=( {' '.join(xmatcher.cli.COMMANDS)} )" in out
     # compgen against the catalogue var:
     assert 'compgen -W "${_xmatcher_catalogues[*]}"' in out
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_bash_completes_the_options_names_and_files_a_command_takes(tmp_path, capsys):
+    assert main(["completion", "bash"]) == 0
+    script = tmp_path / "xmatcher.bash"
+    script.write_text(capsys.readouterr().out)
+    for name in ("gaia targets.csv", "other.csv"):
+        (tmp_path / name).touch()
+
+    def complete(*words: str) -> list[str]:
+        run = 'source "$0"; COMP_WORDS=("$@"); COMP_CWORD=$(($# - 1)); _xmatcher; '
+        run += 'printf "%s\\n" "${COMPREPLY[@]}"'
+        argv = ["bash", "--norc", "-c", run, str(script), "xmatcher", *words]
+        done = subprocess.run(argv, capture_output=True, text=True, check=True, cwd=tmp_path)
+        assert done.stderr == ""
+        return done.stdout.split("\n")[:-1]
+
+    # Files were never offered, nor any option of a command.
+    assert {"gaia", "gaia_esa", "gaia targets.csv"} <= set(complete("match", "gai"))
+    assert complete("match", "gaia", "oth") == ["other.csv"]
+    assert complete("oth") == ["other.csv"]
+    assert "gaia_esa" in complete("other.csv", "gaia_")  # a match without the word
+    assert complete("match", "a", "b", "--summ") == ["--summary-json"]
+    assert complete("other.csv", "gaia", "--summ") == ["--summary-json"]
+    assert complete("convert", "--hd") == ["--hdu"]
+    assert complete("convert", "--conf") == [""]  # it rejects --config
+    assert complete("list", "--config", "oth") == ["other.csv"]
+    assert complete("discover", "viz") == ["vizier"]
+    assert complete("match", "viz") == [""]  # an endpoint is no catalogue
+    assert complete("completion", "z") == ["zsh"]
+    assert "match" in complete("")
+
+
+def test_completion_offers_only_names_that_resolve():
+    from xmatcher import CatalogueResolver
+    from xmatcher.cli.completion import FALLBACK_CATALOGUES, collect_completion_names
+
+    resolver = CatalogueResolver()
+    catalogues, _ = collect_completion_names(resolver)
+    for name in (*catalogues, *FALLBACK_CATALOGUES):
+        assert resolver.resolve_name(name) in resolver.catalogues_config
 
 
 def test_cli_completion_zsh_emits_script(capsys):
@@ -879,7 +921,11 @@ def test_cli_completion_fish_emits_script(capsys):
     assert "complete -c xmatcher" in out
     assert "gaia" in out, "fish script should embed real catalogue names"
     # All subcommands advertised:
-    assert f"set -l _xmatcher_subcommands {' '.join(xmatcher.cli.COMMANDS)}" in out
+    for name in xmatcher.cli.COMMANDS:
+        assert f"-a '{name}'" in out
+    # The options of a subcommand are its parser's:
+    assert "'_xmatcher_is match (commandline -opc)' -s r -l radius-arcsec -r" in out
+    assert "'_xmatcher_is convert (commandline -opc)' -l config" not in out
     # Fish predicates for each subcommand family:
     assert "_xmatcher_needs_catalogue" in out
     assert "_xmatcher_needs_endpoint" in out
@@ -925,7 +971,7 @@ def test_cli_completion_falls_back_to_default_catalogues_when_config_missing(mon
     # Fallback list still advertises the common names + a hint to stderr:
     assert "_xmatcher_catalogues=" in out
     assert "gaia" in out
-    assert "complete -F _xmatcher xmatcher" in out
+    assert "complete -o filenames -F _xmatcher xmatcher" in out
     assert (
         "Couldn't load config" in err or "fallback" in err.lower()
     )  # ----------------------------------------------------------- doctor

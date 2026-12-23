@@ -778,7 +778,8 @@ xmatcher convert survey.hats survey.fits --overwrite
 
 ## `xmatcher completion`
 
-Emits a shell completion script for commands, flags, and catalogue names.
+Emits a shell completion script for commands, their options, catalogue names
+and files.
 Catalogue names and TAP endpoints are read from the active `xmatcher.yaml`
 when the script is generated; if it cannot be loaded, a short built-in list
 is used.
