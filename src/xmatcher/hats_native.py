@@ -620,10 +620,23 @@ def _pixel_halos(
     ]
     ra, dec = src.ra_column or "ra", src.dec_column or "dec"
     pix, file_column = "__xm_halo_pix", "__xm_halo_file"
-    columns = _alignment_columns(_pixel_schema(root, pixels).names(), src, spec, side=side)
+    schema = _pixel_schema(root, pixels)
+    columns = _alignment_columns(schema.names(), src, spec, side=side)
     if files:
+        # Partitions may differ in their columns and number types, as in the
+        # tasks that read them; the alignment computes in Float64 anyway.
+        numbers = {c: pl.Float64() for c in columns if schema[c].is_numeric()}
         lf = (
-            pl.scan_parquet([file for _, file in files], include_file_paths=file_column)
+            pl.scan_parquet(
+                [file for _, file in files],
+                schema={c: numbers.get(c, schema[c]) for c in columns},
+                cast_options=pl.ScanCastOptions(
+                    integer_cast=["upcast", "allow-float"], float_cast="upcast"
+                ),
+                missing_columns="insert",
+                extra_columns="ignore",
+                include_file_paths=file_column,
+            )
             .select(*columns, file_column)
             .with_columns(
                 pl.col(file_column)
@@ -633,7 +646,7 @@ def _pixel_halos(
             .drop(file_column)
         )
     else:
-        lf = pl.DataFrame(schema=_pixel_schema(root, pixels)).lazy().select(columns)
+        lf = pl.DataFrame(schema=schema).lazy().select(columns)
     aligned = align_to_epoch(
         lf,
         src,

@@ -742,6 +742,40 @@ def test_target_epoch_pixel_tasks_widen_their_margin_by_the_motion(
     assert without.filter(pairs).height < expected.filter(pairs).height
 
 
+def test_target_epoch_reads_partitions_of_differing_schemas(tmp_path):
+    """Matched as published, a tree may have partitions of other number types or
+    columns; the pass that measures the motions refused them."""
+    n = 40
+    frame = pl.DataFrame(
+        {"id": range(n), "ra": [9.0 * i for i in range(n)], "dec": [0.0] * n, "pmra": [100.0] * n}
+    ).with_columns(pmdec=pl.lit(0.0))
+    mirror._write_hats_native(frame, tmp_path / "t", ra_column="ra", dec_column="dec", threshold=5)
+    src = CatalogueSource(
+        name="T",
+        is_local=True,
+        path=tmp_path / "t",
+        access_method="hats",
+        ra_column="ra",
+        dec_column="dec",
+        epoch=2016.0,
+        pm_ra_column="pmra",
+        pm_dec_column="pmdec",
+    )
+    spec = MatchSpec(radius_arcsec=1.0, target_epoch=2000.0)
+    expected = hats_native.hats_native_crossmatch(src, src, spec).select("id", "id_2", "sep_arcsec")
+    assert expected.height == n
+    changes = [
+        [pl.col("pmra").cast(pl.Float32)],
+        [pl.col("pmra").cast(pl.Int64)],
+        [pl.lit(1).alias("extra")],
+    ]
+    files = [path for _, _, path in hats_native.list_hats_pixels(src.path)]
+    for path, change in zip(files[1:], changes, strict=False):
+        pl.read_parquet(path).with_columns(change).write_parquet(path)
+    got = hats_native.hats_native_crossmatch(src, src, spec)
+    assert got.select("id", "id_2", "sep_arcsec").equals(expected)
+
+
 def test_target_epoch_pixel_tasks_report_rows_without_motion_once(tmp_path, caplog):
     """The halo pass aligns the whole catalogue once: rows that cannot move
     are reported once, not by every pixel task."""
