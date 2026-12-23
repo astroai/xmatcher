@@ -542,7 +542,7 @@ catalogues:
     ra_column: "RAJ2000"
     dec_column: "DEJ2000"
     id_column: "SrcID"
-    epoch: 2000.0
+    epoch: 2014.0  # approximate survey mid-point, as vhs_dr7
     default_columns: ["SrcID", "RAJ2000", "DEJ2000", "Yap3", "e_Yap3", "Jap3", "e_Jap3", "Hap3", "e_Hap3", "Ksap3", "e_Ksap3", "YMJD", "JMJD", "HMJD", "KsMJD", "pStar", "pGal", "PriOrSec"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 0.3
@@ -574,7 +574,7 @@ catalogues:
     ra_column: "RAJ2000"
     dec_column: "DEJ2000"
     id_column: "objid"
-    epoch: 2000.0
+    epoch: 2007.0  # approximate (2003-2012), as galex_guvcat_ais
     default_columns: ["objid", "RAJ2000", "DEJ2000", "FUVmag", "e_FUVmag", "NUVmag", "e_NUVmag", "Fafl", "Nafl", "Fexf", "Nexf"]
     pos_err_units: "arcsec"
     default_pos_error_arcsec: 3.0
@@ -1159,7 +1159,7 @@ catalogues:
     release: "gr67"
     access_identifier: "II/335/galex_ais"
     table_name: "II/335/galex_ais"
-    epoch: 2000.0
+    epoch: 2007.0  # approximate (2003-2012), as galex_guvcat_ais
     estimated_size: 'large' # ~83 million
     ra_column: "RAJ2000"
     dec_column: "DEJ2000"
@@ -1175,7 +1175,7 @@ catalogues:
     release: "dr5"
     access_identifier: "II/367/vhs_dr5"
     table_name: "II/367/vhs_dr5"
-    epoch: 2000.0
+    epoch: 2014.0  # approximate survey mid-point, as vhs_dr7
     estimated_size: 'huge' # ~1.3 billion
     ra_column: "RAJ2000"
     dec_column: "DEJ2000"
@@ -1399,7 +1399,7 @@ catalogues:
     release: "dr2"
     access_identifier: "des_dr2.main"
     table_name: "des_dr2.main"
-    epoch: 2000.0
+    epoch: 2016.0  # approximate (2013-2019), as des_y6_gold
     estimated_size: 'huge'  # ~690 million
     ra_column: "ra"
     dec_column: "dec"
@@ -1467,7 +1467,7 @@ catalogues:
     release: "dr2"
     access_identifier: "delve_dr2.objects"
     table_name: "delve_dr2.objects"
-    epoch: 2000.0
+    epoch: 2018.0  # approximate, as delve_dr3_gold
     estimated_size: 'huge' # ~2.2 billion
     ra_column: "ra"
     dec_column: "dec"
@@ -1558,7 +1558,7 @@ catalogues:
     release: "dr11plus"
     access_identifier: "ukidss_dr11plus.lassource"
     table_name: "ukidss_dr11plus.lassource"
-    epoch: 2000.0
+    epoch: 2008.0  # approximate (2005-2012), as ukidss_dr11_las
     estimated_size: 'large' # ~88 million
     ra_column: "ra"
     dec_column: "dec"
@@ -1577,7 +1577,7 @@ catalogues:
     release: "dr11plus"
     access_identifier: "ukidss_dr11plus.gpssource"
     table_name: "ukidss_dr11plus.gpssource"
-    epoch: 2000.0
+    epoch: 2008.0  # approximate (2005-2012), as ukidss_dr11_las
     estimated_size: 'large'
     ra_column: "ra"
     dec_column: "dec"
@@ -1592,7 +1592,7 @@ catalogues:
     release: "dr3"
     access_identifier: "delve_dr3.coadd_objects"
     table_name: "delve_dr3.coadd_objects"
-    epoch: 2000.0
+    epoch: 2018.0  # approximate, as delve_dr3_gold
     estimated_size: 'huge'
     ra_column: "ra"
     dec_column: "dec"
