@@ -105,6 +105,12 @@ def _sleep_before_retry(delay: float, attempt: int) -> None:
     backoff_sleep(delay, attempt)
 
 
+def shown_url(url: str | None) -> str:
+    """``url`` as logs, messages and directory names show it: without ``user:password@``."""
+    parts = urllib.parse.urlsplit(url or "")
+    return parts._replace(netloc=parts.netloc.rpartition("@")[2]).geturl()
+
+
 def unreachable_host(exc: BaseException | None) -> str | None:
     """The server ``exc`` could not connect to, or ``None`` for any other failure.
 
@@ -203,7 +209,9 @@ def _adapter_class() -> type:
                         return response
                     delay = retry_after_seconds(response.headers.get("Retry-After"))
                     logger.info(
-                        "TAP request %s answered %d; retrying", request.url, response.status_code
+                        "TAP request %s answered %d; retrying",
+                        shown_url(request.url),
+                        response.status_code,
                     )
                     response.close()
                 _sleep_before_retry(delay, attempt)
@@ -298,8 +306,8 @@ def get_tap_service(tap_url: str, auth_session: Any | None = None):
         try:
             service = pyvo.dal.TAPService(tap_url, session=session)
         except Exception as exc:
-            raise TapError(f"Failed to connect to TAP service {tap_url}: {exc}") from exc
-        logger.info("Connected to TAP service %s", tap_url)
+            raise TapError(f"Failed to connect to TAP service {shown_url(tap_url)}: {exc}") from exc
+        logger.info("Connected to TAP service %s", shown_url(tap_url))
         _service_cache[key] = service
         while len(_service_cache) > SERVICE_CACHE_SIZE:
             _service_cache.popitem(last=False)

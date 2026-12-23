@@ -488,10 +488,10 @@ class CatalogueResolver:
 
         if looks_like_table_id(text):
             # An explicit endpoint wins over the table-id heuristic (VizieR
-            # slash vs schema.table); ``tap:<endpoint>/<table>`` scopes an
-            # endpoint to one operand.
+            # slash vs schema.table), the operand's own before the resolver's;
+            # ``tap:<endpoint>/<table>`` scopes an endpoint to one operand.
             endpoint: str | None = (
-                overrides.get("endpoint") or guess_endpoint(text) or self.default_endpoint
+                overrides.get("endpoint") or self.default_endpoint or guess_endpoint(text)
             )
             if endpoint:
                 return self.source_from_table_id(text, endpoint=endpoint, overrides=overrides)

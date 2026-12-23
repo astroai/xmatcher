@@ -252,6 +252,39 @@ def test_datalab_cone_box_is_a_conservative_spherical_bound():
     assert 't."ra" >= 359.1 OR t."ra" <= 1.1' in wrap_query
 
 
+def test_datalab_rows_outside_the_cone_are_not_returned(cm, monkeypatch):
+    """The box of the query holds more than the cone, and its corners were matched too."""
+    import xmatcher.remote_tap as rt
+
+    sky = pl.DataFrame({"id": [1, 2, 3], "ra": [10.0, 10.09, 359.95], "dec": [0.0, 0.09, 0.0]})
+
+    class Table(list):
+        rows: pl.DataFrame
+
+    def answer(service, query, **kwargs):
+        table = Table()
+        table.rows = pl.SQLContext(t=sky).execute(query.replace("s.t", "t"), eager=True)
+        return table
+
+    monkeypatch.setattr(rt, "get_tap_service", lambda *args, **kwargs: object())
+    monkeypatch.setattr(rt, "execute_tap_query", answer)
+    monkeypatch.setattr(rt, "astropy_table_to_polars", lambda table: table.rows)
+    src = CatalogueSource(
+        name="survey",
+        is_local=False,
+        access_method="tap",
+        tap_url="https://datalab.noirlab.edu/tap",
+        access_identifier="s.t",
+        ra_column="ra",
+        dec_column="dec",
+        id_column="id",
+    )
+    found = rt.download_from_tap(src, ra=10.0, dec=0.0, radius_deg=0.1)
+    assert found["id"].to_list() == [1]
+    assert rt.download_from_tap(src, ra=0.0, dec=0.0, radius_deg=0.1)["id"].to_list() == [3]
+    assert rt.download_from_tap(src).height == 3
+
+
 @pytest.mark.parametrize(
     "region",
     [
@@ -510,6 +543,7 @@ def test_tap_without_projection_selects_all_columns():
 
     assert _table_ref("gaiadr3.gaia_source") == "gaiadr3.gaia_source"
     assert _table_ref("II/349/ps1") == '"II/349/ps1"'
+    assert _table_ref("J/other/Nat/567.200/table1") == '"J/other/Nat/567.200/table1"'
 
     src = CatalogueSource(
         name="tap",
