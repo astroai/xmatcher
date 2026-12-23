@@ -301,6 +301,11 @@ Remote catalogues:
 - `sdss`, `sdss_dr16_hats`, `twomass_psc` and `ps1_dr1` give each row its own
   date. DES DR2, DELVE, VHS DR5, GALEX and UKIDSS have their approximate epoch in
   place of 2000.0, the equinox, with which `pairwise_epochs` lost moving stars.
+- The epochs of DELVE DR3, HSC PDR3, Legacy Survey DR11, S-PLUS DR4, UHS DR3,
+  UKIDSS LAS and GCS, VIKING DR5 and VVVX DR1 were guesses, up to 3.6 years off,
+  and entries of one survey disagreed. They are now measured from the motion of
+  Gaia stars in 24 to 60 fields of each. The fields of a survey differ by 0.4 to
+  2 years from its one epoch; `xmatcher.yaml` gives the spread.
 - A table named by its identifier (`vizier:II/349/ps1`) has its positional errors
   read in the unit the archive declares, and proper motions in another unit than
   mas/yr are refused.
