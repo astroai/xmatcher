@@ -384,6 +384,23 @@ def test_margin_pixels_includes_healpix_neighbors():
     assert 9999 not in marg
 
 
+@pytest.mark.parametrize("order", [5, 9])
+def test_a_radius_of_many_pixels_is_covered_exactly(order: int) -> None:
+    """The time and memory of the cover grew eightfold with each pixel of
+    radius: with the ten here it did not end."""
+    import numpy as np
+    from cdshealpix.nested import healpix_to_lonlat
+    from torchsky.sphere.healpix import max_pixel_radius
+
+    lon, lat = healpix_to_lonlat(np.arange(12 * 4**order, dtype=np.uint64), order)
+    pix, size = 7 << (2 * (order - 2)), max_pixel_radius(2**order)
+    half = np.sin((lat.rad - lat.rad[pix]) / 2) ** 2
+    half += np.cos(lat.rad) * np.cos(lat.rad[pix]) * np.sin((lon.rad - lon.rad[pix]) / 2) ** 2
+    inside = 2.0 * np.arcsin(np.sqrt(half)) <= 12 * size
+    got = hats_native._healpix_neighbors(order, pix, radius_arcsec=np.degrees(10 * size) * 3600)
+    assert got == np.flatnonzero(inside).tolist()
+
+
 @pytest.mark.parametrize("keep_rows", ["matched", "all-from-1", "unmatched-1", "all-sources"])
 def test_hats_native_ray_engine_joins(tmp_path: Path, keep_rows: str):
     ray = pytest.importorskip("ray")

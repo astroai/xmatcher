@@ -35,7 +35,7 @@ from typing import Any
 import numpy as np
 import polars as pl
 
-from . import _torchsky, alignment, capabilities
+from . import _torchsky, alignment, capabilities, positions
 from .alignment import align_to_epoch, drop_epoch_columns, epoch_source
 from .exceptions import CrossMatchError, InputError
 from .hats_properties import _pixel_parquet_files, reading_partitions
@@ -362,22 +362,51 @@ def _load_hats_pixels(root: Path, pixels: Sequence[tuple[int, int, Path]]) -> pl
     return pl.concat(frames, how="diagonal_relaxed") if frames else _empty_hats_frame(root)
 
 
-def _healpix_neighbors(order: int, center_pix: int, *, radius_arcsec: float = 0.0) -> list[int]:
-    """Return nested HEALPix pixels covering a cap around ``center_pix``."""
-    pix = int(center_pix)
-    nside = 2 ** int(order)
+def cone_cells(order: int, ra_deg: float, dec_deg: float, radius_deg: float) -> np.ndarray:
+    """The NESTED cells at ``order`` that can hold a point of a cone, a few more included.
+
+    No point of a cell lies further from its centre than ``max_pixel_radius``,
+    so these are the cells whose centre is within the cone's radius and that
+    distance.  The ready-made covers do not serve: ``cdshealpix.cone_search``
+    (0.9.0) leaves out some cells of which only a corner lies in the cone, and
+    the time and memory of torchsky's ``cap_covering_pixels`` grow eightfold
+    with every cell of radius.
+    """
     import torch  # noqa: PLC0415 - a dependency of torchsky
 
-    ts_healpix = _torchsky.require("sphere.healpix", "HATS margins")
-    cap_covering_pixels = _torchsky.require("catalogs", "HATS margins").cap_covering_pixels
-    center = torch.tensor([pix], dtype=torch.int64)
-    lon, lat = ts_healpix.pix2ang(nside, center, nest=True, lonlat=True)
-    pixrad = ts_healpix.max_pixel_radius(nside, degrees=False)
-    radius_rad = min(
-        math.pi, math.radians(max(float(radius_arcsec), 0.0) / 3600.0) + (2.0 * pixrad)
+    healpix = _torchsky.require("sphere.healpix", "HATS margins")
+    centre = positions._radec_to_xyz(np.array([ra_deg]), np.array([dec_deg]))[0]
+
+    def reach(level: int) -> float:
+        return min(math.pi, math.radians(radius_deg) + healpix.max_pixel_radius(2**level))
+
+    # query_disc visits every ring of the sphere: beyond order 8 it costs more
+    # than looking at the children of the cells found so far.
+    level = min(int(order), 8)
+    disc = healpix.query_disc(2**level, torch.from_numpy(centre), reach(level), nest=True)
+    cells = disc.numpy()
+    while level < order:
+        level += 1
+        cells = (4 * cells[:, None] + np.arange(4)).ravel()
+        lon, lat = healpix.pix2ang(2**level, torch.from_numpy(cells), nest=True, lonlat=True)
+        chord = np.linalg.norm(positions._radec_to_xyz(lon.numpy(), lat.numpy()) - centre, axis=1)
+        # The slack is for rounding: a chord of 2 (the antipode) may exceed it.
+        cells = cells[chord <= 2.0 * math.sin(reach(level) / 2.0) + 1e-12]
+    return cells
+
+
+def _healpix_neighbors(order: int, center_pix: int, *, radius_arcsec: float = 0.0) -> list[int]:
+    """The NESTED pixels at ``order`` within ``radius_arcsec`` of any point of a pixel."""
+    import torch  # noqa: PLC0415 - a dependency of torchsky
+
+    healpix = _torchsky.require("sphere.healpix", "HATS margins")
+    nside = 2 ** int(order)
+    center = torch.tensor([int(center_pix)], dtype=torch.int64)
+    lon, lat = healpix.pix2ang(nside, center, nest=True, lonlat=True)
+    radius_deg = max(float(radius_arcsec), 0.0) / 3600.0 + healpix.max_pixel_radius(
+        nside, degrees=True
     )
-    covered = cap_covering_pixels(nside, lon, lat, radius_rad, nest=True)
-    return sorted({int(p) for p in covered.tolist()})
+    return sorted(cone_cells(order, float(lon), float(lat), radius_deg).tolist())
 
 
 def margin_pixels(

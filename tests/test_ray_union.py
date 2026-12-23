@@ -503,45 +503,66 @@ def test_far_partner_rows_survive_as_singles(tmp_path: Path) -> None:
     assert (df["_src_cats"] == "2").sum() == 12
 
 
-def test_cone_ranges_cover_parent_pixels_and_all_children() -> None:
-    """A cone_search parent (fully-inside subtree) must yield EVERY child at
-    the target depth, not just the first one (regression: sibling cells were
-    dropped, hiding partner partitions inside the cone)."""
-    order, pix, radius, depth = 11, 7, 3.0, 6
-    got = sorted(
-        (depth, p)
-        for lo, hi in ray_union._cone_ranges(order, pix, radius, depth)
-        for p in range(lo, hi)
+def test_cone_ranges_hold_every_cell_a_cone_meets() -> None:
+    """``cdshealpix.cone_search`` left out cells a cone reaches only with a
+    corner: the partitions there were never read, and their matches lost."""
+    from xmatcher.healpix import healpix
+
+    rng = np.random.default_rng(1)
+    turn = np.linspace(0.0, 2.0 * np.pi, 720)
+    for _ in range(400):
+        order = int(rng.integers(0, 9))
+        part = ray_union.PartitionPlan(order, int(rng.integers(0, 12 * 4**order)), "")
+        depth = int(np.clip(order + rng.integers(-3, 4), 0, 10))
+        radius = ray_union._cell_radii_deg([part])[0] + 10 ** rng.uniform(-4, 3) / 3600.0
+        # Points all around the cone, on its edge and halfway to its centre.
+        lon, lat = np.radians(ray_union._pixel_center_deg(order, part.pix))
+        r = np.radians(radius) * np.array([[1.0 - 1e-9], [0.5]])
+        sin_dec = np.sin(lat) * np.cos(r) + np.cos(lat) * np.sin(r) * np.cos(turn)
+        ra = lon + np.arctan2(
+            np.sin(turn) * np.sin(r) * np.cos(lat), np.cos(r) - np.sin(lat) * sin_dec
+        )
+        cells = healpix(
+            np.degrees(ra).ravel() % 360.0, np.degrees(np.arcsin(sin_dec)).ravel(), depth
+        )
+        ranges = np.array(ray_union._cone_ranges(order, part.pix, radius, depth))
+        assert (ranges[1:, 0] > ranges[:-1, 1]).all()
+        interval = np.searchsorted(ranges[:, 0], cells, side="right") - 1
+        assert (interval >= 0).all() and (cells < ranges[interval, 1]).all()
+
+
+@pytest.mark.parametrize("engine", ["ray-union", "ray-anchor"])
+def test_pairs_across_a_cell_corner_are_found(tmp_path: Path, engine: str) -> None:
+    """The counterpart lies in a partition that meets the first one's at a corner."""
+    from dataclasses import replace
+
+    from xmatcher import ray_anchor
+
+    a = pl.DataFrame({"ra": [146.25000983], "dec": [-29.99991656], "id": [1]})
+    b = pl.DataFrame({"ra": [146.25001766], "dec": [-30.00003644], "id": [2]})
+    sources = [
+        replace(_pixeled_catalogue(tmp_path / name, name, frame, order), id_column="id")
+        for name, frame, order in (("a", a, 2), ("b", b, 4))
+    ]
+    out = str(tmp_path / "out")
+    if engine == "ray-anchor":
+        anchor_plan = ray_anchor.build_anchor_plan(
+            sources[0], sources[1:], sep_arcsec=2.0, out_dir=out
+        )
+        ray_anchor.run_anchor_partition(anchor_plan, 0)
+        (written,) = (tmp_path / "out").rglob("Npix=*.parquet")
+        assert pl.read_parquet(written).select("source_id", "id_b").rows() == [(1, 2)]
+        return
+    plan = ray_union.build_union_plan(
+        sources,
+        sep_arcsec=2.0,
+        task_rows=1000,
+        chunk_memory_gib=1.0,
+        max_combinations_per_source=1000,
+        out_dir=out,
     )
-
-    import cdshealpix  # noqa: PLC0415
-    from astropy import units as u  # noqa: PLC0415
-    from astropy.coordinates import Latitude, Longitude  # noqa: PLC0415
-
-    lon, lat = ray_union._pixel_center_deg(order, pix)
-    ipix, depths, _ = cdshealpix.cone_search(
-        Longitude(lon, unit="deg"), Latitude(lat, unit="deg"), radius * u.deg, depth
-    )
-    want = []
-    for ipx, d in zip(np.asarray(ipix).tolist(), np.asarray(depths).tolist(), strict=True):
-        dif = depth - int(d)
-        if dif <= 0:
-            want.append((depth, int(ipx)))
-        else:
-            base = int(ipx) << (2 * dif)
-            want.extend((depth, i) for i in range(base, base + (1 << (2 * dif))))
-    assert got == sorted(want)
-
-    # any sibling child of every parent must be present — the old bug kept
-    # only the first child of each fully-inside subtree
-    parents = {
-        int(ipx)
-        for ipx, d in zip(np.asarray(ipix).tolist(), np.asarray(depths).tolist(), strict=True)
-        if int(d) < depth
-    }
-    assert parents, "cone_search must return a fully-inside parent at this geometry"
-    for p in parents:
-        assert (depth, (p << 2) + 1) in got, (p, got)
+    rows = [ray_union._run_chunk(plan, chunk)["rows"] for chunk in plan.chunks]
+    assert (sum(rows), [ray_union._run_rest(plan, rest)["rows"] for rest in plan.rest]) == (1, [])
 
 
 def _tiled_catalogue(root: Path, name: str, df: pl.DataFrame, threshold: int) -> CatalogueSource:

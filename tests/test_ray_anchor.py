@@ -455,9 +455,9 @@ def test_anchor_cones_are_per_partition_and_select_by_overlap(mixed_order_trees:
             for idx in cand[tag]:
                 sp = survey.partitions[idx]
                 s_ra, s_dec = _pixel_center_deg(sp.order, sp.pix)
-                # every selected survey cell overlaps the anchor partition's cone
-                # (cdshealpix's cone cover may add cells just beyond its edge)
-                reach = cone + 2.0 * _cell_radii_deg([sp])[0]
+                # every selected survey cell overlaps the anchor partition's cone,
+                # or the cells of an eighth of its radius that cover its edge
+                reach = 1.25 * cone + _cell_radii_deg([sp])[0]
                 assert _ang_deg(a_ra, a_dec, s_ra, s_dec) <= reach
         if part.order >= 3:
             # a deep anchor partition never reads the whole sky

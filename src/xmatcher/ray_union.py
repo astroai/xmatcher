@@ -75,7 +75,7 @@ import polars as pl
 
 from . import alignment, matchers, positions, ray_cluster
 from .exceptions import CrossMatchError, InputError, OptionError
-from .hats_native import _pixel_parquet_files
+from .hats_native import _pixel_parquet_files, cone_cells
 from .hats_properties import (
     TREE_METADATA,
     hats_properties,
@@ -83,7 +83,7 @@ from .hats_properties import (
     properties_epoch,
     write_hats_metadata,
 )
-from .healpix import HEALPIX29, healpix29
+from .healpix import HEALPIX29, ORDER29, healpix29
 from .matchers import MatchSpec
 from .options import SIDE_SOURCE_OPTIONS
 from .results import SEP_COLUMN
@@ -285,22 +285,23 @@ def _pixel_center_deg(order: int, pix: int) -> tuple[float, float]:
 
 
 def _cone_ranges(order: int, pix: int, radius_deg: float, depth: int) -> list[tuple[int, int]]:
-    """Half-open NESTED intervals at ``depth``; keep covered subtrees compressed."""
-    cds = _cdshealpix()
-    lon, lat = _pixel_center_deg(order, pix)
-    from astropy import units as u  # noqa: PLC0415
-    from astropy.coordinates import Latitude, Longitude  # noqa: PLC0415
+    """Half-open NESTED intervals at ``depth`` holding every cell a cone meets.
 
-    ipix, depths, _ = cds.cone_search(
-        Longitude(float(lon), unit="deg"),
-        Latitude(float(lat), unit="deg"),
-        float(radius_deg) * u.deg,
-        depth,
-    )
-    return [
-        (int(px) << (2 * (depth - int(d))), (int(px) + 1) << (2 * (depth - int(d))))
-        for px, d in zip(ipix, depths, strict=True)
-    ]
+    The cone is centred on a cell.  It is covered with cells of about an eighth
+    of its radius, whatever ``depth`` is: a wide cone over a deep catalogue
+    stays a few hundred intervals, and few cells beyond the cone are added.
+    """
+    lon, lat = _pixel_center_deg(order, pix)
+    # The largest cell of order k reaches 62 deg / 2**k from its centre.
+    level = min(ORDER29, max(0, math.ceil(math.log2(8.0 * 62.0 / radius_deg))))
+    cells = np.sort(cone_cells(level, lon, lat, radius_deg))
+    if level > depth:
+        cells = np.unique(cells >> (2 * (level - depth)))
+    breaks = np.flatnonzero(np.diff(cells) > 1) + 1
+    starts = cells[np.r_[0, breaks]]
+    ends = cells[np.r_[breaks - 1, cells.size - 1]] + 1
+    shift = 2 * max(0, depth - level)
+    return list(zip((starts << shift).tolist(), (ends << shift).tolist(), strict=True))
 
 
 # --------------------------------------------------------------------------- #
