@@ -81,6 +81,7 @@ from .results import (
     SCORE_COLUMNS,
     SEP_COLUMN,
     build_result,
+    filter_error,
     pair_columns,
     result_names,
 )
@@ -397,20 +398,27 @@ def _has_error_info(src: CatalogueSource) -> bool:
 def require_error_columns(
     spec: MatchSpec, left_src: CatalogueSource, right_src: CatalogueSource
 ) -> None:
-    """Raise when the catalogues lack the positional errors ``spec.match_method`` needs.
+    """Raise when the catalogues lack the positional errors ``spec`` needs.
 
-    ``scaled-positional-errors`` and ``error-ellipse`` need positional errors (error columns, an
-    astrometric covariance or a default error) on both catalogues.  Every
-    path checks them here once.
+    ``scaled-positional-errors``, ``error-ellipse``, ``likelihood-ratio`` and the match
+    probability need positional errors (error columns, an astrometric covariance or
+    a default error) on both catalogues.  Every path checks them here once, whether
+    or not a pair is found.
     """
-    if spec.match_method not in ("scaled-positional-errors", "error-ellipse"):
+    if spec.match_method in ("scaled-positional-errors", "error-ellipse", "likelihood-ratio"):
+        needs = f"match_method={spec.match_method!r} needs"
+    elif spec.probabilistic:
+        needs = "probabilistic=True needs"
+    elif spec.prior_columns:
+        needs = "prior_columns need"
+    else:
         return
     missing = [
         (n, src) for n, src in enumerate((left_src, right_src), start=1) if not _has_error_info(src)
     ]
     if missing:
         raise OptionError(
-            f"match_method={spec.match_method!r} needs the positional errors of both catalogues; "
+            f"{needs} the positional errors of both catalogues; "
             f"{' and '.join(f'catalogue {n} ({src.name!r})' for n, src in missing)} "
             f"{'has' if len(missing) == 1 else 'have'} none. Set "
             + "; ".join(
@@ -2144,15 +2152,14 @@ def id_join(
     named = right.rename({**renames, id_right: id_left})
     pairs = left.join(known(named, id_left), on=id_left, how="inner", maintain_order="left_right")
     if post_match_filter:
+        columns = pairs.collect_schema().names()
         try:
             pairs = pl.SQLContext(pairs=pairs).execute(
                 f"SELECT * FROM pairs WHERE {post_match_filter}"
             )
             pairs.collect_schema()
         except (pl.exceptions.PolarsError, TypeError, ValueError) as exc:
-            raise OptionError(
-                f"post_match_filter {post_match_filter!r} cannot be applied: {str(exc).splitlines()[0]}"
-            ) from exc
+            raise filter_error(post_match_filter, columns, exc) from exc
 
     def others(rows: pl.LazyFrame, row: str) -> pl.LazyFrame:
         return rows.join(pairs.select(row).unique(), on=row, how="anti", maintain_order="left")

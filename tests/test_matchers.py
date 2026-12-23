@@ -502,7 +502,7 @@ def test_probabilistic_scoring_requires_declared_uncertainty():
     left = pl.DataFrame({"ra": [10.0], "dec": [5.0], "mag": [12.0]})
     right = pl.DataFrame({"ra": [10.00001], "dec": [5.0], "mag": [12.0]})
     with pytest.raises(
-        CrossMatchError, match="requires positional errors or default_pos_error_arcsec"
+        CrossMatchError, match="probabilistic=True needs the positional errors of both catalogues"
     ):
         sky_match(
             _src("left"),

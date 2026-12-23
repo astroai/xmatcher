@@ -474,7 +474,7 @@ def _unique_over_pixels(
         mutual=spec.matches == "mutual",
     )
     kept = pairs[keep]
-    if spec.post_match_filter and kept.height:
+    if spec.post_match_filter:
         kept = kept[filter_pairs(kept, spec.post_match_filter)]
     order = [_LPIX, _LROW]
     if keep_rows == "matched":

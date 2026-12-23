@@ -242,3 +242,59 @@ def test_a_union_refuses_a_memory_budget_it_cannot_apply(tmp_path):
     with pytest.raises(OptionError, match="HATS or remote inputs cannot honor memory_budget_bytes"):
         CrossMatch().union_match(inputs, out, radius_arcsec=1, memory_budget_bytes=4096)
     assert not out.exists()
+
+
+@pytest.mark.parametrize("dec", [0.0, 30.0], ids=["pairs", "no-pair"])
+@pytest.mark.parametrize("route", ["memory", "union", "id_join", "hats", "budget"])
+def test_a_wrong_filter_is_an_error_whether_or_not_a_pair_is_found(tmp_path, route, dec):
+    """It was checked on the pairs only, so a typing error gave an empty result."""
+    left = pl.DataFrame({"key": [1, 2], "ra": [10.0, 20.0], "dec": [0.0, 1.0]})
+    right = left.with_columns(pl.col("dec") + dec, pl.col("key") + int(dec))
+    condition, matcher = {"post_match_filter": "nope > 1"}, CrossMatch()
+    with pytest.raises(
+        OptionError, match=r"unable to find column \"nope\". The columns are: "
+    ) as e:
+        if route == "memory":
+            matcher.crossmatch(left, right, radius_arcsec=1, keep_rows="unmatched-1", **condition)
+        elif route == "union":
+            matcher.union_match([left, right], radius_arcsec=1, **condition)
+        elif route == "id_join":
+            keys = {"id_column_1": "key", "id_column_2": "key"}
+            matcher.crossmatch(left, right, id_join=True, **keys, **condition)
+        elif route == "hats":
+            write_frame(left, tmp_path / "a.hats")
+            write_frame(right, tmp_path / "b.hats")
+            matcher.crossmatch(
+                tmp_path / "a.hats", tmp_path / "b.hats", radius_arcsec=1, **condition
+            )
+        else:
+            left.write_parquet(tmp_path / "a.parquet")
+            right.write_parquet(tmp_path / "b.parquet")
+            matcher.crossmatch(
+                tmp_path / "a.parquet",
+                tmp_path / "b.parquet",
+                tmp_path / "out.parquet",
+                radius_arcsec=1,
+                memory_budget_bytes=10**7,
+                **condition,
+            )
+    assert "_row" not in str(e.value) and "valid columns" not in str(e.value)
+
+
+@pytest.mark.parametrize("dec", [0.0, 30.0], ids=["pairs", "no-pair"])
+@pytest.mark.parametrize(
+    "options, needs",
+    [
+        ({"probabilistic": True}, "probabilistic=True needs"),
+        ({"prior_columns": ["mag"]}, "prior_columns need"),
+        (
+            {"match_method": "likelihood-ratio", "lr_magnitude_column": "mag"},
+            "match_method='likelihood-ratio' needs",
+        ),
+    ],
+)
+def test_a_probability_needs_positional_errors_whether_or_not_a_pair_is_found(options, needs, dec):
+    left = pl.DataFrame({"ra": [10.0, 20.0], "dec": [0.0, 1.0], "mag": [15.0, 16.0]})
+    right = left.with_columns(pl.col("dec") + dec)
+    with pytest.raises(OptionError, match=f"^{needs} the positional errors of both catalogues"):
+        CrossMatch().crossmatch(left, right, radius_arcsec=1, **options)
