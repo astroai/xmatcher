@@ -403,6 +403,7 @@ def test_write_hats_collects_lazy_frame(tmp_path):
         ("busy.hats", None, "contains other files"),
         ("file.csv/out.csv", None, "is not writable"),
         ("out.csv", {"shape": pl.List(pl.Float64)}, "CSV cannot hold column 'shape'"),
+        ("out.csv", {"exposure": pl.Duration("us")}, "CSV cannot hold column 'exposure'"),
         ("out.fits", {"shape": pl.List(pl.Float64)}, "FITS cannot hold column 'shape'"),
         ("out.fits", {"α": pl.Float64}, "FITS cannot hold the column name 'α'"),
         ("out.parquet", {"id": pl.Int128}, "Column 'id' has type Int128"),

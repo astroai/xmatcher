@@ -178,7 +178,7 @@ def match_to_output(
             "A bounded-memory match requires output_file so results can be streamed without "
             "materialising the final table."
         )
-    out = Path(req.output_file).expanduser()
+    out = io_utils.output_path(req.output_file)
     if out.suffix.lower() not in _SUPPORTED_OUTPUT_SUFFIXES:
         raise CrossMatchError(
             f"Bounded-memory output supports .parquet, .csv and .hats only; got '{out.suffix}'."

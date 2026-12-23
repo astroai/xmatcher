@@ -2587,8 +2587,10 @@ def sync_catalogue(
     if src.access_method == "hats" and not _is_remote_hats(src):
         return stats  # already a local HATS catalogue
     if src.access_method not in ("hats", "tap"):
-        raise CrossMatchError(
-            f"Cannot sync access method '{src.access_method}'; only TAP and HATS are mirrorable."
+        what = "a local file" if src.is_local else f"read by {src.access_method}"
+        raise InputError(
+            f"'{src.name}' is {what}: only TAP tables and remote HATS trees can be mirrored.",
+            source=src.name,
         )
 
     min_free = storage.min_free_gib(min_free_gib, src.cache_config)

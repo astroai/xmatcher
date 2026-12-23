@@ -343,7 +343,10 @@ def setup_logging(verbose: int, *, reword: Callable[[str], str] = str) -> None:
 
 def bounded_float(low: float, high: float, *, low_open: bool = False) -> Callable[[str], float]:
     """Argparse type: a finite float in ``[low, high]`` (``(low, high]`` if *low_open*)."""
-    interval = f"{'(' if low_open else '['}{low:g}, {high:g}]"
+    if math.isinf(high):
+        wanted = f"a finite number {'above' if low_open else 'of at least'} {low:g}"
+    else:
+        wanted = f"a number in {'(' if low_open else '['}{low:g}, {high:g}]"
 
     def parse(raw: str) -> float:
         try:
@@ -352,7 +355,7 @@ def bounded_float(low: float, high: float, *, low_open: bool = False) -> Callabl
             raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
         too_low = value <= low if low_open else value < low
         if not math.isfinite(value) or too_low or value > high:
-            raise argparse.ArgumentTypeError(f"{raw!r} must be a finite number in {interval}")
+            raise argparse.ArgumentTypeError(f"{raw!r} must be {wanted}")
         return value
 
     return parse

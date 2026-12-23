@@ -537,6 +537,27 @@ def test_describe_accepts_explicit_identifiers(resolver, monkeypatch, capsys):
     assert "Catalogue: gaia_dr3_cds" in out
 
 
+def test_a_password_in_an_endpoint_is_not_shown(resolver, monkeypatch, capsys):
+    import xmatcher.resolver as resolver_module
+
+    tables = pl.DataFrame({"schema_name": ["s"], "table_name": ["t"], "description": [""]})
+    monkeypatch.setattr(cli, "discover_tables", lambda url, **_: tables)
+    for module in (cli, resolver_module):
+        monkeypatch.setattr(module, "get_table_schema", lambda url, table, **_: _schema(table))
+    url = "https://me:secret@example.org/tap"
+    for argv in (
+        ["discover", url],
+        ["discover", url, "--json"],
+        ["adopt", url, "s.t", "--dry-run"],
+        ["match", "s.t", "s.t", "--endpoint", url, "-r", "1", "--plan"],
+        ["match", "s.t", "s.t", "--endpoint", url, "-r", "1", "--plan", "--summary-json", "-"],
+    ):
+        main(argv)
+        captured = capsys.readouterr()
+        shown = captured.out + captured.err
+        assert "example.org/tap" in shown and "secret" not in shown, argv
+
+
 def _only_endpoints(monkeypatch, resolver, public: dict, archives: dict) -> None:
     monkeypatch.setattr(discovery, "_PUBLIC_TAP_ENDPOINTS", public)
     monkeypatch.setattr(resolver, "archives_config", archives)

@@ -231,7 +231,7 @@ def test_unknown_positional_error_units_fail_instead_of_assuming_arcsec():
 def test_unusable_position_errors_take_the_default_or_are_refused(invalid):
     from xmatcher.positions import _pos_covariance, _pos_sigma_arcsec
 
-    frame = pl.DataFrame({"rae": [invalid], "dee": [0.1], "rho": [0.0]})
+    frame = pl.DataFrame({"ra": [1.0], "dec": [2.0], "rae": [invalid], "dee": [0.1], "rho": [0.0]})
     source = _src(
         "bad-errors",
         ra_err_column="rae",
@@ -244,7 +244,7 @@ def test_unusable_position_errors_take_the_default_or_are_refused(invalid):
     np.testing.assert_allclose([variance_ra[0], variance_dec[0]], 0.01**2)
     without = dataclasses.replace(source, default_pos_error_arcsec=None)
     for read in (_pos_sigma_arcsec, _pos_covariance):
-        with pytest.raises(InputError, match="1 of 1 rows have no usable positional error"):
+        with pytest.raises(InputError, match="1 of 1 rows .* error in rae/dee .first at ra=1.0"):
             read(frame, without)
 
 
@@ -2533,8 +2533,8 @@ def test_nonfinite_coordinates_raise_clean_error(engine):
 
 
 def test_an_impossible_declination_is_an_error():
-    left = pl.DataFrame({"ra": [10.0], "dec": [95.0]})
-    with pytest.raises(CrossMatchError, match="out-of-range"):
+    left = pl.DataFrame({"ra": [None, 10.0], "dec": [1.0, 95.0]})
+    with pytest.raises(CrossMatchError, match="out-of-range .*first at row 1: RA 10.0, Dec 95.0"):
         sky_match(_src("a"), _src("b"), left.lazy(), left.lazy(), MatchSpec()).collect()
 
 

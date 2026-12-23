@@ -22,8 +22,6 @@ import importlib.util
 import logging
 import math
 import os
-import shutil
-import tempfile
 import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
@@ -154,7 +152,7 @@ def _check_ray_output(output_file: str | Path, engine: str) -> None:
             f"engine='{engine}' writes a HATS directory, not a {suffix} file: name the output "
             "'<name>.hats', then turn it into one file with `xmatcher convert`."
         )
-    if not str(output_file).startswith("vos:") and Path(output_file).expanduser().is_file():
+    if not str(output_file).startswith("vos:") and io_utils.output_path(output_file).is_file():
         raise InputError(
             f"Output '{output_file}' is a file, and engine='{engine}' writes a HATS directory: "
             "choose another output."
@@ -193,7 +191,7 @@ def _check_sources(
             )
     if output_file is None or str(output_file).startswith("vos:"):
         return
-    out = Path(output_file).expanduser()
+    out = io_utils.output_path(output_file)
     for number_, src in enumerate(sources, start=1):
         if src.path is not None and out.exists() and src.path.exists() and out.samefile(src.path):
             raise OptionError(
@@ -786,8 +784,6 @@ class CrossMatch:
         self.stilts_java_opts = java_opts or stilts_config.get("java_opts")
         self.stilts_tmpdir = tmpdir or stilts_config.get("tmpdir")
         self.last_spill_stats: dict[str, int] | None = None
-        self.last_ray_union_plan: Any = None
-        self.last_ray_anchor_plan: Any = None
         logger.info("CrossMatch initialised from %s", self.catalogues.config_file)
 
     def _auth_session(self, src: CatalogueSource) -> Any | None:
@@ -1557,36 +1553,14 @@ class CrossMatch:
         min_free = min_free_gib(params.get("min_free_gib"), cache_cfg)
         # Fail-fast headroom: a multi-day run must not die at 95% into a full disk.
         assert_headroom(cache_root, min_free, f"cache root '{cache_root}'")
-        # A vos: output has no POSIX path: the engine writes a local staging
-        # dir (any existing remote tree is pulled back first, so resume and
-        # reruns continue where they left off) and the tree is uploaded on
-        # success.
         out_text = os.path.expanduser(str(output_file))
-        vos_out = out_text.startswith("vos:")
-        if vos_out:
-            from .mirror import _copy_tree_files
-            from .storage import LocalStorage, open_storage
+        staged = None
+        if out_text.startswith("vos:"):
+            from .vos_output import StagedTree  # noqa: PLC0415
 
-            vos_root, _, _name = out_text.rpartition("/")
-            if not vos_root or not _name:
-                raise CrossMatchError(
-                    f"Invalid vos: output '{output_file}' (need a container and a name)."
-                )
-            vos_storage = open_storage(vos_root)
-            # Ray workers write the staged tree, so it must sit where they
-            # read their inputs (the shared cache root), never in the
-            # driver's own TMPDIR, which other pods cannot see.
-            staging_parent = Path(cache_root) / ".vos-staging"
-            staging_parent.mkdir(parents=True, exist_ok=True)
-            staging = Path(tempfile.mkdtemp(prefix="xmatcher-union-vos-", dir=staging_parent))
-            out_dir = staging / _name
-            if vos_storage.list(""):
-                try:
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    _copy_tree_files(vos_storage, LocalStorage(str(staging)), "")
-                    logger.info("staged existing vos: output from %s to %s", vos_root, out_dir)
-                except Exception as exc:  # noqa: BLE001 - best-effort pre-stage
-                    logger.warning("could not pre-stage existing vos: output: %s", exc)
+            staged = StagedTree(out_text, cache_root)
+            staged.fetch()
+            out_dir = staged.path
             engine_output = str(out_dir)
         else:
             out_dir = Path(out_text)
@@ -1662,16 +1636,13 @@ class CrossMatch:
                     require_motion=bool(params.get("require_motion")),
                     task_memory_scale=params.get("task_memory_scale"),
                 )
-                self.last_ray_union_plan = ray_union.last_plan()  # for tests / doctor
-                if vos_out:
-                    _copy_tree_files(LocalStorage(str(staging)), vos_storage, "")
-                    logger.info("uploaded union output to %s", out_text)
-                    _append_run("vos_uploaded", output=out_text)
-                    shutil.rmtree(staging, ignore_errors=True)
                 _append_run("done", attempt=attempt)
+                if staged is not None:
+                    staged.upload()
                 return None
             except Exception as exc:  # noqa: BLE001
-                if attempt > retries:
+                # A wrong option or input fails again however often it is tried.
+                if attempt > retries or isinstance(exc, (OptionError, InputError)):
                     _append_run("failed", attempt=attempt, error=str(exc))
                     raise
                 delay = min(10.0 * 2 ** (attempt - 1), 300.0)
@@ -1707,8 +1678,8 @@ class CrossMatch:
         match_method = features["match_method"]
         if str(output_file).startswith("vos:"):
             raise OptionError(
-                "engine='ray-anchor' currently writes a local HATS directory; "
-                "stage it to VOSpace with `xmatcher sync` afterwards."
+                "engine='ray-anchor' writes a local HATS directory: name one, then copy it to "
+                "VOSpace, e.g. with vcp."
             )
 
         from . import ray_anchor, ray_cluster
@@ -1757,7 +1728,7 @@ class CrossMatch:
         workers = int(sync_workers if sync_workers is not None else DEFAULT_SYNC_WORKERS)
         min_free = min_free_gib(params.get("min_free_gib"), cache_cfg)
         assert_headroom(cache_root, min_free, f"cache root '{cache_root}'")
-        out_dir = Path(output_file).expanduser()
+        out_dir = io_utils.output_path(output_file)
         assert_writable(out_dir, "output directory", cache_cfg)
         out_dir.mkdir(parents=True, exist_ok=True)
         assert_headroom(str(out_dir.parent), min_free, f"output directory '{out_dir.parent}'")
@@ -1793,7 +1764,6 @@ class CrossMatch:
             read_threads=params.get("read_threads"),
             task_memory_scale=params.get("task_memory_scale"),
         )
-        self.last_ray_anchor_plan = ray_anchor.last_plan()
 
     def _multi_match_impl(
         self,
@@ -2374,7 +2344,7 @@ class CrossMatch:
             "tmpdir": self.stilts_tmpdir,
         }
 
-    def match_route(self, req: MatchRequest, src1: CatalogueSource, src2: CatalogueSource) -> str:
+    def _match_route(self, req: MatchRequest, src1: CatalogueSource, src2: CatalogueSource) -> str:
         """The path :meth:`crossmatch_request` takes for ``req`` on the resolved sources.
 
         ``"spill"`` (bounded-memory local match), ``"hats-native"``,

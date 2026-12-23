@@ -814,7 +814,7 @@ def _output_frame(output_file: str) -> pl.LazyFrame | None:
     """The written output, read lazily (``None`` when it is not a local file or tree)."""
     from .. import io_utils  # noqa: PLC0415 - keeps --help light
 
-    path = Path(output_file).expanduser()
+    path = io_utils.output_path(output_file)
     if path.is_dir() and io_utils.is_hats_dir(path):
         from ..hats_export import scan_hats  # noqa: PLC0415
 
@@ -843,7 +843,9 @@ def _print_csv(frame: pl.DataFrame) -> None:
 def _output_exists(output_file: str) -> bool:
     """Whether a file, a tree or a VOSpace node stands at ``output_file``."""
     if not output_file.startswith("vos:"):
-        return Path(output_file).expanduser().exists()
+        from ..io_utils import output_path  # noqa: PLC0415 - keeps --help light
+
+        return output_path(output_file).exists()
     from ..storage import open_storage  # noqa: PLC0415 - keeps --help light
 
     root, _, name = output_file.rstrip("/").rpartition("/")
@@ -852,9 +854,9 @@ def _output_exists(output_file: str) -> bool:
 
 def _output_rows(output_file: str) -> int | None:
     """The rows of the written output (``None`` when it is not a local file or tree)."""
-    from ..io_utils import count_rows  # noqa: PLC0415 - keeps --help light
+    from ..io_utils import count_rows, output_path  # noqa: PLC0415 - keeps --help light
 
-    path = Path(output_file).expanduser()
+    path = output_path(output_file)
     return count_rows(path) if path.exists() else None
 
 

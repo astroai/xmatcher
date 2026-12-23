@@ -1657,3 +1657,9 @@ def test_a_sync_honours_the_configured_free_space_and_a_home_relative_root(tmp_p
     copy = mirror.ensure_mirrored(src, cache_root="~/cache", min_free_gib=0)
     assert copy.hats_cache_root == str(tmp_path / "home" / "cache")
     assert not (tmp_path / "~").exists()
+
+
+def test_a_local_file_has_nothing_to_mirror(tmp_path):
+    source = CatalogueSource(name="mine", is_local=True, path=tmp_path / "mine.csv")
+    with pytest.raises(InputError, match="'mine' is a local file: only TAP tables and remote HATS"):
+        mirror.sync_catalogue(source, cache_root=str(tmp_path / "cache"))

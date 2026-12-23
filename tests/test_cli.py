@@ -355,7 +355,7 @@ def test_catalogue_options_are_python_keywords_for_any_catalogue():
         (["--columns-3", "x"], "there is no catalogue 3"),
         (["--epoch-1", "soon"], "argument --epoch-1: invalid float value: 'soon'"),
         (["--epoch-1", "nan"], "'nan' must be a finite number"),
-        (["--default-pos-error-arcsec-2", "-1"], "'-1' must be a finite number in [0, inf]"),
+        (["--default-pos-error-arcsec-2", "-1"], "'-1' must be a finite number of at least 0"),
         (["--ra-column-1"], "expected one argument"),
         (["--ra-column-1", "--dec-column-1", "DE"], "--ra-column-1: expected one argument"),
         (["--ra-column", "RA"], "--ra-column needs the number of its catalogue: --ra-column-1"),
@@ -1057,6 +1057,13 @@ def test_cli_doctor_raid_dec_rename_returns_one(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "ra_column" in out
     assert "nsc_noao" in out  # the renamed catalogue
+
+
+def test_cli_doctor_reports_another_epoch_as_outdated(tmp_path, capsys):
+    """A position is moved from its epoch, so an old value changes the matches."""
+    body = _BUNDLED_TEXT.replace("    epoch: 2015.5\n", "    epoch: 2000.0\n", 1)
+    assert main(["doctor", "--config", _write_doctor_fixture(tmp_path, body)]) == 1
+    assert "nsc_noao.epoch" in capsys.readouterr().out
 
 
 def test_cli_doctor_alias_redirect_returns_one(tmp_path, capsys):

@@ -334,6 +334,11 @@ def require_used_options(spec: MatchSpec, *, id_join: bool = False) -> None:
                 + " and ".join(f"match_method={m!r}" for m in matchers)
                 + "."
             )
+    if spec.require_motion and spec.target_epoch is None and not spec.pairwise_epochs:
+        raise OptionError(
+            "require_motion refuses rows that cannot be moved, and nothing is moved without "
+            "target_epoch or pairwise_epochs."
+        )
     if spec.extra_distance_columns and spec.matches == "all":
         raise OptionError(
             "extra_distance_columns ranks the candidates of a source, and matches='all' keeps them "
@@ -1984,7 +1989,10 @@ def _positioned(
         positions["ra"].alias(src.ra_column), positions["dec"].alias(src.dec_column)
     )
     require_finite_coordinates(
-        positions["ra"].to_numpy(), positions["dec"].to_numpy(), label=f"catalogue '{src.name}'"
+        positions["ra"].to_numpy(),
+        positions["dec"].to_numpy(),
+        label=f"catalogue '{src.name}'",
+        rows=rows,
     )
     if spec.target_epoch is None:
         return frame, rows, src

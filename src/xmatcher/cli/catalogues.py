@@ -20,7 +20,7 @@ from ..discovery import (
     tap_endpoints,
 )
 from ..exceptions import ConfigError, CrossMatchError, InputError
-from ..tap import deadline
+from ..tap import deadline, shown_url
 from ..user_config import append_catalogue_to_user_config, format_catalogue_yaml, user_config_path
 from .common import (
     EXIT_FAILURE,
@@ -80,10 +80,10 @@ Examples:
 _ADOPT_EXAMPLES = """\
 Examples:
   # Probe VizieR and append to ~/.config/xmatcher/xmatcher.yaml
-  xmatcher adopt vizier II/349/ps1 --name ps1
+  xmatcher adopt vizier II/349/ps1 --name my_ps1
 
   # Preview the YAML without writing
-  xmatcher adopt noirlab catwise2020.main --name catwise --dry-run
+  xmatcher adopt noirlab catwise2020.main --name my_catwise --dry-run
 
   # Any TAP service: a configured archive name or a full URL
   xmatcher adopt https://ws.cadc-ccda.hia-iha.nrc-cnrc.gc.ca/tap cfht.megapipe --dry-run
@@ -613,8 +613,11 @@ def _describe_source(source: CatalogueSource, identifier: str, console: Console)
     if source.archive:
         kv("Archive", source.archive)
     if source.tap_url:
-        kv("Endpoint", source.tap_url)
-    kv("Table" if source.access_method != "hats" else "Location", source.access_identifier or "?")
+        kv("Endpoint", shown_url(source.tap_url))
+    kv(
+        "Table" if source.access_method != "hats" else "Location",
+        shown_url(source.access_identifier) or "?",
+    )
     kv("RA column", source.ra_column or "—")
     kv("Dec column", source.dec_column or "—")
     kv("ID column", source.id_column or "—")
@@ -789,10 +792,10 @@ def _archive_for(
     if name in resolver.archives_config:
         raise ConfigError(
             f"Archive '{name}' is already configured for another service; add an archive "
-            f"for {tap.url} to your xmatcher.yaml and adopt with its name."
+            f"for {shown_url(tap.url)} to your xmatcher.yaml and adopt with its name."
         )
     body = {
-        "description": tap.description or f"TAP service at {tap.url}",
+        "description": tap.description or f"TAP service at {shown_url(tap.url)}",
         tap.service_id: {
             "access_url": tap.url,
             "access_method": "tap",
@@ -815,7 +818,7 @@ def handle_discover(
         return EXIT_FAILURE
     tap, auth_session = opened
     if not as_json:
-        console.info(f"Endpoint: {console.cyan(tap.url)}")
+        console.info(f"Endpoint: {console.cyan(shown_url(tap.url))}")
 
     if schema_table:
         try:
@@ -839,8 +842,8 @@ def handle_discover(
             snippet_error = str(exc)
         if as_json:
             payload = {
-                "endpoint": endpoint,
-                "url": tap.url,
+                "endpoint": shown_url(endpoint),
+                "url": shown_url(tap.url),
                 "archive": tap.archive,
                 "table": schema_table,
                 "access_identifier": schema["access_identifier"],
@@ -869,17 +872,18 @@ def handle_discover(
         if snippet_error is not None:
             console.hint(f"No YAML snippet: {snippet_error}")
         else:
-            tip = f"# ─── Suggested entry (or: xmatcher adopt {endpoint} {schema_table}) ───"
+            tip = f"# ─── Suggested entry (or: xmatcher adopt {shown_url(endpoint)} {schema_table}) ───"
             sys.stdout.write(f"\n{console.dim(tip)}\n")
             sys.stdout.write(format_catalogue_yaml(short_name, entry))
         console.hint(
-            f"Tip: `xmatcher adopt {endpoint} {schema_table}` writes this into {user_config_path()}."
+            f"Tip: `xmatcher adopt {shown_url(endpoint)} {schema_table}` writes this into {user_config_path()}."
         )
         return 0
 
     try:
         with Progress(
-            f"Discovering tables on {endpoint} …", enabled=console.enabled and not as_json
+            f"Discovering tables on {shown_url(endpoint)} …",
+            enabled=console.enabled and not as_json,
         ):
             tables = discover_tables(tap.url, auth_session=auth_session)
     except Exception as exc:
@@ -887,7 +891,12 @@ def handle_discover(
         return 1
     records = _table_records(tables)
     if as_json:
-        payload = {"endpoint": endpoint, "url": tap.url, "archive": tap.archive, "tables": records}
+        payload = {
+            "endpoint": shown_url(endpoint),
+            "url": shown_url(tap.url),
+            "archive": tap.archive,
+            "tables": records,
+        }
         sys.stdout.write(json.dumps(payload, indent=2) + "\n")
         return 0 if records else 1
     if not records:
@@ -895,8 +904,12 @@ def handle_discover(
         return 1
     console.info(f"\n{console.bold(str(len(records)))} table(s) on this endpoint:\n")
     _write_tables(records, name_width=45, desc_width=80)
-    console.hint(f"Tip: use 'xmatcher discover {endpoint} --schema <table>' for column details.")
-    console.hint(f"     or 'xmatcher adopt {endpoint} <table>' to save a user-config entry.")
+    console.hint(
+        f"Tip: use 'xmatcher discover {shown_url(endpoint)} --schema <table>' for column details."
+    )
+    console.hint(
+        f"     or 'xmatcher adopt {shown_url(endpoint)} <table>' to save a user-config entry."
+    )
     return 0
 
 
@@ -970,7 +983,7 @@ def handle_adopt(
         return EXIT_FAILURE
     tap, auth_session = opened
 
-    console.info(f"Probing {console.cyan(table)} on {console.cyan(tap.url)} …")
+    console.info(f"Probing {console.cyan(table)} on {console.cyan(shown_url(tap.url))} …")
     try:
         with Progress(f"Fetching schema for '{table}' …", enabled=console.enabled):
             schema = get_table_schema(tap.url, table, auth_session=auth_session)
@@ -978,7 +991,7 @@ def handle_adopt(
         console.error(f"Failed to query schema for '{table}': {exc}")
         return 1
     if schema["columns_count"] == 0:
-        console.error(f"Table '{table}' not found or has no columns on '{endpoint}'.")
+        console.error(f"Table '{table}' not found or has no columns on '{shown_url(endpoint)}'.")
         return 1
 
     try:
@@ -993,7 +1006,7 @@ def handle_adopt(
         console.info(f"Dry run — would write to {user_config_path()}:\n")
         sys.stdout.write(snippet)
         if new_archive is not None:
-            sys.stdout.write(f"  # adds archive: {archive_name} -> {tap.url}\n")
+            sys.stdout.write(f"  # adds archive: {archive_name} -> {shown_url(tap.url)}\n")
         if alias:
             sys.stdout.write(f"  # alias: {alias.lower()} -> {name}\n")
         return 0
@@ -1011,7 +1024,7 @@ def handle_adopt(
 
     console.info(f"Adopted {console.bold(name)} → {path}")
     if new_archive is not None:
-        console.info(f"Archive {console.cyan(archive_name)} → {tap.url}")
+        console.info(f"Archive {console.cyan(archive_name)} → {shown_url(tap.url)}")
     if alias:
         console.info(f"Alias {console.cyan(alias.lower())} → {name}")
     console.hint(f"Try: xmatcher describe {alias or name}")

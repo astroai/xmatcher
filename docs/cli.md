@@ -100,7 +100,7 @@ xmatcher match CATALOGUE1 CATALOGUE2 [CATALOGUE ...] [options]
 
 - `catalogues`: two or more catalogue specifications:
   - Local files: `.parquet`, `.csv`, `.tsv`, `.tab`, `.fits`, `.fit`, `.fts`;
-    CSV and FITS files may be gzip-compressed (`.csv.gz`, `.fits.gz`).
+    CSV and FITS files may be gzip-compressed (`.csv.gz`, `.tsv.gz`, `.fits.gz`).
   - HATS directories: path to a local HATS tree or collection.
   - Configured catalogue names or aliases, matched case-insensitively: `gaia`,
     `allwise`, `twomass`, `des_dr2`, `ps1`, etc. (`xmatcher list --aliases`).
@@ -800,12 +800,15 @@ xmatcher completion {bash,zsh,fish}
 eval "$(xmatcher completion bash)"
 
 # Bash, loaded at login:
+mkdir -p ~/.local/share/bash-completion/completions
 xmatcher completion bash > ~/.local/share/bash-completion/completions/xmatcher
 
 # Zsh (a directory on $fpath):
+mkdir -p "${ZDOTDIR:-$HOME}/.zsh/completions"
 xmatcher completion zsh > "${ZDOTDIR:-$HOME}/.zsh/completions/_xmatcher"
 
 # Fish:
+mkdir -p ~/.config/fish/completions
 xmatcher completion fish > ~/.config/fish/completions/xmatcher.fish
 ```
 

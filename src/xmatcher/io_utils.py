@@ -113,6 +113,16 @@ def parquet_schema(path: str | Path) -> pl.Schema:
     return pl.scan_parquet(path, glob=False).collect_schema()
 
 
+def output_path(path: str | Path) -> Path:
+    """The local path an output named ``path`` is written to, ``~`` expanded.
+
+    Its directories are resolved: ``new/../cat.csv`` names an existing
+    ``cat.csv`` as soon as the directory ``new`` is made for it.
+    """
+    out = Path(path).expanduser()
+    return out.parent.resolve() / out.name
+
+
 def check_output(path: str | Path, schema: pl.Schema | None = None) -> None:
     """Raise :class:`InputError` when a result cannot be written to ``path``.
 
@@ -134,7 +144,7 @@ def check_output(path: str | Path, schema: pl.Schema | None = None) -> None:
             raise InputError(problem)
     if str(path).startswith("vos:"):
         return
-    out = Path(path).expanduser()
+    out = output_path(path)
     assert_writable(out, "output")
     if fmt == "hats":
         _replaceable_hats(out)
@@ -830,7 +840,7 @@ def write_frame(
             epoch=epoch,
         )
         return
-    out = Path(output_file).expanduser()
+    out = output_path(output_file)
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
         if out.suffix.lower() == ".hats":

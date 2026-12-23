@@ -24,7 +24,7 @@ this order; the first form that applies wins:
 | Remote HATS URI | `https://…`, `vos:…`, `s3://…`, `hf://datasets/…` | Same as `hats:<url>`. |
 | Local path | `/data/survey.hats`, `targets.parquet` | A local HATS directory, or a local file. A missing path that starts with `/`, `./`, `../` or `~`, or has a catalogue suffix, is an error. |
 | Curated table id | `II/349/ps1`, `nsc_dr2.object` | The curated entry whose `access_identifier` or `table_name` matches. |
-| Other table id | `I/350/gaiaedr3`, `ls_dr9.tractor` | Described from TAP_SCHEMA on the endpoint guessed from the id form, else the `endpoint` override or `CatalogueResolver(endpoint=...)` (`CrossMatch(endpoint=...)`). |
+| Other table id | `I/350/gaiaedr3`, `ls_dr9.tractor` | Described from TAP_SCHEMA on the `endpoint` given with the match or to `CatalogueResolver(endpoint=...)` (`CrossMatch(endpoint=...)`), else on the endpoint guessed from the id form. |
 
 Bare names and aliases are matched case-insensitively. Because a bare name
 is checked before the filesystem, a local file whose name equals a

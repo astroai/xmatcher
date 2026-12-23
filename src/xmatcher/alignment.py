@@ -735,7 +735,10 @@ def _require_epoch_covariance(rows: pl.DataFrame, src: CatalogueSource) -> None:
     covariance = _astrometric_covariance_mas(rows, src)
     if covariance is None:
         raise CrossMatchError(
-            f"'{src.name}' needs measured astrometric covariance for target-epoch scaled-positional-errors."
+            f"'{src.name}' declares no astrometric covariance (astrometric_covariance_columns), "
+            "which match_method='scaled-positional-errors' needs at target_epoch. "
+            "match_method='error-ellipse' moves the positional errors without it; for Gaia, the "
+            "catalogues gaia_esa and gaia_noirlab have the covariance."
         )
     _, valid_physical, valid_angular = covariance
     complete = np.zeros(rows.height, dtype=bool)

@@ -66,7 +66,7 @@ from .hats_properties import (
 )
 from .healpix import HEALPIX29, healpix29, wrapped_ra
 from .inputs import check_units
-from .io_utils import FITS_SUFFIXES, file_suffix, fits_units
+from .io_utils import FITS_SUFFIXES, file_suffix, fits_units, output_path
 from .sources import CatalogueSource
 
 logger = logging.getLogger(__name__)
@@ -377,6 +377,7 @@ def format_problem(fmt: str, schema: pa.Schema) -> str | None:
             or pa.types.is_binary(t)
             or pa.types.is_large_binary(t)
             or pa.types.is_binary_view(t)
+            or pa.types.is_duration(t)
         ):
             return (
                 f"CSV cannot hold column {field.name!r} of type {field.type}; drop the column "
@@ -1001,7 +1002,7 @@ def convert(
             raise OptionError(
                 f"epoch must be a Julian year in {first:g}-{last:g}, such as 2016.0; got {epoch!r}."
             )
-    src_p, dst_p = Path(src).expanduser(), Path(dst).expanduser()
+    src_p, dst_p = Path(src).expanduser(), output_path(dst)
     if not src_p.exists():
         raise InputError(f"Input '{src}' does not exist.")
     src_fmt = detect_format(src_p)

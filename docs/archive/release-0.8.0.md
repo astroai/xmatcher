@@ -81,7 +81,7 @@ It breaks code written for 0.7: see [Upgrading](#upgrading-from-07).
 - `likelihood-ratio` and the N-way association give approximate probabilities
   to sources that compete for the same counterparts, and a few very crowded
   N-way fields stop with "did not settle"
-  ([details](../algorithms.md#a-sutherland--saunders-1992-likelihood-ratio-match_methodlikelihood-ratio)).
+  ([details](https://github.com/astroai/xmatcher/blob/v0.8.0/docs/algorithms.md#a-sutherland--saunders-1992-likelihood-ratio-match_methodlikelihood-ratio)).
   Isolated sources are exact. The computation is torchsky's.
 - N-way associations and likelihood ratios run in memory. For catalogues larger
   than that, use a positional method with `memory_budget_bytes` or `ray-union`.

@@ -27,11 +27,11 @@ inputs (TAP tables or remote HATS trees) are mirrored into the HATS cache
 output path (`-o`) is required and must be a local directory that does not
 overlap any input.
 
-For a large survey list, use a shell variable:
+For a large survey list, use a shell array (bash or zsh):
 
 ```bash
-SURVEYS="sdss_hats ps1_hats catwise_hats vhs_hats galex_hats splus_hats"
-xmatcher match gaia_hats $SURVEYS --engine ray-anchor -r 1.5 \
+SURVEYS=(sdss_hats ps1_hats catwise_hats vhs_hats galex_hats splus_hats)
+xmatcher match gaia_hats "${SURVEYS[@]}" --engine ray-anchor -r 1.5 \
   -o gaia_master.hats
 ```
 
@@ -306,8 +306,8 @@ including why SDSS DR16 is the photometry source, are in
   `--post-match-filter`, `--extra-distance-columns`, `--diagnostics`,
   `--pairwise-epochs`, `--columns-1`/`--columns-2`, `--memory-budget-bytes`,
   `--pm-prior`, and a region (`--cone-ra-deg`/`--cone-dec-deg`/`--cone-radius-deg`).
-- The output is a local HATS directory; a `vos:` output is refused (stage it
-  with `xmatcher sync` afterwards).
+- The output is a local HATS directory; a `vos:` output is refused (copy
+  the directory to VOSpace afterwards, e.g. with `vcp`).
 - Planning stops with an actionable error when one anchor partition would
   hold more than `--task-rows` rows at once (its anchor rows plus the largest
   survey's candidates, since surveys are matched one at a time) or when its

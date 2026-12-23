@@ -101,6 +101,7 @@ if TYPE_CHECKING:
     from .crossmatch import CrossMatch
     from .epoch_window import epoch_candidates
     from .exceptions import (
+        ArchiveUnreachableError,
         ConfigError,
         CrossMatchError,
         InputError,

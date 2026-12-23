@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..exceptions import InputError, OptionError, UnknownOptionError
+from ..tap import shown_url
 from .common import Console
 
 if TYPE_CHECKING:
@@ -123,7 +124,7 @@ def _route(
     if engine in ("ray-union", "ray-anchor"):
         return engine
     if op == "crossmatch":
-        return cm.match_route(req, sources[0], sources[1])
+        return cm._match_route(req, sources[0], sources[1])
     if op == "union_match" and capabilities.remote_union(sources, params):
         return "ray-union"
     if (
@@ -160,7 +161,7 @@ def build_plan(
         _region_needed,
         _side_overrides,
     )
-    from ..io_utils import check_output  # noqa: PLC0415
+    from ..io_utils import check_output, output_path  # noqa: PLC0415
     from ..matchers import match_columns  # noqa: PLC0415
     from ..out_of_core import preflight_request, projected_input_bytes  # noqa: PLC0415
     from ..request import MatchRequest, SideOverrides, check_match_params  # noqa: PLC0415
@@ -221,8 +222,10 @@ def build_plan(
                 "input": cat,
                 "name": src.name,
                 "kind": _kind(src),
-                "location": str(src.path) if src.path is not None else src.access_identifier,
-                "tap_url": src.tap_url,
+                "location": str(src.path)
+                if src.path is not None
+                else shown_url(src.access_identifier),
+                "tap_url": shown_url(src.tap_url) or None,
                 "ra_column": src.ra_column,
                 "dec_column": src.dec_column,
                 "id_column": id_column,
@@ -247,7 +250,7 @@ def build_plan(
         "exists": (
             None
             if (output_file or "").startswith("vos:")
-            else bool(output_file) and Path(str(output_file)).expanduser().exists()
+            else bool(output_file) and output_path(str(output_file)).exists()
         ),
         "columns": columns,
         "columns_note": note,

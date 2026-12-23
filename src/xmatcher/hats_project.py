@@ -36,7 +36,7 @@ from .hats_properties import (
     write_text_atomic,
 )
 from .healpix import HEALPIX29, ORDER29
-from .io_utils import is_hats_dir, parquet_schema, select_columns
+from .io_utils import is_hats_dir, output_path, parquet_schema, select_columns
 from .ray_union import (
     _atomic_write_parquet,
     _catalogue_root,
@@ -326,7 +326,7 @@ def project_hats(
             f"it first: xmatcher convert {source.path or source.name} OUT.hats "
             f"[--columns {','.join(columns)}]"
         )
-    out = Path(output).expanduser()
+    out = output_path(output)
     assert_writable(out, "project-hats output")
     # A verified read-only community/local copy is projected in place.
     source = resolve_in_place(source, cache_root=cache_root) or source

@@ -70,9 +70,8 @@ def _positional_error_arrays(
         if default is None:
             raise InputError(
                 f"'{src.name}': {int(bad.sum())} of {bad.size} rows have no usable positional "
-                f"error in {src.ra_err_column}/{src.dec_err_column} (first at row "
-                f"{int(np.flatnonzero(bad)[0])}). Set default_pos_error_arcsec for them, or "
-                "remove them.",
+                f"error in {src.ra_err_column}/{src.dec_err_column} (first {_at(df, src, bad)}). "
+                "Set default_pos_error_arcsec for them, or remove them.",
                 source=src.name,
             )
         logger.info(
@@ -84,6 +83,14 @@ def _positional_error_arrays(
         )
         ra_err[bad] = dec_err[bad] = default
     return ra_err, dec_err, bad
+
+
+def _at(df: pl.DataFrame, src: CatalogueSource, bad: np.ndarray) -> str:
+    """The position of the first ``bad`` row: ``df`` may be a part of the catalogue."""
+    first = df[int(np.flatnonzero(bad)[0])]
+    return (
+        f"at {src.ra_column}={first[src.ra_column][0]}, {src.dec_column}={first[src.dec_column][0]}"
+    )
 
 
 def _default_pos_error(src: CatalogueSource) -> float | None:
@@ -127,8 +134,7 @@ def _pos_sigma_arcsec(df: pl.DataFrame, src: CatalogueSource) -> np.ndarray | No
         if bad.any():
             raise CrossMatchError(
                 f"Catalogue '{src.name}' has {int(bad.sum())} of {sigma.size} rows with a "
-                f"non-finite or negative positional uncertainty (first at row "
-                f"{int(np.flatnonzero(bad)[0])})."
+                f"non-finite or negative positional uncertainty (first {_at(df, src, bad)})."
             )
     return sigma
 

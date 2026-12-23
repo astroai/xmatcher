@@ -1231,6 +1231,10 @@ run whose largest reservation no worker can hold stops before any task starts.
 final summary (`qa`: rows by `_src_cats`, matched rows, and how many sources
 have several rows, `ambiguous_centre_rows`).
 
+Ray workers write files, so a `vos:` output is built in the shared cache
+(`.vos-staging`) and copied to VOSpace when it is complete. A failed run leaves
+its finished chunks there, and the same command continues from them.
+
 Resume state records the matching options and input partitions. A rerun with
 the same fingerprint reuses completed chunks, including empty ones. Use a
 different output directory to keep the previous result when inputs or matching

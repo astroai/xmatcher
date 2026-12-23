@@ -1089,7 +1089,7 @@ def test_match_route_names_the_path_the_match_takes(cm, monkeypatch, tmp_path):
         req = MatchRequest.from_params(cat1, cat2, **params)
         src1 = cm.catalogues.resolve_source(req.cat1, req.side1.as_dict())
         src2 = cm.catalogues.resolve_source(req.cat2, req.side2.as_dict())
-        assert cm.match_route(req, src1, src2) == expected, (cat1, cat2, params)
+        assert cm._match_route(req, src1, src2) == expected, (cat1, cat2, params)
         taken.clear()
         cm.crossmatch_request(req)
         assert taken[0] == expected, (cat1, cat2, params, taken)

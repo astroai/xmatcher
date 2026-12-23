@@ -88,11 +88,14 @@ def summarize_match(
     :data:`CHANCE_THRESHOLD`.
     """
     lf = _frame(result)
-    columns = set(lf.collect_schema().names())
+    schema = lf.collect_schema()
+    columns = set(schema.names())
     if "sep_arcsec" not in columns:
         raise InputError(
             "The result has no sep_arcsec column: qa-match checks the matches of two catalogues."
         )
+    if not (schema["sep_arcsec"].is_numeric() or schema["sep_arcsec"] == pl.Null):
+        raise InputError(f"The column sep_arcsec holds no numbers: it is {schema['sep_arcsec']}.")
     sep = pl.col("sep_arcsec").cast(pl.Float64)
     paired = sep.is_not_null()
     aggregates = [

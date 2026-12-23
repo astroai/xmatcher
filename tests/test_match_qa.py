@@ -95,6 +95,11 @@ def test_qa_match_command(tmp_path, capsys):
     assert main(["qa-match", str(tmp_path / "missing.parquet")]) == 2
 
 
+def test_separations_that_are_text_are_an_input_error():
+    with pytest.raises(InputError, match="sep_arcsec holds no numbers: it is String"):
+        summarize_match(pl.DataFrame({"sep_arcsec": ["0.1", "x"]}))
+
+
 @pytest.mark.parametrize("suffix", ["parquet", "csv", "fits", "hats"])
 @pytest.mark.parametrize(
     "keep_rows, fraction",
