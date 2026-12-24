@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import io
 import threading
 import urllib.parse
 from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import polars as pl
@@ -44,11 +45,14 @@ class _S3Handler(BaseHTTPRequestHandler):
         objects: dict[str, bytes] | None = None,
         forbidden: tuple[str, ...] = (),
         page_size: int = 1000,
+        unsized: dict[str, bytes] | None = None,
         **kwargs,
     ) -> None:
         self.objects = dict(objects or {})
         self.forbidden = set(forbidden)
         self.page_size = page_size
+        # GET bodies sent without Content-Length (read to connection close).
+        self.unsized = dict(unsized or {})
         super().__init__(*args, **kwargs)
 
     def log_message(self, *args) -> None:  # keep pytest output clean
@@ -85,6 +89,12 @@ class _S3Handler(BaseHTTPRequestHandler):
             return
         if key in self.forbidden:
             self._send(403)
+        elif key in self.unsized:
+            self.send_response(200)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(self.unsized[key])
+            self.close_connection = True
         elif key in self.objects:
             self._send(200, self.objects[key])
         else:
@@ -137,10 +147,11 @@ def fake_s3(
     *,
     forbidden: tuple[str, ...] = (),
     page_size: int = 1000,
+    unsized: dict[str, bytes] | None = None,
 ) -> Iterator[str]:
     """Serve ``objects`` as an S3-compatible endpoint; yield its base URL."""
     handler = functools.partial(
-        _S3Handler, objects=objects, forbidden=forbidden, page_size=page_size
+        _S3Handler, objects=objects, forbidden=forbidden, page_size=page_size, unsized=unsized
     )
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -328,6 +339,34 @@ def test_s3_tree_root_is_returned_unchanged(monkeypatch) -> None:
         )
 
 
+def test_s3_missing_bucket_is_named(tmp_path: Path) -> None:
+    """A private exception that held only the request URL reached the caller."""
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", 0), functools.partial(SimpleHTTPRequestHandler, directory=str(tmp_path))
+    )
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        remote = S3Remote("s3://typo/cat", endpoint=f"http://127.0.0.1:{server.server_port}")
+        for listing in (remote.list, remote.index):
+            with pytest.raises(FileNotFoundError, match="no S3 bucket 'typo'"):
+                listing()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("root", ["s3://catalogue/hats/cat", "hf://datasets/owner/name/cat"])
+def test_a_server_that_does_not_answer_leaves_the_url(monkeypatch, caplog, root: str) -> None:
+    """A mirrored s3:// or hf:// tree could not be matched offline, unlike an http one."""
+    from xmatcher import http_retry
+
+    monkeypatch.setattr(http_retry.time, "sleep", lambda _s: None)
+    for variable in ("XMATCHER_S3_ENDPOINT", "XMATCHER_HF_ENDPOINT"):
+        monkeypatch.setenv(variable, "http://127.0.0.1:9")
+    assert mirror.resolve_hats_tree_root(root) == root
+    assert f"Could not look into {root}" in caplog.text
+
+
 # --------------------------------------------------------------------------- #
 # end-to-end mirror
 # --------------------------------------------------------------------------- #
@@ -413,3 +452,134 @@ def test_transient_server_errors_are_retried(monkeypatch, code: int) -> None:
     remote = S3Remote("s3://catalogue/hats/cat")
     assert remote._open("https://catalogue.s3.amazonaws.com/hats/cat/properties").read() == b"ok"
     assert len(calls) == 2
+
+
+# --------------------------------------------------------------------------- #
+# audit 2026-12-21 (I8, I12)
+# --------------------------------------------------------------------------- #
+def test_s3_child_keeps_an_explicit_endpoint(monkeypatch) -> None:
+    monkeypatch.delenv("XMATCHER_S3_ENDPOINT", raising=False)
+    remote = S3Remote("s3://catalogue/tree", endpoint="https://minio.example.test")
+    child = remote.child("sub")
+    assert child.endpoint == "https://minio.example.test"
+    assert child.object_url("x") == "https://minio.example.test/catalogue/tree/sub/x"
+    # An explicit AWS choice ("") is kept too, whatever the environment says.
+    monkeypatch.setenv("XMATCHER_S3_ENDPOINT", "https://elsewhere.example.test")
+    assert S3Remote("s3://catalogue/tree", endpoint="").child("sub").endpoint == ""
+
+
+def test_s3_listing_still_truncated_after_the_page_cap_is_an_error(monkeypatch) -> None:
+    from xmatcher import s3
+
+    objects = {f"hats/cat/f{i}": b"x" for i in range(5)}
+    monkeypatch.setattr(s3, "_MAX_LIST_PAGES", 2)
+    with fake_s3(objects, page_size=2) as endpoint:
+        remote = S3Remote("s3://catalogue/hats/cat", endpoint=endpoint)
+        with pytest.raises(OSError, match="still truncated"):
+            remote.list()
+        with pytest.raises(OSError, match="still truncated"):
+            remote.index()
+        monkeypatch.setattr(s3, "_MAX_LIST_PAGES", 3)
+        assert len(remote.list()) == 5
+        assert len(remote.index()) == 5
+
+
+def test_s3_listing_skips_the_prefix_directory_marker() -> None:
+    objects = {
+        "hats/cat/": b"",
+        "hats/cat/dataset/": b"",
+        "hats/cat/dataset/Npix=5.parquet": b"abc",
+        "hats/cat/properties": b"hats_nrows=1\n",
+    }
+    with fake_s3(objects) as endpoint:
+        remote = S3Remote("s3://catalogue/hats/cat", endpoint=endpoint)
+        assert remote.list() == ["dataset/", "properties"]
+        assert remote.list("dataset") == ["Npix=5.parquet"]
+        assert remote.index() == {"dataset/Npix=5.parquet": 3, "properties": 13}
+
+
+def test_s3_partial_downloads_do_not_share_a_name(tmp_path: Path) -> None:
+    """Another download's partial file beside the target is left alone."""
+    objects = {"hats/cat/properties": b"hats_nrows=1\n"}
+    other = tmp_path / ".props.s3part"
+    other.write_bytes(b"another download in progress")
+    with fake_s3(objects) as endpoint:
+        S3Remote("s3://catalogue/hats/cat", endpoint=endpoint).stage_in(
+            "properties", tmp_path / "props"
+        )
+    assert (tmp_path / "props").read_bytes() == b"hats_nrows=1\n"
+    assert other.read_bytes() == b"another download in progress"
+    assert sorted(p.name for p in tmp_path.iterdir()) == [".props.s3part", "props"]
+
+
+def test_s3_unsized_short_download_fails_the_index_size_check(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """A body with no Content-Length is checked against its listed size."""
+    frame = pl.DataFrame({"id": [1, 2, 3], "ra": [10.0, 10.1, 10.2], "dec": [0.0, 0.1, 0.2]})
+    tree = tmp_path / "tree"
+    mirror._write_hats_native(frame, tree, ra_column="ra", dec_column="dec")
+    objects = _tree_objects(tree, "hats/cat")
+    [pixel] = [key for key in objects if "/Npix=" in key]
+    with fake_s3(objects, unsized={pixel: objects[pixel][:-7]}) as endpoint:
+        remote = S3Remote("s3://catalogue/hats/cat", endpoint=endpoint)
+        short = tmp_path / "short.parquet"
+        remote.stage_in(pixel.removeprefix("hats/cat/"), short)  # nothing to check here
+        assert short.stat().st_size == len(objects[pixel]) - 7
+        monkeypatch.setenv("XMATCHER_S3_ENDPOINT", endpoint)
+        src = CatalogueSource(
+            name="s3-short",
+            is_local=False,
+            access_method="hats",
+            access_identifier="s3://catalogue/hats/cat",
+            ra_column="ra",
+            dec_column="dec",
+        )
+        with pytest.raises(OSError, match="failed to download"):
+            mirror.sync_catalogue(src, cache_root=str(tmp_path / "cache"), rate_limit_rps=0.0)
+    assert "size mismatch" in caplog.text
+
+
+class _Cut:
+    """A response whose body ends after ``sent`` bytes of ``body``."""
+
+    def __init__(self, body: bytes, sent: int) -> None:
+        self.headers = {"Content-Length": str(len(body))}
+        self._stream = io.BytesIO(body[:sent])
+        self.read = self._stream.read
+
+    def __enter__(self) -> _Cut:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+def test_download_asks_again_for_a_body_cut_short(monkeypatch) -> None:
+    from xmatcher import http_retry
+
+    monkeypatch.setattr(http_retry.time, "sleep", lambda seconds: None)
+    answers = [_Cut(b"0123456789", 4), _Cut(b"0123456789", 10)]
+    out = io.BytesIO()
+    http_retry.download(lambda: answers.pop(0), out, "s3://b/key")
+    assert out.getvalue() == b"0123456789" and not answers
+    with pytest.raises(OSError, match="truncated download of s3://b/key: received 4 of 10 bytes"):
+        http_retry.download(lambda: _Cut(b"0123456789", 4), out, "s3://b/key")
+
+
+def test_s3_reads_survive_a_dropped_connection(monkeypatch, tmp_path: Path) -> None:
+    from xmatcher import http_retry
+
+    monkeypatch.setattr(http_retry.time, "sleep", lambda seconds: None)
+    reader = S3Remote("s3://b/tree", endpoint="http://127.0.0.1:1")
+    answers = [_Cut(b"payload", sent) for sent in (3, 7, 3, 7)]
+    monkeypatch.setattr(S3Remote, "_open", lambda self, url: answers.pop(0))
+    assert reader.read_bytes("x") == b"payload"
+    reader.stage_in("x", tmp_path / "x")
+    assert (tmp_path / "x").read_bytes() == b"payload"
+
+
+def test_s3_truncated_page_without_a_token_is_an_error() -> None:
+    page = b"<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>"
+    with pytest.raises(OSError, match="names no next page"):
+        parse_s3_objects(page)

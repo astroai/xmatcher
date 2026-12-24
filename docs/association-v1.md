@@ -2,7 +2,7 @@
 
 > [!NOTE]
 > This document is the normative schema and release directory specification for the `xmatch.association.v1` contract.
-> - For the Python API reference, see [`docs/api.md`](api.md#association-contract--provenance-graph-xmatcherassociation).
+> - For the Python API reference, see [`docs/api.md`](api.md#association-contract--provenance-graph-xmatcherreleasesassociation).
 > - For the graph association and identity algorithm formulation, see [`docs/algorithms.md`](algorithms.md#9-provenance-identity-deterministic-association-xmatchassociationv1).
 
 This contract records evaluated source/candidate pairs. It does not define a
@@ -43,10 +43,10 @@ Scores must declare one of three semantics:
 
 `calibration_id` must be null for the other two semantics.
 
-The packaged `xmatcher/fixtures/association_v1.json` file includes a unique selection,
-an ambiguous crowded-field candidate pair, and an unpropagated-epoch example.
-Consumers must parse every record with `AssociationRecord.from_mapping` and
-must preserve unknown flags.
+The packaged `xmatcher/releases/fixtures/association_v1.json` file includes a
+unique selection, an ambiguous crowded-field candidate pair, and an
+unpropagated-epoch example. Consumers must parse every record with
+`AssociationRecord.from_mapping` and must preserve unknown flags.
 
 ## Release directories
 
@@ -65,7 +65,7 @@ parent is lineage between immutable releases; it does not assert that graph
 components or release-scoped object IDs remain stable across releases.
 
 ```python
-from xmatcher.association import (
+from xmatcher.releases.association import (
     iter_association_release,
     verify_association_release,
     write_association_release,
@@ -112,7 +112,7 @@ parent component release, representing new components, continuity/splits, and
 merges respectively.
 
 ```python
-from xmatcher.association import (
+from xmatcher.releases.association import (
     AssociationComponent,
     AssociationComponentMember,
     verify_association_release,
@@ -146,9 +146,9 @@ dangling parents, association/parent lineage mismatches, duplicate membership,
 components of a different association release, members whose input release is
 absent from the association provenance, nondeterministic component ordering,
 and overwrite.
-Verification rejects byte-level tampering. It streams the file but retains one
-global membership set so it can prove that every namespaced member belongs to
-at most one component.
+Verification rejects byte-level tampering and a member of more than one
+component. It streams the file; the memory of the uniqueness check is
+[bounded](#deterministic-construction-and-release-deltas).
 
 ## Intentional input-release namespace changes
 
@@ -162,7 +162,7 @@ matches cannot be mislabeled as identity equivalence. `xmatcher` never infers th
 rows from equal bare IDs.
 
 ```python
-from xmatcher.association import (
+from xmatcher.releases.association import (
     AssociationComponentMember,
     AssociationMemberEquivalence,
     write_association_member_equivalence_release,
@@ -206,10 +206,26 @@ publication, and endpoint-aware delta verification. `additional_members`
 retains isolated sources and sources whose edges the decision policy excluded.
 `construct_association_components_from_edge_shards` applies the same
 component-ID rule to Parquet edge shards without reading or verifying an
-association release; every edge is included.
+association release; every edge is included. Shard ID columns must hold strings
+or integers; integers are spelled exactly, as `str(int)`.
+
+Both constructors hold edges, members, the parent memberships and the
+crosswalk as Polars columns. Endpoints are encoded as integers by a join and
+components come from `scipy.sparse.csgraph.connected_components`. Member lines,
+member digests, component IDs and parent overlaps are then computed a column
+at a time, so the per-component Python work is two SHA-256 calls and building
+the returned objects. Delta classification works the same way: one verified
+read of each component release and the crosswalk, then joins and group-bys.
+
+A member may belong to one component only, and an equivalence crosswalk must
+be one-to-one. The writers and verifiers check both at the end of the file with
+`release_io.DistinctKeys`. Up to 2 million keys are held in memory. Beyond that,
+keys are written to hash-partitioned Arrow spill files next to the release
+being written, or in the system temporary directory while verifying, so the
+check does not need all keys in memory.
 
 ```python
-from xmatcher.association import (
+from xmatcher.releases.association import (
     AssociationDecision,
     construct_association_components,
     verify_association_component_delta_release,
@@ -249,4 +265,6 @@ member-equivalence crosswalk: zero-degree current or parent components are
 Many-to-many changes emit both merge and split events. Publication rejects
 declared lineage that differs from exact membership overlap. Verification
 checks row IDs, ordering, counts, and byte checksums; when both endpoint
-directories are supplied it also recomputes the full classification.
+directories are supplied it also recomputes the full classification, with
+the `member_equivalence_directory` the deltas were made with. A crosswalk
+without both endpoints is refused, because it would not be read.

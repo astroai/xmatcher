@@ -6,13 +6,14 @@ import polars as pl
 import pytest
 
 from xmatcher import matchers, ray_anchor
+from xmatcher.exceptions import CrossMatchError
 from xmatcher.ray_union import CataloguePlan
 
 
 def _plan(sep_arcsec: float) -> tuple[ray_anchor.AnchorPlan, CataloguePlan]:
-    anchor = CataloguePlan("anchor", "", "", "ra", "dec", dtypes={"ra": pl.Float64})
+    anchor = CataloguePlan("anchor", "", "", "ra", "dec", dtypes={"ra": pl.Float64()})
     survey = CataloguePlan(
-        "s", "", "", "ra_s", "dec_s", dtypes={"ra_s": pl.Float64, "dec_s": pl.Float64}
+        "s", "", "", "ra_s", "dec_s", dtypes={"ra_s": pl.Float64(), "dec_s": pl.Float64()}
     )
     plan = ray_anchor.AnchorPlan(
         anchor=anchor,
@@ -87,7 +88,7 @@ def test_anchor_refuses_motion_beyond_the_candidate_halo(tmp_path) -> None:
     plan, _ = _plan(1.0)
     plan.delta_deg = 1.0 / 60.0  # halo = (1" + 60") / 2
     plan.target_epoch = 2017.0
-    with pytest.raises(CrossMatchError, match="candidate halo"):
+    with pytest.raises(CrossMatchError, match="arcsec searched"):
         ray_anchor._read_frame(cat, [0], plan)
     plan.target_epoch = 2016.5  # 25" < 30.5"
     assert ray_anchor._read_frame(cat, [0], plan).height == 2
@@ -150,8 +151,8 @@ def test_hats_native_ray_stops_only_the_cluster_it_started(
                 dec_column="dec",
             )
         )
-    out = hats_native.hats_native_crossmatch(
-        *sources, MatchSpec(radius_arcsec=1.0, join_type="1and2"), engine="ray"
-    )
-    assert out.height == 1
+    with pytest.raises(CrossMatchError, match="Ray execution failed: no workers in this test"):
+        hats_native.hats_native_crossmatch(
+            sources[0], sources[1], MatchSpec(radius_arcsec=1.0, keep_rows="matched"), engine="ray"
+        )
     assert calls == ([] if initialized else ["init", "shutdown"])

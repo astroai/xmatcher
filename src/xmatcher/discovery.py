@@ -15,9 +15,14 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
+from collections import OrderedDict
+from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
-from .exceptions import InputError
+from .exceptions import InputError, TapError
 from .tap import execute_tap_query, get_tap_service
 
 if TYPE_CHECKING:
@@ -28,7 +33,7 @@ logger = logging.getLogger(__name__)
 # Known TAP endpoints that we can query without authentication.
 _PUBLIC_TAP_ENDPOINTS: dict[str, dict[str, Any]] = {
     "vizier": {
-        "url": "http://tapvizier.u-strasbg.fr/TAPVizieR/tap",
+        "url": "https://tapvizier.cds.unistra.fr/TAPVizieR/tap",
         "description": "CDS VizieR TAP service",
         "archive": "cds",
         "service_id": "tap_service",
@@ -46,7 +51,7 @@ _PUBLIC_TAP_ENDPOINTS: dict[str, dict[str, Any]] = {
         "service_id": "tap_service",
     },
     "cadc": {
-        "url": "https://ws.cadc-ccda.hia-iha.nrc-cnrc.gc.ca/tap",
+        "url": "https://ws.cadc-ccda.hia-iha.nrc-cnrc.gc.ca/argus",
         "description": "Canadian Astronomy Data Centre TAP service",
         # Not in bundled archives yet — ad-hoc still works via tap_url override.
         "archive": None,
@@ -79,6 +84,118 @@ def get_public_endpoints() -> dict[str, dict[str, Any]]:
     return dict(_PUBLIC_TAP_ENDPOINTS)
 
 
+@dataclass(frozen=True)
+class TapEndpoint:
+    """A TAP service resolved from a short name, a configured archive, or a URL.
+
+    ``archive`` names the configured archive the service belongs to (used for
+    authentication and for ``adopt``); it is ``None`` for a URL or public
+    endpoint that no configured archive serves.
+    """
+
+    name: str
+    url: str
+    archive: str | None
+    service_id: str
+    description: str = ""
+
+
+def _same_url(a: str, b: str) -> bool:
+    return a.rstrip("/").lower() == b.rstrip("/").lower()
+
+
+def _configured_tap_services(
+    archives_config: Mapping[str, Any],
+) -> list[tuple[str, str, str, str]]:
+    """``(archive, service_id, url, description)`` for each configured TAP service."""
+    services = []
+    for archive_key, archive in sorted(archives_config.items()):
+        if not isinstance(archive, Mapping):
+            continue
+        for service_id, service in archive.items():
+            if (
+                isinstance(service, Mapping)
+                and service.get("access_method", "tap") == "tap"
+                and isinstance(service.get("access_url"), str)
+            ):
+                services.append(
+                    (
+                        archive_key,
+                        service_id,
+                        service["access_url"],
+                        str(archive.get("description", "")),
+                    )
+                )
+    return services
+
+
+def resolve_tap_endpoint(name: str, archives_config: Mapping[str, Any]) -> TapEndpoint:
+    """Resolve ``name`` to a TAP service.
+
+    Accepts a public short name (``vizier``, ``gaia``, ``noirlab``, ``cadc``),
+    a configured archive key (``noao_datalab``) or ``archive/service``, or a
+    full ``http(s)://`` TAP URL.  A URL or public endpoint served by a
+    configured archive carries that archive, so its credentials apply.
+    Raises :class:`InputError` for anything else.
+    """
+    text = name.strip()
+    key = text.lower()
+    configured = _configured_tap_services(archives_config)
+    public = _PUBLIC_TAP_ENDPOINTS.get(key)
+    if public is not None:
+        archive = public.get("archive")
+        if archive is None:
+            archive = next(
+                (a for a, _, url, _ in configured if _same_url(url, public["url"])), None
+            )
+        return TapEndpoint(
+            key,
+            public["url"],
+            archive,
+            public.get("service_id", "tap_service"),
+            public["description"],
+        )
+    for archive_key, service_id, url, description in configured:
+        if key in (archive_key.lower(), f"{archive_key}/{service_id}".lower()):
+            return TapEndpoint(archive_key, url, archive_key, service_id, description)
+    if key.startswith(("http://", "https://")) and urlparse(text).netloc:
+        for archive_key, service_id, url, description in configured:
+            if _same_url(url, text):
+                return TapEndpoint(text, text, archive_key, service_id, description)
+        for short, info in _PUBLIC_TAP_ENDPOINTS.items():
+            if _same_url(info["url"], text):
+                return TapEndpoint(
+                    short,
+                    text,
+                    info.get("archive"),
+                    info.get("service_id", "tap_service"),
+                    info["description"],
+                )
+        return TapEndpoint(text, text, None, "tap_service")
+    known = sorted({*_PUBLIC_TAP_ENDPOINTS, *(a for a, _, _, _ in configured)})
+    raise InputError(
+        f"Unknown TAP endpoint '{name}'; use a full TAP URL or one of: {', '.join(known)}.",
+        source=name,
+    )
+
+
+def tap_endpoints(archives_config: Mapping[str, Any]) -> list[TapEndpoint]:
+    """Every known TAP service, public endpoints first, one entry per URL."""
+    endpoints: list[TapEndpoint] = []
+    for name in sorted(_PUBLIC_TAP_ENDPOINTS):
+        endpoints.append(resolve_tap_endpoint(name, archives_config))
+    for archive_key, service_id, url, description in _configured_tap_services(archives_config):
+        if not any(_same_url(url, known.url) for known in endpoints):
+            endpoints.append(TapEndpoint(archive_key, url, archive_key, service_id, description))
+    return endpoints
+
+
+def archive_name_for_url(url: str) -> str:
+    """A YAML-safe archive key derived from a TAP URL's host (``tap_<host>``)."""
+    host = urlparse(url).netloc.split("@")[-1].split(":")[0].lower()
+    return "tap_" + (re.sub(r"[^a-z0-9]+", "_", host).strip("_") or "service")
+
+
 def discover_tables(
     tap_url: str,
     *,
@@ -100,7 +217,7 @@ def discover_tables(
     auth_session:
         Authenticated requests session (for private TAP services).
     timeout_seconds:
-        How long to wait for the TAP query.
+        Budget of the whole TAP query (every HTTP request and the job wait).
 
     Returns
     -------
@@ -120,7 +237,7 @@ def discover_tables(
     query += " ORDER BY schema_name, table_name"
 
     service = get_tap_service(tap_url, auth_session=auth_session)
-    table = execute_tap_query(service, query)
+    table = execute_tap_query(service, query, timeout_s=timeout_seconds)
     from .io_utils import astropy_table_to_polars
 
     return astropy_table_to_polars(table)
@@ -169,21 +286,10 @@ def guess_endpoint(table_id: str) -> str | None:
     return None
 
 
-def endpoint_archive(endpoint: str) -> tuple[str | None, str, str]:
-    """Return ``(archive_name, service_id, tap_url)`` for a public endpoint."""
-    key = endpoint.lower().strip()
-    info = _PUBLIC_TAP_ENDPOINTS.get(key)
-    if info is None:
-        known = ", ".join(sorted(_PUBLIC_TAP_ENDPOINTS))
-        raise InputError(f"Unknown TAP endpoint '{endpoint}'; known public endpoints: {known}.")
-    return info.get("archive"), info.get("service_id", "tap_service"), info["url"]
-
-
 def discover_columns(
     tap_url: str,
     table_name: str,
     *,
-    schema_name: str | None = None,
     auth_session: Any | None = None,
 ) -> pl.DataFrame:
     """Query ``TAP_SCHEMA.columns`` for a specific table.
@@ -193,10 +299,7 @@ def discover_columns(
     tap_url:
         TAP service URL.
     table_name:
-        Exact table name, or ``schema.table`` (schema is split automatically
-        when *schema_name* is omitted).
-    schema_name:
-        Optional schema name qualifier.
+        The table's full name, such as ``schema.table`` or ``II/246/out``.
     auth_session:
         Authenticated requests session.
 
@@ -205,53 +308,43 @@ def discover_columns(
     polars.DataFrame
         Columns: ``column_name``, ``datatype``, ``ucd``, ``unit``, ``description``.
     """
-    original = table_name.strip().strip('"')
-    if schema_name is None:
-        schema_name, table_name = split_table_id(table_name)
+    name = table_name.strip().strip('"')
+    schema_name, bare_name = split_table_id(name)
 
-    def query_for(name: str, schema: str | None) -> str:
-        safe = name.replace("'", "''")
+    def query_for(table: str, schema: str | None = None) -> str:
         text = (
             "SELECT column_name, datatype, ucd, unit, description "
             "FROM TAP_SCHEMA.columns "
-            f"WHERE table_name = '{safe}'"
+            f"WHERE table_name = '{table.replace("'", "''")}'"
         )
         if schema:
-            text += f" AND schema_name = '{schema.replace(chr(39), chr(39) * 2)}'"
+            text += f" AND schema_name = '{schema.replace("'", "''")}'"
         return text + " ORDER BY column_name"
 
-    # TAP_SCHEMA.columns is not required to carry ``schema_name`` (Data Lab
-    # errors on it) and VizieR stores slash-delimited ids with literal quotes.
-    # Try the most specific spelling first, then fall back to the others.
-    candidates = []
+    # The table name is qualified, as the TAP standard has it; VizieR's holds
+    # quotes. Some services store the bare name beside a ``schema_name``, a
+    # column that others reject: only that query may fail.
+    spellings = [name, f'"{name}"']
+    if "/" in name:
+        spellings.reverse()
+    queries = [(query_for(spelling), False) for spelling in spellings]
     if schema_name:
-        candidates.append(query_for(table_name, schema_name))
-    candidates.append(query_for(table_name, None))
-    if original != table_name:
-        candidates.append(query_for(original, None))
-    if not original.startswith('"'):
-        candidates.append(query_for(f'"{original}"', None))
+        queries.append((query_for(bare_name, schema_name), True))
 
     service = get_tap_service(tap_url, auth_session=auth_session)
     import polars as pl  # noqa: PLC0415 - discovery is imported by the CLI at startup
 
     from .io_utils import astropy_table_to_polars
 
-    last_error: Exception | None = None
-    answered = False
-    for query in candidates:
+    for query, may_fail in queries:
         try:
             df = astropy_table_to_polars(execute_tap_query(service, query))
-        except Exception as exc:  # noqa: BLE001 - try the next spelling
-            last_error = exc
-            continue
-        answered = True
+        except TapError:
+            if may_fail:
+                continue
+            raise
         if df.height > 0:
-            if "column_name" in df.columns:
-                df = df.with_columns(pl.col("column_name").str.strip_chars('"'))
-            return df
-    if not answered and last_error is not None:
-        raise last_error
+            return df.with_columns(pl.col("column_name").str.strip_chars('"'))
     return pl.DataFrame()
 
 
@@ -284,6 +377,18 @@ def detect_radec_columns(cols_df: pl.DataFrame) -> tuple[str | None, str | None]
     return ra_col, dec_col
 
 
+#: Table schemas kept per process (``get_table_schema`` answers).
+SCHEMA_CACHE_SIZE = 128
+_schema_cache: OrderedDict[tuple[str, str, Any], dict[str, Any]] = OrderedDict()
+_schema_lock = threading.Lock()
+
+
+def clear_schema_cache() -> None:
+    """Forget every cached :func:`get_table_schema` answer."""
+    with _schema_lock:
+        _schema_cache.clear()
+
+
 def get_table_schema(
     tap_url: str,
     table_name: str,
@@ -293,13 +398,27 @@ def get_table_schema(
 
     Returns a dict with ``columns`` (DataFrame), ``columns_count`` (int),
     ``ra_column``, ``dec_column`` (guessed), ``columns_list``, and
-    ``access_identifier`` (canonical FROM string).
+    ``access_identifier`` (canonical FROM string).  Answers are cached per
+    process (:data:`SCHEMA_CACHE_SIZE` entries, keyed by URL, table and
+    session), so resolving one table twice queries ``TAP_SCHEMA`` once.
     """
+    key = (tap_url, table_name.strip(), auth_session)
+    with _schema_lock:
+        cached = _schema_cache.get(key)
+        if cached is not None:
+            _schema_cache.move_to_end(key)
+            return dict(cached)
+    schema = _query_table_schema(tap_url, table_name, auth_session)
+    with _schema_lock:
+        _schema_cache[key] = schema
+        while len(_schema_cache) > SCHEMA_CACHE_SIZE:
+            _schema_cache.popitem(last=False)
+    return dict(schema)
+
+
+def _query_table_schema(tap_url: str, table_name: str, auth_session: Any | None) -> dict[str, Any]:
     schema_name, bare_table = split_table_id(table_name)
-    cols = discover_columns(tap_url, bare_table, schema_name=schema_name, auth_session=auth_session)
-    # VizieR TAP_SCHEMA often stores the bare id; if empty, retry without schema.
-    if cols.height == 0 and schema_name is not None:
-        cols = discover_columns(tap_url, table_name.strip().strip('"'), auth_session=auth_session)
+    cols = discover_columns(tap_url, table_name, auth_session=auth_session)
     ra, dec = detect_radec_columns(cols)
     access = table_name.strip().strip('"')
     if schema_name and "." not in access and "/" not in access:

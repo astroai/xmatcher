@@ -10,7 +10,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from xmatcher import community, hats_registry, mirror, storage
+from xmatcher import CatalogueResolver, community, hats_registry, mirror, storage
 from xmatcher.community import community_index, draft_hats_entry, find_read_only_copy
 from xmatcher.exceptions import CrossMatchError, ReadOnlyRootError
 from xmatcher.mirror import _version_dir, _write_hats_native, ensure_mirrored, locate_mirrored
@@ -265,7 +265,6 @@ def _config_with_entry(tmp_path: Path, entry: dict) -> Path:
 
 
 def test_local_paths_verified_and_metadata_kept(tmp_path: Path, monkeypatch) -> None:
-    from xmatcher.crossmatch import CrossMatch
 
     monkeypatch.setenv("XMATCHER_COMMUNITY_ROOTS", "")
     good = _fake_tree(tmp_path / "trees" / "good", nrows=3, real=True)
@@ -285,8 +284,8 @@ def test_local_paths_verified_and_metadata_kept(tmp_path: Path, monkeypatch) -> 
         "pm_dec_column": "pmdec",
         "default_columns": ["designation", "ra", "decl", "j_m"],
     }
-    cm = CrossMatch(config_file=_config_with_entry(tmp_path, entry))
-    src = cm.resolve_source("local_cat", {})
+    resolver = CatalogueResolver(config_file=_config_with_entry(tmp_path, entry))
+    src = resolver.resolve_source("local_cat")
     assert src.local_paths[-1] == str(good)
     assert src.expected_hats_nrows == 3
     before = _snapshot(tmp_path / "trees")
@@ -299,6 +298,11 @@ def test_local_paths_verified_and_metadata_kept(tmp_path: Path, monkeypatch) -> 
     )
     assert _snapshot(tmp_path / "trees") == before
 
+    # a copy whose own sync record says it is unfinished is not usable either
+    (good / "sync.json").write_text(json.dumps({"source": "https://x", "version": "v"}))
+    assert find_read_only_copy(src, read_roots=[]) is None
+    (good / "sync.json").unlink()
+
     # every local path failing verification -> fallback to the writable cache
     src.local_paths = [str(bad)]
     with pytest.raises(CrossMatchError, match="not mirrored yet"):
@@ -306,7 +310,6 @@ def test_local_paths_verified_and_metadata_kept(tmp_path: Path, monkeypatch) -> 
 
 
 def test_local_paths_cover_an_unset_environment_variable(tmp_path: Path, monkeypatch) -> None:
-    from xmatcher.crossmatch import CrossMatch
 
     monkeypatch.delenv("XMATCHER_TEST_UNSET_TREE", raising=False)
     tree = _fake_tree(tmp_path / "tree")
@@ -318,8 +321,8 @@ def test_local_paths_cover_an_unset_environment_variable(tmp_path: Path, monkeyp
         "ra_column": "ra",
         "dec_column": "decl",
     }
-    cm = CrossMatch(config_file=_config_with_entry(tmp_path, entry))
-    assert cm.resolve_source("local_cat", {}).access_identifier == str(tree)
+    resolver = CatalogueResolver(config_file=_config_with_entry(tmp_path, entry))
+    assert resolver.resolve_source("local_cat").access_identifier == str(tree)
 
 
 def test_invalid_local_paths_rejected(tmp_path: Path) -> None:
@@ -382,7 +385,7 @@ def test_every_write_path_refuses_a_read_only_root(
         lambda: ensure_mirrored(_remote_src(), cache_root=str(community_root / "cache")),
         lambda: hats_registry._write_cache(community_root / "registry" / "r.json", []),
         lambda: all_cache_roots({"root": str(community_root / "cache")}),
-        lambda: all_cache_roots({"roots": [str(community_root / "replica")]}),
+        lambda: all_cache_roots({"replica_roots": [str(community_root / "replica")]}),
         lambda: assert_writable(community_root / "out.hats", "output directory"),
     ):
         with pytest.raises(ReadOnlyRootError):
@@ -419,13 +422,12 @@ def test_configured_community_roots_are_protected(tmp_path: Path, monkeypatch) -
         assert_writable(root / "xmatcher", "output directory", cache_cfg=cfg)
 
 
-def test_cache_roots_backward_compatible_and_split(tmp_path: Path, monkeypatch) -> None:
+def test_cache_roots_are_the_primary_then_the_replicas(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("XMATCHER_CACHE_ROOT", raising=False)
     monkeypatch.setenv("XMATCHER_COMMUNITY_ROOTS", str(tmp_path / "community"))
     a, b, c = (str(tmp_path / n) for n in "abc")
-    assert all_cache_roots({"root": a, "roots": [b]}) == [a, b]
-    assert all_cache_roots({"root": a, "replica_roots": [c], "roots": [b, c]}) == [a, c, b]
-    assert replica_roots({"roots": b}) == [b]
+    assert all_cache_roots({"root": a, "replica_roots": [c, a, b, c]}) == [a, c, b]
+    assert replica_roots({"replica_roots": b}) == [b]
     # community roots never become cache roots
     assert str(tmp_path / "community") not in all_cache_roots({"root": a})
 
@@ -523,3 +525,65 @@ def test_anchor_reads_survey_from_community_tree(
     ).sort("source_id")
     assert result["j_m_twomass_psc_hats"].to_list() == [12.0, 14.0]
     assert _snapshot(community_root) == before
+
+
+# --------------------------------------------------------------------------- #
+# Audit 2026-12-21 C10: adopt hats reads every remote scheme, refuses half syncs
+# --------------------------------------------------------------------------- #
+class _TreeReader:
+    """A ``s3://``/``hf://``/``vos:``-like tree reader over a local directory."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def exists(self, rel: str = "") -> bool:
+        return (self.root / rel).exists()
+
+    def stage_in(self, rel: str, dest: Path) -> None:
+        dest.write_bytes((self.root / rel).read_bytes())
+
+
+@pytest.mark.parametrize("uri", ["s3://bucket/2mass/psc", "hf://datasets/x/2mass", "vos:hats/psc"])
+def test_draft_hats_entry_reads_remote_trees_through_the_mirror_readers(
+    tmp_path: Path, monkeypatch, uri: str
+) -> None:
+    from xmatcher import mirror
+
+    tree = _fake_tree(tmp_path / "psc", real=True)
+    seen: list[str] = []
+
+    def reader(ident: str, bucket=None):
+        seen.append(ident)
+        return _TreeReader(tree)
+
+    monkeypatch.setattr(mirror, "_remote_reader", reader)
+    name, entry, notes = draft_hats_entry(uri)
+    assert seen == [uri]
+    assert name == "two_mass"
+    assert entry["access_identifier"] == uri
+    assert entry["dec_column"] == "decl"
+
+
+def test_draft_hats_entry_refuses_an_unfinished_sync(tmp_path: Path) -> None:
+    tree = _fake_tree(tmp_path / "2mass" / "psc", real=True)
+    _sync_record(tree, fetched_at=None)
+    with pytest.raises(ValueError, match="no fetched_at"):
+        draft_hats_entry(str(tree))
+
+
+def test_a_match_reads_the_mirror_under_the_configured_cache_root(tmp_path, monkeypatch):
+    """``cache.root`` of xmatcher.yaml is where matches look, as ``xmatcher sync`` does."""
+    from xmatcher import CrossMatch
+
+    monkeypatch.delenv("XMATCHER_CACHE_ROOT", raising=False)
+    config = tmp_path / "xmatcher.yaml"
+    config.write_text(f"cache:\n  root: {tmp_path / 'store'}\narchives: {{}}\ncatalogues: {{}}\n")
+    cm = CrossMatch(config_file=config)
+    src = cm.catalogues.resolve_source(URL)
+    tree = _fake_tree(
+        tmp_path / "store" / mirror._safe_name(src.name) / _version_dir(src), real=True
+    )
+    _sync_record(tree)
+    targets = pl.DataFrame({"id": [1, 2], "ra": [10.0, 50.0], "dec": [0.0, 0.0]})
+    out = cm.crossmatch(targets, URL, radius_arcsec=0.5)
+    assert out.select("id", "designation").rows() == [(1, "a")]

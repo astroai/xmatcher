@@ -106,9 +106,7 @@ def main() -> None:
                         sources,
                         sep_arcsec=1,
                         output_file=str(output),
-                        hats_threshold=args.threshold,
-                        max_tuples=10,
-                        fallback_policy="error",
+                        max_combinations_per_source=10,
                     )
                     elapsed = time.perf_counter() - started
                     pixels = hats_native.list_hats_pixels(output)

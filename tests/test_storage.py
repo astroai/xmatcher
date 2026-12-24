@@ -3,14 +3,16 @@ VOSpace CLI argv seam, and traversal rejection at the storage boundary."""
 
 from __future__ import annotations
 
+import io
 import os
 import stat
-import subprocess
 import sys
 import threading
+import types
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 import pytest
 
@@ -23,6 +25,7 @@ from xmatcher.storage import (
     assert_headroom,
     default_cache_root,
     default_output_root,
+    min_free_gib,
     open_storage,
 )
 
@@ -146,7 +149,7 @@ def test_rel_traversal_rejected(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="escapes the root"):
         vos._uri("../x.parquet")
     with pytest.raises(ValueError, match="escapes the root"):
-        vos._argv("put", "/tmp/local", "a/../../victim.parquet")
+        vos._uri("a/../../victim.parquet")
 
 
 def test_rel_symlink_cannot_escape_local_storage_root(tmp_path: Path) -> None:
@@ -301,108 +304,15 @@ def test_vos_backup_read_failure_preserves_existing_mirror_file(
         workers=1,
         progress_cb=None,
         stats=stats,
-        min_free_gb=0.0,
+        min_free_gib=0.0,
     )
 
     assert stats.failed == 1
     assert old_file.read_bytes() == b"old"
 
 
-def _fake_vos_binary(monkeypatch, tmp_path: Path, scripts: dict[str, str] | None = None):
-    """Install a fake ``vos`` binary with per-URI stdout scripts.
-
-    ``scripts`` maps the last argv item (the URI or local path) to stdout;
-    entries missing from the map emit nothing.
-    """
-    fake = tmp_path / "bin" / "vos"
-    fake.parent.mkdir(parents=True, exist_ok=True)
-    fake.write_text("#!/bin/sh\ncat", encoding="utf-8")
-    fake.chmod(0o755)
-    runs: list[list[str]] = []
-    scripts = scripts or {}
-
-    def fake_run(argv, **kw):
-        runs.append(argv)
-        out = scripts.get(argv[-1], "")
-        return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
-
-    monkeypatch.setattr("shutil.which", lambda name, **kw: str(fake) if name == "vos" else None)
-    monkeypatch.setattr("xmatcher.storage.subprocess.run", fake_run)
-    return runs
-
-
-def test_vospace_argv_seam(monkeypatch, tmp_path) -> None:
-    """The vos CLI argv seam is pinned.
-
-    Verified here against the reference pyvos console scripts: ``vls`` has no
-    ``--recursive``/``-L`` flags and ``vrm`` has no ``--force``, so this test
-    would fail loudly if anyone reintroduces those non-portable flags.
-    """
-    runs = _fake_vos_binary(
-        monkeypatch, tmp_path, scripts={"vos:probe/root": "dataset\nproperties\n"}
-    )
-    store = VOSpaceStorage("vos:probe/root")  # _ensure_root probes vls
-    assert runs[-1] == ["vos", "vls", "vos:probe/root"]
-
-    store.list("dataset")
-    assert ["vos", "vls", "vos:probe/root/dataset"] in runs
-    assert not any("--recursive" in r for r in runs)
-
-    store.list("")
-    assert ["vos", "vls", "vos:probe/root"] in runs
-
-    store.size("dataset/Npix=3.parquet")
-    assert ["vos", "vls", "-l", "vos:probe/root/dataset/Npix=3.parquet"] in runs
-    assert not any("-L" in r for r in runs)
-
-    store.rm("dataset/Npix=3.parquet")
-    assert ["vos", "vrm", "vos:probe/root/dataset/Npix=3.parquet"] in runs
-    assert not any("--force" in r for r in runs)
-
-    store.stage_in("dataset/Npix=3.parquet", Path("/tmp/go.parquet"))
-    assert ["vos", "vcp", "vos:probe/root/dataset/Npix=3.parquet", "/tmp/go.parquet"] in runs
-
-    store.mkdir("dataset")
-    assert ["vos", "vmkdir", "-p", "vos:probe/root/dataset"] in runs
-
-
-def test_vospace_list_parses_basenames_and_sizes(monkeypatch, tmp_path) -> None:
-    """vls output (basenames, no trailing slash on dirs) feeds _walk_all_files."""
-    long_out = (
-        "-rw-r--r--  usr  grp  1234  2024-01-01  Npix=3.parquet\n"
-        "-rw-r--r--  usr  grp  0  2024-01-01  dataset\n"
-    )
-    runs = _fake_vos_binary(
-        monkeypatch,
-        tmp_path,
-        scripts={
-            "vos:probe/root/data/Npix=3.parquet": long_out,
-            "vos:probe/root/data": "Npix=3.parquet\ndataset/\n",
-        },
-    )
-    store = VOSpaceStorage("vos:probe/root")
-    # list dir: basename-only entries, trailing slashes stripped
-    names = store.list("data")
-    assert names == ["Npix=3.parquet", "dataset"]
-    # size: the numeric column closest to the name wins (not the year)
-    assert store.size("data/Npix=3.parquet") == 1234
-    assert ["vos", "vls", "-l", "vos:probe/root/data/Npix=3.parquet"] in runs
-
-
-def test_vospace_stage_out_mkdirs_parents(monkeypatch, tmp_path) -> None:
-    """vcp does not create intermediate containers; stage_out must mkdir first."""
-    runs = _fake_vos_binary(monkeypatch, tmp_path)
-    store = VOSpaceStorage("vos:probe/root")
-    local = tmp_path / "put.parquet"
-    local.write_bytes(b"x")
-    store.stage_out(local, "name/v1/dataset/Npix=3.parquet")
-    mkdir = runs.index(["vos", "vmkdir", "-p", "vos:probe/root/name/v1/dataset"])
-    put = runs.index(["vos", "vcp", str(local), "vos:probe/root/name/v1/dataset/Npix=3.parquet"])
-    assert mkdir < put
-
-
 def test_vospace_python_stage_out_reuses_existing_parent(tmp_path: Path) -> None:
-    """The python-vos fallback must tolerate repeated mkdirs like `vmkdir -p`."""
+    """Repeated mkdirs of an existing container succeed, like `vmkdir -p`."""
 
     class Node:
         def __init__(self, node_type: str) -> None:
@@ -429,9 +339,18 @@ def test_vospace_python_stage_out_reuses_existing_parent(tmp_path: Path) -> None
             self.copied[destination] = Path(source).read_bytes()
             self.nodes[destination] = Node("vos:DataNode")
 
+        def delete(self, uri: str) -> None:
+            if uri not in self.nodes:
+                raise FileNotFoundError(uri)
+            del self.nodes[uri]
+            self.copied.pop(uri, None)
+
+        def move(self, src: str, dst: str) -> None:
+            self.nodes[dst] = self.nodes.pop(src)
+            self.copied[dst] = self.copied.pop(src)
+
     store = VOSpaceStorage.__new__(VOSpaceStorage)
     store.root = "vos:probe/root"
-    store._binary = None
     store._client = Client()
     first = tmp_path / "first.parquet"
     second = tmp_path / "second.parquet"
@@ -440,12 +359,21 @@ def test_vospace_python_stage_out_reuses_existing_parent(tmp_path: Path) -> None
 
     store.stage_out(first, "dataset/first.parquet")
     store.stage_out(second, "dataset/second.parquet")
+    store.stage_out(second, "dataset/first.parquet")  # replaces the existing node
 
     assert store._client.copied == {
-        "vos:probe/root/dataset/first.parquet": b"first",
+        "vos:probe/root/dataset/first.parquet": b"second",
         "vos:probe/root/dataset/second.parquet": b"second",
     }
     assert store._client.mkdir_calls == ["vos:probe/root/dataset"]
+    # Every ancestor of a deep target is created, one level at a time.
+    store.stage_out(first, "a/b/c/deep.parquet")
+    assert store._client.mkdir_calls[1:] == [
+        "vos:probe/root/a",
+        "vos:probe/root/a/b",
+        "vos:probe/root/a/b/c",
+    ]
+    assert store._client.copied["vos:probe/root/a/b/c/deep.parquet"] == b"first"
 
     store._client.nodes["vos:probe/root/not-a-container"] = Node("vos:DataNode")
     with pytest.raises(OSError, match="exists and is not a container"):
@@ -465,10 +393,128 @@ def test_vospace_python_list_normalizes_names() -> None:
 
     store = VOSpaceStorage.__new__(VOSpaceStorage)
     store.root = "vos:probe/root"
-    store._binary = None
     store._client = Client()
 
     assert store.list("catalogue") == ["dataset", "properties"]
+
+
+def test_vospace_python_client_failures_and_directories(tmp_path: Path) -> None:
+    class Node:
+        def __init__(self, node_type: str) -> None:
+            self.type = node_type
+            self.props = {"length": "3"}
+
+    class Denied(Exception):
+        errno = 13
+
+    class Client:
+        def __init__(self) -> None:
+            self.files = {
+                "vos:probe/root/Npix=3/part0.parquet": tmp_path / "src0.parquet",
+                "vos:probe/root/Npix=3/part1.parquet": tmp_path / "src1.parquet",
+            }
+            self.denied = False
+
+        def get_node(self, uri: str) -> Node:
+            if self.denied:
+                raise Denied("forbidden")
+            if uri in self.files:
+                return Node("vos:DataNode")
+            if uri in ("vos:probe/root", "vos:probe/root/Npix=3"):
+                return Node("vos:ContainerNode")
+            raise FileNotFoundError(uri)
+
+        def isdir(self, uri: str) -> bool:
+            return self.get_node(uri).type == "vos:ContainerNode"
+
+        def listdir(self, uri: str) -> list[str]:
+            self.get_node(uri)
+            prefix = uri.rstrip("/") + "/"
+            return sorted(
+                {u[len(prefix) :].split("/")[0] for u in self.files if u.startswith(prefix)}
+            )
+
+        def copy(self, source: str, destination: str) -> None:
+            Path(destination).write_bytes(self.files[source].read_bytes())
+
+    pl.DataFrame({"id": [1]}).write_parquet(tmp_path / "src0.parquet")
+    pl.DataFrame({"id": [2]}).write_parquet(tmp_path / "src1.parquet")
+    store = VOSpaceStorage.__new__(VOSpaceStorage)
+    store.root = "vos:probe/root"
+    store._client = Client()
+
+    assert store.exists("missing") is False
+    assert store.size("missing") == -1
+    assert store.list("missing") == []
+    assert store.read_parquet("Npix=3")["id"].to_list() == [1, 2]
+    store._client.denied = True
+    for call in (store.exists, store.size, store.list):
+        with pytest.raises(OSError, match="forbidden"):
+            call("Npix=3")
+
+
+def test_vospace_root_access_failure_is_not_a_mkdir(monkeypatch) -> None:
+    """A denied root raises; only a missing root is created."""
+
+    class Denied(Exception):
+        errno = 13
+
+    class Client:
+        mkdirs: list[str] = []
+
+        def get_node(self, uri: str):
+            raise Denied("certificate expired")
+
+        def mkdir(self, uri: str) -> None:
+            self.mkdirs.append(uri)
+
+    monkeypatch.setitem(sys.modules, "vos", types.SimpleNamespace(Client=Client))
+    with pytest.raises(ConfigError, match="Cannot access VOSpace root.*certificate expired"):
+        VOSpaceStorage("vos:probe/root")
+    assert Client.mkdirs == []
+
+
+def test_vospace_failed_upload_leaves_no_partial_node(tmp_path: Path) -> None:
+    """The upload goes to a temporary node; on failure it is removed, the target untouched."""
+
+    class Client:
+        def __init__(self) -> None:
+            self.nodes = {"vos:probe/root", "vos:probe/root/dataset"}
+            self.calls: list[tuple[str, str]] = []
+
+        def get_node(self, uri: str):
+            if uri not in self.nodes:
+                raise FileNotFoundError(uri)
+            return types.SimpleNamespace(type="vos:ContainerNode")
+
+        def copy(self, source: str, destination: str) -> None:
+            self.calls.append(("copy", destination))
+            self.nodes.add(destination)  # a partial node is left behind
+            raise ConnectionResetError("connection reset")
+
+        def delete(self, uri: str) -> None:
+            self.calls.append(("delete", uri))
+            self.nodes.discard(uri)
+
+        def move(self, src: str, dst: str) -> None:
+            self.calls.append(("move", dst))
+
+    store = VOSpaceStorage.__new__(VOSpaceStorage)
+    store.root = "vos:probe/root"
+    store.read_only_root = None
+    store._client = Client()
+    local = tmp_path / "put.parquet"
+    local.write_bytes(b"x")
+    with pytest.raises(OSError, match="connection reset"):
+        store.stage_out(local, "dataset/Npix=3.parquet")
+    [(_, partial)] = [c for c in store._client.calls if c[0] == "copy"]
+    assert partial.startswith("vos:probe/root/dataset/.Npix=3.parquet.") and partial.endswith(
+        ".part"
+    )
+    assert ("delete", partial) in store._client.calls
+    assert partial not in store._client.nodes
+    assert not any(kind == "move" for kind, _ in store._client.calls)
+    assert ("delete", "vos:probe/root/dataset/Npix=3.parquet") not in store._client.calls
 
 
 def test_open_storage_routing(tmp_path: Path) -> None:
@@ -494,7 +540,7 @@ def test_all_cache_roots_precedence_and_dedup(monkeypatch) -> None:
     assert all_cache_roots() == [default]
 
     # config root primary, replicas appended, blanks dropped
-    cfg = {"root": "/cfg/root", "roots": ["vos:rep-a", "", "vos:rep-a", "vos:rep-b"]}
+    cfg = {"root": "/cfg/root", "replica_roots": ["vos:rep-a", "", "vos:rep-a", "vos:rep-b"]}
     assert all_cache_roots(cfg) == ["/cfg/root", "vos:rep-a", "vos:rep-b"]
 
     # env wins the primary slot; configured replicas still ride along
@@ -503,10 +549,34 @@ def test_all_cache_roots_precedence_and_dedup(monkeypatch) -> None:
     assert all_cache_roots() == ["/env/root"]
 
     # env identical to a replica does not duplicate it
-    assert all_cache_roots({"roots": ["/env/root", "vos:rep-a"]}) == [
+    assert all_cache_roots({"replica_roots": ["/env/root", "vos:rep-a"]}) == [
         "/env/root",
         "vos:rep-a",
     ]
+
+
+def test_an_explicit_cache_root_replaces_the_default_one(monkeypatch) -> None:
+    """The default root stayed behind it as a replica, and got a copy of each mirror."""
+    monkeypatch.setenv("XMATCHER_CACHE_ROOT", "/env/root")
+    replicas = {"root": "/cfg/root", "replica_roots": ["vos:rep-a", "~/rep"]}
+    home = str(Path.home())
+    assert all_cache_roots(replicas, "~/mine") == [f"{home}/mine", "vos:rep-a", f"{home}/rep"]
+    assert all_cache_roots({"replica_roots": "/a:vos:b/c:/d"}, "/e") == [
+        "/e",
+        "/a",
+        "vos:b/c",
+        "/d",
+    ]
+
+
+def test_the_least_free_space_is_the_first_one_given(monkeypatch) -> None:
+    monkeypatch.delenv("XMATCHER_MIN_FREE_GIB", raising=False)
+    assert min_free_gib(None) == 10.0
+    assert min_free_gib(None, {"min_free_gib": 3}) == 3.0
+    monkeypatch.setenv("XMATCHER_MIN_FREE_GIB", "5")
+    assert min_free_gib(None, {"min_free_gib": 3}) == 5.0
+    # 0 turns the check off; it was read as "not given".
+    assert min_free_gib(0.0, {"min_free_gib": 3}) == 0.0
 
 
 def test_default_output_root_uses_explicit_env(monkeypatch) -> None:
@@ -523,13 +593,94 @@ def test_default_output_root_uses_explicit_env(monkeypatch) -> None:
     assert default_output_root() is None
 
 
-def test_vospace_requires_backend(monkeypatch) -> None:
-    """Without a vos binary or python package, a vos: root is a ConfigError."""
-    monkeypatch.setattr("shutil.which", lambda name, **kw: None)
-    saved = sys.modules.pop("vos", None)
-    try:
-        with pytest.raises(ConfigError, match="VOSpace cache root"):
-            VOSpaceStorage("vos:some/container")
-    finally:
-        if saved is not None:
-            sys.modules["vos"] = saved
+def test_vospace_requires_the_python_client(monkeypatch) -> None:
+    """Without the python vos package, a vos: root is a ConfigError."""
+    monkeypatch.setitem(sys.modules, "vos", None)  # import vos raises ImportError
+    with pytest.raises(ConfigError, match="python 'vos' package"):
+        VOSpaceStorage("vos:some/container")
+
+
+class _RangeClient:
+    """A python-vos client serving files with HTTP range requests, counting the bytes."""
+
+    def __init__(self, files: dict[str, Path], *, honour_range: bool = True) -> None:
+        self.files = files
+        self.honour_range = honour_range
+        self.bytes_served = 0
+        self.ranges: list[str] = []
+
+    def get_node(self, uri: str):
+        if uri in self.files:
+            return types.SimpleNamespace(
+                type="vos:DataNode", props={"length": str(self.files[uri].stat().st_size)}
+            )
+        if any(u.startswith(uri.rstrip("/") + "/") for u in self.files):
+            return types.SimpleNamespace(type="vos:ContainerNode", props={})
+        raise FileNotFoundError(uri)
+
+    def isdir(self, uri: str) -> bool:
+        return self.get_node(uri).type == "vos:ContainerNode"
+
+    def listdir(self, uri: str) -> list[str]:
+        prefix = uri.rstrip("/") + "/"
+        return sorted({u[len(prefix) :].split("/")[0] for u in self.files if u.startswith(prefix)})
+
+    def copy(self, source: str, destination: str) -> None:
+        raise AssertionError(f"a footer read copied the whole of {source}")
+
+    def open(self, uri: str, view: str | None = None, byte_range: str | None = None):
+        assert view == "data" and byte_range is not None and byte_range.startswith("bytes=")
+        self.ranges.append(byte_range)
+        body = self.files[uri].read_bytes()
+        start, end = (int(v) for v in byte_range.removeprefix("bytes=").split("-"))
+        payload = body[start : end + 1] if self.honour_range else body
+        self.bytes_served += len(payload)
+        stream = io.BytesIO(payload)
+        status = 206 if self.honour_range else 200
+        return types.SimpleNamespace(
+            read=stream.read, close=stream.close, resp=types.SimpleNamespace(status_code=status)
+        )
+
+
+def _range_store(client: _RangeClient) -> VOSpaceStorage:
+    store = VOSpaceStorage.__new__(VOSpaceStorage)
+    store.root = "vos:probe/root"
+    store._client = client
+    return store
+
+
+def test_vospace_footers_are_read_with_byte_ranges_not_whole_files(tmp_path: Path) -> None:
+    """Row counts and schemas of a vos: partition read only its footer (audit 2.7)."""
+    rng = np.random.default_rng(0)
+    big = pl.DataFrame({"id": np.arange(200_000), "flux": rng.normal(size=200_000)})
+    big.write_parquet(tmp_path / "big.parquet", compression="uncompressed")
+    pl.DataFrame({"id": [1, 2], "flux": [0.5, 0.25]}).write_parquet(tmp_path / "a.parquet")
+    pl.DataFrame({"id": [3], "flux": [0.125]}).write_parquet(tmp_path / "b.parquet")
+    client = _RangeClient(
+        {
+            "vos:probe/root/Npix=1.parquet": tmp_path / "big.parquet",
+            "vos:probe/root/Npix=2/a.parquet": tmp_path / "a.parquet",
+            "vos:probe/root/Npix=2/b.parquet": tmp_path / "b.parquet",
+        }
+    )
+    store = _range_store(client)
+    size = (tmp_path / "big.parquet").stat().st_size
+    assert store.parquet_row_count("Npix=1.parquet") == 200_000
+    assert store.parquet_schema("Npix=1.parquet") == {"id": pl.Int64, "flux": pl.Float64}
+    assert client.bytes_served < size / 20, (client.bytes_served, size)
+    assert store.parquet_row_count("Npix=2") == 3
+    assert [f.num_rows for f in store.parquet_footers("Npix=2")] == [2, 1]
+    with pytest.raises(FileNotFoundError):
+        store.parquet_footers("Npix=9.parquet")
+    local = LocalStorage(tmp_path)
+    assert local.parquet_row_count("big.parquet") == 200_000
+
+
+def test_vospace_footer_read_refuses_a_server_that_ignores_the_range(tmp_path: Path) -> None:
+    frame = pl.DataFrame({"id": np.arange(200_000)})
+    frame.write_parquet(tmp_path / "f.parquet", compression="uncompressed")
+    store = _range_store(
+        _RangeClient({"vos:probe/root/f.parquet": tmp_path / "f.parquet"}, honour_range=False)
+    )
+    with pytest.raises(OSError, match="ignored the byte range"):
+        store.parquet_row_count("f.parquet")

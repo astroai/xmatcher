@@ -22,7 +22,7 @@ import numpy as np
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT / "src"))
 
-from xmatcher import matchers, ray_union  # noqa: E402
+from xmatcher import ray_union  # noqa: E402
 
 
 def _angular_sep_arcsec(ra_deg: float, dec_deg: float) -> float:
@@ -43,7 +43,7 @@ def _oracle_combinations(
         [index for index, sep in enumerate(pool_seps) if sep <= radius] for pool_seps in separations
     ]
     result = []
-    for combo in itertools.product(*[[-1, *indices] for indices in candidate_ids]):
+    for combo in itertools.product(*[[*indices] or [-1] for indices in candidate_ids]):
         used = [separations[k][index] for k, index in enumerate(combo) if index >= 0]
         if used:
             result.append((min(used), combo))
@@ -58,16 +58,16 @@ def _capped_combinations(
         np.array([0.0]),
         np.array([0], dtype=np.int64),
         pools,
-        matchers._arcsec_to_chord(radius),
+        radius,
         cap,
         centre_label=1,
         cat_labels=list(range(2, len(pools) + 2)),
     )
     combinations = [
         tuple(int(selections[k][row]) for k in sorted(selections))
-        for row in range(len(separations))
+        for row in range(len(selections[0]))
     ]
-    return combinations, separations
+    return combinations, np.fmin.reduce(list(separations.values()))
 
 
 def _assert_capped_matches_oracle(

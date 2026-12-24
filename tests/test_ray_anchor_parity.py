@@ -22,7 +22,7 @@ import numpy as np
 import polars as pl
 import pytest
 
-from xmatcher import matchers
+from xmatcher import positions
 from xmatcher.astro_utils import propagate_proper_motion
 from xmatcher.cli import main
 from xmatcher.exceptions import CrossMatchError
@@ -132,7 +132,7 @@ def _reference(
     anchor: pl.DataFrame, surveys: dict[str, tuple[pl.DataFrame, str]]
 ) -> dict[str, _SurveyReference]:
     """Every separation per anchor row, no partitioning or KD-tree."""
-    anchor_xyz = matchers._radec_to_xyz(anchor["ra"].to_numpy(), anchor["dec"].to_numpy())
+    anchor_xyz = positions._radec_to_xyz(anchor["ra"].to_numpy(), anchor["dec"].to_numpy())
     result: dict[str, _SurveyReference] = {}
     for tag, (frame, id_column) in surveys.items():
         ids = frame[id_column].to_list()
@@ -140,9 +140,9 @@ def _reference(
         second = np.full(anchor.height, np.nan)
         counts = np.zeros(anchor.height, dtype=np.int64)
         best_id: list[object] = []
-        survey_xyz = matchers._radec_to_xyz(frame["ra"].to_numpy(), frame["dec"].to_numpy())
+        survey_xyz = positions._radec_to_xyz(frame["ra"].to_numpy(), frame["dec"].to_numpy())
         for row in range(anchor.height):
-            distance = matchers._chord_to_arcsec(
+            distance = positions._chord_to_arcsec(
                 np.linalg.norm(survey_xyz - anchor_xyz[row], axis=1)
             )
             inside = np.flatnonzero(distance <= RADIUS + 1e-9)
@@ -261,7 +261,7 @@ def test_anchor_single_row_survey_keeps_every_anchor_row(tmp_path: Path, monkeyp
     assert result["survey_quality"].to_list() == ["good", "no_match", "no_match"]
 
 
-def test_anchor_target_epoch_moves_coordinates_and_stamps_metadata(
+def test_anchor_target_epoch_adds_the_moved_position_and_keeps_the_catalogue(
     tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setitem(sys.modules, "ray", None)
@@ -272,6 +272,7 @@ def test_anchor_target_epoch_moves_coordinates_and_stamps_metadata(
             "dec": [0.0, 2.0, -2.0],
             "pmra": [1000.0, 800.0, 500.0],
             "pmdec": [0.0, -300.0, 200.0],
+            "ra_epoch": [2016.0, 2016.0, 2016.0],  # the new column takes another name
         }
     )
     survey = pl.DataFrame({"sid": [9], "ra": [10.0], "dec": [0.0]})
@@ -310,19 +311,69 @@ def test_anchor_target_epoch_moves_coordinates_and_stamps_metadata(
         2020.0,
     )
     result = _read_output(out).sort("source_id")
-    np.testing.assert_allclose(result["ra"].to_numpy(), expected_ra, rtol=0.0, atol=1e-9)
-    np.testing.assert_allclose(result["dec"].to_numpy(), expected_dec, rtol=0.0, atol=1e-9)
+    np.testing.assert_allclose(result["ra_epoch_x"].to_numpy(), expected_ra, rtol=0.0, atol=1e-9)
+    np.testing.assert_allclose(result["dec_epoch"].to_numpy(), expected_dec, rtol=0.0, atol=1e-9)
+    assert result.select(anchor.columns).equals(anchor)
 
     props = dict(
         line.split("=", 1)
         for line in (out / "hats.properties").read_text().splitlines()
         if "=" in line
     )
-    assert props["hats_epoch"] == "J2020.000"
+    # The tree's position columns are the anchor's, at the anchor's epoch.
+    assert (props["hats_col_ra"], props["hats_coordinate_epoch"]) == ("ra", "J2016.0")
+    assert props["xmatcher_target_epoch"] == "J2020.0"
+    assert "hats_epoch" not in props
+    assert props["hats_version"] == "v1.0"
     assert props["hats_nrows"] == "3"
     # 500-1000 mas/yr over eight years is several arcsec: a warning, not a match.
     assert result["survey_pm_warn"].to_list() == [True, True, True]
     assert result["survey_quality"].to_list() == ["no_match", "no_match", "no_match"]
+
+
+def test_anchor_tree_stays_valid_at_another_epoch(tmp_path: Path, monkeypatch) -> None:
+    """Sources that leave their cell by the target epoch stay in the partition,
+    and keep the HEALPix index, of the position the row holds."""
+    from xmatcher import qa_hats
+    from xmatcher.healpix import healpix29
+
+    monkeypatch.setitem(sys.modules, "ray", None)
+    rng = np.random.default_rng(4)
+    ra, dec = rng.uniform(40.0, 50.0, 400), rng.uniform(-5.0, 5.0, 400)
+    index = healpix29(ra, dec)
+    anchor = pl.DataFrame(
+        {
+            "source_id": np.arange(400),
+            "ra": ra,
+            "dec": dec,
+            "pmra": rng.normal(0, 2000, 400),
+            "pmdec": rng.normal(0, 2000, 400),
+            "_healpix_29": index,
+        }
+    )
+    _write(anchor, tmp_path / "anchor", threshold=5)
+    _write(anchor.select("ra", "dec", sid="source_id"), tmp_path / "survey", threshold=50)
+    out = tmp_path / "out"
+    motion = {"pm_ra_column": "pmra", "pm_dec_column": "pmdec"}
+    ray_anchor_match(
+        _source("anchor", tmp_path / "anchor", id_column="source_id", epoch=2016.0, **motion),
+        [_source("survey", tmp_path / "survey", id_column="sid", epoch=2016.0)],
+        sep_arcsec=1.5,
+        output_file=str(out),
+        target_epoch=2000.0,
+    )
+    left = 0
+    for path in sorted((out / "dataset").glob("Norder=*/*/*.parquet")):
+        order = int(path.parent.parent.name.split("=")[1])
+        pixel = int(path.stem.split("=")[1])
+        rows = pl.read_parquet(path)
+        here = healpix29(rows["ra"].to_numpy(), rows["dec"].to_numpy())
+        assert (here >> (2 * (29 - order)) == pixel).all()
+        assert rows["_healpix_29"].to_list() == here.tolist()
+        there = healpix29(rows["ra_epoch"].to_numpy(), rows["dec_epoch"].to_numpy())
+        left += int((there >> (2 * (29 - order)) != pixel).sum())
+    assert left > 0
+    assert qa_hats(out, tmp_path / "qa")["overall_verdict"] != "FAIL"
 
 
 def test_anchor_resume_reuses_finished_partitions(trees, monkeypatch) -> None:
@@ -429,14 +480,27 @@ def test_anchor_task_guard_names_the_knobs(trees) -> None:
 
 
 def test_cli_anchor_requires_output_and_best_find(capsys) -> None:
-    assert main(["match", "gaia", "sdss", "--engine", "ray-anchor"]) == 1
+    # Option combinations the engine does not run are usage errors (exit 2).
+    assert main(["match", "gaia", "sdss", "--engine", "ray-anchor"]) == 2
     assert "requires an output HATS path" in capsys.readouterr().err
 
     assert (
-        main(["match", "gaia", "sdss", "--engine", "ray-anchor", "-o", "out.hats", "--find", "all"])
-        == 1
+        main(
+            [
+                "match",
+                "gaia",
+                "sdss",
+                "--engine",
+                "ray-anchor",
+                "-o",
+                "out.hats",
+                "--matches",
+                "all",
+            ]
+        )
+        == 2
     )
-    assert "always keeps the best counterpart" in capsys.readouterr().err
+    assert "keeps the best counterpart per survey" in capsys.readouterr().err
 
 
 def test_cli_project_hats_writes_a_narrow_tree(tmp_path: Path, capsys) -> None:

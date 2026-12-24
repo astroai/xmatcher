@@ -12,7 +12,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from xmatcher import CrossMatch, cli, community, hats_native, mirror
+from xmatcher import CatalogueResolver, cli, community, hats_native, mirror
 from xmatcher.sources import CatalogueSource
 
 
@@ -92,7 +92,7 @@ def test_hats_v1_properties_mirror_locate_fresh_and_replicate(tmp_path: Path) ->
             replica_roots=[str(replica)],
             rate_limit_rps=0.0,
             workers=4,
-            min_free_gb=0.0,
+            min_free_gib=0.0,
         )
         assert st.failed == 0
         assert st.files_downloaded >= 4
@@ -117,7 +117,7 @@ def test_hats_v1_properties_mirror_locate_fresh_and_replicate(tmp_path: Path) ->
             cache_root=str(cache),
             rate_limit_rps=0.0,
             fresh_after=7.0,
-            min_free_gb=0.0,
+            min_free_gib=0.0,
         )
         assert st_fresh.files_downloaded == 0
         assert st_fresh.failed == 0
@@ -153,7 +153,7 @@ def test_sync_output_dir_atomic_part_and_clean_resume(tmp_path: Path) -> None:
                 "4",
                 "--rate-limit-rps",
                 "0",
-                "--min-free-gb",
+                "--min-free-gib",
                 "0",
             ]
         )
@@ -196,7 +196,7 @@ def test_sync_output_dir_atomic_part_and_clean_resume(tmp_path: Path) -> None:
             output_dir=out_dir,
             workers=4,
             rate_limit_rps=0.0,
-            min_free_gb=0.0,
+            min_free_gib=0.0,
         )
         assert st_resume.failed == 0
         # Valid partitions were adopted & skipped; corrupted partition was repaired.
@@ -245,7 +245,7 @@ def test_sync_rejects_corrupt_parquet_and_row_count_mismatch(tmp_path: Path) -> 
                 output_dir=out_dir,
                 workers=2,
                 rate_limit_rps=0.0,
-                min_free_gb=0.0,
+                min_free_gib=0.0,
             )
         # Partition was NOT published and no .part file leaked.
         assert list(out_dir.rglob("*.part")) == []
@@ -260,7 +260,7 @@ def test_gaia_dr4_registry_entries_and_community_relative_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """All 8 Gaia DR4 collections are registered at J2017.5 with community relative paths."""
-    cm = CrossMatch()
+    resolver = CatalogueResolver()
     expected = {
         "gaia_dr4": ("https://data.lsdb.io/hats/gaia_dr4/gaia", "gaia/dr4", "ra", "dec"),
         "gaia_dr4_all_source": (
@@ -307,7 +307,7 @@ def test_gaia_dr4_registry_entries_and_community_relative_paths(
         ),
     }
     for name, (url, rel_path, ra_c, dec_c) in expected.items():
-        src = cm.resolve_source(name, {})
+        src = resolver.resolve_source(name)
         assert src.access_method == "hats"
         assert src.access_identifier == url
         assert src.epoch == 2017.5
@@ -316,9 +316,9 @@ def test_gaia_dr4_registry_entries_and_community_relative_paths(
         assert rel_path in src.local_paths
 
     # Aliases resolve cleanly.
-    assert cm.resolve_name("gaia_dr4_xp_continuous_mean_spectrum") == "gaia_dr4_xp"
-    assert cm.resolve_name("gaia_dr4_rvs_mean_spectrum") == "gaia_dr4_rvs"
-    assert cm.resolve_name("gaia_dr4_hats") == "gaia_dr4"
+    assert resolver.resolve_name("gaia_dr4_xp_continuous_mean_spectrum") == "gaia_dr4_xp"
+    assert resolver.resolve_name("gaia_dr4_rvs_mean_spectrum") == "gaia_dr4_rvs"
+    assert resolver.resolve_name("gaia_dr4_hats") == "gaia_dr4"
 
     # Relative local_paths resolves against XMATCHER_COMMUNITY_ROOTS with hats.properties.
     comm_root = tmp_path / "arc_hats"
@@ -331,7 +331,7 @@ def test_gaia_dr4_registry_entries_and_community_relative_paths(
     (dr4_tree / "partition_info.csv").write_text("Norder,Npix\n0,0\n", encoding="utf-8")
     monkeypatch.setenv("XMATCHER_COMMUNITY_ROOTS", str(comm_root))
 
-    src_dr4 = cm.resolve_source("gaia_dr4", {})
+    src_dr4 = resolver.resolve_source("gaia_dr4")
     found = community.find_read_only_copy(src_dr4, read_roots=[str(comm_root)])
     assert found is not None
     assert found.path == dr4_tree

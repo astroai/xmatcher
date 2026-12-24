@@ -113,6 +113,18 @@ def test_cli_sync_tap_cold_then_incremental_zero_download(tmp_path, tap_server) 
     assert _rows(cache, tap_server.url).height == 200
 
 
+def test_cli_sync_cache_root_replaces_the_default_root(tmp_path, tap_server, monkeypatch) -> None:
+    """``--cache-root`` leaves the default cache alone; a configured replica still gets a copy."""
+    monkeypatch.setenv("XMATCHER_CACHE_ROOT", str(tmp_path / "default"))
+    cfg = _config_path(tmp_path, tap_server.url)
+    cfg.write_text(cfg.read_text() + f"cache:\n  replica_roots: ['{tmp_path / 'replica'}']\n")
+    argv = ["sync", "probe", "--config", str(cfg), "--cache-root", str(tmp_path / "cache")]
+    assert main(argv) == 0
+    assert _rows(tmp_path / "cache", tap_server.url).height == 200
+    assert _rows(tmp_path / "replica", tap_server.url).height == 200
+    assert not (tmp_path / "default").exists()
+
+
 def test_cli_sync_unknown_catalogue_returns_one(tmp_path, tap_server, capsys) -> None:
     cfg = _config_path(tmp_path, tap_server.url)
     cache = tmp_path / "cache"
@@ -167,7 +179,7 @@ def test_cli_match_ray_union_from_local_hats(tmp_path) -> None:
             "5.0",
             "-o",
             str(out),
-            "--hats-threshold",
+            "--hats-split-rows",
             "1000000",
         ]
     )
@@ -192,14 +204,35 @@ def test_cli_match_ray_union_from_local_hats(tmp_path) -> None:
 
 def test_cli_resolves_bare_output_under_configured_root(monkeypatch) -> None:
     """The output root applies only to bare names and only when configured."""
-    from xmatcher.cli import _resolve_output_path
+    from xmatcher.cli.match import resolve_output_path
 
     monkeypatch.setenv("XMATCHER_OUTPUT_ROOT", "/data/matches")
-    assert _resolve_output_path("full.hats") == "/data/matches/full.hats"
-    assert _resolve_output_path("out.parquet") == "/data/matches/out.parquet"
-    assert _resolve_output_path("/abs/full.hats") == "/abs/full.hats"
-    assert _resolve_output_path("sub/full.hats") == "sub/full.hats"
-    assert _resolve_output_path(None) is None
+    assert resolve_output_path("full.hats") == "/data/matches/full.hats"
+    assert resolve_output_path("out.parquet") == "/data/matches/out.parquet"
+    assert resolve_output_path("/abs/full.hats") == "/abs/full.hats"
+    assert resolve_output_path("sub/full.hats") == "sub/full.hats"
+    assert resolve_output_path(None) is None
 
     monkeypatch.delenv("XMATCHER_OUTPUT_ROOT")
-    assert _resolve_output_path("full.hats") == "full.hats"
+    assert resolve_output_path("full.hats") == "full.hats"
+
+
+def test_cli_sync_passes_the_archives_credentials(tmp_path, tap_server, monkeypatch) -> None:
+    from xmatcher.auth import AuthConfig
+
+    session, used = object(), []
+    monkeypatch.setattr(
+        AuthConfig,
+        "get_auth_session",
+        lambda self, name: session if name == "probe_archive" else None,
+    )
+
+    def record(src, **options):
+        used.append((options["auth_session"], options["max_rows"]))
+        return mirror.SyncStats()
+
+    monkeypatch.setattr(mirror, "sync_catalogue", record)
+    cfg = _config_path(tmp_path, tap_server.url)
+    argv = ["sync", "probe", "--config", str(cfg), "--cache-root", str(tmp_path / "cache")]
+    assert main([*argv, "--max-rows", "77"]) == 0
+    assert used == [(session, 77)]

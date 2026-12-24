@@ -14,9 +14,11 @@ def _src(name):
 
 
 @pytest.mark.parametrize(
-    "matcher, path_field", [("ml", "ml_model_path"), ("xgb", "xgb_model_path")]
+    "match_method, path_field", [("ml", "ml_model_path"), ("xgb", "xgb_model_path")]
 )
-def test_unreadable_saved_model_is_an_error_and_is_not_overwritten(tmp_path, matcher, path_field):
+def test_unreadable_saved_model_is_an_error_and_is_not_overwritten(
+    tmp_path, match_method, path_field
+):
     n = 64
     ra = np.linspace(10.0, 10.5, n)
     mag = np.linspace(14.0, 20.0, n)
@@ -25,7 +27,10 @@ def test_unreadable_saved_model_is_an_error_and_is_not_overwritten(tmp_path, mat
     model = tmp_path / "model.joblib"
     model.write_bytes(b"not a pickled classifier")
     spec = MatchSpec(
-        radius_arcsec=2.0, matcher=matcher, ml_color_columns=["mag"], **{path_field: str(model)}
+        radius_arcsec=2.0,
+        match_method=match_method,
+        ml_color_columns=["mag"],
+        **{path_field: str(model)},
     )
     with pytest.raises(CrossMatchError, match="model"):
         sky_match(_src("L"), _src("R"), left.lazy(), right.lazy(), spec, engine="fast").collect()

@@ -13,10 +13,10 @@ import polars as pl
 import pytest
 from astropy.coordinates import SkyCoord, search_around_sky
 
-from xmatcher import bayes
+from xmatcher import CrossMatchError, InputError, OptionError, bayes
 from xmatcher.crossmatch import CrossMatch
 from xmatcher.matchers import MatchSpec, _skyellipse_d2, sky_match
-from xmatcher.sources import CatalogueSource
+from xmatcher.sources import ASTROMETRIC_COVARIANCE_KEYS, CatalogueSource
 
 ERRORS = {"ra_err_column": "e_ra", "dec_err_column": "e_dec", "corr_column": "rho"}
 GAIA_ID = 6_917_528_997_577_384_321  # > 2**53: not representable in float64
@@ -38,9 +38,9 @@ def _region(rng, n, region):
 
 # ----------------------------------------------------------------- sky engines
 @pytest.mark.parametrize("region", ["plain", "wrap", "north_pole", "south_pole"])
-@pytest.mark.parametrize("engine", ["fast", "zone", "astropy"])
-@pytest.mark.parametrize("find", ["all", "best"])
-def test_sky_match_agrees_with_astropy_search_around_sky(region, engine, find):
+@pytest.mark.parametrize("engine", ["fast", "astropy"])
+@pytest.mark.parametrize("matches", ["all", "best"])
+def test_sky_match_agrees_with_astropy_search_around_sky(region, engine, matches):
     rng = np.random.default_rng(20261117)
     ra1, dec1 = _region(rng, 300, region)
     ra2, dec2 = _region(rng, 400, region)
@@ -50,7 +50,7 @@ def test_sky_match_agrees_with_astropy_search_around_sky(region, engine, find):
     c1 = SkyCoord(ra1 * u.deg, dec1 * u.deg)
     c2 = SkyCoord(ra2 * u.deg, dec2 * u.deg)
     i1, i2, sep, _ = search_around_sky(c1, c2, radius * u.arcsec)
-    if find == "all":
+    if matches == "all":
         expected = set(zip(i1.tolist(), i2.tolist(), strict=True))
     else:
         nearest: dict[int, tuple[float, int]] = {}
@@ -63,7 +63,7 @@ def test_sky_match_agrees_with_astropy_search_around_sky(region, engine, find):
         _src("b"),
         left.lazy(),
         right.lazy(),
-        MatchSpec(radius_arcsec=radius, find=find, join_type="all1"),
+        MatchSpec(radius_arcsec=radius, matches=matches, keep_rows="all-from-1"),
         engine=engine,
     ).collect()
 
@@ -77,7 +77,7 @@ def test_sky_match_agrees_with_astropy_search_around_sky(region, engine, find):
     np.testing.assert_allclose(matched["sep_arcsec"].to_numpy(), reference, rtol=0, atol=1e-9)
 
 
-# ------------------------------------------------------------------ skyellipse
+# ------------------------------------------------------------------ error-ellipse
 def _reference_d2(ra1, dec1, ra2, dec2, cov1, cov2):
     """d² on the second source's tangent plane, from astropy offsets and PAs."""
     c1 = SkyCoord(ra1 * u.deg, dec1 * u.deg)
@@ -149,7 +149,7 @@ def test_skyellipse_d2_across_the_pole_rotates_both_ellipses():
     assert d2[0] == pytest.approx(1.0 / 1.01, rel=1e-6)
 
 
-@pytest.mark.parametrize("engine", ["fast", "zone", "astropy", "ray"])
+@pytest.mark.parametrize("engine", ["fast", "astropy", "ray"])
 def test_skyellipse_accepts_close_pair_straddling_the_pole(engine):
     # 0.72" apart across the pole with 0.5" per-axis errors: d2 = 1.04.
     dec = 90.0 - 0.36 / 3600.0
@@ -160,15 +160,15 @@ def test_skyellipse_accepts_close_pair_straddling_the_pole(engine):
         _src("b", **ERRORS),
         left.lazy(),
         right.lazy(),
-        MatchSpec(radius_arcsec=5.0, matcher="skyellipse", max_error=1.5),
+        MatchSpec(radius_arcsec=5.0, match_method="error-ellipse", max_normalized_offset=1.5),
         engine=engine,
     ).collect()
     assert out["sep_arcsec"].to_list() == pytest.approx([0.72])
 
 
-@pytest.mark.parametrize("engine", ["fast", "zone", "astropy", "ray"])
-@pytest.mark.parametrize("matcher", ["skyerr", "skyellipse"])
-def test_error_matchers_never_exceed_radius_ceiling(engine, matcher):
+@pytest.mark.parametrize("engine", ["fast", "astropy", "ray"])
+@pytest.mark.parametrize("match_method", ["scaled-positional-errors", "error-ellipse"])
+def test_error_matchers_never_exceed_radius_ceiling(engine, match_method):
     left = pl.DataFrame({"ra": [10.0], "dec": [0.0], "e_ra": [10.0], "e_dec": [10.0], "rho": [0.0]})
     right = left.with_columns((pl.col("ra") + 5.0 / 3600.0).alias("ra"))
     out = sky_match(
@@ -176,18 +176,18 @@ def test_error_matchers_never_exceed_radius_ceiling(engine, matcher):
         _src("b", **ERRORS),
         left.lazy(),
         right.lazy(),
-        MatchSpec(radius_arcsec=1.0, matcher=matcher, max_error=3.0),
+        MatchSpec(radius_arcsec=1.0, match_method=match_method, max_normalized_offset=3.0),
         engine=engine,
     ).collect()
     assert out.height == 0
 
 
-@pytest.mark.parametrize("engine", ["fast", "zone", "astropy"])
+@pytest.mark.parametrize("engine", ["fast", "astropy"])
 def test_skyellipse_pair_set_matches_reference_d2(engine):
     rng = np.random.default_rng(11)
     n = 400
     ra1, dec1, ra2, dec2, cov1, cov2 = _random_pairs(rng, n, 30.0, 30.5)
-    max_error = 2.0
+    max_normalized_offset = 2.0
     left = pl.DataFrame(
         {
             "ra": ra1,
@@ -219,14 +219,19 @@ def test_skyellipse_pair_set_matches_reference_d2(engine):
         tuple(values[i2] for values in cov2),
     )
     # Ignore pairs within float noise of the threshold.
-    assert not np.any(np.abs(d2 - max_error**2) < 1e-6)
-    expected = {(a, b) for a, b, d in zip(i1, i2, d2, strict=True) if d <= max_error**2}
+    assert not np.any(np.abs(d2 - max_normalized_offset**2) < 1e-6)
+    expected = {(a, b) for a, b, d in zip(i1, i2, d2, strict=True) if d <= max_normalized_offset**2}
     out = sky_match(
         _src("a", **ERRORS),
         _src("b", **ERRORS),
         left.with_row_index("i").lazy(),
         right.with_row_index("j").lazy(),
-        MatchSpec(radius_arcsec=radius, matcher="skyellipse", max_error=max_error, find="all"),
+        MatchSpec(
+            radius_arcsec=radius,
+            match_method="error-ellipse",
+            max_normalized_offset=max_normalized_offset,
+            matches="all",
+        ),
         engine=engine,
     ).collect()
     got = set(zip(out["i"].to_list(), out["j"].to_list(), strict=True))
@@ -251,61 +256,32 @@ def test_likelihood_ratio_prefers_coincident_counterpart():
         _src("b", default_pos_error_arcsec=0.3),
         left.lazy(),
         right.lazy(),
-        MatchSpec(radius_arcsec=3.0, matcher="lr", lr_magnitude_column="mag", find="all"),
+        MatchSpec(
+            radius_arcsec=3.0,
+            match_method="likelihood-ratio",
+            lr_magnitude_column="mag",
+            matches="all",
+        ),
         engine="fast",
     ).collect()
-    by_sep = dict(zip(out["sep_arcsec"].round(6).to_list(), out["lr"].to_list(), strict=True))
+    by_sep = dict(zip(out["sep_arcsec"].round(6).to_list(), out["log_lr"].to_list(), strict=True))
     # Same magnitude bin, so the LR ratio is the ratio of 2-D Gaussian
     # surface densities with per-axis variance 0.3² + 0.3².
     var = 0.3**2 + 0.3**2
-    expected_ratio = math.exp(-(0.02**2 - 1.2**2) / (2.0 * var))
-    assert by_sep[0.02] / by_sep[1.2] == pytest.approx(expected_ratio, rel=1e-9)
+    expected_log_ratio = -(0.02**2 - 1.2**2) / (2.0 * var)
+    assert by_sep[0.02] - by_sep[1.2] == pytest.approx(expected_log_ratio, rel=1e-9)
     best = sky_match(
         _src("a", default_pos_error_arcsec=0.3),
         _src("b", default_pos_error_arcsec=0.3),
         left.lazy(),
         right.lazy(),
-        MatchSpec(radius_arcsec=3.0, matcher="lr", lr_magnitude_column="mag"),
+        MatchSpec(radius_arcsec=3.0, match_method="likelihood-ratio", lr_magnitude_column="mag"),
         engine="fast",
     ).collect()
     assert best["sep_arcsec"].to_list() == pytest.approx([0.02])
 
 
 # --------------------------------------------------------------- Bayes factors
-def test_nway_bayes_factor_closed_forms():
-    rng = np.random.default_rng(3)
-    n = 50
-    ra = [rng.uniform(0, 360, n)]
-    dec = [rng.uniform(-80, 80, n)]
-    sig = [rng.uniform(0.1, 1.0, n) for _ in range(3)]
-    base = SkyCoord(ra[0] * u.deg, dec[0] * u.deg)
-    for _ in range(2):
-        moved = base.directional_offset_by(
-            rng.uniform(0, 2 * math.pi, n) * u.rad, rng.uniform(0, 2.0, n) * u.arcsec
-        )
-        ra.append(moved.ra.deg)
-        dec.append(moved.dec.deg)
-    coords = [SkyCoord(r * u.deg, d * u.deg) for r, d in zip(ra, dec, strict=True)]
-    arcsec = math.radians(1.0 / 3600.0)
-
-    # N = 2: B = 2 / s² exp(-psi² / 2s²) with s² = sigma1² + sigma2² (radians).
-    s2 = (sig[0] ** 2 + sig[1] ** 2) * arcsec**2
-    psi = coords[0].separation(coords[1]).rad
-    expected2 = np.log10(2.0 / s2) - psi**2 / (2.0 * s2) / math.log(10.0)
-    got2 = bayes.compute_nway_bayes_factor(ra[:2], dec[:2], sig[:2], 1.0)
-    np.testing.assert_allclose(got2, expected2, rtol=1e-10)
-
-    # N = 3: Budavari & Szalay (2008) eq. 18 written out term by term.
-    w = [1.0 / (s * arcsec) ** 2 for s in sig]
-    total = w[0] + w[1] + w[2]
-    chi = sum(
-        w[i] * w[j] * coords[i].separation(coords[j]).rad ** 2 for i, j in ((0, 1), (0, 2), (1, 2))
-    )
-    expected3 = np.log10(4.0 * w[0] * w[1] * w[2] / total) - chi / (2.0 * total) / math.log(10.0)
-    got3 = bayes.compute_nway_bayes_factor(ra, dec, sig, 1.0)
-    np.testing.assert_allclose(got3, expected3, rtol=1e-10)
-
-
 def test_pairwise_p_match_closed_form():
     sep = np.array([0.0, 0.5, 2.0, 4.0])
     sl, sr, radius = np.array([0.3] * 4), np.array([0.4] * 4), 5.0
@@ -356,3 +332,158 @@ def test_fof_suffixes_never_overwrite_existing_columns():
     assert out["mag"].to_list() == [11.0]
     assert out["mag_2"].to_list() == [12.0]
     assert out["mag_2_2"].to_list() == [22.0]
+
+
+# ------------------------------------------ options of three or more catalogues
+def _three_fields():
+    """Rows at 10, 20, 30; the second catalogue misses 30, the third misses 20."""
+    a, b, c = ([10.0, 20.0, 30.0], [10.0, 20.0], [10.0, 30.0])
+    return [
+        pl.DataFrame({"ra": ra, "dec": [0.0] * len(ra), "g": [1.0, 2.0, 3.0][: len(ra)]})
+        for ra in (a, b, c)
+    ]
+
+
+@pytest.mark.parametrize("join", ["all-from-1", "unmatched-1", "all-sources"])
+def test_a_filter_of_three_catalogues_needs_matched_rows(join):
+    """On the finished table it would drop the primaries that ``join`` keeps."""
+    fields = _three_fields()
+    options = {"radius_arcsec": 1.0, "post_match_filter": "sep_arcsec_2 < 1", "keep_rows": join}
+    with pytest.raises(OptionError, match="filter the result instead"):
+        CrossMatch().crossmatch_multi(fields, **options)
+    options["keep_rows"] = "matched"
+    assert CrossMatch().crossmatch_multi(fields, **options).height == 1
+    # Two catalogues keep the primary whose pair the filter rejects.
+    pair = CrossMatch().crossmatch(
+        *fields[:2], radius_arcsec=1.0, post_match_filter="g < 1.5", keep_rows="all-from-1"
+    )
+    assert pair.height == 3 and pair["ra_2"].null_count() == 2
+
+
+def test_extra_distances_of_a_three_catalogue_union_are_refused():
+    options = {"radius_arcsec": 1.0, "extra_distance_columns": {"g": 1.0}}
+    with pytest.raises(OptionError, match="no value to compare"):
+        CrossMatch().union_match(_three_fields(), **options)
+    out = CrossMatch().crossmatch_multi(_three_fields(), keep_rows="all-from-1", **options)
+    assert out.height == 3
+
+
+@pytest.mark.parametrize("option", [{"diagnostics": True}, {"columns_3": ["ra", "dec"]}])
+def test_three_catalogue_likelihood_ratio_refuses_options_it_does_not_read(option):
+    with pytest.raises(OptionError, match="cannot honor " + next(iter(option))[:7]):
+        CrossMatch().crossmatch_multi(
+            _three_fields(),
+            radius_arcsec=1.0,
+            match_method="likelihood-ratio",
+            lr_magnitude_column="g",
+            default_pos_error_arcsec_1=0.1,
+            default_pos_error_arcsec_2=0.1,
+            default_pos_error_arcsec_3=0.1,
+            **option,
+        )
+
+
+def test_three_catalogue_chain_refuses_diagnostics():
+    with pytest.raises(OptionError, match="diagnostics"):
+        CrossMatch().crossmatch_multi(_three_fields(), radius_arcsec=1.0, diagnostics=True)
+
+
+def test_columns_are_selected_for_every_catalogue():
+    out = CrossMatch().crossmatch_multi(
+        _three_fields(),
+        radius_arcsec=1.0,
+        columns_1="ra,dec",
+        columns_2=["ra", "dec"],
+        columns_3="g",
+    )
+    assert [c for c in out.columns if c.startswith("g")] == ["g"]
+    assert out["g"].to_list() == [1.0]
+    with pytest.raises(InputError, match="columns_3 names columns not in"):
+        CrossMatch().crossmatch_multi(_three_fields(), radius_arcsec=1.0, columns_3="nope")
+    for match in (CrossMatch().fof_match, CrossMatch().nway_match):
+        with pytest.raises(CrossMatchError, match="columns_3"):
+            match(_three_fields(), radius_arcsec=1.0, columns_3="g")
+
+
+# ------------------------------------- target-epoch errors from the covariance
+def _moving(n=2, **columns):
+    """Rows with a five-parameter covariance (100 mas, 50 mas/yr) and no error columns."""
+    frame = {key: [0.0] * n for key in ASTROMETRIC_COVARIANCE_KEYS}
+    frame |= {key: [100.0] * n for key in ("ra_error", "dec_error", "parallax_error")}
+    frame |= {key: [50.0] * n for key in ("pmra_error", "pmdec_error")}
+    frame |= {"ra": [150.0, 151.0][:n], "dec": [10.0] * n, "pmra": [0.0] * n, "pmdec": [0.0] * n}
+    return pl.DataFrame(frame | columns)
+
+
+_COVARIANCE = {
+    "astrometric_covariance_columns_1": {key: key for key in ASTROMETRIC_COVARIANCE_KEYS},
+    "pm_ra_column_1": "pmra",
+    "pm_dec_column_1": "pmdec",
+    "epoch_column_1": "epoch",
+}
+
+
+def test_target_epoch_errors_of_a_row_that_does_not_move_come_from_the_covariance():
+    left = _moving(epoch=[2016.0, 2000.0])
+    right = pl.DataFrame({"ra": [150.0, 151.0], "dec": [10.0 + 0.25 / 3600] * 2})
+    out = CrossMatch().crossmatch(
+        left,
+        right,
+        radius_arcsec=5.0,
+        match_method="scaled-positional-errors",
+        target_epoch=2000.0,
+        epoch_2=2000.0,
+        default_pos_error_arcsec_2=1e-6,
+        max_normalized_offset=1.0,
+        **_COVARIANCE,
+    )
+    # sigma: hypot(0.1, 16 * 0.05) sqrt(2) = 1.14 for the row that moved, and
+    # 0.1 sqrt(2) = 0.14 < 0.25 for the one already at the epoch.
+    assert out["ra"].to_list() == [150.0]
+
+
+def test_target_epoch_errors_take_the_radial_velocity_as_exact():
+    left = _moving(epoch=[2016.0, 2016.0], parallax=[10.0] * 2, rv=[5.0] * 2)
+    out = CrossMatch().crossmatch(
+        left,
+        left.select("ra", "dec"),
+        radius_arcsec=5.0,
+        match_method="scaled-positional-errors",
+        target_epoch=2000.0,
+        epoch_2=2000.0,
+        default_pos_error_arcsec_2=0.1,
+        parallax_column_1="parallax",
+        radial_velocity_column_1="rv",
+        **_COVARIANCE,
+    )
+    assert out.height == 2
+
+
+def test_a_row_without_errors_takes_the_default_circle_whatever_its_correlation():
+    """Its correlation is missing too: NaN stopped the match, and 0.9 tilted the default."""
+    rows = {"ra": [10.0], "dec": [0.0], "e_ra": [None], "e_dec": [None]}
+    offset = 1.0 / 3600.0
+    results = []
+    for rho in (float("nan"), 0.9, 0.0):
+        left = pl.DataFrame(rows | {"rho": [rho]}).cast(pl.Float64)
+        right = pl.DataFrame({"ra": [10.0 + offset, 10.0 + offset], "dec": [offset, -offset]})
+        src = _src("a", **ERRORS, default_pos_error_arcsec=0.4)
+        other = _src("b", default_pos_error_arcsec=0.1)
+        spec = MatchSpec(match_method="error-ellipse", matches="all", radius_arcsec=5.0)
+        spec.max_normalized_offset = 3.5
+        results.append(sky_match(src, other, left.lazy(), right.lazy(), spec).collect().height)
+    assert results == [2, 2, 2]
+
+
+@pytest.mark.parametrize("code", [99.0, -999.0, None, float("nan")])
+def test_a_missing_magnitude_does_not_scale_the_drift_prior(code):
+    from xmatcher.alignment import _pm_drift_arcsec
+
+    frame = pl.DataFrame(
+        {"ra": [10.0], "dec": [5.0], "mag": [code]}, schema_overrides={"mag": float}
+    )
+    years = np.array([16.0])
+    plain = _pm_drift_arcsec(frame, _src("a"), years)
+    np.testing.assert_allclose(_pm_drift_arcsec(frame, _src("a"), years, "mag"), plain)
+    bright = frame.with_columns(mag=pl.lit(13.0))
+    assert _pm_drift_arcsec(bright, _src("a"), years, "mag") > plain

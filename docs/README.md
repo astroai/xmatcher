@@ -11,14 +11,14 @@ flowchart LR
     end
 
     subgraph SEARCH["Candidate search"]
-        E1["fast / zone<br/>torchsky declination-zone index"]
+        E1["fast<br/>torchsky declination-zone index"]
         E2["astropy · stilts<br/>reference engines"]
         E3["ray · ray-union · ray-anchor<br/>Ray cluster, HEALPix partitions"]
     end
 
     subgraph SCORE["Scoring and association"]
-        M1["sky · skyerr · skyellipse"]
-        M2["lr · N-way Bayesian · ml / xgb · auf"]
+        M1["angular-separation<br/>scaled-positional-errors<br/>error-ellipse"]
+        M2["likelihood-ratio · N-way Bayesian · ml / xgb · auf · macauff"]
         M3["Friends-of-Friends"]
     end
 
@@ -40,7 +40,8 @@ flowchart LR
   choosing an execution path, Friends-of-Friends.
 - [CLI reference](cli.md): every subcommand (`match`, `list`, `describe`,
   `discover`, `search`, `adopt`, `sync`, `project-hats`, `export-hats`,
-  `convert`, `completion`, `doctor`) and its options.
+  `convert`, `qa-hats`, `qa-match`, `completion`, `doctor`, `help`) and its
+  options.
 - [Python API](api.md): `CrossMatch`, `MatchRequest`, `MatchSpec`, the engines,
   I/O helpers, mirroring, association records and exceptions.
 
@@ -58,12 +59,14 @@ flowchart LR
   and reading over HTTPS, S3 and Hugging Face.
 - [Gaia-anchored masters](ray-anchor.md): one row per anchor source, built on
   a Ray cluster from HATS inputs.
-- [Running on a Ray cluster](ray-cluster.md): how the Ray engines find a
-  CANFAR or other cluster, authenticate, get software onto the workers, check
+- [Running on a Ray cluster](ray-cluster.md): how the Ray engines join a
+  cluster, authenticate, get software onto the workers, check
   them before the first task, and pace their tasks.
 
-## Data contracts
+## Publishing releases (advanced)
 
+- [Overview](releases.md): what `xmatcher.releases` publishes, and which guide
+  to read.
 - [Association contract v1](association-v1.md): the normative layout and
   identity rules of `xmatch.association.v1` releases.
 - [Source and measurement releases](observations.md): measurement ledgers,
@@ -73,20 +76,32 @@ flowchart LR
 
 ## Release notes and reports
 
-- [0.7.3](archive/release-0.7.3.md): one-to-one matching, pairwise epochs
-  with annual parallax, HATS checks and repair, Gaia DR4, the CANFAR Ray
-  cluster.
-- [0.7.2](archive/release-0.7.2.md) for HATS matching, union reliability,
-  and resume performance.
-- [0.7.1](archive/release-0.7.1.md) for the CLI, shared HATS setup, and
-  distributed matching fixes.
-- [0.7.0](archive/release-0.7.0.md): torchsky matching engine, catalogue
-  conversion, release audit.
-- [0.6.0](archive/release-0.6.0.md): named catalogues, HATS over S3 and Hugging
-  Face, Gaia-anchored masters.
-- [0.5.1](archive/release-0.5.1.md): rename from `xmatch` to `xmatcher`.
-- [0.5.0](archive/release-0.5.0.md): first release.
-- [Documentation and CLI audit, 2026-10-21](archive/audit-2026-10-21.md)
-- [0.5.0 release audit, 2026-10-06](archive/release-audit-2026-10-06.md)
+- [0.8.0](https://github.com/astroai/xmatcher/blob/main/docs/archive/release-0.8.0.md):
+  one set of names for Python and the command line, the fixes of three audits,
+  and how to upgrade from 0.7.
+- [0.7.3](https://github.com/astroai/xmatcher/blob/main/docs/archive/release-0.7.3.md):
+  one-to-one matching, pairwise epochs with annual parallax, HATS checks and
+  repair, Gaia DR4, the CANFAR Ray cluster.
+- [0.7.2](https://github.com/astroai/xmatcher/blob/main/docs/archive/release-0.7.2.md)
+  for HATS matching, union reliability, and resume performance.
+- [0.7.1](https://github.com/astroai/xmatcher/blob/main/docs/archive/release-0.7.1.md)
+  for the CLI, shared HATS setup, and distributed matching fixes.
+- [0.7.0](https://github.com/astroai/xmatcher/blob/main/docs/archive/release-0.7.0.md):
+  torchsky matching engine, catalogue conversion, release audit.
+- [0.6.0](https://github.com/astroai/xmatcher/blob/main/docs/archive/release-0.6.0.md):
+  named catalogues, HATS over S3 and Hugging Face, Gaia-anchored masters.
+- [0.5.1](https://github.com/astroai/xmatcher/blob/main/docs/archive/release-0.5.1.md):
+  rename from `xmatch` to `xmatcher`.
+- [0.5.0](https://github.com/astroai/xmatcher/blob/main/docs/archive/release-0.5.0.md):
+  first release.
+- [In-depth audit and proposal, 2026-12-21](https://github.com/astroai/xmatcher/blob/main/docs/archive/audit-2026-12-21.md):
+  merged PR review, findings across science, UI, performance, match QA and Ray,
+  and the torchsky migration plan.
+- [Documentation and CLI audit, 2026-10-21](https://github.com/astroai/xmatcher/blob/main/docs/archive/audit-2026-10-21.md)
+- [0.5.0 release audit, 2026-10-06](https://github.com/astroai/xmatcher/blob/main/docs/archive/release-audit-2026-10-06.md)
+- [Pull requests of the retired personal repository,
+  2026](https://github.com/astroai/xmatcher/blob/main/docs/archive/personal-repo-pull-requests-2026.md):
+  the descriptions of the 0.7.0, one-to-one/pairwise-epoch and 0.7.3 pull
+  requests.
 
 The full history is in the [changelog](../CHANGELOG.md).

@@ -7,63 +7,60 @@ independent of the surrounding dataframe container.
 from __future__ import annotations
 
 import logging
-import math
 from collections.abc import Sequence
 
 import numpy as np
 
 from . import _torchsky
-from .exceptions import CrossMatchError
+from .exceptions import CrossMatchError, OptionError
 
 logger = logging.getLogger(__name__)
 
-_RA_PATTERNS = [
-    "ra",
-    "raj2000",
-    "ra_icrs",
-    "ra_deg",
-    "alpha",
-    "rightascension",
-    "ra_j2000",
-    "_raj2000",
-]
-_DEC_PATTERNS = [
-    "dec",
-    "dej2000",
-    "de_icrs",
-    "dec_deg",
-    "delta",
-    "declination",
-    "dec_j2000",
-    "_dej2000",
-    "de",
-]
+# The RA and Dec columns of common catalogues, most usual first, in lower-case
+# letters and digits only.
+_COORDINATE_COLUMNS = (
+    ("ra", "dec"),
+    ("ra", "de"),
+    ("raj2000", "dej2000"),  # VizieR
+    ("raj2000", "decj2000"),
+    ("raicrs", "deicrs"),
+    ("raicrs", "decicrs"),
+    ("radeg", "decdeg"),
+    ("radeg", "dedeg"),  # CDS machine-readable tables
+    ("rad", "decd"),  # SIMBAD (RA_d, DEC_d)
+    ("alphaj2000", "deltaj2000"),  # SExtractor
+    ("alphawinj2000", "deltawinj2000"),
+    ("ramean", "decmean"),  # Pan-STARRS
+    ("coordra", "coorddec"),  # Rubin
+    ("rightascension", "declination"),
+    ("alpha", "delta"),
+)
 
 
 def find_coord_columns(columns: Sequence[str]) -> tuple[str | None, str | None]:
-    """Best-effort detection of RA/Dec columns from a list of column names.
+    """The RA and Dec columns among ``columns`` by their usual names, or ``(None, None)``.
 
-    Matching is case-insensitive and tolerant of separators (``RA (deg)`` →
-    ``ra``). Returns ``(None, None)`` if no confident match is found.
+    Case and separators do not count (``RA (deg)`` is ``radeg``).  The
+    ``c.ra``/``c.dec`` of an astropy sky-coordinate column are found when the
+    table has one such column.
     """
-
-    def normalise(name: str) -> str:
-        return "".join(ch for ch in name.lower() if ch.isalnum())
-
-    norm_map: dict[str, str] = {}
-    for original in columns:
-        norm_map.setdefault(normalise(original), original)
-
-    ra_col = next((norm_map[normalise(p)] for p in _RA_PATTERNS if normalise(p) in norm_map), None)
-    dec_col = next(
-        (norm_map[normalise(p)] for p in _DEC_PATTERNS if normalise(p) in norm_map), None
-    )
-
-    if ra_col and dec_col:
-        logger.info("Auto-detected coordinate columns: RA='%s', Dec='%s'", ra_col, dec_col)
-    else:
-        logger.debug("Could not auto-detect RA/Dec columns from %s", list(columns))
-    return ra_col, dec_col
+    names: dict[str, str] = {}
+    for name in columns:
+        names.setdefault("".join(ch for ch in name.lower() if ch.isalnum()), name)
+    found = [(names[ra], names[dec]) for ra, dec in _COORDINATE_COLUMNS if {ra, dec} <= set(names)]
+    if not found:
+        present = set(columns)
+        found = [
+            (name, f"{name[:-2]}dec")
+            for name in columns
+            if name.endswith(".ra") and f"{name[:-2]}dec" in present
+        ]
+        found = found if len(found) == 1 else []
+    if not found:
+        logger.debug("No RA/Dec columns recognised in %s", list(columns))
+        return None, None
+    logger.info("Coordinate columns: RA '%s', Dec '%s'", *found[0])
+    return found[0]
 
 
 def validate_coordinates(ra: np.ndarray, dec: np.ndarray) -> None:
@@ -79,7 +76,7 @@ def validate_coordinates(ra: np.ndarray, dec: np.ndarray) -> None:
         raise ValueError("Dec values outside [-90, 90].")
 
 
-def require_finite_coordinates(ra, dec, *, label: str) -> None:
+def require_finite_coordinates(ra, dec, *, label: str, rows: np.ndarray | None = None) -> None:
     """Raise :class:`CrossMatchError` when RA/Dec are non-finite or Dec is invalid.
 
     A single non-finite latitude makes ``cdshealpix`` (the ``zone``/``ray``
@@ -90,6 +87,7 @@ def require_finite_coordinates(ra, dec, *, label: str) -> None:
 
     RA is only required to be finite (longitude is accepted any modulo-360
     value and wraps inside cdshealpix); Dec must lie in ``[-90, 90]``.
+    ``rows`` are the row numbers to report, when not every row is given.
     """
     ra_arr = np.asarray(ra, dtype=float)
     dec_arr = np.asarray(dec, dtype=float)
@@ -98,7 +96,8 @@ def require_finite_coordinates(ra, dec, *, label: str) -> None:
         first = int(np.flatnonzero(bad)[0])
         raise CrossMatchError(
             f"{label} has {int(bad.sum())} row(s) with non-finite or out-of-range "
-            f"coordinates (first at row {first}); clean the input coordinates "
+            f"coordinates (first at row {first if rows is None else int(rows[first])}: "
+            f"RA {ra_arr[first]}, Dec {dec_arr[first]}); clean the input coordinates "
             "before matching"
         )
 
@@ -308,18 +307,18 @@ _DAYS_PER_JULIAN_YEAR = 365.25
 
 
 def validate_epoch_unit(unit: object) -> str:
-    """Return the canonical spelling of an epoch unit, or raise :class:`CrossMatchError`."""
+    """Return the canonical spelling of an epoch unit, or raise :class:`OptionError`."""
     value = "jyear" if unit is None else str(unit).strip().lower()
     if value not in EPOCH_UNITS:
-        raise CrossMatchError(f"epoch_unit must be one of {', '.join(EPOCH_UNITS)}; got {unit!r}.")
+        raise OptionError(f"epoch_unit must be one of {', '.join(EPOCH_UNITS)}; got {unit!r}.")
     return value
 
 
 def validate_observer(observer: object) -> str:
-    """Return the canonical observer name, or raise :class:`CrossMatchError`."""
+    """Return the canonical observer name, or raise :class:`OptionError`."""
     value = "barycentric" if observer is None else str(observer).strip().lower()
     if value not in OBSERVERS:
-        raise CrossMatchError(f"observer must be one of {', '.join(OBSERVERS)}; got {observer!r}.")
+        raise OptionError(f"observer must be one of {', '.join(OBSERVERS)}; got {observer!r}.")
     return value
 
 
@@ -382,62 +381,6 @@ def epoch_jyear_expr(expr, unit: str):
     return expr
 
 
-def earth_barycentric_position_au(epoch_jyear) -> np.ndarray:
-    """The Earth's barycentric ICRS position in au at each Julian-year epoch.
-
-    Uses the SOFA/ERFA ``epv00`` ephemeris (about 5 km accuracy); the TT/TDB
-    and UTC difference of about a minute moves the Earth by ~2000 km, which is
-    1e-5 of the parallax and below every catalogue's precision.
-    """
-    import erfa  # noqa: PLC0415 - astropy's ERFA binding
-
-    epochs = np.asarray(epoch_jyear, dtype=float)
-    days = (epochs - 2000.0) * _DAYS_PER_JULIAN_YEAR
-    _, barycentric = erfa.epv00(_JD_J2000, days)
-    return np.asarray(barycentric["p"], dtype=float)
-
-
-def apply_annual_parallax(
-    ra: np.ndarray,
-    dec: np.ndarray,
-    parallax_mas: np.ndarray,
-    epoch_jyear: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Move barycentric directions to where they are seen from the Earth.
-
-    A star at barycentric unit direction ``u`` and parallax ``p`` (radians) is
-    seen from the Earth at barycentric position ``E`` (au) along
-    ``u - p E``.  Rows with a missing or non-positive parallax are returned
-    unchanged.  Aberration and light deflection are left out: a survey's
-    astrometric calibration against a reference catalogue removes them.
-    """
-    ra = np.asarray(ra, dtype=float)
-    dec = np.asarray(dec, dtype=float)
-    parallax = np.asarray(parallax_mas, dtype=float)
-    shift = np.isfinite(parallax) & (parallax > 0.0)
-    out_ra = ra.copy()
-    out_dec = dec.copy()
-    if not np.any(shift):
-        return out_ra, out_dec
-    ra_rad = np.radians(ra[shift])
-    dec_rad = np.radians(dec[shift])
-    direction = np.stack(
-        (
-            np.cos(dec_rad) * np.cos(ra_rad),
-            np.cos(dec_rad) * np.sin(ra_rad),
-            np.sin(dec_rad),
-        ),
-        axis=-1,
-    )
-    epochs = np.broadcast_to(np.asarray(epoch_jyear, dtype=float), ra.shape)[shift]
-    earth = earth_barycentric_position_au(epochs)
-    parallax_rad = np.radians(parallax[shift] / 3_600_000.0)
-    seen = direction - parallax_rad[:, None] * earth
-    out_ra[shift] = np.degrees(np.arctan2(seen[:, 1], seen[:, 0])) % 360.0
-    out_dec[shift] = np.degrees(np.arctan2(seen[:, 2], np.hypot(seen[:, 0], seen[:, 1])))
-    return out_ra, out_dec
-
-
 def _as_numpy(value) -> np.ndarray:
     """Materialise a Torch tensor (or compatible array) as a NumPy float array."""
     if hasattr(value, "detach"):
@@ -456,86 +399,3 @@ def coord_arrays(frame, ra_col: str, dec_col: str) -> tuple[np.ndarray, np.ndarr
     sel = frame.select([ra_col, dec_col])
     df = sel.collect() if isinstance(sel, pl.LazyFrame) else sel
     return df[ra_col].to_numpy(), df[dec_col].to_numpy()
-
-
-def sky_extent_from_frame(
-    frame,
-    ra_col: str,
-    dec_col: str,
-) -> dict[str, float] | None:
-    """Compute the bounding cone of a polars frame without materialising RA/Dec.
-
-    Expresses the great-circle mean and max-separation entirely as polars
-    aggregations so a TB-scale local LazyFrame stays lazy; only the resulting
-    scalars (mean-x/y/z, max-cos-sep) are collected. Returns ``None`` for an
-    empty frame and the same dict shape as :func:`sky_extent`.
-    """
-    import polars as pl
-
-    lf = frame.lazy() if isinstance(frame, pl.DataFrame) else frame
-    schema = lf.collect_schema()
-    if ra_col not in schema or dec_col not in schema:
-        raise ValueError(f"Frame missing {ra_col} or {dec_col} (has: {schema.names()}).")
-
-    ra_expr = pl.col(ra_col).cast(pl.Float64, strict=False)
-    dec_expr = pl.col(dec_col).cast(pl.Float64, strict=False)
-    eps = 1e-9
-    validation = lf.select(
-        pl.len().alias("n_rows"),
-        (
-            ra_expr.is_null()
-            | ~ra_expr.is_finite()
-            | (ra_expr < -eps)
-            | (ra_expr > 360.0 + eps)
-            | dec_expr.is_null()
-            | ~dec_expr.is_finite()
-            | (dec_expr < -90.0 - eps)
-            | (dec_expr > 90.0 + eps)
-        )
-        .sum()
-        .alias("n_invalid"),
-    ).collect()
-    if validation["n_rows"][0] == 0:
-        return None
-    if validation["n_invalid"][0] > 0:
-        raise ValueError(
-            f"RA/Dec contain {validation['n_invalid'][0]} non-finite or out-of-range row(s)."
-        )
-
-    # Phase 1: mean-x/y/z unit-vector (handles RA=0/360 wrap and the poles).
-    means = lf.select(
-        (dec_expr.radians().cos() * ra_expr.radians().cos()).mean().alias("x"),
-        (dec_expr.radians().cos() * ra_expr.radians().sin()).mean().alias("y"),
-        dec_expr.radians().sin().mean().alias("z"),
-    ).collect()
-
-    mx, my, mz = float(means["x"][0]), float(means["y"][0]), float(means["z"][0])
-    norm = math.sqrt(mx * mx + my * my + mz * mz)
-    if norm < 1e-12:  # antipodal spread; fall back to whole-sky equator mean
-        ra_mean = lf.select(ra_expr.mean()).collect().item()
-        dec_mean = lf.select(dec_expr.mean()).collect().item()
-        return {
-            "ra_center_deg": float(ra_mean),
-            "dec_center_deg": float(dec_mean),
-            "radius_deg": 180.0,
-        }
-    mx, my, mz = mx / norm, my / norm, mz / norm
-
-    center_dec = math.degrees(math.asin(max(-1.0, min(1.0, mz))))
-    center_ra = math.degrees(math.atan2(my, mx)) % 360.0
-
-    # Phase 2: max great-circle separation from the centre, again all in polars.
-    sin_d = math.sin(math.radians(center_dec))
-    cos_d = math.cos(math.radians(center_dec))
-    ra0 = math.radians(center_ra)
-    cos_sep_expr = (
-        sin_d * dec_expr.radians().sin()
-        + cos_d * dec_expr.radians().cos() * (ra_expr.radians() - ra0).cos()
-    )
-    cos_sep_max = lf.select(cos_sep_expr.min()).collect().item()
-    radius_deg = math.degrees(math.acos(max(-1.0, min(1.0, float(cos_sep_max)))))
-    return {
-        "ra_center_deg": float(center_ra),
-        "dec_center_deg": float(center_dec),
-        "radius_deg": max(radius_deg, 1e-6),
-    }

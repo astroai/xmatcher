@@ -2,12 +2,13 @@
 
 Implements exactly the UWS wire contract pyvo 1.8 uses for
 ``submit_job -> run -> fetch_result`` and the query shapes the xmatcher
-mirror emits (:mod:`xmatcher.mirror._mirror_tap`):
+mirror emits (:mod:`xmatcher.mirror._mirror_tap`), in ADQL 2.0:
 
-* page fetch:  ``SELECT ... FROM t AS <alias> ORDER BY t."KEY" LIMIT n OFFSET m``
-* count probe: ``SELECT COUNT(*) AS n FROM t AS <alias> WHERE t."KEY" >= lo AND t."KEY" <= hi``
-* key probe:   ``SELECT t."KEY" FROM t AS <alias> ORDER BY t."KEY" DESC LIMIT 1``
-* continuation: ``SELECT ... FROM t AS <alias> WHERE t."KEY" > v ORDER BY t."KEY" LIMIT n``
+* page:  ``SELECT TOP n ... FROM t AS <alias> [WHERE range] ORDER BY "KEY"``
+* count: ``SELECT COUNT(*) AS n FROM t AS <alias> [WHERE range]``
+
+where a range is ``t."KEY" > lo AND t."KEY" <= hi``.  ``LIMIT``, ``OFFSET`` and
+an ``ORDER BY`` column with its table are errors, as at the ESA Gaia archive.
 
 The table is in-memory and mutable (:meth:`FakeTAPServer.update`), so
 tests can simulate remote mutation (append / window shrink) and assert
@@ -16,6 +17,7 @@ the incremental re-sync behaviour.
 
 from __future__ import annotations
 
+import html
 import re
 import threading
 import urllib.parse
@@ -27,6 +29,7 @@ from typing import Any
 _VOT = """<?xml version="1.0"?>
 <VOTABLE version="1.4">
 <RESOURCE type="results">
+<INFO name="QUERY_STATUS" value="%s"/>
 <TABLE>
 %s
 <DATA><TABLEDATA>
@@ -38,7 +41,7 @@ _VOT = """<?xml version="1.0"?>
 """
 
 _JOB_XML = (
-    "<uws:job><uws:jobId>{jid}</uws:jobId><uws:phase>COMPLETED</uws:phase>"
+    "<uws:job><uws:jobId>{jid}</uws:jobId><uws:phase>{phase}</uws:phase>{error}"
     '<uws:results><uws:result id="result" xlink:href="{base}/tap/async/{jid}/results"/>'
     "</uws:results></uws:job>"
 )
@@ -56,7 +59,7 @@ def _field_xml(col: str, value: Any) -> str:
     return f'<FIELD name="{col}" datatype="{dtype}"/>'
 
 
-def _votable(cols: Sequence[str], rows: Sequence[dict[str, Any]]) -> str:
+def _votable(cols: Sequence[str], rows: Sequence[dict[str, Any]], status: str = "OK") -> str:
     first = rows[0] if rows else None
     fields = "".join(_field_xml(c, first.get(c) if first else 0) for c in cols)
     lines = [
@@ -65,7 +68,7 @@ def _votable(cols: Sequence[str], rows: Sequence[dict[str, Any]]) -> str:
         + "</TR>"
         for r in rows
     ]
-    return _VOT % (fields, "\n".join(lines))
+    return _VOT % (status, fields, "\n".join(lines))
 
 
 def _parse_literal(text: str) -> Any:
@@ -126,6 +129,10 @@ class FakeTAPServer:
         self.rows: list[dict[str, Any]] = [dict(r) for r in rows]
         self.queries: list[str] = []
         self.jobs: dict[str, dict[str, Any]] = {}
+        # QUERY_STATUS of every result ("OVERFLOW" mimics a MAXREC truncation).
+        self.status = "OK"
+        # Most rows of one result, whatever the query asks for (None: no cap).
+        self.cap: int | None = None
         self._lock = threading.Lock()
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), self._handler_cls())
         self.port = self.httpd.server_address[1]
@@ -151,21 +158,25 @@ class FakeTAPServer:
 
     # ------------------------------------------------------------------ SQL
     def _run(self, query: str) -> list[dict[str, Any]]:
+        if re.search(r"\b(LIMIT|OFFSET)\b", query, re.IGNORECASE):
+            raise ValueError("Encountered LIMIT. Was expecting one of: <EOF>, ORDER BY")
+        if qualified := re.search(r"ORDER BY\s+(\w+\.\S+)", query, re.IGNORECASE):
+            raise ValueError(f"Unknown column {qualified.group(1)}")
         count_m = re.match(r"\s*SELECT\s+COUNT\(\*\)(?:\s+AS\s+\w+)?", query, re.IGNORECASE)
         if count_m:
+            cap, self.cap = self.cap, None
             matched = self._collect_rows(query)
+            self.cap = cap
             return [{"n": len(matched)}]
         return self._collect_rows(query)
 
     def _collect_rows(self, query: str) -> list[dict[str, Any]]:
         with self._lock:
             rows = list(self.rows)
-        m = re.search(r"ORDER BY\s+\S*\.?\"?(\w+)\"?\s*(ASC|DESC)?", query, re.IGNORECASE)
+        m = re.search(r"ORDER BY\s+\"?(\w+)\"?\s*(ASC|DESC)?", query, re.IGNORECASE)
         order_col = m.group(1) if m else self.key
         order_dir = (m.group(2) or "ASC").upper() if m else "ASC"
-        where_m = re.search(
-            r"WHERE\s+(.*?)(?=\s+ORDER BY|\s+LIMIT|\s*$)", query, re.IGNORECASE | re.DOTALL
-        )
+        where_m = re.search(r"WHERE\s+(.*?)(?=\s+ORDER BY|\s*$)", query, re.IGNORECASE | re.DOTALL)
         if where_m:
             for clause in where_m.group(1).split(" AND "):
                 cond = re.match(r"\w+\.?\"?(\w+)\"?\s*(>=|<=|>|<)\s*(.+)", clause)
@@ -175,12 +186,9 @@ class FakeTAPServer:
                 target = _parse_literal(raw)
                 rows = [r for r in rows if r.get(col) is not None and _compare(r[col], op, target)]
         rows.sort(key=lambda r: _coerce(r.get(order_col)), reverse=(order_dir == "DESC"))
-        limit_m = re.search(r"LIMIT\s+(\d+)", query, re.IGNORECASE)
-        offset_m = re.search(r"OFFSET\s+(\d+)", query, re.IGNORECASE)
-        start = int(offset_m.group(1)) if offset_m else 0
-        if limit_m:
-            return rows[start : start + int(limit_m.group(1))]
-        return rows[start:]
+        top = re.match(r"\s*SELECT\s+TOP\s+(\d+)", query, re.IGNORECASE)
+        rows = rows[: int(top.group(1))] if top else rows
+        return rows if self.cap is None else rows[: self.cap]
 
     # ------------------------------------------------------------- handler
     def _handler_cls(self) -> type:
@@ -209,15 +217,23 @@ class FakeTAPServer:
                     self._send(404, "<oops/>")
                     return
                 jid, suffix = m.group(1), m.group(2)
+                error = server.jobs[jid]["error"]
+                phase = "ERROR" if error else "COMPLETED"
                 if suffix == "/phase":
-                    self._send(200, "<uws:phase>COMPLETED</uws:phase>")
+                    self._send(200, f"<uws:phase>{phase}</uws:phase>")
                 elif suffix == "/results":
                     job_rows = server.jobs[jid]["rows"]
                     cols = list(job_rows[0].keys()) if job_rows else server.cols
-                    self._send(200, _votable(cols, job_rows))
+                    self._send(200, _votable(cols, job_rows, server.status))
                 else:
                     base = f"http://127.0.0.1:{server.port}"
-                    self._send(200, _JOB_XML.format(jid=jid, base=base))
+                    summary = (
+                        '<uws:errorSummary type="fatal" hasDetail="false"><uws:message>'
+                        f"{html.escape(error)}</uws:message></uws:errorSummary>"
+                        if error
+                        else ""
+                    )
+                    self._send(200, _JOB_XML.format(jid=jid, base=base, phase=phase, error=summary))
 
             def do_POST(self) -> None:  # noqa: N802 - http.server API
                 path = urllib.parse.urlparse(self.path).path
@@ -227,7 +243,11 @@ class FakeTAPServer:
                     query = form.get("QUERY", [""])[0]
                     server.queries.append(query)
                     jid = uuid.uuid4().hex
-                    server.jobs[jid] = {"query": query, "rows": server._run(query)}
+                    try:
+                        rows, error = server._run(query), None
+                    except ValueError as exc:
+                        rows, error = [], str(exc)
+                    server.jobs[jid] = {"query": query, "rows": rows, "error": error}
                     base = f"http://127.0.0.1:{server.port}"
                     self._send(303, "", headers=[("Location", f"{base}/tap/async/{jid}")])
                 elif re.fullmatch(r"/tap/async/[0-9a-f]+/phase", path):

@@ -21,7 +21,7 @@ Catalogues exercised near the Galactic center (RA=262.4°, Dec=-32.77°):
   sampled in a 0.5° cone.
 * **USNO-B1.0** — optical with astrometric proper motion
   (``pmRA``/``pmDE``, mas/yr) and per-axis position errors in mas, sampled in a
-  0.5° cone. Exercises ``skyerr`` on real survey data.
+  0.5° cone. Exercises ``scaled-positional-errors`` on real survey data.
 
 A graceful skip applies when :mod:`astroquery` isn't available. A test whose
 cache fixture fails (network outage, upstream schema drift) is reported as
@@ -332,11 +332,11 @@ def _usno_source(csv: pathlib.Path) -> CatalogueSource:
 # --------------------------------------------------------------------------- #
 @pytest.mark.skipif(not _HAVE_ASTROQUERY, reason="astroquery not installed")
 def test_real_gaia_self_tier1_fast_finds_all_pairs(gaia_csv):
-    """Tier 1 (scipy cKDTree) on real Gaia DR3 self-match: every row
-    self-pairs at sep ``~ 0``."""
+    """The fast engine on a real Gaia DR3 self-match: every row pairs with
+    itself at sep ``~ 0``."""
     src = _gaia_source(gaia_csv)
     lf = src.lazy()
-    spec = MatchSpec(radius_arcsec=0.01, find="best")
+    spec = MatchSpec(radius_arcsec=0.01, matches="best")
     out = sky_match(src, src, lf, lf, spec, engine="fast").collect()
     assert out.height == N_ROWS, f"expected {N_ROWS} self-pairs, got {out.height}"
     assert "sep_arcsec" in out.columns
@@ -348,7 +348,7 @@ def test_real_gaia_self_fast_matches_astropy_to_one_microarcsec(gaia_csv):
     """Tier 1 ↔ astropy parity on real Gaia DR3 within 1 µas."""
     src = _gaia_source(gaia_csv)
     lf = src.lazy()
-    spec = MatchSpec(radius_arcsec=0.01, find="best")
+    spec = MatchSpec(radius_arcsec=0.01, matches="best")
     fast = sky_match(src, src, lf, lf, spec, engine="fast").collect()
     astro = sky_match(src, src, lf, lf, spec, engine="astropy").collect()
     assert fast.height == astro.height == N_ROWS
@@ -359,22 +359,20 @@ def test_real_gaia_self_fast_matches_astropy_to_one_microarcsec(gaia_csv):
 
 @pytest.mark.skipif(not _HAVE_ASTROQUERY, reason="astroquery not installed")
 def test_real_gaia_x_allwise_zone_matches_fast(gaia_csv, allwise_csv):
-    """Tier 2 produces the same matched-pair shape and separations as Tier 1
-    against a real cross-catalogue (Gaia × AllWISE). The fallback path is
-    exercised transparently if ``cdshealpix`` is missing."""
+    """The astropy engine finds the pairs and separations of the fast engine
+    between two real catalogues (Gaia × AllWISE)."""
     left_src = _gaia_source(gaia_csv)
     right_src = _allwise_source(allwise_csv)
     lf_l = left_src.lazy()
     lf_r = right_src.lazy()
 
-    spec = MatchSpec(radius_arcsec=5.0, find="best")
+    spec = MatchSpec(radius_arcsec=5.0, matches="best")
     fast = sky_match(left_src, right_src, lf_l, lf_r, spec, engine="fast").collect()
-    zone = sky_match(left_src, right_src, lf_l, lf_r, spec, engine="zone").collect()
+    zone = sky_match(left_src, right_src, lf_l, lf_r, spec, engine="astropy").collect()
     # The independent Top-500 fetches are not a complete crossmatch sample, so
     # compare engine outputs without assuming that every chosen sample overlaps.
     assert fast.height == zone.height, (
-        f"Tier 2 ({zone.height}) disagrees with Tier 1 ({fast.height}) — "
-        "the cdshealpix fallback or HEALPix dedup is broken."
+        f"astropy ({zone.height}) disagrees with fast ({fast.height})"
     )
     if fast.height:
         keys = ["source_id", "AllWISE"]
@@ -393,7 +391,7 @@ def test_real_gaia_self_tier3_probabilistic_pmatch_in_unit_range(gaia_csv):
     lf = src.lazy()
     spec = MatchSpec(
         radius_arcsec=0.5,
-        find="best",
+        matches="best",
         prior_columns=["phot_g_mean_mag"],
     )
     out = sky_match(src, src, lf, lf, spec, engine="fast").collect()
@@ -411,7 +409,7 @@ def test_real_gaia_self_tier3_probabilistic_pmatch_in_unit_range(gaia_csv):
 def test_real_gaia_id_join_self_returns_every_row(gaia_csv):
     """``id_join`` on the real Gaia ``source_id`` integer column."""
     lf = pl.scan_csv(str(gaia_csv))
-    out = id_join(lf, lf, "source_id", "source_id", "1and2").collect()
+    out = id_join(lf, lf, "source_id", "source_id", "matched").collect()
     assert out.height == N_ROWS
     # polars inner joins keep only one side of the join keys, so
     # ``source_id_2`` is absent; non-key column collisions still get
@@ -422,15 +420,15 @@ def test_real_gaia_id_join_self_returns_every_row(gaia_csv):
 
 @pytest.mark.skipif(not _HAVE_ASTROQUERY, reason="astroquery not installed")
 def test_real_gaia_skyerr_self_passes_strict_sigma(gaia_csv):
-    """Real Gaia ``ra_error``/``dec_error`` (mas) → skyerr at ``max_error=3``
+    """Real Gaia ``ra_error``/``dec_error`` (mas) → scaled-positional-errors at ``max_normalized_offset=3``
     accepts every self-pair at sep≈0."""
     src = _gaia_source(gaia_csv)
     lf = src.lazy()
     spec = MatchSpec(
-        matcher="skyerr",
-        max_error=3.0,
+        match_method="scaled-positional-errors",
+        max_normalized_offset=3.0,
         radius_arcsec=2.0,
-        find="best",
+        matches="best",
     )
     out = sky_match(src, src, lf, lf, spec, engine="fast").collect()
     assert out.height == N_ROWS
@@ -438,18 +436,16 @@ def test_real_gaia_skyerr_self_passes_strict_sigma(gaia_csv):
 
 @pytest.mark.skipif(not _HAVE_ASTROQUERY, reason="astroquery not installed")
 def test_real_usno_skyerr_self_tier1(usno_csv):
-    """``skyerr`` on USNO-B1.0 through the Tier 1 (cKDTree) engine. The
-    catalogue declares ``pmRA``/``pmDE`` columns; current
-    ``_pos_sigma_arcsec`` only consumes the per-axis errors, so the PM
-    columns are preserved on the row but not propagated. PM-to-position
-    propagation is a known future task."""
+    """``scaled-positional-errors`` on USNO-B1.0 through the fast engine. Without
+    ``target_epoch`` the declared proper motions move nothing, and their
+    columns are kept."""
     src = _usno_source(usno_csv)
     lf = src.lazy()
     spec = MatchSpec(
-        matcher="skyerr",
-        max_error=3.0,
+        match_method="scaled-positional-errors",
+        max_normalized_offset=3.0,
         radius_arcsec=2.0,
-        find="best",
+        matches="best",
     )
     out = sky_match(src, src, lf, lf, spec, engine="fast").collect()
     assert out.height == N_ROWS
@@ -463,7 +459,7 @@ def test_real_allwise_tier1_self_matches(allwise_csv):
     not just CSV-to-LazyFrame)."""
     src = _allwise_source(allwise_csv)
     lf = src.lazy()
-    spec = MatchSpec(radius_arcsec=0.01, find="best")
+    spec = MatchSpec(radius_arcsec=0.01, matches="best")
     out = sky_match(src, src, lf, lf, spec, engine="fast").collect()
     assert out.height == N_ROWS
     assert float(out["sep_arcsec"].max()) < 1e-6
@@ -476,11 +472,11 @@ def test_real_allwise_tier1_self_matches(allwise_csv):
     reason="astroquery or STILTS Java not installed",
 )
 def test_real_gaia_stilts_parity_with_fast(gaia_csv):
-    """STILTS ↔ scipy cKDTree parity on real Gaia — both engines must agree
-    on the same row count and separations to ≤1 µas."""
+    """STILTS and the fast engine agree on real Gaia: the same row count, and
+    separations to ≤1 µas."""
     src = _gaia_source(gaia_csv)
     lf = src.lazy()
-    spec = MatchSpec(radius_arcsec=0.01, find="best")
+    spec = MatchSpec(radius_arcsec=0.01, matches="best")
     stilts_out = sky_match(src, src, lf, lf, spec, engine="stilts").collect()
     fast_out = sky_match(src, src, lf, lf, spec, engine="fast").collect()
     assert stilts_out.height == fast_out.height == N_ROWS
@@ -496,7 +492,7 @@ def test_skyellipse_gaia_self_match_with_correlation(gaia_csv):
     ``ra_dec_corr`` (when available) for full error-ellipse matching.
 
     Every row self-pairs at sep≈0, so the Mahalanobis distance is dominated
-    by the positional covariance.  The ``max_error=5`` threshold comfortably
+    by the positional covariance.  The ``max_normalized_offset=5`` threshold comfortably
     accepts all self-pairs even with correlated errors.
     """
     src = _gaia_source(gaia_csv)
@@ -507,15 +503,15 @@ def test_skyellipse_gaia_self_match_with_correlation(gaia_csv):
         )
     lf = src.lazy()
 
-    # Run skyellipse with a generous max_error to accept all self-pairs.
+    # Run error-ellipse with a generous max_normalized_offset to accept all self-pairs.
     spec = MatchSpec(
-        matcher="skyellipse",
-        max_error=5.0,
+        match_method="error-ellipse",
+        max_normalized_offset=5.0,
         radius_arcsec=2.0,
-        find="best",
+        matches="best",
     )
     out = sky_match(src, src, lf, lf, spec, engine="fast").collect()
-    assert out.height == N_ROWS, f"skyellipse self-match expected {N_ROWS}, got {out.height}"
+    assert out.height == N_ROWS, f"error-ellipse self-match expected {N_ROWS}, got {out.height}"
     assert "sep_arcsec" in out.columns
     assert float(out["sep_arcsec"].max()) < 1e-6
 
@@ -531,8 +527,10 @@ def test_skyellipse_vs_sky_on_gaia_self_match(gaia_csv):
     src = _gaia_source(gaia_csv)
     lf = src.lazy()
 
-    spec_sky = MatchSpec(radius_arcsec=0.01, find="best")
-    spec_ell = MatchSpec(matcher="skyellipse", max_error=5.0, radius_arcsec=0.01, find="best")
+    spec_sky = MatchSpec(radius_arcsec=0.01, matches="best")
+    spec_ell = MatchSpec(
+        match_method="error-ellipse", max_normalized_offset=5.0, radius_arcsec=0.01, matches="best"
+    )
 
     sky_out = sky_match(src, src, lf, lf, spec_sky, engine="fast").collect()
     ell_out = sky_match(src, src, lf, lf, spec_ell, engine="fast").collect()
@@ -547,10 +545,9 @@ def test_skyellipse_vs_sky_on_gaia_self_match(gaia_csv):
 def test_nway_rejects_photometric_prior_missing_from_catalogue(gaia_csv, allwise_csv, usno_csv):
     """A heterogeneous 3-survey set cannot reuse Gaia's magnitude as a prior.
 
-    The n-way photometric KDE model requires one semantically common scalar in
-    every catalogue. AllWISE and USNO-B1.0 lack Gaia's ``phot_g_mean_mag``;
-    silently treating that missing feature as a uniform prior would misstate
-    the requested scoring model.
+    ``prior_columns`` name bands measured in every catalogue. AllWISE and
+    USNO-B1.0 lack Gaia's ``phot_g_mean_mag``; silently leaving the missing
+    band out would misstate the requested scoring model.
     """
     from pathlib import Path
 
@@ -560,11 +557,9 @@ def test_nway_rejects_photometric_prior_missing_from_catalogue(gaia_csv, allwise
     config = Path(__file__).parent.parent / "src" / "xmatcher" / "xmatcher.yaml"
     cm = CrossMatch(config_file=config)
 
-    with pytest.raises(CrossMatchError, match="must exist in every catalogue"):
+    with pytest.raises(CrossMatchError, match=r"no column 'phot_g_mean_mag' \(prior_columns\)"):
         cm.nway_match(
             [str(gaia_csv), str(allwise_csv), str(usno_csv)],
             radius_arcsec=2.0,
             prior_columns=["phot_g_mean_mag"],
-            max_tuples_per_source=5_000,
-            chunk_size=10_000,
         )

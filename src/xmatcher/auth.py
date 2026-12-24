@@ -1,20 +1,45 @@
+"""Authenticated ``requests`` sessions for the archives, from the environment.
+
+``XMATCHER_<ARCHIVE>_USER`` and ``XMATCHER_<ARCHIVE>_PASSWORD`` hold the
+credentials of an archive, for each of :data:`ARCHIVES`.
+"""
+
+from __future__ import annotations
+
 import logging
 import os
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
+#: Archives whose credentials are read from the environment.
+ARCHIVES = ("noao_datalab", "cds", "esa_gaia", "cadc")
+#: ``(connect, read)`` seconds for a request on an authenticated archive
+#: session; ``requests`` itself never times out. A call giving its own
+#: timeout keeps it.
+SESSION_TIMEOUT_S = (30.0, 600.0)
+
 
 def _make_basic_auth_session(username: str, password: str) -> Any:
     import requests
 
-    session = requests.Session()
+    class _TimeoutSession(requests.Session):
+        def request(self, method, url, **kwargs):
+            if kwargs.get("timeout") is None:
+                kwargs["timeout"] = SESSION_TIMEOUT_S
+            return super().request(method, url, **kwargs)
+
+    session = _TimeoutSession()
     session.auth = requests.auth.HTTPBasicAuth(username, password)
     return session
 
 
 class AuthConfig:
-    """Manages authentication configurations for different services."""
+    """Manages authentication configurations for different services.
+
+    Sessions hold pooled connections: :meth:`close` (or ``with AuthConfig()``)
+    releases them. A closed session reconnects if used again.
+    """
 
     def __init__(self, auth_details: dict[str, Any] | None = None):
         if auth_details is None:
@@ -33,15 +58,7 @@ class AuthConfig:
         logger.debug("Loading authentication details from environment...")
         loaded_auth = {}
 
-        known_services = [
-            "noao_datalab",
-            "cds",
-            "esa_gaia",
-            "gaia_archive",
-            "vizier",
-            "cadc",
-        ]
-        for service_name in known_services:
+        for service_name in ARCHIVES:
             env_prefix = f"XMATCHER_{service_name.upper()}"
             username = os.environ.get(f"{env_prefix}_USER")
             password = os.environ.get(f"{env_prefix}_PASSWORD")
@@ -54,15 +71,22 @@ class AuthConfig:
     def get_auth_session(self, service_name: str) -> Any | None:
         """Return the authenticated session for *service_name*, or None."""
         session = self._auth_sessions.get(service_name)
-        if session is None:
-            legacy_name = {"cds": "vizier", "esa_gaia": "gaia_archive"}.get(service_name)
-            if legacy_name is not None:
-                session = self._auth_sessions.get(legacy_name)
         if session:
             logger.debug("Retrieved auth session for '%s'.", service_name)
         else:
             logger.debug("No auth session for '%s'.", service_name)
         return session
+
+    def close(self) -> None:
+        """Close every session's pooled connections."""
+        for session in self._auth_sessions.values():
+            session.close()
+
+    def __enter__(self) -> AuthConfig:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
 
 def load_auth_config() -> AuthConfig:

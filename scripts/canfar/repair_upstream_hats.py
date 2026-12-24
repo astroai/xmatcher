@@ -38,8 +38,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from xmatcher.qa_hats import qa_hats
-from xmatcher.repair_hats import (
+from repair_hats import (
     deduplicate_hats_tree,
     fix_acl_public,
     repair_partitions_surgical,
@@ -48,61 +47,64 @@ from xmatcher.repair_hats import (
     verify_and_swap_staged_tree,
 )
 
-# Exact survey coordinate epochs (from pensus/config/full-union-v1.yaml) and native IDs.
+from xmatcher.exceptions import CrossMatchError
+from xmatcher.hats_qa import qa_hats
+
+# Survey coordinate epochs, as in xmatcher.yaml where the registry has the survey, and native IDs.
 SURVEY_METADATA_UPGRADES: dict[str, dict[str, Any]] = {
     # 10 legacy properties-only trees (write hats.properties without touching properties)
     "2mass/psc": {"epoch": 2000.0, "id_cols": ["designation"]},
     "allwise/catalog": {"epoch": 2010.5, "id_cols": ["source_id"]},
     "erosita/erass3": {"epoch": 2021.0},
     "gaia/dr3": {"epoch": 2016.0, "id_cols": ["source_id"]},
-    "hsc/pdr3/forced_g": {"epoch": 2018.0, "id_cols": ["id"]},
-    "hsc/pdr3/forced_r": {"epoch": 2018.0, "id_cols": ["id"]},
-    "hsc/pdr3/forced_i": {"epoch": 2018.0, "id_cols": ["id"]},
-    "hsc/pdr3/forced_z": {"epoch": 2018.0, "id_cols": ["id"]},
-    "hsc/pdr3/forced_y": {"epoch": 2018.0, "id_cols": ["id"]},
-    "skymapper/dr4": {"epoch": 2016.0, "id_cols": ["object_id"]},
+    "hsc/pdr3/forced_g": {"epoch": 2017.7, "id_cols": ["id"]},
+    "hsc/pdr3/forced_r": {"epoch": 2017.7, "id_cols": ["id"]},
+    "hsc/pdr3/forced_i": {"epoch": 2017.7, "id_cols": ["id"]},
+    "hsc/pdr3/forced_z": {"epoch": 2017.7, "id_cols": ["id"]},
+    "hsc/pdr3/forced_y": {"epoch": 2017.7, "id_cols": ["id"]},
+    "skymapper/dr4": {"epoch": 2018.2, "id_cols": ["object_id"]},
     # Additional trees missing hats_coordinate_epoch and/or _common_metadata/_metadata
     "gaia/dr3_xp_continuous": {
         "epoch": 2016.0,
         "id_cols": ["source_id"],
         "generate_parquet_metadata": True,
     },
-    "atlas/dr5": {"epoch": 2015.0},
-    "clauds": {"epoch": 2018.0},
-    "delve/dr3_gold": {"epoch": 2020.0, "id_cols": ["COADD_OBJECT_ID"]},
-    "des/y6_gold": {"epoch": 2016.0, "id_cols": ["COADD_OBJECT_ID"]},
+    "atlas/dr5": {"epoch": 2013.9},
+    "clauds": {"epoch": 2015.9},
+    "delve/dr3_gold": {"epoch": 2018.1, "id_cols": ["COADD_OBJECT_ID"]},
+    "des/y6_gold": {"epoch": 2016.3, "id_cols": ["COADD_OBJECT_ID"]},
     "euclid/dr1/mer_catalogue_wide_survey/euclid_dr1_reformatted_catalogs_mer_catalogue_wide_survey-hats": {
-        "epoch": 2024.0,
+        "epoch": 2024.8,
         "id_cols": ["object_id"],
     },
     "euclid/dr1/mer_catalogue_deep_survey/euclid_dr1_reformatted_catalogs_mer_catalogue_deep_survey-hats": {
-        "epoch": 2024.0,
+        "epoch": 2024.8,
         "id_cols": ["object_id"],
     },
     "euclid/dr1/mer_catalogue_deep_survey_photometry/euclid_dr1_reformatted_catalogs_mer_catalogue_deep_survey_photometry-hats": {
-        "epoch": 2024.0,
+        "epoch": 2024.8,
         "id_cols": ["object_id"],
     },
-    "hsc/pdr3/forced_nb0387": {"epoch": 2018.0, "id_cols": ["id"]},
-    "hsc/pdr3/forced_nb0816": {"epoch": 2018.0, "id_cols": ["id"]},
-    "hsc/pdr3/forced_nb0921": {"epoch": 2018.0, "id_cols": ["id"]},
-    "hsc/pdr3/forced_nb1010": {"epoch": 2018.0, "id_cols": ["id"]},
-    "hubble/hsc_v4": {"epoch": 2010.0, "id_cols": ["MatchID"]},
-    "kids/dr5": {"epoch": 2017.0},
-    "legacysurvey/dr11": {"epoch": 2019.0, "id_cols": ["RELEASE", "BRICKID", "OBJID"]},
+    "hsc/pdr3/forced_nb0387": {"epoch": 2017.3, "id_cols": ["id"]},
+    "hsc/pdr3/forced_nb0816": {"epoch": 2017.3, "id_cols": ["id"]},
+    "hsc/pdr3/forced_nb0921": {"epoch": 2017.3, "id_cols": ["id"]},
+    "hsc/pdr3/forced_nb1010": {"epoch": 2017.2, "id_cols": ["id"]},
+    "hubble/hsc_v4": {"epoch": 2008.9, "id_cols": ["MatchID"]},
+    "kids/dr5": {"epoch": 2016.1},
+    "legacysurvey/dr11": {"epoch": 2016.0, "id_cols": ["RELEASE", "BRICKID", "OBJID"]},
     "lotss/dr3": {"epoch": 2019.0, "id_cols": ["Source_Name"]},
-    "sdss/photoprimary_dr13": {"epoch": 2005.0, "id_cols": ["id"]},
-    "splus/dr4": {"epoch": 2020.0, "id_cols": ["id"]},
-    "uhs/dr3": {"epoch": 2015.0, "id_cols": ["sourceid"]},
-    "ukidss/dr11_las": {"epoch": 2009.0, "id_cols": ["sourceid"]},
-    "ukidss/dr11_gcs": {"epoch": 2009.0, "id_cols": ["sourceid"]},
-    "ukidss/dr11_dxs": {"epoch": 2009.0, "id_cols": ["sourceid"]},
-    "ukidss/dr11_uds": {"epoch": 2009.0, "id_cols": ["sourceid"]},
-    "vhs/dr7": {"epoch": 2014.0, "id_cols": ["sourceid"]},
+    "sdss/photoprimary_dr13": {"epoch": 2004.5, "id_cols": ["id"]},
+    "splus/dr4": {"epoch": 2019.2, "id_cols": ["id"]},
+    "uhs/dr3": {"epoch": 2017.6, "id_cols": ["sourceid"]},
+    "ukidss/dr11_las": {"epoch": 2009.2, "id_cols": ["sourceid"]},
+    "ukidss/dr11_gcs": {"epoch": 2009.1, "id_cols": ["sourceid"]},
+    "ukidss/dr11_dxs": {"epoch": 2009.8, "id_cols": ["sourceid"]},
+    "ukidss/dr11_uds": {"epoch": 2010.5, "id_cols": ["sourceid"]},
+    "vhs/dr7": {"epoch": 2014.6, "id_cols": ["sourceid"]},
     "video/dr6": {"epoch": 2014.0, "id_cols": ["sourceid"]},
-    "viking/dr5": {"epoch": 2014.0, "id_cols": ["sourceid"]},
-    "vmc/dr7": {"epoch": 2014.0, "id_cols": ["sourceid"]},
-    "vvvx/dr1": {"epoch": 2015.0, "id_cols": ["sourceid"]},
+    "viking/dr5": {"epoch": 2013.6, "id_cols": ["sourceid"]},
+    "vmc/dr7": {"epoch": 2014.5, "id_cols": ["sourceid"]},
+    "vvvx/dr1": {"epoch": 2017.4, "id_cols": ["sourceid"]},
 }
 
 ACL_PUBLIC_TARGETS: tuple[str, ...] = (
@@ -114,7 +116,7 @@ ACL_PUBLIC_TARGETS: tuple[str, ...] = (
 
 STRING_REBUILD_TARGETS: dict[str, dict[str, Any]] = {
     "jplus/dr3": {
-        "epoch": 2018.0,
+        "epoch": 2019.4,
         "id_cols": ["TILE_ID", "NUMBER"],
         "scalar_int_cols": ["TILE_ID", "NUMBER"],
         "scalar_float_cols": ["CLASS_STAR"],
@@ -129,7 +131,7 @@ STRING_REBUILD_TARGETS: dict[str, dict[str, Any]] = {
         ],
     },
     "jpas/e2dr": {
-        "epoch": 2018.0,
+        "epoch": 2024.1,
         "id_cols": ["TILE_ID", "NUMBER"],
         "scalar_int_cols": ["TILE_ID", "NUMBER"],
         "scalar_float_cols": ["CLASS_STAR"],
@@ -153,22 +155,22 @@ SURGICAL_BATCH_B_TARGETS: dict[str, dict[str, Any]] = {
     "euclid/dr1/mer_catalogue_wide_survey/euclid_dr1_reformatted_catalogs_mer_catalogue_wide_survey-hats": {
         "recompute_hp29": True,
         "dedup_id_cols": None,
-        "epoch": 2024.0,
+        "epoch": 2024.8,
     },
     "euclid/dr1/mer_catalogue_deep_survey/euclid_dr1_reformatted_catalogs_mer_catalogue_deep_survey-hats": {
         "recompute_hp29": True,
         "dedup_id_cols": ["object_id"],
-        "epoch": 2024.0,
+        "epoch": 2024.8,
     },
     "euclid/dr1/mer_catalogue_deep_survey_photometry/euclid_dr1_reformatted_catalogs_mer_catalogue_deep_survey_photometry-hats": {
         "recompute_hp29": True,
         "dedup_id_cols": None,
-        "epoch": 2024.0,
+        "epoch": 2024.8,
     },
     "sdss/photoprimary_dr13": {
         "recompute_hp29": False,
         "dedup_id_cols": ["id"],
-        "epoch": 2005.0,
+        "epoch": 2004.5,
     },
 }
 
@@ -213,6 +215,7 @@ def run_batch_a(
     execute: bool,
     allow_warn: bool,
     skip_rebuilds: bool = False,
+    overwrite_staging: bool = False,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
 
@@ -241,12 +244,13 @@ def run_batch_a(
                     scalar_float_cols=spec["scalar_float_cols"],
                     list_int_cols=spec["list_int_cols"],
                     list_float_cols=spec["list_float_cols"],
+                    overwrite=overwrite_staging,
                 )
                 swap_res = verify_and_swap_staged_tree(
                     staged,
                     target,
                     qa_output_dir=qa_dir,
-                    gaia_ref=gaia_ref if (gaia_ref and gaia_ref.is_dir()) else None,
+                    gaia_ref=gaia_ref,
                     id_cols=spec["id_cols"],
                     epoch=spec["epoch"],
                     chmod_public=True,
@@ -281,13 +285,17 @@ def run_batch_a(
                 continue
             try:
                 dedup_res = deduplicate_hats_tree(
-                    target, staged, id_cols=spec["id_cols"], epoch=spec["epoch"]
+                    target,
+                    staged,
+                    id_cols=spec["id_cols"],
+                    epoch=spec["epoch"],
+                    overwrite=overwrite_staging,
                 )
                 swap_res = verify_and_swap_staged_tree(
                     staged,
                     target,
                     qa_output_dir=qa_dir,
-                    gaia_ref=gaia_ref if (gaia_ref and gaia_ref.is_dir()) else None,
+                    gaia_ref=gaia_ref,
                     id_cols=spec["id_cols"],
                     epoch=spec["epoch"],
                     chmod_public=True,
@@ -380,6 +388,7 @@ def run_batch_b(
     execute: bool,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     for rel, spec in SURGICAL_BATCH_B_TARGETS.items():
         if not _matches_only(rel, only):
             continue
@@ -387,7 +396,8 @@ def run_batch_b(
         if not target.is_dir():
             _log(f"SKIP missing {target}")
             continue
-        backup_dir = staging_root / "surgical_backups" / rel
+        # A dated directory per run: a backup is never replaced.
+        backup_dir = staging_root / "surgical_backups" / stamp / rel
         _log(f"[Batch B] surgical-repair {rel} (execute={execute})")
         results.append(
             repair_partitions_surgical(
@@ -421,7 +431,6 @@ def run_re_qa(
         }
     )
     results: list[dict[str, Any]] = []
-    g_ref = gaia_ref if (gaia_ref and gaia_ref.is_dir()) else None
     for rel in targets:
         if not _matches_only(rel, only):
             continue
@@ -436,15 +445,20 @@ def run_re_qa(
         )
         out_dir = qa_root / rel
         _log(f"[Re-QA] {rel} -> {out_dir}")
-        rep = qa_hats(
-            target,
-            out_dir,
-            id_cols=spec.get("id_cols"),
-            epoch=spec.get("epoch"),
-            gaia_ref=g_ref,
-            sample_parts=sample_parts,
-            expect_acl="public",
-        )
+        try:
+            rep = qa_hats(
+                target,
+                out_dir,
+                id_columns=spec.get("id_cols"),
+                epoch=spec.get("epoch"),
+                gaia_ref=gaia_ref,
+                sample_parts=sample_parts,
+                expect_acl="public",
+            )
+        except CrossMatchError as exc:  # a tree that cannot be checked does not stop the others
+            _log(f"WARN [Re-QA] {rel}: {exc}")
+            results.append({"survey": rel, "overall_verdict": "ERROR", "error": str(exc)})
+            continue
         results.append(
             {
                 "survey": rel,
@@ -487,7 +501,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--gaia-ref",
         default="/arc/projects/hats/gaia/dr4",
-        help="Local Gaia DR4 reference HATS tree for Layer 4/5 QA.",
+        help="Local Gaia DR4 reference HATS tree for Layer 4/5 QA ('': skip those checks).",
     )
     parser.add_argument(
         "--sample-parts",
@@ -506,6 +520,11 @@ def main(argv: list[str] | None = None) -> int:
         help="In Batch A, skip full string/dedup rebuilds and run only ACL + metadata upgrades.",
     )
     parser.add_argument(
+        "--overwrite-staging",
+        action="store_true",
+        help="In Batch A, replace staged trees that an earlier run left in --staging-root.",
+    )
+    parser.add_argument(
         "--execute",
         action="store_true",
         help="Apply changes (without --execute, runs in safe --dry-run mode).",
@@ -516,6 +535,8 @@ def main(argv: list[str] | None = None) -> int:
     staging_root = Path(args.staging_root)
     qa_root = Path(args.qa_root)
     gaia_ref = Path(args.gaia_ref) if args.gaia_ref else None
+    if gaia_ref is not None and not gaia_ref.is_dir():
+        parser.error(f"--gaia-ref {gaia_ref} is not a directory; --gaia-ref '' skips its checks")
     only = {s.strip() for s in args.only.split(",") if s.strip()} if args.only else None
 
     summary: dict[str, Any] = {
@@ -534,6 +555,7 @@ def main(argv: list[str] | None = None) -> int:
             execute=bool(args.execute),
             allow_warn=bool(args.allow_warn),
             skip_rebuilds=bool(args.skip_rebuilds),
+            overwrite_staging=bool(args.overwrite_staging),
         )
     if args.batch in ("B", "all"):
         summary["results"]["batch_B"] = run_batch_b(

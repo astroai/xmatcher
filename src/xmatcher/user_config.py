@@ -82,19 +82,29 @@ def load_merged_config(
     config = load_yaml_mapping(bundled)
     primary = bundled
     if include_user_overlay:
-        user = find_user_config_path()
-        if user is not None:
-            config = deep_merge(config, load_yaml_mapping(user))
-            primary = user
-        cwd_cfg = Path.cwd() / "xmatcher.yaml"
-        # Project-local overlay (skip if it is the bundled file or already merged).
-        if cwd_cfg.is_file() and cwd_cfg.resolve() not in {
-            bundled.resolve(),
-            *([user.resolve()] if user is not None else []),
-        }:
-            config = deep_merge(config, load_yaml_mapping(cwd_cfg))
-            primary = cwd_cfg
+        for overlay in overlay_paths():
+            config = deep_merge(config, load_yaml_mapping(overlay))
+            primary = overlay
     return config, primary
+
+
+def overlay_paths() -> list[Path]:
+    """The overlays merged over the bundled config, in merge order.
+
+    The user overlay (``~/.config/xmatcher/xmatcher.yaml``), then a
+    project-local ``./xmatcher.yaml``; each only when it exists and is not
+    the bundled file or the user overlay itself.
+    """
+    paths: list[Path] = []
+    seen = {bundled_config_path().resolve()}
+    user = find_user_config_path()
+    if user is not None:
+        paths.append(user)
+        seen.add(user.resolve())
+    cwd_cfg = Path.cwd() / "xmatcher.yaml"
+    if cwd_cfg.is_file() and cwd_cfg.resolve() not in seen:
+        paths.append(cwd_cfg)
+    return paths
 
 
 def format_catalogue_yaml(name: str, entry: dict[str, Any], *, indent: int = 2) -> str:
@@ -112,6 +122,24 @@ def format_catalogue_yaml(name: str, entry: dict[str, Any], *, indent: int = 2) 
     return "\n".join(pad + line if line else line for line in lines) + "\n"
 
 
+def _check_new_names(name: str, alias: str | None, config: dict[str, Any]) -> None:
+    """Refuse a new catalogue ``name`` or ``alias`` that ``config`` already uses.
+
+    Names and aliases are looked up in any case, so one name for two things
+    makes every command refuse the configuration, and an alias pointed
+    elsewhere changes what existing scripts match.
+    """
+    used = {str(key).casefold(): f"a catalogue ('{key}')" for key in config.get("catalogues") or {}}
+    for key, target in (config.get("catalogue_aliases") or {}).items():
+        used.setdefault(str(key).casefold(), f"an alias of '{target}'")
+    for new, option in ((name, "--name"), (alias, "--alias")):
+        if new is None:
+            continue
+        if taken := used.get(new.casefold()):
+            raise ConfigError(f"'{new}' is already {taken}; choose another {option}.")
+        used[new.casefold()] = "the name of the new catalogue"
+
+
 def append_catalogue_to_user_config(
     name: str,
     entry: dict[str, Any],
@@ -124,6 +152,8 @@ def append_catalogue_to_user_config(
 
     Ensures ``archives`` exist (copied from *archives* or the bundled file)
     so validation succeeds when the user file is loaded alone or as overlay.
+    A name or alias that a catalogue or alias already has, in any case, is a
+    :class:`~xmatcher.exceptions.ConfigError` and nothing is written.
     """
     dest = path or user_config_path()
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -149,8 +179,7 @@ def append_catalogue_to_user_config(
     cats = data.setdefault("catalogues", {})
     if not isinstance(cats, dict):
         raise ConfigError(f"'catalogues' in {dest} must be a mapping.")
-    if name in cats:
-        raise ConfigError(f"Catalogue '{name}' already exists in {dest}.")
+    _check_new_names(name, alias, deep_merge(load_yaml_mapping(bundled_config_path()), data))
     cats[name] = entry
 
     needed_archive = entry.get("archive")

@@ -4,17 +4,24 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
+from typing import Any
 
 import cdshealpix
 import numpy as np
 import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 from astropy.coordinates import Latitude, Longitude
 
 from xmatcher import cli, hats_native, mirror
-from xmatcher.qa_hats import _propagate_unit_vec, qa_hats
+from xmatcher.astro_utils import propagate_proper_motion
+from xmatcher.convert import convert
+from xmatcher.exceptions import InputError, OptionError
+from xmatcher.hats_qa import GaiaChecks, qa_hats
 
 
 def _hp29(ra: np.ndarray, dec: np.ndarray) -> np.ndarray:
@@ -93,12 +100,13 @@ def _make_gaia_and_target(tmp_path: Path, *, flip_pm_sign: bool = False) -> tupl
         threshold=40,
     )
 
-    # Target observed at J2005.0 (dt = -12.5 yr from J2017.5); shift by +/- dt.
+    # Target observed at J2005.0 (dt = -12.5 yr from J2017.5), moved as a match
+    # moves Gaia; a flipped sign moves it the other way.
     dt = -12.5
     sign = -1.0 if flip_pm_sign else 1.0
-    vecs_t = _propagate_unit_vec(ra_g, dec_g, pmra, pmdec, sign * dt)
-    ra_t = (np.rad2deg(np.arctan2(vecs_t[:, 1], vecs_t[:, 0])) + 360.0) % 360.0
-    dec_t = np.rad2deg(np.arcsin(np.clip(vecs_t[:, 2], -1.0, 1.0)))
+    ra_t, dec_t = propagate_proper_motion(
+        ra_g, dec_g, pmra, pmdec, np.full(n, 2017.5), 2017.5 + sign * dt
+    )
     # Add tiny 20 mas astrometric noise.
     ra_t = (ra_t + rng.normal(0.0, 0.02 / 3600.0, size=n)) % 360.0
     dec_t = np.clip(dec_t + rng.normal(0.0, 0.02 / 3600.0, size=n), -90.0, 90.0)
@@ -151,13 +159,13 @@ def test_qa_hats_full_pass_with_gaia_ref_and_cli(tmp_path: Path) -> None:
             str(target_dir),
             "--output-dir",
             str(out_dir),
-            "--id-cols",
+            "--id-columns",
             "objID",
-            "--phot-cols",
+            "--phot-columns",
             "rmag",
-            "--err-cols",
+            "--err-columns",
             "ra_error,dec_error",
-            "--epoch-col",
+            "--epoch-column",
             "epochMean",
             "--epoch-format",
             "mjd",
@@ -217,7 +225,7 @@ def test_qa_hats_detects_string_photometry_jplus_style(tmp_path: Path) -> None:
         }
     )
     tree = _write_hats_v1(tmp_path / "jplus_bad", df, survey_id="TILE_ID NUMBER", threshold=100)
-    report = qa_hats(tree, tmp_path / "qa_jplus", id_cols=["TILE_ID", "NUMBER"])
+    report = qa_hats(tree, tmp_path / "qa_jplus", id_columns=["TILE_ID", "NUMBER"])
     assert report["overall_verdict"] == "FAIL"
     l1 = report["layers"]["layer1_structure"]
     assert l1["verdict"] == "FAIL"
@@ -305,8 +313,8 @@ def test_qa_hats_detects_flipped_pm_sign(tmp_path: Path) -> None:
     report = qa_hats(
         target_flipped,
         tmp_path / "qa_flipped",
-        id_cols=["objID"],
-        epoch_col="epochMean",
+        id_columns=["objID"],
+        epoch_column="epochMean",
         epoch_format="mjd",
         gaia_ref=gaia_dir,
     )
@@ -352,9 +360,9 @@ def test_qa_hats_detects_duplicate_ids_and_non_pd_cov_and_ps1_ndet(tmp_path: Pat
     report = qa_hats(
         tree,
         tmp_path / "qa_ps1",
-        id_cols=["objID"],
-        phot_cols=["gMeanPSFMag"],
-        err_cols=["gMeanPSFMagErr"],
+        id_columns=["objID"],
+        phot_columns=["gMeanPSFMag"],
+        err_columns=["gMeanPSFMagErr"],
         ps1_ndet_audit=True,
     )
     assert report["layers"]["layer3_keys"]["verdict"] == "FAIL"
@@ -395,7 +403,7 @@ def test_qa_hats_zero_ivar_is_no_measurement_but_negative_ivar_warns(tmp_path: P
     tree = _write_hats_v1(tmp_path / "ivar", df, survey_id="objID", threshold=100)
     errs = ["FLUX_IVAR_G", "FLUX_IVAR_R", "FLUX_G_ERR"]
     rep = qa_hats(
-        tree, tmp_path / "qa_ivar", id_cols=["objID"], phot_cols=["FLUX_G"], err_cols=errs
+        tree, tmp_path / "qa_ivar", id_columns=["objID"], phot_columns=["FLUX_G"], err_columns=errs
     )
     l5 = rep["layers"]["layer5_photometry"]
     ev = l5["errors_and_ivars"]
@@ -476,10 +484,7 @@ def test_qa_hats_ra_zero_wrap_pm_sign_and_cross_partition_dup_ids(tmp_path: Path
     )
     gaia_dir = _write_hats_v1(tmp_path / "gaia_wrap", gaia_df, epoch="J2017.5", threshold=20)
 
-    dt = -10.0  # J2007.5
-    vecs_t = _propagate_unit_vec(ra_g, dec_g, pmra, pmdec, dt)
-    ra_t = (np.rad2deg(np.arctan2(vecs_t[:, 1], vecs_t[:, 0])) + 360.0) % 360.0
-    dec_t = np.rad2deg(np.arcsin(np.clip(vecs_t[:, 2], -1.0, 1.0)))
+    ra_t, dec_t = propagate_proper_motion(ra_g, dec_g, pmra, pmdec, np.full(n, 2017.5), 2007.5)
 
     # Duplicate ID across two well-separated sky partitions (order 0 pixels).
     ids = list(range(1, n + 1))
@@ -505,8 +510,8 @@ def test_qa_hats_ra_zero_wrap_pm_sign_and_cross_partition_dup_ids(tmp_path: Path
     report = qa_hats(
         target_dir,
         tmp_path / "qa_wrap",
-        id_cols=["objID"],
-        epoch_col="epoch_jy",
+        id_columns=["objID"],
+        epoch_column="epoch_jy",
         epoch_format="jyear",
         gaia_ref=gaia_dir,
     )
@@ -516,7 +521,14 @@ def test_qa_hats_ra_zero_wrap_pm_sign_and_cross_partition_dup_ids(tmp_path: Path
     pm = report["layers"]["layer4_astrometry"]["gaia_pm_sign_check"]
     assert pm["status"] == "pass"
     assert pm["median_sep_propagated_arcsec"] < 0.05
-    assert report["layers"]["layer6_usability_acl"]["cone_search_smoke"]["status"] == "ok"
+    assert report["layers"]["layer6_usability_acl"]["cone_search"]["status"] == "ok"
+
+
+def _refresh_file_sizes(tree: Path) -> None:
+    """Record the sizes of rewritten partition files, as a writer would."""
+    info = pl.read_csv(tree / "partition_info.csv")
+    sizes = [(tree / "dataset" / f"{loc}.parquet").stat().st_size for loc in info["file_loc"]]
+    info.with_columns(pl.Series("file_size", sizes)).write_csv(tree / "partition_info.csv")
 
 
 def test_qa_hats_unknown_epoch_warns_and_cli_epoch_override_passes(tmp_path: Path) -> None:
@@ -535,13 +547,14 @@ def test_qa_hats_unknown_epoch_warns_and_cli_epoch_override_passes(tmp_path: Pat
     )
     for _, _, pfile in hats_native.list_hats_pixels(target_dir):
         pl.read_parquet(pfile).drop("epochMean").write_parquet(pfile)
+    _refresh_file_sizes(target_dir)
 
     # Without --epoch: L4 must WARN with diagnosis == unknown_epoch (never FAIL by assuming J2000).
     rep_warn = qa_hats(
         target_dir,
         tmp_path / "qa_no_ep",
-        id_cols=["objID"],
-        phot_cols=["rmag"],
+        id_columns=["objID"],
+        phot_columns=["rmag"],
         gaia_ref=gaia_dir,
     )
     l4 = rep_warn["layers"]["layer4_astrometry"]
@@ -558,9 +571,9 @@ def test_qa_hats_unknown_epoch_warns_and_cli_epoch_override_passes(tmp_path: Pat
             str(target_dir),
             "--output-dir",
             str(out_cli),
-            "--id-cols",
+            "--id-columns",
             "objID",
-            "--phot-cols",
+            "--phot-columns",
             "rmag",
             "--epoch",
             "2005.0",
@@ -604,8 +617,8 @@ def test_qa_hats_auto_phot_excludes_non_mag_and_ps1_ndet_ignores_npt(tmp_path: P
         }
     )
     tree = _write_hats_v1(tmp_path / "ps1_auto", df, survey_id="objID", threshold=100)
-    # Run WITHOUT --phot-cols so auto-detection & --ps1-ndet-audit are exercised.
-    rep = qa_hats(tree, tmp_path / "qa_ps1_auto", id_cols=["objID"], ps1_ndet_audit=True)
+    # Run WITHOUT --phot-columns so auto-detection & --ps1-ndet-audit are exercised.
+    rep = qa_hats(tree, tmp_path / "qa_ps1_auto", id_columns=["objID"], ps1_ndet_audit=True)
     l5 = rep["layers"]["layer5_photometry"]
     phot_keys = set(l5["photometry"].keys())
     assert "gMeanPSFMag" in phot_keys
@@ -633,32 +646,48 @@ def test_qa_hats_auto_phot_excludes_non_mag_and_ps1_ndet_ignores_npt(tmp_path: P
     assert ndet["nDetections"]["ge_3"]["with_finite_phot"] == 10
 
 
-def test_qa_hats_legacy_properties_skips_hats_012_warn(tmp_path: Path, monkeypatch) -> None:
-    """Legacy ``properties``-only trees stay L1 PASS when hats>=0.12 fails but polars+xmatcher succeed."""
-    import hats
+_SMALL = pl.DataFrame(
+    {
+        "source_id": [1, 2, 3, 4],
+        "ra": [20.0, 20.1, 20.2, 20.3],
+        "dec": [5.0, 5.1, 5.2, 5.3],
+        "gmag": [17.0, 17.5, 18.0, 18.5],
+    }
+)
 
-    df = pl.DataFrame(
-        {
-            "source_id": [1, 2, 3, 4],
-            "ra": [20.0, 20.1, 20.2, 20.3],
-            "dec": [5.0, 5.1, 5.2, 5.3],
-            "gmag": [17.0, 17.5, 18.0, 18.5],
-        }
-    )
+
+def _legacy_tree(tmp_path: Path) -> Path:
     tree = tmp_path / "legacy_props"
-    mirror._write_hats_native(df, tree, ra_column="ra", dec_column="dec", threshold=100)
+    mirror._write_hats_native(_SMALL, tree, ra_column="ra", dec_column="dec", threshold=100)
     # a legacy v0 tree: only the old ``properties`` name
     (tree / "hats.properties").rename(tree / "properties")
+    return tree
 
-    def _fail_hats_012(_path: str):
-        raise ValueError("Failed to read HATS at location (hats 0.12 requires hats.properties)")
 
-    monkeypatch.setattr(hats, "read_hats", _fail_hats_012)
-    rep = qa_hats(tree, tmp_path / "qa_legacy")
+def test_qa_hats_legacy_properties_skips_hats_012_warn(tmp_path: Path) -> None:
+    """Legacy ``properties``-only trees stay L1 PASS when hats>=0.12 finds no hats.properties
+    but polars+xmatcher succeed."""
+    rep = qa_hats(_legacy_tree(tmp_path), tmp_path / "qa_legacy")
     l1 = rep["layers"]["layer1_structure"]
     assert l1["verdict"] == "PASS"
     assert l1["interop"]["hats_read_hats"]["status"] == "skipped_legacy_properties"
     assert l1["warnings"] == []
+
+
+def test_qa_hats_reports_other_reader_errors(tmp_path: Path, monkeypatch) -> None:
+    """Audit 2026-12-21 Q6: only a missing hats.properties is skipped; other errors are not,
+    and a v1.0 tree is never skipped as a version problem."""
+    import hats
+
+    def _broken(_path: str):
+        raise ValueError("partition_info names a pixel twice")
+
+    monkeypatch.setattr(hats, "read_hats", _broken)
+    for tree in (_legacy_tree(tmp_path / "legacy"), _write_hats_v1(tmp_path / "v1", _SMALL)):
+        l1 = qa_hats(tree, tmp_path / f"qa_{tree.name}")["layers"]["layer1_structure"]
+        assert l1["interop"]["hats_read_hats"]["status"] == "fail"
+        assert l1["verdict"] == "FAIL"
+        assert any("partition_info names a pixel twice" in i for i in l1["issues"])
 
 
 def test_reference_columns_are_not_taken_for_magnitudes():
@@ -666,13 +695,587 @@ def test_reference_columns_are_not_taken_for_magnitudes():
     # start with a band letter and m are not magnitudes; 2MASS, Gaia and VizieR names are
     import pyarrow as pa
 
-    from xmatcher.qa_hats import QAConfig, _select_phot_and_err_cols
+    from xmatcher.hats_qa import QAConfig, _select_phot_and_err_cols
 
     numeric = ["j_m", "j_m_ext", "Gmag", "Vmag1", "phot_g_mean_mag", "r_Mass"]
     text = ["r_Mg1", "r_Mn1", "r_Mo1", "h_merge", "Hmag"]
     schema = pa.schema([(n, pa.float32()) for n in numeric] + [(n, pa.string()) for n in text])
-    phot, _, str_phot = _select_phot_and_err_cols(
-        QAConfig(hats_path=Path("x"), output_dir=Path("y")), schema
-    )
+    phot, _, str_phot = _select_phot_and_err_cols(QAConfig(hats_path=Path("x")), schema)
     assert phot == ["j_m", "j_m_ext", "Gmag", "Vmag1", "phot_g_mean_mag"]
     assert str_phot == ["Hmag"]
+
+
+# --------------------------------------------------------------------------- #
+# Audit 2026-12-21 Q6: verdicts that were wrong
+# --------------------------------------------------------------------------- #
+def _spread_frame(n: int, seed: int = 1, **extra: Any) -> pl.DataFrame:
+    rng = np.random.default_rng(seed)
+    return pl.DataFrame(
+        {
+            "source_id": np.arange(n, dtype=np.int64),
+            "ra": rng.uniform(0, 360, n),
+            "dec": rng.uniform(-70, 70, n),
+            **extra,
+        }
+    )
+
+
+def test_partition_info_fields_are_checked_against_the_files(tmp_path: Path) -> None:
+    tree = _write_hats_v1(tmp_path / "t", _spread_frame(60), threshold=10)
+    assert qa_hats(tree, tmp_path / "qa0")["layers"]["layer1_structure"]["verdict"] == "PASS"
+    info = pl.read_csv(tree / "partition_info.csv")
+    good = info.clone()
+    row = pl.int_range(pl.len())
+    loc = pl.col("file_loc")
+    info = info.with_columns(
+        pl.when(row == 0).then(pl.col("count") + 1).otherwise(pl.col("count")),
+        pl.when(row == 1).then(pl.col("Nfiles") + 1).otherwise(pl.col("Nfiles")),
+        pl.when(row == 2).then(pl.col("Dir") + 1).otherwise(pl.col("Dir")),
+        pl.when(row == 3).then(pl.col("file_size") - 1).otherwise(pl.col("file_size")),
+        pl.when(row == 4).then(loc.shift(1)).otherwise(loc),
+    )
+    info.write_csv(tree / "partition_info.csv")
+    issues = qa_hats(tree, tmp_path / "qa1")["layers"]["layer1_structure"]["issues"]
+    assert any("have count != the rows" in i for i in issues), issues
+    assert any("have Nfiles != the files" in i for i in issues), issues
+    assert any("have Dir != Npix" in i for i in issues), issues
+    assert any("1 row(s) of partition_info.csv have file_size" in i for i in issues), issues
+    assert any("1 row(s) of partition_info.csv have a file_loc" in i for i in issues), issues
+
+    # A second index that disagrees with the first (a stale parquet copy) is a failure.
+    good.write_csv(tree / "partition_info.csv")
+    good.with_columns(pl.col("count") * 2).write_parquet(tree / "partition_info.parquet")
+    l1 = qa_hats(tree, tmp_path / "qa2")["layers"]["layer1_structure"]
+    assert any(
+        "partition_info.csv disagrees with partition_info.parquet" in i for i in l1["issues"]
+    )
+
+
+def test_schema_mismatch_count_is_exact(tmp_path: Path) -> None:
+    tree = _write_hats_v1(tmp_path / "t", _spread_frame(300, g=np.full(300, 18.0)), threshold=5)
+    parts = hats_native.list_hats_pixels(tree)
+    assert len(parts) > 23
+    for _, _, path in parts[1:23]:
+        pl.read_parquet(path).with_columns(pl.col("g").cast(pl.Float32)).write_parquet(path)
+    l1 = qa_hats(tree, tmp_path / "qa")["layers"]["layer1_structure"]
+    assert l1["n_schema_mismatches"] == 22
+    assert len(l1["schema_mismatches"]) == 20
+    assert any("22 file(s) differ" in i for i in l1["issues"])
+
+
+def test_epoch_format_is_not_fixed_by_a_batch_without_epochs(tmp_path: Path) -> None:
+    """A first partition holding only sentinels must not make later MJDs read as years."""
+    df = _spread_frame(40)
+    first_cell = df.with_columns(pl.lit(0.0).alias("obs_time"))
+    tree = _write_hats_v1(tmp_path / "t", first_cell, threshold=10)
+    parts = hats_native.list_hats_pixels(tree)
+    for i, (_, _, path) in enumerate(parts):
+        frame = pl.read_parquet(path)
+        if i:
+            frame = frame.with_columns(pl.lit(58000.0).alias("obs_time"))  # MJD 2017.8
+        frame.write_parquet(path)
+    l4 = qa_hats(tree, tmp_path / "qa", epoch_column="obs_time")["layers"]["layer4_astrometry"]
+    assert l4["epoch"]["epoch_format"] == "mjd"
+    assert l4["epoch"]["out_of_1900_2100"] == 0
+
+
+def test_every_photometric_column_is_audited(tmp_path: Path) -> None:
+    mags = {f"mag_{i}": np.full(20, 18.0) for i in range(30)}
+    tree = _write_hats_v1(tmp_path / "t", _spread_frame(20, **mags), threshold=100)
+    l5 = qa_hats(tree, tmp_path / "qa")["layers"]["layer5_photometry"]
+    assert len(l5["photometry"]) == 30
+
+
+def test_duplicate_check_warns_when_it_samples(tmp_path: Path, monkeypatch) -> None:
+    tree = _write_hats_v1(tmp_path / "t", _spread_frame(40), threshold=10)
+    monkeypatch.setattr(sys.modules[qa_hats.__module__], "_MAX_CROSS_PART_HASHES", 8)
+    l3 = qa_hats(tree, tmp_path / "qa")["layers"]["layer3_keys"]
+    assert l3["verdict"] == "WARN"
+    assert any("sampled 1 in" in w for w in l3["warnings"])
+    assert l3["cross_partition_mode"].startswith("hash_sampled")
+
+
+def test_ivar_is_a_word_of_the_column_name() -> None:
+    from xmatcher.hats_qa import _is_ivar
+
+    assert _is_ivar("FLUX_IVAR_G") and _is_ivar("psfFluxIvar") and _is_ivar("ivar_r")
+    assert not _is_ivar("RIVAR_FLAG") and not _is_ivar("DIVARIANT_ERR")
+
+
+def test_cone_search_reads_the_neighbour_partition(tmp_path: Path) -> None:
+    """Two rows 51" apart on either side of a base-cell vertex: the cone around one must
+    find both, reading two partitions."""
+    from xmatcher.healpix import healpix
+
+    ra = np.array([44.995, 45.005])
+    dec = np.array([-0.005, 0.005])
+    assert healpix(ra[:1], dec[:1], 0)[0] != healpix(ra[1:], dec[1:], 0)[0]
+    df = pl.DataFrame({"source_id": [1, 2], "ra": ra, "dec": dec})
+    tree = _write_hats_v1(tmp_path / "t", df, threshold=100)
+    assert len(hats_native.list_hats_pixels(tree)) == 2
+    cone = qa_hats(tree, tmp_path / "qa")["layers"]["layer6_usability_acl"]["cone_search"]
+    assert cone["status"] == "ok"
+    assert cone["n_matches"] == 2
+    assert len(cone["partitions_queried"]) == 2
+
+
+def test_acl_check_covers_every_sampled_file(tmp_path: Path) -> None:
+    tree = _write_hats_v1(tmp_path / "t", _spread_frame(300), threshold=5)
+    n_files = sum(1 for _ in (tree / "dataset").rglob("Npix=*.parquet"))
+    assert n_files > 25
+    acl = qa_hats(tree, tmp_path / "qa", expect_acl="public")["layers"]["layer6_usability_acl"]
+    assert acl["acl"]["paths_checked"] >= n_files
+
+
+def test_the_package_name_is_the_function_whatever_is_imported_first() -> None:
+    """Importing the module ``hats_qa`` first (as the CLI does) never replaces the package's
+    ``qa_hats`` function with a module."""
+    code = (
+        "from xmatcher.hats_qa import GaiaChecks\n"
+        "from xmatcher import qa_hats\n"
+        "assert callable(qa_hats), qa_hats\n"
+        "import xmatcher\n"
+        "assert xmatcher.qa_hats is qa_hats, xmatcher.qa_hats\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_acl_check_walks_partitions_outside_the_sample_and_counts_exactly(
+    tmp_path: Path,
+) -> None:
+    """--sample-parts limits the row checks, never the ACL check, and violations are
+    counted exactly however many are listed."""
+    tree = _write_hats_v1(tmp_path / "t", _spread_frame(300), threshold=5)
+    _chmod_tree(tree, 0o755, 0o644)
+    files = sorted((tree / "dataset").rglob("Npix=*.parquet"))
+    assert len(files) > 25
+    # One unreadable file, in the last partition: not the one partition sampled.
+    os.chmod(files[-1], 0o600)
+    one = qa_hats(tree, tmp_path / "qa1", expect_acl="public", sample_parts=1)
+    l6 = one["layers"]["layer6_usability_acl"]
+    assert one["runtime"]["partitions_sampled"] == 1
+    assert l6["verdict"] == "FAIL"
+    assert l6["acl"]["n_violations"] == 1
+    assert l6["acl"]["violations"][0]["path"] == str(files[-1].relative_to(tree))
+    for f in files:
+        os.chmod(f, 0o600)
+    every = qa_hats(tree, tmp_path / "qa2", expect_acl="public", sample_parts=1)
+    acl = every["layers"]["layer6_usability_acl"]["acl"]
+    assert acl["n_violations"] == len(files)
+    assert len(acl["violations"]) == 20
+    assert f"failed on {len(files)} of" in every["layers"]["layer6_usability_acl"]["issues"][0]
+
+
+def test_photometric_error_columns_are_not_positional_errors(tmp_path: Path) -> None:
+    """err_cols are photometric: a flux inverse variance read as a positional one gave
+    'positional errors' of thousands of arcsec and failed layer 4."""
+    n = 40
+    df = _spread_frame(n, FLUX_G=np.full(n, 12.5), FLUX_IVAR_G=np.full(n, 3.0))
+    tree = _write_hats_v1(tmp_path / "t", df, threshold=100)
+    rep = qa_hats(tree, tmp_path / "qa", phot_columns=["FLUX_G"], err_columns=["FLUX_IVAR_G"])
+    l4 = rep["layers"]["layer4_astrometry"]
+    assert l4["positional_errors"] == {}
+    assert l4["verdict"] != "FAIL", l4["issues"]
+    assert "FLUX_IVAR_G" in rep["layers"]["layer5_photometry"]["errors_and_ivars"]
+
+
+def test_column_kinds_decide_the_checks_a_column_gets(tmp_path: Path) -> None:
+    from xmatcher.exceptions import CrossMatchError
+
+    n = 40
+    df = _spread_frame(
+        n,
+        gmag=np.full(n, 18.0),  # a magnitude by name, declared not to be one
+        sb_ring=np.full(n, 21.0),  # not a magnitude by name, declared one
+        pos_unc=np.full(n, 10.0),  # 10 mas
+        FLUX_IVAR_G=np.r_[np.zeros(3), np.full(n - 3, 3.0)],  # declared an error
+    )
+    tree = _write_hats_v1(tmp_path / "t", df, threshold=100)
+    kinds = {
+        "gmag": "ignore",
+        "sb_ring": "mag",
+        "pos_unc": "pos_error_mas",
+        "FLUX_IVAR_G": "phot_error",
+    }
+    rep = qa_hats(tree, tmp_path / "qa", column_kinds=kinds)
+    l5 = rep["layers"]["layer5_photometry"]
+    assert set(l5["photometry"]) == {"sb_ring"}
+    assert set(l5["errors_and_ivars"]) == {"FLUX_IVAR_G"}
+    # Declared an error, a 0 is a bad error, not an inverse variance with no measurement.
+    assert any("'FLUX_IVAR_G' has 3 values <= 0" in w for w in l5["warnings"])
+    pos = rep["layers"]["layer4_astrometry"]["positional_errors"]
+    assert set(pos) == {"pos_unc"}
+    assert pos["pos_unc"]["unit_in"] == "mas"
+    assert pos["pos_unc"]["p50"] == pytest.approx(0.01)
+    with pytest.raises(CrossMatchError, match="Invalid column kind"):
+        qa_hats(tree, tmp_path / "bad", column_kinds={"gmag": "magnitude"})
+
+
+def test_gaia_check_thresholds_come_from_the_config(tmp_path: Path) -> None:
+    from xmatcher.exceptions import CrossMatchError
+
+    gaia_dir, target_dir = _make_gaia_and_target(tmp_path)
+    kw: dict[str, Any] = {
+        "id_columns": ["objID"],
+        "phot_columns": ["rmag"],
+        "epoch_column": "epochMean",
+        "epoch_format": "mjd",
+        "gaia_ref": gaia_dir,
+    }
+    default = qa_hats(target_dir, tmp_path / "qa0", **kw)
+    assert default["layers"]["layer5_photometry"]["gaia_colour_locus"]["status"] == "pass"
+    assert default["layers"]["layer4_astrometry"]["gaia_pm_sign_check"]["status"] == "pass"
+    strict = GaiaChecks(locus_max_mad=1e-6, pm_min_mas_yr=1000.0)
+    rep = qa_hats(target_dir, tmp_path / "qa1", gaia_checks=strict, **kw)
+    locus = rep["layers"]["layer5_photometry"]["gaia_colour_locus"]
+    assert locus["status"] == "warn" and "rmag - G looks anomalous" in locus["warnings"][0]
+    pm = rep["layers"]["layer4_astrometry"]["gaia_pm_sign_check"]
+    assert pm["status"] == "warn" and "mu > 1000 mas/yr" in pm["reason"]
+    capped = qa_hats(target_dir, tmp_path / "qa2", gaia_checks=GaiaChecks(max_matches=3), **kw)
+    assert capped["layers"]["layer5_photometry"]["gaia_colour_locus"]["capped"] is True
+    with pytest.raises(CrossMatchError, match="locus_g_min < locus_g_max"):
+        GaiaChecks(locus_g_min=18.0, locus_g_max=15.0)
+    with pytest.raises(CrossMatchError, match="max_matches"):
+        GaiaChecks(max_matches=0)
+
+
+def test_colour_locus_moves_gaia_to_each_rows_epoch(tmp_path: Path) -> None:
+    """Target rows observed at two epochs, 30 years apart, with a static epoch in the
+    properties that is neither: the locus must use the per-row epochs to find them."""
+    rng = np.random.default_rng(5)
+    n = 60
+    ra_g = rng.uniform(150.0, 155.0, n)
+    dec_g = rng.uniform(10.0, 15.0, n)
+    pmra = rng.choice([-1.0, 1.0], n) * rng.uniform(150.0, 300.0, n)
+    pmdec = rng.choice([-1.0, 1.0], n) * rng.uniform(150.0, 300.0, n)
+    g_mag = rng.uniform(15.5, 17.5, n)
+    gaia = pl.DataFrame(
+        {
+            "source_id": np.arange(n, dtype=np.int64),
+            "ra": ra_g,
+            "dec": dec_g,
+            "pmra": pmra,
+            "pmdec": pmdec,
+            "phot_g_mean_mag": g_mag,
+        }
+    )
+    gaia_dir = _write_hats_v1(tmp_path / "gaia", gaia, epoch="J2016.0", threshold=30)
+    obs = np.where(np.arange(n) % 2 == 0, 2000.0, 2030.0)
+    ra_t, dec_t = propagate_proper_motion(ra_g, dec_g, pmra, pmdec, np.full(n, 2016.0), obs)
+    target = pl.DataFrame(
+        {
+            "objID": np.arange(n, dtype=np.int64),
+            "ra": ra_t,
+            "dec": dec_t,
+            "obs_epoch": obs,
+            "rmag": g_mag + 0.35,
+        }
+    )
+    target_dir = _write_hats_v1(
+        tmp_path / "target", target, epoch="J2016.0", survey_id="objID", threshold=30
+    )
+    rep = qa_hats(
+        target_dir,
+        tmp_path / "qa",
+        id_columns=["objID"],
+        phot_columns=["rmag"],
+        epoch_column="obs_epoch",
+        epoch_format="jyear",
+        gaia_ref=gaia_dir,
+    )
+    locus = rep["layers"]["layer5_photometry"]["gaia_colour_locus"]
+    assert locus["status"] == "pass", locus
+    assert locus["n_matched"] == n
+    assert locus["proper_motion_applied"] is True
+    assert locus["median_abs_dt_yr"] == pytest.approx(15.0, abs=0.01)
+    assert locus["bands"]["rmag"]["median_band_minus_G"] == pytest.approx(0.35, abs=1e-3)
+
+
+# --------------------------------------------------------------------------- #
+# A report for every tree that can be opened; usage errors for bad arguments
+# --------------------------------------------------------------------------- #
+def _quadrants(root: Path, n: int = 40, *, survey_id: str = "source_id", **extra: Any) -> Path:
+    """A tree of ``n`` rows spread over several partitions."""
+    return _write_hats_v1(root, _spread_frame(n, **extra), threshold=5, survey_id=survey_id)
+
+
+def _files(tree: Path) -> list[Path]:
+    return [f for _, _, f in hats_native.scan_hats_pixels(tree)[0]]
+
+
+def _rewrite(path: Path, change: Any) -> None:
+    change(pl.read_parquet(path)).write_parquet(path)
+
+
+@pytest.mark.parametrize(
+    "damage, finding",
+    [
+        (lambda f: _rewrite(f, lambda d: d.drop("dec")), "missing column 'dec'"),
+        (lambda f: _rewrite(f, lambda d: d.drop("_healpix_29")), "missing column '_healpix_29'"),
+        (lambda f: _rewrite(f, lambda d: d.with_columns(ra=pl.lit("a"))), "column 'ra'"),
+        (lambda f: f.write_bytes(f.read_bytes()[:-40]), "unreadable Parquet partition file"),
+        (lambda f: f.unlink(), "missing on disk"),
+    ],
+)
+def test_a_damaged_file_is_reported_and_the_others_are_checked(
+    tmp_path: Path, damage: Any, finding: str
+) -> None:
+    tree = _quadrants(tmp_path / "cat")
+    first = _files(tree)[0]
+    lost = pl.read_parquet(first).height
+    damage(first)
+    report = qa_hats(tree, tmp_path / "qa")
+    assert report["overall_verdict"] == "FAIL"
+    issues = report["layers"]["layer1_structure"]["issues"]
+    assert any(finding in issue for issue in issues), issues
+    assert report["layers"]["layer2_coordinates"]["verdict"] == "PASS"
+    assert report["layers"]["layer2_coordinates"]["rows_checked"] == 40 - lost
+    assert (tmp_path / "qa" / "qa_report.json").is_file()
+
+
+def test_unreadable_rows_behind_a_readable_footer_are_reported(tmp_path: Path) -> None:
+    tree = _quadrants(tmp_path / "cat")
+    first = _files(tree)[0]
+    data = bytearray(first.read_bytes())
+    data[4:400] = b"\xff" * 396
+    first.write_bytes(bytes(data))
+    report = qa_hats(tree)
+    issues = report["layers"]["layer1_structure"]["issues"]
+    assert any("unreadable rows" in i and first.name in i for i in issues), issues
+    assert report["layers"]["layer2_coordinates"]["rows_checked"] > 0
+
+
+def test_positions_stored_as_text_fail_without_stopping(tmp_path: Path) -> None:
+    tree = _quadrants(tmp_path / "cat")
+    for file in _files(tree):
+        _rewrite(file, lambda d: d.with_columns(pl.col("ra").cast(pl.String)))
+    report = qa_hats(tree, gaia_ref=_quadrants(tmp_path / "gaia"))
+    issues = report["layers"]["layer1_structure"]["issues"]
+    assert any("RA column 'ra' is not a number" in issue for issue in issues)
+    assert report["layer_verdicts"]["layer3_keys"] == "PASS"
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"id_columns": ["sorce_id"]}, "id_columns .*sorce_id. Did you mean: source_id"),
+        ({"phot_columns": ["nomag"]}, "phot_columns"),
+        ({"err_columns": ["noerr"]}, "err_columns"),
+        ({"column_kinds": {"nomag": "mag"}}, "column_kinds"),
+        ({"epoch_column": "nomjd"}, "epoch_column"),
+        ({"ra_column": "RA"}, "ra_column"),
+        ({"epoch_column": "name"}, "'name', which holds .*string.*, not numbers"),
+        ({"column_kinds": {"name": "pos_error_mas"}}, "not numbers"),
+    ],
+)
+def test_a_column_that_is_not_there_is_a_usage_error(
+    tmp_path: Path, capsys, options: dict[str, Any], message: str
+) -> None:
+    tree = _quadrants(tmp_path / "cat", name=["x"] * 40)
+    with pytest.raises(OptionError, match=message):
+        qa_hats(tree, tmp_path / "qa", **options)
+    assert not (tmp_path / "qa").exists()
+    argv = ["qa-hats", str(tree)]
+    for key, value in options.items():
+        if isinstance(value, dict):
+            argv += ["--column-kind", *(f"{c}={k}" for c, k in value.items())]
+        else:
+            argv += [
+                f"--{key.replace('_', '-')}",
+                value if isinstance(value, str) else ",".join(value),
+            ]
+    assert cli.main(argv) == 2
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"sample_parts": 0}, "sample_parts must be an integer >= 1"),
+        ({"sample_parts": 2.5}, "sample_parts must be an integer >= 1"),
+        ({"gaia_checks": GaiaChecks(max_matches=3)}, "give gaia_ref"),
+    ],
+)
+def test_an_option_without_effect_is_a_usage_error(
+    tmp_path: Path, options: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(OptionError, match=message):
+        qa_hats(_quadrants(tmp_path / "cat"), **options)
+
+
+def test_only_a_hats_tree_can_be_checked_or_be_the_reference(tmp_path: Path) -> None:
+    tree = _quadrants(tmp_path / "cat")
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    with pytest.raises(InputError, match="not a HATS catalogue"):
+        qa_hats(folder)
+    with pytest.raises(InputError, match="gaia_ref is not a HATS catalogue"):
+        qa_hats(tree, gaia_ref=folder)
+    reference = _quadrants(tmp_path / "gaia")
+    _files(reference)[0].unlink()
+    with pytest.raises(InputError, match="incomplete"):
+        qa_hats(tree, gaia_ref=reference)
+
+
+# --------------------------------------------------------------------------- #
+# Valid catalogues do not fail
+# --------------------------------------------------------------------------- #
+def test_an_empty_catalogue_warns(tmp_path: Path) -> None:
+    pl.DataFrame(schema={"source_id": pl.Int64, "ra": pl.Float64, "dec": pl.Float64}).write_parquet(
+        tmp_path / "empty.parquet"
+    )
+    convert(tmp_path / "empty.parquet", tmp_path / "empty.hats")
+    report = qa_hats(tmp_path / "empty.hats")
+    assert report["overall_verdict"] == "WARN", report["layers"]
+    assert "empty" in report["layers"]["layer1_structure"]["warnings"][0]
+
+
+def test_a_collection_is_checked_through_its_primary_catalogue(tmp_path: Path) -> None:
+    _quadrants(tmp_path / "coll" / "cat")
+    (tmp_path / "coll" / "collection.properties").write_text(
+        "obs_collection=c\nhats_primary_table_url=cat\n"
+    )
+    report = qa_hats(tmp_path / "coll")
+    assert report["overall_verdict"] != "FAIL"
+    assert report["hats_path"].endswith("coll/cat") and report["collection"].endswith("coll")
+
+
+def test_a_margin_cache_may_hold_rows_outside_their_partition(tmp_path: Path) -> None:
+    tree = _quadrants(tmp_path / "margin")
+    files = _files(tree)
+    rows = [pl.read_parquet(f) for f in files]
+    for i, file in enumerate(files):  # each partition holds copies of its neighbour's rows
+        rows[i - 1].write_parquet(file)
+    info = pl.read_csv(tree / "partition_info.csv")
+    counts = {(o, p): pl.read_parquet(f).height for (o, p, f) in hats_native.list_hats_pixels(tree)}
+    sizes = {(o, p): f.stat().st_size for (o, p, f) in hats_native.list_hats_pixels(tree)}
+    keys = info.select("Norder", "Npix").rows()
+    info.with_columns(
+        pl.Series("count", [counts[k] for k in keys]),
+        pl.Series("file_size", [sizes[k] for k in keys]),
+    ).write_csv(tree / "partition_info.csv")
+    assert qa_hats(tree)["layer_verdicts"]["layer2_coordinates"] == "FAIL"
+    with (tree / "hats.properties").open("a") as props:
+        props.write("dataproduct_type=margin\nhats_margin_threshold=10\n")
+    layers = qa_hats(tree)["layers"]
+    for key in ("layer2_coordinates", "layer3_keys", "layer6_usability_acl"):
+        assert layers[key]["verdict"] != "FAIL", layers[key]
+    assert layers["layer2_coordinates"]["out_of_partition"] == 40
+
+
+def test_old_epochs_and_large_positional_errors_do_not_fail(tmp_path: Path) -> None:
+    tree = _quadrants(
+        tmp_path / "plates", epoch=[1953.2] * 40, ra_error=[25_000.0] * 40, dec_error=[3e4] * 40
+    )
+    layer = qa_hats(tree, epoch_column="epoch")["layers"]["layer4_astrometry"]
+    assert layer["epoch"]["out_of_1900_2100"] == 0
+    assert layer["verdict"] == "WARN"
+    assert any("--column-kind" in w for w in layer["warnings"])
+    kinds = {"ra_error": "pos_error_mas", "dec_error": "pos_error_mas"}
+    layer = qa_hats(tree, epoch_column="epoch", column_kinds=kinds)["layers"]["layer4_astrometry"]
+    assert layer["verdict"] == "PASS", layer
+
+
+def test_a_guessed_identifier_that_repeats_warns(tmp_path: Path) -> None:
+    ids = [1, 1, *range(2, 40)]
+    tree = _quadrants(tmp_path / "cat", object_id=ids, survey_id="")
+    for file in _files(tree):
+        _rewrite(file, lambda d: d.drop("source_id"))
+    layer = qa_hats(tree)["layers"]["layer3_keys"]
+    assert (layer["id_columns"], layer["verdict"]) == (["object_id"], "WARN")
+    assert qa_hats(tree, id_columns=["object_id"])["layer_verdicts"]["layer3_keys"] == "FAIL"
+
+
+def test_sampling_says_what_the_duplicate_check_did_not_see(tmp_path: Path) -> None:
+    ids = [*range(39), 0]
+    tree = _write_hats_v1(
+        tmp_path / "cat", _spread_frame(40).with_columns(source_id=pl.Series(ids)), threshold=5
+    )
+    n = len(_files(tree))
+    layer = qa_hats(tree, sample_parts=2)["layers"]["layer3_keys"]
+    assert layer["cross_partition_mode"] == f"2_of_{n}_partitions"
+    assert layer["verdict"] != "PASS"
+
+
+def test_a_guessed_epoch_column_does_not_replace_the_declared_epoch(tmp_path: Path) -> None:
+    """Positions at J2005.0, each row observed on another date (``mjd``)."""
+    gaia, target = _make_gaia_and_target(tmp_path)
+    for file in _files(target):
+        _rewrite(file, lambda d: d.drop("epochMean").with_columns(mjd=pl.lit(60676.0)))
+    layer = qa_hats(target, gaia_ref=gaia, epoch=2005.0)["layers"]["layer4_astrometry"]
+    assert layer["epoch"]["positions_dated_by"] == "epoch"
+    assert layer["gaia_pm_sign_check"]["status"] == "pass", layer
+    layer = qa_hats(target, gaia_ref=gaia)["layers"]["layer4_astrometry"]
+    assert layer["epoch"]["positions_dated_by"] == "hats_coordinate_epoch"
+    # Without any declared epoch the guess is used, and a failure is only a warning.
+    props = target / "hats.properties"
+    lines = props.read_text().splitlines()
+    props.write_text("\n".join(x for x in lines if "epoch" not in x) + "\n")
+    layer = qa_hats(target, gaia_ref=gaia)["layers"]["layer4_astrometry"]
+    assert layer["epoch"]["positions_dated_by"] == "guessed epoch column"
+    assert layer["verdict"] == "WARN"
+    assert any("guessed column 'mjd'" in w for w in layer["warnings"])
+
+
+def test_placeholders_are_read_before_the_unit_is_converted(tmp_path: Path) -> None:
+    errors = [-999.0] * 4 + [30.0] * 36
+    tree = _quadrants(tmp_path / "cat", ra_error=errors, dec_error=errors)
+    report = qa_hats(tree)["layers"]["layer4_astrometry"]
+    ra = report["positional_errors"]["ra_error"]
+    assert (ra["placeholders"], ra["le_zero_count"], ra["min"]) == (4, 0, 0.03)
+    assert any("4 placeholder" in w for w in report["warnings"])
+
+
+def test_a_tree_without_a_partition_index_has_that_one_finding(tmp_path: Path) -> None:
+    """Its partitions are not orphans of an index that is not there."""
+    tree = _quadrants(tmp_path / "cat [v1]")
+    (tree / "partition_info.csv").unlink()
+    layer = qa_hats(tree)["layers"]["layer1_structure"]
+    ours = [issue for issue in layer["issues"] if not issue.startswith(("hats.", "lsdb."))]
+    assert ours == ["Missing partition_info.csv and partition_info.parquet"]
+    assert layer["interop"]["polars_scan_parquet"]["status"] == "ok"
+
+
+def test_an_error_name_with_several_units_is_reported_as_stored(tmp_path: Path) -> None:
+    tree = _quadrants(tmp_path / "cat", e_RA_ICRS=[12.0] * 40, e_DE_ICRS=[12.0] * 40)
+    layer = qa_hats(tree)["layers"]["layer4_astrometry"]
+    assert layer["positional_errors"]["e_RA_ICRS"]["unit_reported"] == "as stored"
+    assert layer["verdict"] == "PASS"
+
+
+def test_one_null_index_value_is_one_mismatch(tmp_path: Path) -> None:
+    tree = _quadrants(tmp_path / "cat")
+    index = pl.when(pl.int_range(pl.len()) > 0).then("_healpix_29").alias("_healpix_29")
+    _rewrite(_files(tree)[0], lambda d: d.with_columns(index))
+    assert qa_hats(tree)["layers"]["layer2_coordinates"]["hp29_mismatches"] == 1
+
+
+def test_parquet_metadata_and_column_order_are_checked(tmp_path: Path) -> None:
+    tree = _quadrants(tmp_path / "cat")
+    first = _files(tree)[0]
+    _rewrite(first, lambda d: d.select(reversed(d.columns)))
+    [found] = qa_hats(tree)["layers"]["layer1_structure"]["schema_mismatches"]
+    assert "another order" in found["differences"][0]
+    _rewrite(first, lambda d: pl.concat([d, d]))
+    issues = qa_hats(tree)["layers"]["layer1_structure"]["issues"]
+    assert any("dataset/_metadata counts 40 rows" in issue for issue in issues), issues
+
+
+# --------------------------------------------------------------------------- #
+# The command
+# --------------------------------------------------------------------------- #
+def test_the_command_prints_the_report_and_writes_it_only_when_asked(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    tree = _quadrants(tmp_path / "cat")
+    assert cli.main(["qa-hats", str(tree)]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith(f"{tree.resolve()}: ") and "2. Coordinates and HEALPix" in out
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["cat"]
+    _files(tree)[0].unlink()
+    assert cli.main(["qa-hats", str(tree), "-o", "qa"]) == 1
+    out = capsys.readouterr().out
+    assert "FAIL: 1 partition(s) declared in partition_info.csv missing on disk" in out
+    assert "FAIL: 1 partition(s) declared" in (tmp_path / "qa" / "QA_REPORT.md").read_text()
+    assert cli.main(["qa-hats", str(tree), "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["overall_verdict"] == "FAIL"

@@ -16,19 +16,23 @@ import os
 import re
 import socket
 import time
+from dataclasses import replace
 
 import pytest
 
-from xmatcher.crossmatch import CrossMatch
+from xmatcher import CatalogueResolver
 from xmatcher.discovery import get_table_schema
-from xmatcher.exceptions import ConfigError, TapError
+from xmatcher.exceptions import ArchiveUnreachableError, ConfigError, TapError
+from xmatcher.inputs import check_units, use_units
 
 # Archive outages are not registry defects: Data Lab returns 502 for every
-# endpoint when it is down (observed 2026-10-22). Retry briefly, then skip
-# with the reason instead of hiding a real schema drift behind an outage.
+# endpoint when it is down (observed 2026-10-22), and its jobs fail with "Could
+# not get JDBC Connection" when it is overloaded (2026-12-24). Retry briefly, then
+# skip with the reason instead of hiding a real schema drift behind an outage.
 _TRANSIENT = re.compile(
     r"\b5\d\d\b|Bad Gateway|Service Unavailable|Gateway Timeout|timed out|"
-    r"Connection (?:refused|reset)|Temporary failure|Remote end closed",
+    r"Connection (?:refused|reset)|Temporary failure|Remote end closed|"
+    r"Could not get JDBC Connection",
 )
 _MAX_ATTEMPTS = 3
 
@@ -42,11 +46,11 @@ pytestmark = pytest.mark.skipif(
 
 def _cases() -> list[tuple[str, object]]:
     """Configured catalogues that read from a TAP service, with their source."""
-    cm = CrossMatch()
+    resolver = CatalogueResolver()
     cases: list[tuple[str, object]] = []
-    for name in sorted(cm.catalogues_config):
+    for name in sorted(resolver.catalogues_config):
         try:
-            source = cm.resolve_source(name, {})
+            source = resolver.resolve_source(name)
         except ConfigError:
             # Local HATS aliases require an environment variable that may be
             # unset on a laptop; they are not TAP catalogues anyway.
@@ -71,6 +75,8 @@ def _declared_columns(source) -> list[str]:
         source.ra_err_column,
         source.dec_err_column,
         source.corr_column,
+        source.epoch_column,
+        *(source.astrometric_covariance_columns or {}).values(),
         source.pm_ra_column,
         source.pm_dec_column,
         source.parallax_column,
@@ -96,13 +102,21 @@ def _query_timeout(seconds: float = 90.0):
         socket.setdefaulttimeout(previous)
 
 
-@pytest.mark.parametrize("name,source", CASES, ids=[name for name, _ in CASES])
+#: The archives that accepted no connection: asked once, not once per catalogue.
+_UNREACHABLE: dict[str, str] = {}
+
+
 def _live_schema(name: str, source):
+    if source.tap_url in _UNREACHABLE:
+        pytest.skip(_UNREACHABLE[source.tap_url])
     last: TapError | None = None
     for attempt in range(_MAX_ATTEMPTS):
         try:
             with _query_timeout():
                 return get_table_schema(source.tap_url, source.access_identifier)
+        except ArchiveUnreachableError as exc:
+            _UNREACHABLE[source.tap_url] = str(exc)
+            pytest.skip(str(exc))
         except TapError as exc:
             last = exc
             if not _TRANSIENT.search(str(exc)):
@@ -124,3 +138,29 @@ def test_bundled_catalogue_matches_its_live_tap_schema(name: str, source) -> Non
         f"{name}: {source.access_identifier!r} declares columns that the live "
         f"schema does not have: {missing}. Available: {sorted(available)[:20]}…"
     )
+    # The units the archive declares are those the entry's columns are read in.
+    units = {
+        row["column_name"]: row["unit"]
+        for row in schema["columns"].iter_rows(named=True)
+        if row["unit"]
+    }
+    declared = replace(source, column_units=units)
+    check_units(declared)
+    use_units(declared, ())
+    assert declared.pos_err_units == source.pos_err_units
+
+
+def _other_archives() -> list[str]:
+    """The tables (not registry names) that ``also_at`` names."""
+    config = CatalogueResolver().catalogues_config
+    named = {other for entry in config.values() for other in entry.get("also_at", [])}
+    return sorted(named - set(config))
+
+
+@pytest.mark.parametrize("table", _other_archives())
+def test_a_copy_at_another_archive_has_positions(table: str) -> None:
+    try:
+        source = CatalogueResolver().resolve_source(table)
+    except ArchiveUnreachableError as exc:
+        pytest.skip(str(exc))
+    assert source.ra_column and source.dec_column

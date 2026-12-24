@@ -19,8 +19,11 @@ import hashlib
 import http.client
 import shutil
 import threading
+import time
 import urllib.error
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -28,7 +31,7 @@ import polars as pl
 import pytest
 
 from xmatcher import hats_native, mirror
-from xmatcher.exceptions import CrossMatchError
+from xmatcher.exceptions import CrossMatchError, InputError, TapError
 from xmatcher.sources import CatalogueSource
 from xmatcher.storage import LocalStorage, Storage
 
@@ -93,7 +96,7 @@ def test_http_listing_uses_partition_info_csv_without_pixel_heads(monkeypatch) -
     )
     files = mirror._remote_hats_listing(src, mirror.TokenBucket(0))
     rels = {entry["rel"] for entry in files}
-    assert "dataset/partition_info.csv" in rels or "partition_info.csv" in rels
+    assert "dataset/partition_info.csv" in rels
     assert "properties" in rels
     assert "dataset/Norder=5/Dir=0/Npix=0.parquet" in rels
     assert "dataset/Norder=5/Dir=10000/Npix=10005.parquet" in rels
@@ -259,11 +262,6 @@ def test_csv_only_http_hats_fallback_mirrors_catalogue_metadata(
         thread.join(timeout=5)
 
 
-@pytest.mark.parametrize("value", [float("inf"), float("nan"), "inf"])
-def test_nonfinite_estimated_size_uses_safe_default(value):
-    assert mirror._parse_estimated_size(value) == mirror.DEFAULT_ESTIMATED_SIZE
-
-
 def test_mirrored_source_preserves_measurement_and_motion_metadata(tmp_path):
     from xmatcher.storage import LocalStorage
 
@@ -335,12 +333,16 @@ def _mirror_rows(cache_root: str, src: CatalogueSource) -> pl.DataFrame:
     return pl.concat(frames, how="diagonal_relaxed") if frames else pl.DataFrame()
 
 
+def _tree_ids(tree: Path) -> list[int]:
+    """The ids of every partition file under ``tree``."""
+    return sorted(pl.read_parquet(sorted((tree / "dataset").rglob("Npix*.parquet")))["id"])
+
+
 def _sync(src: CatalogueSource, cache_root: str, **kw) -> mirror.SyncStats:
     return mirror.sync_catalogue(
         src,
         cache_root=cache_root,
         page_size=100,
-        estimated_size=300,
         rate_limit_rps=0.0,
         **kw,
     )
@@ -365,40 +367,133 @@ def test_tap_cold_then_incremental_zero_download(tmp_path: Path, tap_server) -> 
     assert again.pages == 0
     assert again.bytes_downloaded == 0
     assert again.converted is False
-    # only key/count probes went out (no LIMIT page fetches)
-    assert any('ORDER BY t."id" DESC' in q for q in tap_server.queries[snap_len:])
-    assert tap_server.count_queries("COUNT(*)") >= 2
+    # only the table and its two page ranges were counted
+    probes = tap_server.queries[snap_len:]
+    assert len(probes) == 3 and all("COUNT(*)" in q for q in probes)
 
 
-def test_tap_short_final_page_may_exceed_estimate_ceiling(tmp_path: Path, tap_server) -> None:
-    """A short final page is valid even when page_size is larger than the ceiling."""
-    tap_server.update(make_rows(1))
-    stats = mirror.sync_catalogue(
-        _tap_source(tap_server),
-        cache_root=str(tmp_path / "cache"),
-        page_size=4,
-        estimated_size=2,
-        rate_limit_rps=0.0,
-    )
-
-    assert stats.pages == 1
-    assert _mirror_rows(str(tmp_path / "cache"), _tap_source(tap_server)).height == 1
-
-
-def test_tap_rejects_rows_above_estimate_ceiling(tmp_path: Path) -> None:
-    """The final short page must still be counted against the actual row ceiling."""
+def test_tap_table_above_the_row_limit_is_refused_before_download(tmp_path: Path) -> None:
     server = FakeTAPServer(make_rows(4))
     try:
-        with pytest.raises(CrossMatchError, match="exceeds the sync ceiling"):
-            mirror.sync_catalogue(
-                _tap_source(server),
-                cache_root=str(tmp_path / "cache"),
-                page_size=2,
-                estimated_size=2,
-                rate_limit_rps=0.0,
-            )
+        src, cache = _tap_source(server), str(tmp_path / "cache")
+        with pytest.raises(CrossMatchError, match=r"has 4 rows, above the limit of 3 .*--max-rows"):
+            _sync(src, cache, max_rows=3)
+        assert server.queries == ["SELECT COUNT(*) AS n FROM tap.probe AS t"]
+        assert _sync(src, cache, max_rows=4).pages == 1
+        # The raised limit holds for the next syncs of the table.
+        assert _sync(src, cache, max_rows=1).pages == 0
     finally:
         server.shutdown()
+
+
+def test_tap_pages_continue_after_a_service_cap(tmp_path: Path, tap_server) -> None:
+    """A service that returns fewer rows than a page asks for is read to the end."""
+    tap_server.cap = 30
+    src, cache = _tap_source(tap_server), str(tmp_path / "cache")
+    for status in ("OK", "OVERFLOW"):
+        tap_server.status = status
+        assert _sync(src, cache, force=True).pages == 7
+        assert _mirror_rows(cache, src)["id"].sort().to_list() == list(range(200))
+
+
+def test_tap_sync_refuses_fewer_rows_than_the_table_has(tmp_path: Path, tap_server) -> None:
+    """Rows no page returns (here: without a key) fail the sync; nothing is published."""
+    rows = make_rows(200)
+    rows[150]["id"] = rows[149]["id"] = rows[148]["id"]
+    tap_server.update(rows)
+    tap_server.cap = 149
+    src, cache = _tap_source(tap_server), str(tmp_path / "cache")
+    with pytest.raises(CrossMatchError, match="has 200 rows but .* returned 198"):
+        mirror.sync_catalogue(src, cache_root=cache, page_size=149, rate_limit_rps=0.0)
+    with pytest.raises(CrossMatchError, match="not mirrored"):
+        mirror.locate_mirrored(src, cache_root=cache)
+
+
+def test_tap_rows_inserted_between_and_before_pages_are_fetched(tmp_path: Path, tap_server) -> None:
+    rows = make_rows(200)
+    for row in rows:
+        row["id"] = 10 * (row["id"] + 1)
+    tap_server.update(rows)
+    src, cache = _tap_source(tap_server), str(tmp_path / "cache")
+    _sync(src, cache)
+    # Page 1 ends at key 1000 and page 2 starts at 1010.
+    extra = [{**rows[0], "id": 5}, {**rows[0], "id": 1005}]
+    tap_server.update(rows + extra)
+    _sync(src, cache)
+    assert sorted(_mirror_rows(cache, src)["id"]) == sorted(r["id"] for r in rows + extra)
+
+
+def test_tap_table_without_rows_is_an_error_and_keeps_the_mirror(
+    tmp_path: Path, tap_server
+) -> None:
+    src, cache = _tap_source(tap_server), str(tmp_path / "cache")
+    _sync(src, cache)
+    tap_server.update([])
+    with pytest.raises(CrossMatchError, match="has no rows"):
+        _sync(src, cache)
+    assert _mirror_rows(cache, src).height == 200
+
+
+def test_tap_damaged_stored_page_is_fetched_again(tmp_path: Path, tap_server) -> None:
+    src, cache = _tap_source(tap_server), str(tmp_path / "cache")
+    _sync(src, cache)
+    page = min((tmp_path / "cache").glob("probe/raw/pages/*.parquet"))
+    page.write_bytes(page.read_bytes()[:100])
+    tap_server.update(make_rows(201))
+    assert _sync(src, cache).pages == 2  # the damaged page and the appended row
+    assert _mirror_rows(cache, src)["id"].sort().to_list() == list(range(201))
+
+
+def test_tap_interrupted_first_sync_continues(tmp_path: Path, tap_server, monkeypatch) -> None:
+    src, cache = _tap_source(tap_server), str(tmp_path / "cache")
+    real = mirror._tap_run
+
+    def drop(source, service, query, maxrec=None):
+        if "TOP" in query and ">" in query:
+            raise KeyboardInterrupt
+        return real(source, service, query, maxrec=maxrec)
+
+    monkeypatch.setattr(mirror, "_tap_run", drop)
+    with pytest.raises(KeyboardInterrupt):
+        _sync(src, cache)
+    monkeypatch.setattr(mirror, "_tap_run", real)
+    assert _sync(src, cache).pages == 1
+    assert _mirror_rows(cache, src).height == 200
+
+
+def test_tap_mirror_follows_a_change_of_columns(tmp_path: Path, tap_server) -> None:
+    src, cache = _tap_source(tap_server), str(tmp_path / "cache")
+    _sync(src, cache)
+    src.default_columns = ["id", "ra", "dec", "mag"]
+    assert _sync(src, cache).pages == 2
+
+
+def test_tap_mirror_holds_every_column_the_entry_names(tmp_path: Path, tap_server) -> None:
+    """An engine reading the mirror found no error column: only default columns were fetched."""
+    src = _tap_source(tap_server)
+    src.ra_err_column, src.dec_err_column, src.epoch_column = "e_ra", "e_dec", "obs"
+    _sync(src, str(tmp_path / "cache"))
+    pages = [query for query in tap_server.queries if "TOP" in query]
+    assert pages and all(
+        '"dec", "e_dec", "e_ra", "id", "obs", "ra" FROM' in query for query in pages
+    )
+
+
+def test_tap_mirror_directory_has_no_password(tap_server) -> None:
+    src = _tap_source(tap_server)
+    src.tap_url = "https://user:s3cret@tap.example.org:8443/tap"
+    assert mirror._version_dir(src).startswith("tap-tap.example.org_8443-tap.probe-")
+
+
+def test_tap_tables_of_one_name_do_not_sync_at_once(tmp_path: Path, tap_server) -> None:
+    """They share the page store: the one that ended first deleted the other's pages."""
+    src = _tap_source(tap_server)
+    cache = str(tmp_path / "cache")
+    with (
+        mirror._sync_lock(LocalStorage(cache), src),
+        pytest.raises(CrossMatchError, match="Another 'xmatcher sync'"),
+    ):
+        _sync(replace(src, access_identifier="tap.other"), cache)
 
 
 def test_tap_force_refetches(tmp_path: Path, tap_server) -> None:
@@ -406,8 +501,7 @@ def test_tap_force_refetches(tmp_path: Path, tap_server) -> None:
     cache = str(tmp_path / "cache")
     _sync(src, cache)
     forced = _sync(src, cache, force=True)
-    # 200 rows @ page_size=100 -> two non-empty pages (the OFFSET 200 probe
-    # returns an empty frame and is not counted)
+    # 200 rows @ page_size=100
     assert forced.pages == 2
     assert forced.files_downloaded == 2
     assert forced.converted is True
@@ -446,7 +540,7 @@ def test_failed_tap_force_refresh_preserves_previous_pages_and_manifest(
     original_tap_run = mirror._tap_run
 
     def fail_on_second_page(source, service, query, maxrec=None):
-        if "OFFSET 100" in query:
+        if "TOP" in query and ">" in query:
             raise RuntimeError("simulated refresh interruption")
         return original_tap_run(source, service, query, maxrec=maxrec)
 
@@ -472,7 +566,7 @@ def test_tap_sync_rejects_non_unique_ordering_key_across_page_boundary(tmp_path:
     server = FakeTAPServer(rows)
     try:
         src = _tap_source(server)
-        with pytest.raises(CrossMatchError, match="unique.*ordering key"):
+        with pytest.raises(CrossMatchError, match="unique, non-null ordering key"):
             _sync(src, str(tmp_path / "cache"))
     finally:
         server.shutdown()
@@ -483,8 +577,8 @@ def test_tap_window_shrink_refetches_only_changed_page(tmp_path: Path, tap_serve
     cache = str(tmp_path / "cache")
     _sync(src, cache)
 
-    # shrink the table: [0..199] -> [0..179]; the stored [100,199] window probe
-    # (COUNT(*)) returns 80 != 100, so exactly that window is refetched
+    # shrink the table: [0..199] -> [0..179]; the second page's key range now
+    # counts 80 rows, not 100, so exactly that range is refetched
     tap_server.update(make_rows(180))
     st = _sync(src, cache)
     assert st.pages == 1  # single refetch of the shrunk window
@@ -684,6 +778,83 @@ def test_hats_over_http_mirror(tmp_path: Path, monkeypatch, scenario: str) -> No
         thread.join(timeout=5)
 
 
+@pytest.fixture()
+def http_tree(tmp_path: Path) -> Iterator[tuple[Path, CatalogueSource]]:
+    """A three-partition HATS tree and the source of its copy on an HTTP server."""
+    frame = pl.DataFrame({"id": range(120), "ra": [i * 3.0 for i in range(120)], "dec": 5.0})
+    tree = tmp_path / "serve" / "cat"
+    mirror._write_hats_native(frame, tree, ra_column="ra", dec_column="dec")
+    httpd = ThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        functools.partial(SimpleHTTPRequestHandler, directory=str(tree.parent)),
+    )
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    yield (
+        tree,
+        CatalogueSource(
+            name="remote-hats",
+            is_local=False,
+            access_method="hats",
+            access_identifier=f"http://127.0.0.1:{httpd.server_address[1]}/cat",
+            ra_column="ra",
+            dec_column="dec",
+        ),
+    )
+    httpd.shutdown()
+    httpd.server_close()
+    thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("listing", ["csv", "parquet"])
+def test_http_directory_partitions_are_mirrored_file_by_file(
+    tmp_path: Path, http_tree, listing: str
+) -> None:
+    """``hats_npix_suffix=/``: the server's index of ``Npix=N/`` is not a partition."""
+    tree, src = http_tree
+    pixels = hats_native.list_hats_pixels(tree)
+    assert len(pixels) > 2
+    for _, _, file in pixels:
+        directory = file.with_suffix("")
+        directory.mkdir()
+        rows = pl.read_parquet(file)
+        rows.head(1).write_parquet(directory / "part0.parquet")
+        rows.tail(-1).write_parquet(directory / "part1.parquet")
+        file.unlink()
+    with (tree / "hats.properties").open("a") as handle:
+        handle.write("hats_npix_suffix=/\n")
+    info = pl.read_csv(tree / "partition_info.csv")
+    info = info.select(c for c in info.columns if c != "file_loc")
+    if listing == "parquet":
+        locs = [f"Norder={o}/Dir=0/Npix={p}" for o, p in info.select("Norder", "Npix").rows()]
+        info.with_columns(pl.Series("file_loc", locs)).write_parquet(
+            tree / "dataset" / "partition_info.parquet"
+        )
+    else:
+        info.write_csv(tree / "partition_info.csv")
+    cache = str(tmp_path / "cache")
+    mirror.sync_catalogue(src, cache_root=cache, rate_limit_rps=0.0)
+    root, rel = mirror.locate_mirrored(src, cache_root=cache)
+    files = sorted((Path(root) / rel / "dataset").glob("Norder=*/Dir=*/Npix=*/*.parquet"))
+    assert len(files) == 2 * len(pixels)
+    assert sorted(pl.read_parquet(files)["id"]) == list(range(120))
+
+
+def test_http_tree_short_of_its_declared_rows_is_refused(tmp_path: Path, http_tree) -> None:
+    """A partition that no listing names leaves no failed download, only missing rows."""
+    tree, src = http_tree
+    cache = str(tmp_path / "cache")
+    mirror.sync_catalogue(src, cache_root=cache, rate_limit_rps=0.0)
+    (tree / "partition_info.csv").unlink()  # the listing is now the server's index
+    lost = hats_native.list_hats_pixels(tree)[0][2]
+    rows = pl.read_parquet(lost).height
+    lost.unlink()
+    with pytest.raises(InputError, match=f"declares 120 rows .* hold {120 - rows}: {rows} rows"):
+        mirror.sync_catalogue(src, cache_root=cache, rate_limit_rps=0.0)
+    # The complete copy of the previous sync still stands.
+    assert _mirror_rows(cache, src).height == 120
+
+
 def test_remote_hats_zero_row_partition_is_mirrored_with_schema(tmp_path: Path) -> None:
     frame = pl.DataFrame({"id": [1], "ra": [12.0], "dec": [-3.0]})
     serve_dir = tmp_path / "serve"
@@ -830,7 +1001,7 @@ class _FaultingStorage(Storage):
         self._local.stage_out(local, rel)
 
     def rename(self, src: str, dst: str) -> None:
-        if self.fail_publish and src.endswith(".tmp") and dst == "catalogue":
+        if self.fail_publish and src.endswith("-new") and dst == "catalogue":
             self.fail_publish = False
             raise OSError("simulated promotion failure")
         self._local.rename(src, dst)
@@ -865,17 +1036,17 @@ def test_remote_tree_publish_failure_preserves_previous_tree(tmp_path: Path, fai
         mirror._copy_tree_up(cache, local, "catalogue")
 
     assert {rel: (live / rel).read_text() for rel in old} == old
-    assert not (tmp_path / "remote" / "catalogue.tmp").exists()
-    assert not (tmp_path / "remote" / "catalogue.old").exists()
+    assert not (tmp_path / "remote" / ".catalogue.xmatcher-new").exists()
+    assert not (tmp_path / "remote" / ".catalogue.xmatcher-old").exists()
 
 
 def test_remote_tree_publish_recovers_backup_before_transfer(tmp_path: Path) -> None:
     """An interrupted prior promotion leaves the old tree recoverable."""
     old = {"properties": "old metadata", "dataset/part.parquet": "old partition"}
     new = {"properties": "new metadata", "dataset/part.parquet": "new partition"}
-    backup = tmp_path / "remote" / "catalogue.old"
+    backup = tmp_path / "remote" / ".catalogue.xmatcher-old"
     _tree_with_files(backup, old)
-    _tree_with_files(tmp_path / "remote" / "catalogue.tmp", {"partial": "stale"})
+    _tree_with_files(tmp_path / "remote" / ".catalogue.xmatcher-new", {"partial": "stale"})
     local = tmp_path / "new-tree"
     _tree_with_files(local, new)
     cache = _FaultingStorage(tmp_path / "remote", fail_transfer=True)
@@ -886,7 +1057,7 @@ def test_remote_tree_publish_recovers_backup_before_transfer(tmp_path: Path) -> 
     live = tmp_path / "remote" / "catalogue"
     assert {rel: (live / rel).read_text() for rel in old} == old
     assert not backup.exists()
-    assert not (tmp_path / "remote" / "catalogue.tmp").exists()
+    assert not (tmp_path / "remote" / ".catalogue.xmatcher-new").exists()
 
 
 def test_remote_tree_publish_replaces_complete_tree(tmp_path: Path) -> None:
@@ -902,8 +1073,8 @@ def test_remote_tree_publish_replaces_complete_tree(tmp_path: Path) -> None:
     live = tmp_path / "remote" / "catalogue"
     assert {rel: (live / rel).read_text() for rel in new} == new
     assert not (live / "dataset/old.parquet").exists()
-    assert not (tmp_path / "remote" / "catalogue.tmp").exists()
-    assert not (tmp_path / "remote" / "catalogue.old").exists()
+    assert not (tmp_path / "remote" / ".catalogue.xmatcher-new").exists()
+    assert not (tmp_path / "remote" / ".catalogue.xmatcher-old").exists()
 
 
 def test_replica_drops_pixels_removed_from_primary(tmp_path: Path) -> None:
@@ -948,19 +1119,82 @@ def test_ensure_mirrored_local_conversion(tmp_path: Path) -> None:
         default_columns=["id", "ra", "dec"],
     )
     cache = str(tmp_path / "cache")
-    mirrored = mirror.ensure_mirrored(src, cache_root=cache, hats_threshold=10)
+    mirrored = mirror.ensure_mirrored(src, cache_root=cache, hats_split_rows=10)
     assert mirrored.access_method == "hats"
     assert mirrored.hats_cache_rel
     rows = mirror_rows(cache, mirrored)
     assert rows.height == 37
     root, rel = mirror.locate_mirrored(mirrored, cache_root=cache)
     n_parts_first = len(hats_native.list_hats_pixels(Path(root) / rel))
-    # second call reuses the conversion: with hats_threshold=1 a rebuild would
+    # second call reuses the conversion: with hats_split_rows=1 a rebuild would
     # produce far more (smaller) HEALPix partitions — pin the partition count.
-    again = mirror.ensure_mirrored(src, cache_root=cache, hats_threshold=1)
+    again = mirror.ensure_mirrored(src, cache_root=cache, hats_split_rows=1)
     assert again.hats_cache_rel == mirrored.hats_cache_rel
     root2, rel2 = mirror.locate_mirrored(again, cache_root=cache)
     assert len(hats_native.list_hats_pixels(Path(root2) / rel2)) == n_parts_first
+
+
+def _local_source(path: Path, **kw) -> CatalogueSource:
+    return CatalogueSource(name="cat", is_local=True, path=path, **kw)
+
+
+def test_ensure_mirrored_converts_a_replaced_file_again(tmp_path: Path) -> None:
+    """The cached copy follows the file: other content is never served from the old tree."""
+    path, cache = tmp_path / "cat.parquet", str(tmp_path / "cache")
+    pl.DataFrame({"id": [1, 2], "ra": [10.0, 11.0], "dec": [1.0, 2.0]}).write_parquet(path)
+    first = mirror.ensure_mirrored(_local_source(path), cache_root=cache)
+    pl.DataFrame({"id": [7, 8], "ra": [50.0, 51.0], "dec": [1.0, 2.0]}).write_parquet(path)
+    second = mirror.ensure_mirrored(_local_source(path), cache_root=cache)
+    assert sorted(mirror_rows(cache, second)["id"]) == [7, 8]
+    # The tree of the replaced content is not kept.
+    assert first.path is not None and not first.path.exists()
+
+
+def test_two_runs_convert_a_local_file_once(tmp_path: Path, monkeypatch) -> None:
+    """Both staged their tree under one name, and one published half of the other's files."""
+    path, cache = tmp_path / "cat.parquet", str(tmp_path / "cache")
+    pl.DataFrame({"id": [1, 2], "ra": [10.0, 200.0], "dec": [1.0, 2.0]}).write_parquet(path)
+    converted: list[str] = []
+    real_write = mirror._write_hats_native
+
+    def slow_write(*args, **kwargs):
+        converted.append(threading.current_thread().name)
+        time.sleep(0.5)  # the other run looks for the tree meanwhile
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(mirror, "_write_hats_native", slow_write)
+    with ThreadPoolExecutor(2) as pool:
+        runs = [
+            pool.submit(mirror.ensure_mirrored, _local_source(path), cache_root=cache)
+            for _ in range(2)
+        ]
+        trees = {run.result(timeout=60).path for run in runs}
+    assert len(converted) == 1
+    [tree] = trees
+    assert tree is not None and _tree_ids(tree) == [1, 2]
+
+
+def test_ensure_mirrored_tells_same_named_files_and_columns_apart(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cache = str(tmp_path / "cache")
+    ids = []
+    for index, directory in enumerate(("a", "b")):
+        (tmp_path / directory).mkdir()
+        monkeypatch.chdir(tmp_path / directory)
+        pl.DataFrame(
+            {"id": [index], "ra": [10.0], "dec": [1.0], "ra2": [200.0], "dec2": [-40.0]}
+        ).write_parquet("cat.parquet")
+        mirrored = mirror.ensure_mirrored(_local_source(Path("cat.parquet")), cache_root=cache)
+        ids += mirror_rows(cache, mirrored)["id"].to_list()
+    assert ids == [0, 1]
+    other = mirror.ensure_mirrored(
+        _local_source(Path("cat.parquet"), ra_column="ra2", dec_column="dec2"), cache_root=cache
+    )
+    assert other.path is not None and mirrored.path is not None
+    pixels = [hats_native.list_hats_pixels(src.path)[0][1] for src in (mirrored, other)]
+    assert pixels[0] != pixels[1]
+    assert mirrored.path.exists()
 
 
 def mirror_rows(cache_root: str, src: CatalogueSource) -> pl.DataFrame:
@@ -1012,6 +1246,60 @@ def test_fresh_after_still_probes_when_stale(tmp_path: Path, tap_server) -> None
     assert len(tap_server.queries) > queries_before  # probe queries did run
 
 
+def test_fresh_after_holds_for_the_columns_that_were_mirrored(tmp_path: Path) -> None:
+    """The copy sorted by ``ra``/``dec`` was taken for one sorted by ``l``/``b``."""
+    rows = [{**row, "l": row["ra"] + 180.0, "b": -row["dec"]} for row in make_rows(20)]
+    server = FakeTAPServer(rows, cols=("id", "ra", "dec", "l", "b"))
+    try:
+        cache = str(tmp_path / "cache")
+        src = _tap_source(server)
+        src.default_columns = ["id", "ra", "dec", "l", "b"]
+        _sync(src, cache)
+        moved = replace(src, ra_column="l", dec_column="b")
+        with pytest.raises(CrossMatchError, match="sorted by ra, not l"):
+            mirror.locate_mirrored(moved, cache_root=cache)
+        assert _sync(moved, cache, fresh_after=30).converted
+        assert mirror.locate_mirrored(moved, cache_root=cache)
+        assert not _sync(moved, cache, fresh_after=30).converted
+        # Another table of this name shares the page store, not the freshness.
+        other = replace(src, access_identifier="tap.other")
+        _sync(other, cache)
+        assert _sync(moved, cache, fresh_after=30).pages == 1
+    finally:
+        server.shutdown()
+
+
+def test_fresh_after_does_not_vouch_for_another_catalogue(tmp_path: Path, http_tree) -> None:
+    """``sync B --output-dir D --fresh-after N`` succeeded over the copy of A in D."""
+    tree, src = http_tree
+    shutil.copytree(tree, tree.parent / "other")
+    out = tmp_path / "out"
+    options = {"output_dir": out, "rate_limit_rps": 0.0, "min_free_gib": 0.0, "fresh_after": 7.0}
+    mirror.sync_catalogue(src, **options)
+    assert mirror.sync_catalogue(src, **options).files_skipped == 0  # fresh: not even listed
+    other = replace(src, access_identifier=src.access_identifier.removesuffix("cat") + "other")
+    with pytest.raises(CrossMatchError, match="holds a mirror of"):
+        mirror.sync_catalogue(other, **options)
+
+
+def test_partitions_the_listing_lacks_do_not_stay_in_the_mirror(tmp_path: Path, http_tree) -> None:
+    """Readers take every partition file, so those of another tree added their rows."""
+    _, src = http_tree
+    out = tmp_path / "out"
+    stray = pl.DataFrame({"id": [999], "ra": [1.0], "dec": [-80.0]})
+    mirror._write_hats_native(stray, out, ra_column="ra", dec_column="dec")
+    options = {"output_dir": out, "rate_limit_rps": 0.0, "min_free_gib": 0.0}
+    with pytest.raises(CrossMatchError, match=r"1 partition file\(s\) that .* does not have"):
+        mirror.sync_catalogue(src, **options)
+    assert _tree_ids(out) == [999]
+    assert mirror.sync_catalogue(src, force=True, **options).failed == 0
+    assert _tree_ids(out) == list(range(120))
+    # One left by a killed sync of an earlier release, never recorded.
+    stray.write_parquet(out / "dataset" / "Norder=0" / "Dir=0" / "Npix=99.parquet")
+    assert mirror.sync_catalogue(src, **options).failed == 0
+    assert _tree_ids(out) == list(range(120))
+
+
 def test_headroom_gate_blocks_sync_when_disk_full(tmp_path: Path, tap_server, monkeypatch) -> None:
     """Fail fast before fetching when the cache root is nearly full."""
     src = _tap_source(tap_server)
@@ -1024,7 +1312,7 @@ def test_headroom_gate_blocks_sync_when_disk_full(tmp_path: Path, tap_server, mo
         lambda p: DU(1000, 900, 5.0),  # 5 bytes free
     )
     with pytest.raises(mirror.CrossMatchError, match=r"min-free-gib"):
-        _sync(src, cache, min_free_gb=10)
+        _sync(src, cache, min_free_gib=10)
 
 
 def test_sync_falls_back_to_alternate_endpoint(tmp_path: Path, monkeypatch) -> None:
@@ -1065,6 +1353,24 @@ def test_sync_falls_back_to_alternate_endpoint(tmp_path: Path, monkeypatch) -> N
         srv_b.shutdown()
 
 
+def test_sync_sends_credentials_to_the_primary_service_only(
+    tmp_path: Path, tap_server, monkeypatch
+) -> None:
+    src = _tap_source(tap_server)
+    src.fallbacks = [replace(src, name="probe-b", tap_url="https://b.example/tap")]
+    seen: list[tuple[str | None, object]] = []
+
+    def fail(src, cache, *, auth_session, endpoint, **options):
+        seen.append((endpoint.tap_url, auth_session))
+        raise TapError("down")
+
+    monkeypatch.setattr(mirror, "_mirror_tap", fail)
+    session = object()
+    with pytest.raises(TapError):
+        _sync(src, str(tmp_path / "cache"), auth_session=session)
+    assert seen == [(src.tap_url, session), ("https://b.example/tap", None)]
+
+
 def test_sync_hats_partial_transfer_fails_over(tmp_path: Path, monkeypatch) -> None:
     """A HATS endpoint that died mid-transfer is retried on the fallback.
 
@@ -1074,7 +1380,7 @@ def test_sync_hats_partial_transfer_fails_over(tmp_path: Path, monkeypatch) -> N
     """
     calls: list = []
 
-    def flaky(src, cache, *, bucket, force, workers, progress_cb, stats, min_free_gb, endpoint):
+    def flaky(src, cache, *, bucket, force, workers, progress_cb, stats, min_free_gib, endpoint):
         calls.append(endpoint.access_identifier)
         if len(calls) == 1:
             stats.files_downloaded += 3
@@ -1098,7 +1404,39 @@ def test_sync_hats_partial_transfer_fails_over(tmp_path: Path, monkeypatch) -> N
     ]
     assert stats.files_downloaded == 3
     assert stats.files_skipped == 5
-    assert stats.failed == 2  # partial-failure facts preserved for the caller
+    assert stats.failed == 0  # the mirror is complete, whichever copy served it
+
+
+@pytest.mark.parametrize("fault", ["missing file", "properties cut short"])
+def test_a_copy_that_fails_leaves_a_complete_mirror_from_the_fallback(
+    tmp_path: Path, http_tree, monkeypatch, fault: str
+) -> None:
+    """The mirror was refused as incomplete, or the cut body ended the sync."""
+    tree, src = http_tree
+    shutil.copytree(tree, tree.parent / "copy")
+    src.fallbacks = [src.access_identifier.removesuffix("cat") + "copy"]
+    lost = hats_native.list_hats_pixels(tree)[0][2].name
+    real_request = mirror._http_request
+
+    def faulty(url: str, bucket, **kwargs):
+        if fault == "properties cut short" and "/cat/" in url:
+            raise http.client.IncompleteRead(b"", 988)
+        if f"/cat/dataset/Norder=0/Dir=0/{lost}" in url and kwargs.get("dest"):
+            raise urllib.error.HTTPError(url, 404, "missing", hdrs=None, fp=None)  # type: ignore[arg-type]
+        return real_request(url, bucket, **kwargs)
+
+    monkeypatch.setattr(mirror, "_http_request", faulty)
+    replica = tmp_path / "replica"
+    mirrored = mirror.ensure_mirrored(
+        src,
+        cache_root=str(tmp_path / "cache"),
+        replica_roots=[str(replica)],
+        rate_limit_rps=0.0,
+        min_free_gib=0.0,
+    )
+    assert mirrored.path is not None
+    assert _tree_ids(mirrored.path) == list(range(120))
+    assert mirror.locate_mirrored(src, cache_roots=[str(replica)])
 
 
 def test_sync_fallback_column_mismatch_refuses(tmp_path: Path, tap_server) -> None:
@@ -1298,3 +1636,30 @@ def test_hats_native_rejects_a_remote_source_with_sync_guidance() -> None:
     message = str(excinfo.value)
     assert "xmatcher sync hats:https://data.lsdb.io/hats/tns/2026-10-22" in message
     assert "ray-union" in message
+
+
+def test_a_sync_honours_the_configured_free_space_and_a_home_relative_root(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("XMATCHER_MIN_FREE_GIB", raising=False)
+    frame = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
+    frame.write_parquet(tmp_path / "t.parquet")
+    src = CatalogueSource(
+        name="t",
+        is_local=True,
+        path=tmp_path / "t.parquet",
+        ra_column="ra",
+        dec_column="dec",
+        cache_config={"min_free_gib": 1e9},
+    )
+    with pytest.raises(CrossMatchError, match="GiB free"):
+        mirror.ensure_mirrored(src, cache_root="~/cache")
+    copy = mirror.ensure_mirrored(src, cache_root="~/cache", min_free_gib=0)
+    assert copy.hats_cache_root == str(tmp_path / "home" / "cache")
+    assert not (tmp_path / "~").exists()
+
+
+def test_a_local_file_has_nothing_to_mirror(tmp_path):
+    source = CatalogueSource(name="mine", is_local=True, path=tmp_path / "mine.csv")
+    with pytest.raises(InputError, match="'mine' is a local file: only TAP tables and remote HATS"):
+        mirror.sync_catalogue(source, cache_root=str(tmp_path / "cache"))

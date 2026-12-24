@@ -5,13 +5,14 @@ automatically:
 
 | Package | Used for |
 |---|---|
-| [torchsky](https://github.com/astroai/torchsky) (>=0.6.0, with PyTorch) | Candidate search (exact declination-zone index), association statistics, epoch propagation, HEALPix |
+| [torchsky](https://github.com/astroai/torchsky) (>=0.7.0, with PyTorch) | Candidate search (exact declination-zone index), association statistics, epoch propagation, HEALPix |
 | [torchfits](https://github.com/astroai/torchfits) (>=1.3.3) | FITS table reading and streaming FITS output |
 | Polars, PyArrow | In-memory and streamed tables, Parquet and HATS I/O |
 | Astropy, PyVO | Coordinate frames and units, TAP queries |
 | NumPy, SciPy, PyYAML | Numerics, spatial indexing and catalogue configuration |
+| cdshealpix | The HEALPix rule of HATS: every HATS writer, repair and QA check |
 
-An installed torchsky older than 0.6.0 is refused with an upgrade message.
+An installed torchsky older than 0.7.0 is refused with an upgrade message.
 
 ## pip
 
@@ -23,6 +24,21 @@ With every optional backend:
 
 ```bash
 pip install "xmatcher[all]"
+```
+
+On Linux, PyPI's PyTorch is the CUDA build, with more than 2 GB of NVIDIA
+packages. xmatcher matches on the CPU, so unless something else needs the GPU
+build, install the CPU one first; `xmatcher` then keeps it:
+
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install xmatcher
+```
+
+With [uv](https://docs.astral.sh/uv/), one command does the same:
+
+```bash
+uv pip install --torch-backend cpu xmatcher
 ```
 
 From a source checkout:
@@ -40,20 +56,24 @@ Install only the backends you use:
 | Extra | Packages | Enables |
 |---|---|---|
 | `cds` | `astroquery` | CDS VizieR queries and the CDS XMatch service |
-| `hats` | `hats`, `cdshealpix` | Writing a `.hats` match output and mirroring a TAP table to HATS (both need `cdshealpix`). Reading HATS trees and `xmatcher convert` need no extra |
-| `ray` | `ray`, `cdshealpix` | The Ray engines: pixel-batch matching, `ray-union`, `ray-anchor` |
-| `hats-ray` | `hats`, `ray`, `cdshealpix` | `hats` and `ray` together |
-| `ml` | `scikit-learn`, `xgboost`, `lightgbm`, `joblib` | The `ml` and `xgb` matchers |
+| `hats` | `hats` | The `hats` reader check in `qa-hats` (`lsdb` is checked too when installed; without them those checks are skipped). Reading, writing and mirroring HATS trees and `xmatcher convert` need no extra |
+| `ray` | `ray` | The Ray engines: pixel-batch matching, `ray-union`, `ray-anchor` |
+| `hats-ray` | `hats`, `ray` | `hats` and `ray` together |
+| `ml` | `scikit-learn>=1.4`, `xgboost>=2`, `joblib` | The `ml` (scikit-learn) and `xgb` (XGBoost) matchers |
 | `all` | All of the above | Everything |
 
-Local matching (`fast`, `zone`), file conversion and remote TAP queries need no
+Local matching (`fast`), file conversion and remote TAP queries need no
 extra.
+
+A `vos:` (VOSpace) cache or output root needs the python `vos` client
+(`pip install vos`); it is not an extra.
 
 ## Developer environment (Pixi)
 
 The repository ships a locked [Pixi](https://pixi.sh) environment with Python
-3.13, conda-forge CPU PyTorch, HATS, Ray and CDS support. The `ml` extra adds
-the optional machine-learning matchers.
+3.13, conda-forge CPU PyTorch, HATS, Ray, CDS support, scikit-learn and CPU
+XGBoost (for `match_method="ml"` and `"xgb"`). With pip, the `ml` extra adds the
+machine-learning matchers.
 
 ```bash
 git clone https://github.com/astroai/xmatcher.git
@@ -68,7 +88,8 @@ release checks.
 ## Platform notes
 
 - torchsky publishes wheels for Linux x86_64 and macOS 14 or later on Apple
-  silicon. Elsewhere pip builds it from source, which needs a C++ compiler.
+  silicon, the platforms xmatcher is tested on. Elsewhere pip builds it from
+  source, which needs a C++ compiler.
 - In a conda or Pixi environment, take PyTorch from conda-forge (the Pixi
   environment does). The PyPI PyTorch wheel bundles its own OpenMP runtime,
   which aborts the process on macOS when another OpenMP runtime is loaded.

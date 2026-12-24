@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import polars as pl
 import pytest
 import yaml
 
-from xmatcher import CrossMatch
+from xmatcher import CatalogueResolver
 from xmatcher.discovery import (
     catalogue_entry_from_schema,
     guess_endpoint,
@@ -27,7 +28,7 @@ def test_box_cone_predicate_for_noirlab():
     from xmatcher.remote_tap import _cone_predicate, _uses_box_cone
 
     assert _uses_box_cone("https://datalab.noirlab.edu/tap")
-    assert not _uses_box_cone("http://tapvizier.u-strasbg.fr/TAPVizieR/tap")
+    assert not _uses_box_cone("https://tapvizier.cds.unistra.fr/TAPVizieR/tap")
     pred = _cone_predicate('"ra"', '"dec"', 150.1, 2.18, 0.05, box=True)
     assert "BETWEEN" in pred
     assert "CONTAINS" not in pred
@@ -53,10 +54,10 @@ def test_looks_like_table_id_and_guess():
 
 
 def test_get_catalogue_config_resolves_aliases():
-    cm = CrossMatch()
-    cfg = cm.get_catalogue_config("gaia")
+    resolver = CatalogueResolver()
+    cfg = resolver.get_catalogue_config("gaia")
     assert cfg["_catalogue_name"] == "gaia_dr3_cds"
-    cfg2 = cm.get_catalogue_config("gaia_esa")
+    cfg2 = resolver.get_catalogue_config("gaia_esa")
     assert cfg2["_catalogue_name"] == "gaia_esa"
 
 
@@ -80,8 +81,6 @@ def test_catalogue_entry_from_schema_builds_yaml_ready_dict():
 
 
 def test_detect_radec_columns_uses_tap_ucd_when_names_are_uninformative():
-    import polars as pl
-
     from xmatcher.discovery import detect_radec_columns
 
     columns = pl.DataFrame(
@@ -94,35 +93,59 @@ def test_detect_radec_columns_uses_tap_ucd_when_names_are_uninformative():
 
 
 def test_detect_radec_columns_handles_empty_tap_schema():
-    import polars as pl
-
     from xmatcher.discovery import detect_radec_columns
 
     assert detect_radec_columns(pl.DataFrame()) == (None, None)
 
 
-def test_auth_sessions_accept_actual_archive_names_and_legacy_env_names(monkeypatch):
-    from xmatcher.auth import AuthConfig
+def test_auth_sessions_come_from_the_documented_variables(monkeypatch):
+    from xmatcher.auth import ARCHIVES, AuthConfig
 
-    monkeypatch.setenv("XMATCHER_VIZIER_USER", "legacy-cds")
-    monkeypatch.setenv("XMATCHER_VIZIER_PASSWORD", "legacy-secret")
-    monkeypatch.setenv("XMATCHER_GAIA_ARCHIVE_USER", "legacy-gaia")
-    monkeypatch.setenv("XMATCHER_GAIA_ARCHIVE_PASSWORD", "legacy-secret")
-    monkeypatch.setenv("XMATCHER_CDS_USER", "canonical-cds")
-    monkeypatch.setenv("XMATCHER_CDS_PASSWORD", "canonical-secret")
-    sessions = {}
-
-    def make_session(username, password):
-        session = object()
-        sessions[username] = session
-        return session
-
-    monkeypatch.setattr("xmatcher.auth._make_basic_auth_session", make_session)
+    documented = (Path(__file__).parents[1] / "docs" / "usage.md").read_text()
+    for archive in ARCHIVES:
+        monkeypatch.setenv(f"XMATCHER_{archive.upper()}_USER", archive)
+        monkeypatch.setenv(f"XMATCHER_{archive.upper()}_PASSWORD", "secret")
+        assert f"`XMATCHER_{archive.upper()}_USER`" in documented
     auth = AuthConfig()
+    for archive in ARCHIVES:
+        assert auth.get_auth_session(archive).auth.username == archive
+    assert auth.get_auth_session("elsewhere") is None
 
-    assert auth.get_auth_session("cds") is sessions["canonical-cds"]
-    assert auth.get_auth_session("esa_gaia") is sessions["legacy-gaia"]
-    assert auth.get_auth_session("vizier") is sessions["legacy-cds"]
+
+def test_auth_sessions_time_out_and_close(monkeypatch):
+    """``requests`` waits forever by default; an archive session must not."""
+    import requests
+
+    from xmatcher.auth import SESSION_TIMEOUT_S, AuthConfig, _make_basic_auth_session
+
+    timeouts = []
+
+    def send(self, request, **kwargs):
+        timeouts.append(kwargs.get("timeout"))
+        response = requests.Response()
+        response.status_code = 200
+        response.request = request
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    session = _make_basic_auth_session("user", "secret")
+    session.get("https://archive.example.test/tap")
+    session.get("https://archive.example.test/tap", timeout=None)
+    session.get("https://archive.example.test/tap", timeout=5)
+    assert timeouts == [SESSION_TIMEOUT_S, SESSION_TIMEOUT_S, 5]
+
+    closed = []
+
+    class Session:
+        def __init__(self, name):
+            self.name = name
+
+        def close(self):
+            closed.append(self.name)
+
+    with AuthConfig({"cds": Session("cds"), "cadc": Session("cadc")}) as auth:
+        assert auth.get_auth_session("cds").name == "cds"
+    assert sorted(closed) == ["cadc", "cds"]
 
 
 def test_deep_merge_and_user_overlay(tmp_path, monkeypatch):
@@ -177,7 +200,7 @@ def test_append_catalogue_merges_archives_on_second_adopt(tmp_path):
     cds = {
         "cds": {
             "tap_service": {
-                "access_url": "http://tapvizier.u-strasbg.fr/TAPVizieR/tap",
+                "access_url": "https://tapvizier.cds.unistra.fr/TAPVizieR/tap",
                 "access_method": "tap",
             }
         }
@@ -221,7 +244,7 @@ def test_append_catalogue_to_user_config(tmp_path):
         "cds": {
             "description": "CDS",
             "tap_service": {
-                "access_url": "http://tapvizier.u-strasbg.fr/TAPVizieR/tap",
+                "access_url": "https://tapvizier.cds.unistra.fr/TAPVizieR/tap",
                 "access_method": "tap",
             },
         }
@@ -241,8 +264,33 @@ def test_append_catalogue_to_user_config(tmp_path):
     data = yaml.safe_load(dest.read_text())
     assert "ps1_local" in data["catalogues"]
     assert data["catalogue_aliases"]["ps1x"] == "ps1_local"
-    with pytest.raises(ConfigError, match="already exists"):
+    with pytest.raises(ConfigError, match="is already a catalogue"):
         append_catalogue_to_user_config("ps1_local", entry, path=dest, archives=archives)
+
+
+@pytest.mark.parametrize(
+    "name, alias, message",
+    [
+        ("gaia", None, "'gaia' is already an alias of 'gaia_dr3_cds'"),
+        ("Gaia_ESA", None, "already a catalogue"),
+        ("mine", "gaia_esa", "already a catalogue"),
+        ("mine", "GAIA", "already an alias"),
+        ("mine", "Mine", "already the name of the new catalogue"),
+    ],
+)
+def test_adopting_a_name_in_use_is_refused(tmp_path, name, alias, message):
+    """Every later command refused the configuration it wrote, or ``gaia`` meant the new entry."""
+    dest = tmp_path / "xmatcher.yaml"
+    entry = {
+        "archive": "cds",
+        "service_id": "tap_service",
+        "access_identifier": "II/999/test",
+        "ra_column": "RAJ2000",
+        "dec_column": "DEJ2000",
+    }
+    with pytest.raises(ConfigError, match=message):
+        append_catalogue_to_user_config(name, entry, path=dest, alias=alias)
+    assert not dest.exists()
 
 
 def test_failed_user_config_serialization_preserves_previous_file(tmp_path, monkeypatch):
@@ -267,43 +315,43 @@ def test_failed_user_config_serialization_preserves_previous_file(tmp_path, monk
 
 
 def test_bundled_new_survey_aliases():
-    cm = CrossMatch()
-    assert cm.resolve_name("ps1") == "ps1_dr1"
-    assert cm.resolve_name("twomass") == "twomass_psc"
-    assert cm.resolve_name("catwise") == "catwise_2020"
-    assert cm.resolve_name("sdss") == "sdss"
-    assert cm.resolve_name("nvss") == "nvss"
-    assert cm.resolve_name("delve3") == "delve3"
-    assert cm.resolve_name("desi") == "desi"
-    assert cm.resolve_name("cosmos-web") == "cosmos_web"
-    assert cm.resolve_name("z-cosmos") == "zcosmos"
-    src = cm.resolve_source("ps1", {})
+    resolver = CatalogueResolver()
+    assert resolver.resolve_name("ps1") == "ps1_dr1"
+    assert resolver.resolve_name("twomass") == "twomass_psc"
+    assert resolver.resolve_name("catwise") == "catwise_2020"
+    assert resolver.resolve_name("sdss") == "sdss"
+    assert resolver.resolve_name("nvss") == "nvss"
+    assert resolver.resolve_name("delve3") == "delve3"
+    assert resolver.resolve_name("desi") == "desi"
+    assert resolver.resolve_name("cosmos-web") == "cosmos_web"
+    assert resolver.resolve_name("z-cosmos") == "zcosmos"
+    src = resolver.resolve_source("ps1")
     assert src.access_identifier == "II/349/ps1"
     assert src.ra_column == "RAJ2000"
-    src_cw = cm.resolve_source("cosmos-web", {})
+    src_cw = resolver.resolve_source("cosmos-web")
     assert src_cw.access_identifier == "J/A+A/704/A339/phot"
     assert src_cw.ra_column == "RAJ2000"
 
 
 def test_resolve_access_identifier_uses_bundled_catalogue():
     """Pasting ACCESS from `xmatcher list` must resolve to the short-name entry."""
-    cm = CrossMatch()
-    src = cm.resolve_source("II/349/ps1", {})
+    resolver = CatalogueResolver()
+    src = resolver.resolve_source("II/349/ps1")
     assert src.name == "ps1_dr1"
     assert src.default_columns is not None
     assert "gmag" in src.default_columns
     # Data Lab tractor id → legacy_dr10, not a raw TAP_SCHEMA probe.
-    src2 = cm.resolve_source("ls_dr10.tractor", {})
+    src2 = resolver.resolve_source("ls_dr10.tractor")
     assert src2.name == "legacy_dr10"
     assert src2.access_identifier == "ls_dr10.tractor"
 
 
 def test_source_from_table_id_uses_mock_schema(monkeypatch):
-    cm = CrossMatch()
+    resolver = CatalogueResolver()
 
     def fake_schema(tap_url, table_id, auth_session=None):
         return {
-            "columns": None,
+            "columns": pl.DataFrame({"column_name": ["RAJ2000", "DEJ2000"], "unit": ["deg", None]}),
             "columns_count": 5,
             "ra_column": "RAJ2000",
             "dec_column": "DEJ2000",
@@ -311,13 +359,42 @@ def test_source_from_table_id_uses_mock_schema(monkeypatch):
             "access_identifier": table_id.strip('"'),
         }
 
-    monkeypatch.setattr("xmatcher.crossmatch.get_table_schema", fake_schema)
+    monkeypatch.setattr("xmatcher.resolver.get_table_schema", fake_schema)
     # Unknown VizieR id (not in bundled config) → ad-hoc TAP path.
-    src = cm.resolve_source("II/999/not_a_real_cat", {})
+    src = resolver.resolve_source("II/999/not_a_real_cat")
     assert not src.is_local
     assert src.access_method == "tap"
     assert src.access_identifier == "II/999/not_a_real_cat"
     assert src.ra_column == "RAJ2000"
 
     with pytest.raises(InputError):
-        cm.resolve_source("not_a_catalogue_or_table", {})
+        resolver.resolve_source("not_a_catalogue_or_table")
+
+
+def test_the_default_endpoint_comes_before_the_guess(monkeypatch):
+    """``CatalogueResolver(endpoint=...)`` had no effect: a guess is made for every table id."""
+    asked = []
+
+    def fake_schema(tap_url, table_id, auth_session=None):
+        asked.append(tap_url)
+        return {
+            "columns": pl.DataFrame({"column_name": ["ra", "dec"], "unit": ["deg", "deg"]}),
+            "columns_count": 2,
+            "ra_column": "ra",
+            "dec_column": "dec",
+            "columns_list": ["ra", "dec"],
+            "access_identifier": table_id,
+        }
+
+    monkeypatch.setattr("xmatcher.resolver.get_table_schema", fake_schema)
+    urls = [
+        CatalogueResolver(endpoint=default).resolve_source("cfht.object", overrides).tap_url
+        for default, overrides in (
+            (None, {}),
+            ("cadc", {}),
+            ("cadc", {"endpoint": "gaia"}),
+        )
+    ]
+    assert urls == asked
+    hosts = ("datalab.noirlab.edu", "cadc-ccda", "gea.esac.esa.int")
+    assert all(host in url for host, url in zip(hosts, urls, strict=True))

@@ -182,23 +182,24 @@ def test_refresh_rewrites_the_snapshot(monkeypatch):
     assert len(snapshot["records"]) == len(RECORDS)
 
 
-def test_crossmatch_resolves_a_registry_name_to_a_remote_hats_source(monkeypatch):
-    import xmatcher.crossmatch as crossmatch_module
+def test_a_registry_name_resolves_to_a_remote_hats_source(monkeypatch):
+    import xmatcher.resolver as resolver_module
 
     monkeypatch.setattr(
-        crossmatch_module, "resolve_hats_short_name", lambda name: "https://example.org/hats/x/"
+        resolver_module, "resolve_hats_short_name", lambda name: "https://example.org/hats/x/"
     )
-    source = crossmatch_module.CrossMatch().resolve_source("hats:two_mass", {})
+    source = resolver_module.CatalogueResolver().resolve_source("hats:two_mass")
     assert source.access_method == "hats"
     assert source.access_identifier.rstrip("/") == "https://example.org/hats/x"
     assert source.is_local is False
 
 
 def test_list_hats_prints_registry_names_and_marks_unreadable_ones(monkeypatch, capsys):
-    import xmatcher.cli as cli
+    from xmatcher.cli.catalogues import list_hats_catalogues
+    from xmatcher.cli.common import Console
 
     monkeypatch.setattr(hats_registry, "hats_catalogues", lambda **_: _by_name(RECORDS))
-    assert cli.list_hats_catalogues(cli.Console(enabled=False)) == 0
+    assert list_hats_catalogues(Console(enabled=False)) == 0
     out = capsys.readouterr().out
     assert "two_mass" in out
     assert "https://data.lsdb.io/hats/two_mass/" in out
@@ -222,3 +223,62 @@ def test_resolve_survives_a_read_only_cache(monkeypatch):
 
     monkeypatch.setattr(hats_registry, "_write_cache", boom)
     assert hats_registry.resolve_hats_short_name("two_mass").endswith("two_mass/")
+
+
+def test_resolve_survives_a_cache_inside_a_community_root(monkeypatch, cache_dir):
+    """``assert_writable`` raises ReadOnlyRootError, a ConfigError, not OSError."""
+    from xmatcher import storage
+
+    monkeypatch.setattr(hats_registry, "_registry_records", lambda: RECORDS)
+    monkeypatch.setattr(storage, "read_only_root_for", lambda path, cfg=None: str(cache_dir))
+    assert hats_registry.resolve_hats_short_name("two_mass").endswith("two_mass/")
+    assert not hats_registry.cache_file().exists()
+
+
+@pytest.mark.parametrize(
+    "fetched_at, records",
+    [
+        ('"yesterday"', RECORDS),
+        ("null", RECORDS),
+        ("true", RECORDS),
+        ("NaN", RECORDS),
+        ("1e999", RECORDS),
+        ("0", ["two_mass"]),
+        ("0", [{"short_name": "two_mass"}]),
+    ],
+)
+def test_an_invalid_snapshot_is_discarded(monkeypatch, fetched_at, records):
+    path = hats_registry.cache_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        f'{{"version": {hats_registry._CACHE_VERSION}, "fetched_at": {fetched_at}, '
+        f'"records": {json.dumps(records)}}}'
+    )
+
+    def offline():
+        raise InputError("The IVOA HATS registry is unreachable (offline).")
+
+    monkeypatch.setattr(hats_registry, "_registry_records", offline)
+    with pytest.raises(InputError, match="unreachable"):
+        hats_registry.resolve_hats_short_name("two_mass")
+    monkeypatch.setattr(hats_registry, "_registry_records", lambda: RECORDS)
+    assert hats_registry.resolve_hats_short_name("two_mass").endswith("two_mass/")
+    assert isinstance(json.loads(path.read_text())["fetched_at"], float)  # rewritten
+
+
+def test_a_short_name_shared_by_two_catalogues_is_refused(monkeypatch):
+    def record(title: str, url: str) -> dict[str, str]:
+        return {"short_name": "some_long_survey", "title": title, "url": url}
+
+    records = [
+        record("Survey DR1", "https://a.example/dr1"),
+        record("Survey DR2", "https://a.example/dr2"),
+        record("Survey DR2", "https://b.example/dr2"),
+    ]
+    monkeypatch.setattr(hats_registry, "hats_catalogues", lambda **_: _by_name(records))
+    with pytest.raises(
+        InputError, match="3 HATS registrations .*Survey DR1: https://a.example/dr1"
+    ):
+        hats_registry.resolve_hats_short_name("some_long_survey")
+    # A title picks one, and its first copy.
+    assert hats_registry.resolve_hats_short_name("survey dr2") == "https://a.example/dr2"

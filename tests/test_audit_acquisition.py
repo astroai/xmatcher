@@ -342,14 +342,14 @@ def test_fresh_after_reads_the_utc_timestamp_as_utc(tmp_path: Path, monkeypatch)
 
 def test_ensure_mirrored_forwards_the_free_space_floor(tmp_path: Path, monkeypatch) -> None:
     """--min-free-gb below the 10 GiB default must reach the sync gate too."""
-    monkeypatch.delenv("XMATCHER_MIN_FREE_GB", raising=False)
+    monkeypatch.delenv("XMATCHER_MIN_FREE_GIB", raising=False)
 
     class Usage:
         free = 5 * 1024**3
 
     monkeypatch.setattr("xmatcher.storage.shutil.disk_usage", lambda _path: Usage())
     monkeypatch.setattr(mirror, "_sync_with_failover", lambda *_a, **_k: None)
-    mirrored = mirror.ensure_mirrored(_remote_src(), cache_root=str(tmp_path), min_free_gb=1.0)
+    mirrored = mirror.ensure_mirrored(_remote_src(), cache_root=str(tmp_path), min_free_gib=1.0)
     assert mirrored.hats_cache_root == str(tmp_path)
 
 
@@ -390,7 +390,9 @@ def test_local_match_uses_the_completed_mirror_of_a_remote_tree(
         with pytest.raises(CrossMatchError, match="must be mirrored"):
             cm.crossmatch(targets, url, radius_arcsec=1.0)
         stats = mirror.sync_catalogue(
-            cm.resolve_source(url, {}), cache_root=str(tmp_path / "cache"), rate_limit_rps=0.0
+            cm.catalogues.resolve_source(url),
+            cache_root=str(tmp_path / "cache"),
+            rate_limit_rps=0.0,
         )
         assert stats.failed == 0
         out = cm.crossmatch(targets, url, radius_arcsec=1.0)

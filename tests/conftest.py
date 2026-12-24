@@ -22,9 +22,9 @@ def _isolate_disk_headroom(monkeypatch: pytest.MonkeyPatch) -> None:
     The production sync/union guard defaults to 10 GiB, but CI runners and
     small volumes can sit below that; failing every mirror test there would
     test the runner, not the code.  Tests that exercise the guard pass
-    ``min_free_gb`` explicitly, so the default is disabled for the suite.
+    ``min_free_gib`` explicitly, so the default is disabled for the suite.
     """
-    monkeypatch.setenv("XMATCHER_MIN_FREE_GB", "0")
+    monkeypatch.setenv("XMATCHER_MIN_FREE_GIB", "0")
 
 
 @pytest.fixture(autouse=True)
@@ -39,23 +39,22 @@ def _isolate_storage_configuration(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
 def _isolate_ray_cluster(
     monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
 ) -> Iterator[None]:
-    """Keep the Ray engines off the user's CANFAR cluster and real Ray token.
+    """Keep the Ray engines off the user's Ray cluster and real Ray token.
 
-    Discovery reads ``~/.canfar/lab/ray`` and the token ``~/.ray/auth_token``;
-    without this a developer with a running cluster would send test tasks to
-    it.  Ray's own token cache is left alone: tests never join a real
-    remote cluster.
+    The cluster comes from ``RAY_ADDRESS`` and the token from
+    ``~/.ray/auth_token``; without this a developer who set them would send
+    test tasks to that cluster.  Ray's own token cache is left alone: tests
+    never join a real remote cluster.
     """
     from xmatcher import ray_cluster
 
     home = tmp_path_factory.mktemp("ray-cluster")
     token = home / "ray-auth-token"
     token.write_text("test-token")
-    monkeypatch.setattr(ray_cluster, "canfar_ray_home", lambda: home / "canfar-lab-ray")
     monkeypatch.setattr(ray_cluster, "ray_token_path", lambda environ=None: token)
     monkeypatch.setattr(ray_cluster, "_reset_ray_token_cache", lambda: None)
     isolated = (
-        "CANFAR_RAY_JOBS_ADDRESS",
+        "RAY_ADDRESS",
         "RAY_AUTH_TOKEN",
         "RAY_AUTH_TOKEN_PATH",
         ray_cluster.MAX_IN_FLIGHT_ENV,
@@ -65,10 +64,10 @@ def _isolate_ray_cluster(
     for var in isolated:
         monkeypatch.delenv(var, raising=False)
     yield
-    # use_ray_token() sets RAY_AUTH_TOKEN_PATH directly, which monkeypatch
-    # does not undo.  Left set, it reached the next module-scoped ray.init()
-    # (set up before this fixture), whose cluster then expected the test
-    # token while this process sent the one Ray had cached: InvalidAuthToken.
+    # A test may set these directly, which monkeypatch does not undo.  Left
+    # set, a token path reached the next module-scoped ray.init() (set up
+    # before this fixture), whose cluster then expected the test token while
+    # this process sent the one Ray had cached: InvalidAuthToken.
     # monkeypatch, torn down after this, restores any value set beforehand.
     for var in isolated:
         os.environ.pop(var, None)

@@ -17,7 +17,9 @@ Resolution rules:
 
 - Case-insensitive exact `short_name` (or exact resource title) wins.
 - A unique prefix is accepted (`hats:des_dr2`); an ambiguous one lists the
-  candidates instead of guessing.
+  candidates instead of guessing. Registry short names hold 16 characters:
+  when different catalogues share one, the lookup lists their titles and URLs
+  and takes the title (`hats:"Some Survey DR2"`) or a URL.
 - The registry snapshot is cached under
   `<cache>/registry/hats_registry.json` for seven days and is reused when the
   registry is unreachable, so a name that resolved once keeps working offline.
@@ -54,6 +56,18 @@ HTTPS, VOSpace, S3 or Hugging Face:
   with `collection.properties` beside the tree and its margin caches) resolves
   the same way, so `xmatcher match ./gaia_dr3 targets.parquet` uses
   `./gaia_dr3/gaia`.
+- A local tree is read whole or not at all: when files of a partition that
+  its index lists (`partition_info.parquet` or `.csv`, else
+  `dataset/_metadata`) are missing, the command stops and names them.
+  `xmatcher qa-hats` lists up to 20. Partitions are files or directories
+  named `Npix=N` plus the `hats_npix_suffix` of its properties; hidden files
+  (macOS `._*`) are ignored.
+- A local tree given as a path takes `hats_col_ra`/`hats_col_dec` and its
+  coordinate epoch (`hats_coordinate_epoch`, or `hats_epoch`) from
+  `hats.properties` unless they are given. A dated tree without motion
+  columns matched at another `target_epoch` keeps its positions with a
+  warning; a declared epoch that is not a Julian year (`B1950`) is an error
+  until `epoch_<n>` is given.
 
 ## Verified sources
 
@@ -64,7 +78,7 @@ each upstream rebuild.
 
 | Registry name | Catalogue | Resolved tree | Rows | Size |
 |---|---|---|---:|---:|
-| `gaia_dr3` | Gaia DR3 `gaia_source` | `https://data.lsdb.io/hats/gaia_dr3/gaia` | 1,812,731,847 | ~712 GiB |
+| `gaia_dr3` | Gaia DR3 `gaia_source` | `https://data.lsdb.io/hats/gaia_dr3/gaia` | 1,811,709,771 | ~457 GiB |
 | `two_mass` | 2MASS PSC | `https://data.lsdb.io/hats/two_mass/two_mass` | 470,992,970 | ~41 GiB |
 | `allwise` | AllWISE | `https://data.lsdb.io/hats/wise/allwise/allwise` | 747,634,026 | ~246 GiB |
 | `des_dr2` | DES DR2 | `https://data.lsdb.io/hats/des/des_dr2/des_dr2` | 662,428,385 | ~636 GiB |
@@ -107,8 +121,8 @@ or pass `hats:<url>` directly.
 
 The anchor also has an LSDB-pinned catalogue entry, `gaia_lsdb_hats`
 (aliases `gaia_lsdb`, `gaia_dr3_lsdb`;
-`https://data.lsdb.io/hats/gaia_dr3/gaia`, 1,812,731,847 rows, 153 columns,
-~712 GiB). It is the same tree as the registry's `gaia_dr3`, pinned so a run
+`https://data.lsdb.io/hats/gaia_dr3/gaia`, 1,811,709,771 rows, 153 columns,
+~457 GiB). It is the same tree as the registry's `gaia_dr3`, pinned so a run
 cannot silently follow a registry change, and it is the preferred anchor for
 [`ray-anchor`](ray-anchor.md) because the narrow schema needs less storage.
 
@@ -159,7 +173,7 @@ root: the `collection.properties` file names the primary table
 Sizes are large: the mirror's file list for the Euclid tree is 118 files (114
 pixel parts) totalling **344.6 GiB**; the bucket itself holds 123 objects
 (also skymaps, line counts and checksums, which are not mirrored). Gaia DR3 is
-~712 GiB. Check the free-space floor (`XMATCHER_MIN_FREE_GB`, default 10 GiB)
+~712 GiB. Check the free-space floor (`XMATCHER_MIN_FREE_GIB`, default 10 GiB)
 before syncing one of these.
 
 Their `partition_info.csv` carries only `Norder,Dir,Npix,count` — no `file_loc`
@@ -231,7 +245,8 @@ xmatcher match hats:gaia_dr3 hats:two_mass --engine ray-union -r 2.0 -o union.ha
 
 `match` with the in-memory engines needs a mirrored tree under the default
 cache root, because a remote HATS catalogue cannot be zoned locally without
-downloading it; the error names the `xmatcher sync` command to run.
+downloading it; the error names the `xmatcher sync` command to run and
+`--engine ray-union`.
 `ray-union` and `ray-anchor` mirror remote inputs themselves into
 `--cache-root`, and with `--no-sync` they refuse to start without an existing
 copy.
@@ -255,13 +270,13 @@ Prefer keeping HATS for survey-scale catalogues.
 
 ## Community HATS trees
 
-Community roots hold HATS trees laid out as `<survey>/<product>`. Trees
-under configured `community_roots` are used in place and never synced,
-replicated or written (see [the user guide](usage.md#community-trees-used-in-place)).
-Enable shared-root lookup with `XMATCHER_COMMUNITY_ROOTS` or
-`cache.community_roots`. The following bundled entries describe known
-products; set `local_paths` or mount a community root to read them in place,
-otherwise their `access_identifier` (HTTPS or `vos:`) is mirrored.
+Community roots hold HATS trees laid out as `<survey>/<product>`. Trees under
+configured `community_roots` are used in place and never synced, replicated or
+written (see [the user guide](usage.md#community-trees-used-in-place)). Enable
+shared-root lookup with `XMATCHER_COMMUNITY_ROOTS` or `cache.community_roots`.
+The following bundled entries describe known products; set `local_paths` or
+mount a community root to read them in place, otherwise their
+`access_identifier` (HTTPS or `vos:`) is mirrored.
 
 | Entry | Relative tree | Rows | Notes |
 |---|---|---:|---|

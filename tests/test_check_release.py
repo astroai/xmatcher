@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from scripts.check_release import (
+    check_release_text,
     check_sdist,
     check_tag,
     check_wheel,
@@ -51,6 +52,47 @@ def test_release_tag_rejects_other_versions(tag):
     version = _project()["version"]
     with pytest.raises(SystemExit, match="does not match project version"):
         check_tag(tag, version)
+
+
+_CHANGES = "# Changelog\n\n## [Unreleased]\n\n## [1.2.0] — 2026-12-21\n\n- Everything.\n"
+
+
+@pytest.mark.parametrize(
+    ("path", "text", "message"),
+    [
+        (None, None, None),
+        ("src/xmatcher/__init__.py", '__version__ = "1.1.0"\n', "__version__ is 1.1.0, not 1.2.0"),
+        ("CHANGELOG.md", _CHANGES.replace("[1.2.0]", "[1.1.0]"), "no section '## .1.2.0. — YYYY"),
+        ("CHANGELOG.md", _CHANGES.replace(" — 2026-12-21", ""), "no section"),
+        ("CHANGELOG.md", _CHANGES.replace("\n\n## [1", "\n\n- New.\n\n## [1"), "under .Unreleased"),
+        ("CHANGELOG.md", _CHANGES.replace("## [Unreleased]\n\n", ""), None),
+        ("docs/archive/release-1.2.0.md", None, "release notes are missing"),
+    ],
+)
+def test_release_text_must_name_the_tagged_version(tmp_path, path, text, message):
+    files = {
+        "src/xmatcher/__init__.py": '"""Doc."""\n\n__version__ = "1.2.0"\n',
+        "CHANGELOG.md": _CHANGES,
+        "docs/archive/release-1.2.0.md": "# 1.2.0\n",
+    }
+    if path is not None:
+        files[path] = text
+    for name, content in files.items():
+        if content is not None:
+            (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / name).write_text(content)
+    if message is None:
+        check_release_text(tmp_path, "1.2.0")
+    else:
+        with pytest.raises(SystemExit, match=message):
+            check_release_text(tmp_path, "1.2.0")
+
+
+def test_release_carries_the_typing_marker_but_not_old_notes():
+    package = package_files(ROOT)
+    assert ROOT / "src" / "xmatcher" / "py.typed" in package
+    sdist = required_sdist_files(ROOT, package, _project())
+    assert not [path for path in sdist if "archive" in path.relative_to(ROOT).parts]
 
 
 def test_release_checker_tracks_import_package_name():
@@ -187,7 +229,7 @@ def test_sdist_accepts_declared_sources_and_generated_metadata(tmp_path):
 
 def test_wheel_integrity_checks_still_run_under_python_optimized_mode(tmp_path):
     path = _wheel_path(tmp_path)
-    _wheel(path, corrupt=f"{_project()['name']}/association.py")
+    _wheel(path, corrupt=f"{_project()['name']}/releases/association.py")
 
     result = subprocess.run(
         [
@@ -206,3 +248,15 @@ def test_wheel_integrity_checks_still_run_under_python_optimized_mode(tmp_path):
     )
     assert result.returncode != 0
     assert "wheel package file differs" in result.stderr
+
+
+def test_package_files_include_every_module_of_every_subpackage() -> None:
+    """The wheel ships subpackages such as xmatcher.cli: the check must expect them."""
+    expected = {
+        path.relative_to(ROOT / "src").as_posix()
+        for path in (ROOT / "src/xmatcher").rglob("*.py")
+        if "__pycache__" not in path.parts
+    }
+    listed = {path.relative_to(ROOT / "src").as_posix() for path in package_files(ROOT)}
+    assert "xmatcher/cli/match.py" in expected
+    assert expected <= listed

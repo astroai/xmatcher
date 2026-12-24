@@ -27,11 +27,11 @@ inputs (TAP tables or remote HATS trees) are mirrored into the HATS cache
 output path (`-o`) is required and must be a local directory that does not
 overlap any input.
 
-For a large survey list, use a shell variable:
+For a large survey list, use a shell array (bash or zsh):
 
 ```bash
-SURVEYS="sdss_hats ps1_hats catwise_hats vhs_hats galex_hats splus_hats"
-xmatcher match gaia_hats $SURVEYS --engine ray-anchor -r 1.5 \
+SURVEYS=(sdss_hats ps1_hats catwise_hats vhs_hats galex_hats splus_hats)
+xmatcher match gaia_hats "${SURVEYS[@]}" --engine ray-anchor -r 1.5 \
   -o gaia_master.hats
 ```
 
@@ -42,7 +42,8 @@ The anchor's selected columns are preserved: its whole schema, or the
 identifier, error and epoch/motion columns. The anchor ID column is
 renamed to `source_id` by default (`--anchor-id-name` changes it). An anchor
 whose schema has no column that can serve as an identifier is rejected, rather
-than producing a master that cannot be keyed. Each survey contributes:
+than producing a master that cannot be keyed, and a task stops when an anchor
+partition holds a null or repeated identifier. Each survey contributes:
 
 | Column | Meaning |
 |---|---|
@@ -60,6 +61,11 @@ produces the tag `sdss_dr16_hats` and `ps1_hats` produces `ps1_dr2_hats`.
 
 Survey measurements keep their original names with a `_<survey>` suffix,
 e.g. `objID_sdss_dr16_hats`, `upmag_sdss_dr16_hats`, `gmag_ps1_dr2_hats`.
+All output names come from one namespace. The anchor ID and every
+`<survey>_…` metadata column above keep their names. An anchor column, then a
+survey column, that would repeat a name already taken gets an `_x` suffix:
+an anchor column `a_sep_arcsec` becomes `a_sep_arcsec_x`, and the `ra` column
+of survey `a` becomes `ra_a_x` when the anchor already has `ra_a`.
 Only the columns listed in the catalogue's `default_columns` are carried by
 default, plus the configured position, identifier, error and epoch/motion
 columns; a HATS input passed without a configured projection carries its
@@ -87,10 +93,10 @@ consumer needs the conditions separately.
 For each anchor partition, the plan selects the survey partitions whose own
 cells overlap a cone around the anchor cell's centre. The cone radius is that
 anchor cell's centre-to-boundary radius plus the match radius plus a motion
-halo (0 without `target_epoch`; 600″ with one, split between anchor and survey
-motion; a larger propagated move is an error). The cone depends only on the
-anchor partition, so a survey with order-0 partitions no longer widens every
-task to the whole sky: at order 2 the cone is about 10° plus the radius.
+halo (0 without `target_epoch`; see [below](#epochs-and-proper-motion)). The
+cone depends only on the anchor partition, so a survey with order-0 partitions
+no longer widens every task to the whole sky: at order 2 the cone is about 10°
+plus the radius.
 
 Survey rows with a non-finite coordinate or `|dec| > 90` are dropped before
 matching instead of aborting the task; the count per survey is written to the
@@ -103,37 +109,47 @@ torchsky's exact zone index (`torchsky.catalogs.SkyIndex`): one query returns
 the two nearest survey sources and the count inside the radius, under a single
 inclusive rule (separation ≤ radius), with ties going to the lowest survey
 row. `sep_arcsec`, `sep_second` and `n_within` therefore agree with each
-other. Torchsky (`>=0.6.0`) is a core dependency of `xmatcher`.
+other. Torchsky (`>=0.7.0`) is a core dependency of `xmatcher`.
 
 ## Epochs and proper motion
 
-`--target-epoch` propagates both the anchor and any survey row that has epoch
-and proper-motion metadata. The anchor's coordinate columns in the output hold
-the propagated position, and `properties` records the epoch in `hats_epoch`
-(`J2020.000` for `--target-epoch 2020`). Surveys without motion metadata stay
+`--target-epoch` matches the anchor, and any survey row that has epoch and
+proper-motion metadata, at the position its proper motion gives at that epoch.
+Every input column keeps its catalogue value, so the master stays partitioned
+and indexed on the anchor's published positions, and `hats_coordinate_epoch` in
+`hats.properties` is the anchor's own epoch (left out when none is known). The
+anchor's position at the target epoch is added as `ra_epoch` and `dec_epoch`
+(with an `_x` suffix when the anchor already has such a column), and
+`xmatcher_target_epoch` records the epoch. An anchor without motion metadata
+gets no extra columns. Surveys without motion metadata stay
 at their published coordinates; `pm_warn` still flags the anchor's motion over
-the anchor-survey epoch baseline. Without `--target-epoch`, `hats_epoch`
-records the anchor epoch when one is configured, and `J2000` otherwise. For a
+the anchor-survey epoch baseline. A catalogue with proper motions but no epoch
+cannot be moved either: a warning names it. For a
 reproducible run, set `--target-epoch` to the anchor epoch (2016.0 for Gaia
-DR3) and use `--fallback-policy error`.
+DR3) and use `--require-motion`, which makes that warning an error, and stops the
+run when an anchor away from the target epoch has no proper motions or when a
+row of a moved catalogue has none.
 
 Each anchor cone reads survey candidates out to the cell radius plus the match
-radius plus a motion halo (`motion_halo_arcsec`, 600 arcsec by default with
-`--target-epoch`, 0 without). The anchor and survey motions may each use half
-of it: if propagation moves a source further than 0.5 × the halo, the run
-stops with an error that names the catalogue, rather than missing pairs the
-partition plan never read. This usually indicates wrong proper-motion columns
-or units. The halo is part of the resume fingerprint, so changing it recomputes
-finished partitions.
+radius plus, with `--target-epoch`, a motion halo. The halo lets the anchor and
+a survey source each move by 300 arcsec, or by 12 arcsec (more than any known
+star) for each year between the target epoch and the catalogue's, if that is
+larger. If propagation moves a source further, the run stops with an error that
+names the catalogue, rather than missing pairs the partition plan never read.
+Coordinates are checked again after propagation: an anchor row left non-finite
+stops the run, and a survey row is dropped and counted with the survey's other
+invalid rows. This usually indicates wrong proper-motion columns or units.
 
 `pm_warn` compares the epochs the positions are actually at: the target epoch
 for a catalogue that was propagated, else its configured epoch (for the anchor,
-the anchor epoch). It is false when either is unknown or they are equal, so a
-survey propagated to `--target-epoch` alongside the anchor raises no flag. A row with a usable anchor proper motion is
-flagged when its drift over the baseline exceeds half the radius. A row
-without usable motion (a null proper motion, or an anchor with no
-proper-motion columns) is flagged when the baseline exceeds five years, rather
-than being treated as stationary.
+the anchor epoch). It is false when either is unknown or they are equal, so an
+anchor row propagated to `--target-epoch` alongside the survey raises no flag. A
+row with a usable anchor proper motion is flagged when its drift over the
+baseline exceeds half the radius. A row without usable motion (a null proper
+motion, or an anchor with no proper-motion columns) stays at its published
+position when the others are propagated: it is flagged when the years between
+the anchor's own epoch and the survey's exceed five, rather than being treated
+as stationary.
 
 ## Gaia XP sidecar
 
@@ -188,7 +204,7 @@ Each anchor partition is one output partition under
 `<out>/dataset/Norder=…/Dir=…/Npix=…parquet`. A completed partition is skipped
 on a rerun. The fingerprint in `<out>/resume.state` covers the inputs (roots,
 partitions and input files), selected and output columns, radius, target and
-anchor epochs, the epoch and proper-motion metadata, the fallback policy, and
+anchor epochs, the epoch and proper-motion metadata, `--require-motion`, and
 the anchor ID name; changing any of them into the same output directory wipes
 the old dataset first. An output directory that already holds a dataset but no
 valid `resume.state` is refused.
@@ -208,30 +224,32 @@ records under `task_stats` in `resume.state`, keyed by output partition. Under
 Ray each task runs in a fresh worker process (`max_calls=1`), so the peak is
 per task; on the serial path it is the running maximum of the process.
 
-Each task also reserves Ray `memory` equal to its estimated peak
-(`--task-memory-scale`, default 1.0; capped at 90% of the largest node's
-schedulable memory; `0` schedules by CPU only), so the few partitions with a
-large candidate survey are not packed onto one node. The estimate is the
-output frame (anchor rows × the full output width) plus the largest single
-survey (its projected rows counted twice, since the per-file frames and their
-concatenation can coexist, plus its sky index, and propagation arrays when it
-moves); surveys are read and matched one at a time. On the Gaia-master pilots
-it was ~1.1× the measured peak of the largest task (59.5 GiB: 289M Euclid DR1
+Each task also reserves Ray `memory` equal to its estimated peak times
+`--task-memory-scale` (default 1.0; `0` schedules by CPU only), so the few
+partitions with a large candidate survey are not packed onto one node. A
+reservation is never lowered to fit a node: when no worker of the cluster can
+hold the largest one, the run stops before it submits a task (see
+[Running on a Ray cluster](ray-cluster.md#pacing)). The estimate is a 2 GiB
+worker baseline, the output frame (anchor rows × the full output width) and the
+largest single survey (its projected rows counted twice, since the per-file
+frames and their concatenation can coexist, plus its sky index, and propagation
+arrays when it moves); surveys are read and matched one at a time. Widths come
+from the column types (strings count 16 bytes). On the Gaia-master pilots it
+was ~1.1× the measured peak of the largest task (59.5 GiB: 289M Euclid DR1
 candidate rows) and ~1.4× that of a many-survey HSC partition (19.6 GiB), so
 reservations are conservative; `memory_estimate_gib` sits next to
-`peak_rss_gib` in `task_stats`. Within a task, `--read-threads` (default 8) partition files
-are read concurrently and concatenated in partition order. A survey without
-proper-motion metadata is not propagated (it cannot move), so
+`peak_rss_gib` in `task_stats`. Within a task, `--read-threads` (default 8)
+partition files are read concurrently and concatenated in partition order. A
+survey without proper-motion metadata is not propagated (it cannot move), so
 `--target-epoch` costs nothing for it.
 
-The driver joins the cluster named by `RAY_ADDRESS`, or else the active
-CANFAR cluster, and otherwise starts a private local cluster; a cluster it
-cannot join stops the run. It reuses a Ray session already initialised in
+Before it plans, the driver joins the cluster named by `RAY_ADDRESS`, or
+else starts a private local cluster; a cluster it cannot join stops the run. It reuses a Ray session already initialised in
 the same process. If Ray is not installed (it is in the `ray` and `hats-ray`
 extras), the same partition loop runs serially. The cache and output must be
 visible to every worker, and a preflight checks that, and the workers'
 software, before the first task. [Running on a Ray cluster](ray-cluster.md)
-covers discovery, the token, worker software and task pacing.
+covers the address, the token, worker software and task pacing.
 
 ## Local HATS products
 
@@ -273,21 +291,27 @@ including why SDSS DR16 is the photometry source, are in
 
 ## Limits
 
-- The anchor must have a usable identifier column (`id_column` in the
-  catalogue entry, `--id-column-1`, or a recognised name such as `source_id`/`Source`
-  in its HATS schema).
-- The current engine supports `matcher="sky"` and keeps the best counterpart
-  per survey. Use `ray-union` for `skyerr`/`skyellipse`.
-- The output always keeps every row from the first catalogue. Use the
-  engine's default output selection. The accepted values `matched` and
-  `all-sources` also use this layout.
-- The engine rejects `--matches all`,
-  `--id-join`, `--probabilistic`, `--priors`, `--post-match-filter`,
-  `--extra-distance-cols`, `--columns-1`/`--columns-2`,
-  `--memory-budget-bytes`, `--pm-prior`, and a region
-  (`--cone-ra-deg`/`--cone-dec-deg`/`--cone-radius-deg`).
-- The output is a local HATS directory; a `vos:` output is refused (stage it
-  with `xmatcher sync` afterwards).
-- A single anchor partition whose survey candidate pool exceeds
-  `--task-rows` or `--chunk-memory-gb` aborts with an actionable error; raise
-  the limits or lower `--hats-split-rows` where row counts are estimated.
+- The anchor must have a usable identifier column (`id_column` in the catalogue
+  entry, `--id-column-1`, or a recognised name such as `source_id`/`Source` in
+  its HATS schema).
+- The current engine supports `match_method="angular-separation"` and keeps the
+  best counterpart per survey. Use `ray-union` for
+  `scaled-positional-errors`/`error-ellipse`.
+- The output always keeps every row from the first catalogue: leave
+  `--keep-rows` unset or give `all-from-1`; any other value is an error.
+- The engine rejects (exit 2) any `--match-method` but
+  `angular-separation`, `--matches` other than `best`, `--keep-rows` other
+  than `all-from-1`, `--id-join`, `--probabilistic`, `--prior-columns`,
+  `--post-match-filter`, `--extra-distance-columns`, `--diagnostics`,
+  `--pairwise-epochs`, `--columns-1`/`--columns-2`, `--memory-budget-bytes`,
+  `--pm-prior`, and a region (`--cone-ra-deg`/`--cone-dec-deg`/`--cone-radius-deg`).
+- The output is a local HATS directory; a `vos:` output is refused (copy
+  the directory to VOSpace afterwards, e.g. with `vcp`).
+- Planning stops with an actionable error when one anchor partition would
+  hold more than `--task-rows` rows at once (its anchor rows plus the largest
+  survey's candidates, since surveys are matched one at a time) or when its
+  memory estimate without the worker baseline exceeds `--chunk-memory-gib`;
+  raise the limits, or re-tile the input with smaller partitions
+  (`xmatcher convert --hats-split-rows`). Row counts come from the Parquet
+  footers, on local and `vos:` roots alike; a footer that cannot be read is
+  an error.

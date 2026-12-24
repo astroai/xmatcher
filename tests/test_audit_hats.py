@@ -27,10 +27,14 @@ from hats.io.validation import is_valid_catalog  # noqa: E402
 from hats.pixel_math.healpix_pixel import HealpixPixel  # noqa: E402
 from hats.pixel_math.spatial_index import compute_spatial_index  # noqa: E402
 
-from xmatcher import CatalogueSource, MatchSpec, hats_native  # noqa: E402
+from xmatcher import CatalogueResolver, CatalogueSource, MatchSpec, hats_native  # noqa: E402
 from xmatcher.exceptions import CrossMatchError  # noqa: E402
 from xmatcher.hats_project import project_hats  # noqa: E402
-from xmatcher.ray_union import _write_hats_tree  # noqa: E402
+from xmatcher.hats_properties import (  # noqa: E402
+    hats_properties,
+    partition_rel,
+    write_hats_metadata,
+)
 
 
 def _pixels(ra: np.ndarray, dec: np.ndarray, order: int) -> np.ndarray:
@@ -123,7 +127,7 @@ def test_project_hats_output_is_a_strictly_valid_hats_catalogue(
 ) -> None:
     source = _reference_tree(tmp_path / "src", _sky(500, 1), {b: 1 + b % 2 for b in range(12)})
     out = tmp_path / "narrow"
-    stats = project_hats(_hats_source("src", source), out, ["id", "ra", "dec"], sync=False)
+    stats = project_hats(_hats_source("src", source), out, ["id", "ra", "dec"], no_sync=True)
 
     assert stats["rows"] == 500
     _assert_conformant(out, 500, caplog)
@@ -162,7 +166,7 @@ def test_project_hats_of_npix_directory_tree_keeps_hats_paths_valid(
     _properties(root, frame.height, npix_suffix="/")
 
     out = tmp_path / "narrow"
-    project_hats(_hats_source("dirs", root), out, ["id", "ra", "dec"], sync=False)
+    project_hats(_hats_source("dirs", root), out, ["id", "ra", "dec"], no_sync=True)
 
     _assert_conformant(out, frame.height, caplog)
     info = hats.read_hats(out).catalog_info
@@ -178,25 +182,14 @@ def test_write_hats_tree_metadata_lists_every_partition(
     out = tmp_path / "tree"
     info = []
     for pix, rows in ((0, 3), (1, 0), (44, 2)):
-        rel = f"Norder=1/Dir=0/Npix={pix}"
-        path = out / "dataset" / f"{rel}.parquet"
+        path = out / "dataset" / partition_rel(1, pix)
         path.parent.mkdir(parents=True, exist_ok=True)
         pl.DataFrame(
             {"ra": [1.0] * rows, "dec": [2.0] * rows}, schema={"ra": pl.Float64, "dec": pl.Float64}
         ).write_parquet(path)
-        info.append(
-            {
-                "Norder": 1,
-                "Dir": 0,
-                "Npix": pix,
-                "Nfiles": 1,
-                "file_loc": rel,
-                "file_size": path.stat().st_size,
-                "count": rows,
-            }
-        )
-    props = {"obs_collection": "t", "hats_col_ra": "ra", "hats_col_dec": "dec"}
-    assert _write_hats_tree(out, info, props) == {"rows": 5, "partitions": 3}
+        info.append((1, pix, rows))
+    props = hats_properties(name="t", ra_column="ra", dec_column="dec", epoch=None)
+    assert write_hats_metadata(out, info, props) == {"rows": 5, "partitions": 3}
     _assert_conformant(out, 5, caplog)
 
 
@@ -204,25 +197,14 @@ def test_write_hats_tree_rejects_partitions_with_different_schemas(tmp_path: Pat
     out = tmp_path / "tree"
     info = []
     for pix, dtype in ((0, pl.Float64), (1, pl.Float32)):
-        rel = f"Norder=1/Dir=0/Npix={pix}"
-        path = out / "dataset" / f"{rel}.parquet"
+        path = out / "dataset" / partition_rel(1, pix)
         path.parent.mkdir(parents=True, exist_ok=True)
         pl.DataFrame({"ra": [1.0], "dec": [2.0]}, schema={"ra": dtype, "dec": dtype}).write_parquet(
             path
         )
-        info.append(
-            {
-                "Norder": 1,
-                "Dir": 0,
-                "Npix": pix,
-                "Nfiles": 1,
-                "file_loc": rel,
-                "file_size": 1,
-                "count": 1,
-            }
-        )
+        info.append((1, pix, 1))
     with pytest.raises(CrossMatchError, match="different schema"):
-        _write_hats_tree(out, info, {"obs_collection": "t"})
+        write_hats_metadata(out, info, {"obs_collection": "t"})
 
 
 # --------------------------------------------------------------------------- #
@@ -282,7 +264,7 @@ def test_hats_native_matches_brute_force_across_boundaries(
     left, right = _boundary_pairs(6000, radius, seed=3)
     lroot = _reference_tree(tmp_path / "left", left, left_orders)
     rroot = _reference_tree(tmp_path / "right", right, right_orders)
-    spec = MatchSpec(radius_arcsec=radius, join_type="1and2", find="all")
+    spec = MatchSpec(radius_arcsec=radius, keep_rows="matched", matches="all")
 
     got = _pairs(
         hats_native.hats_native_crossmatch(_hats_source("L", lroot), _hats_source("R", rroot), spec)
@@ -297,7 +279,7 @@ def test_hats_native_left_mixed_orders_against_local_right(tmp_path: Path) -> No
     left, right = _boundary_pairs(6000, radius, seed=4)
     lroot = _reference_tree(tmp_path / "left", left, {b: 3 + b % 3 for b in range(12)})
     rsrc = CatalogueSource(name="R", is_local=True, ra_column="ra", dec_column="dec")
-    spec = MatchSpec(radius_arcsec=radius, join_type="1and2", find="all")
+    spec = MatchSpec(radius_arcsec=radius, keep_rows="matched", matches="all")
 
     got = _pairs(
         hats_native.hats_native_crossmatch(
@@ -309,22 +291,22 @@ def test_hats_native_left_mixed_orders_against_local_right(tmp_path: Path) -> No
     assert set(got) == _brute_pairs(left, right, radius)
 
 
-@pytest.mark.parametrize("join_type", ["all1", "1not2"])
+@pytest.mark.parametrize("keep_rows", ["all-from-1", "unmatched-1"])
 def test_hats_native_left_join_keeps_rows_far_from_a_local_right(
-    tmp_path: Path, join_type: str
+    tmp_path: Path, keep_rows: str
 ) -> None:
     left = _sky(2000, 5)
     lroot = _reference_tree(tmp_path / "left", left, 3)
     # One right source: most left pixels are nowhere near it.
     right = pl.DataFrame({"id": [9_999_999], "ra": [left["ra"][0]], "dec": [left["dec"][0]]})
     rsrc = CatalogueSource(name="R", is_local=True, ra_column="ra", dec_column="dec")
-    spec = MatchSpec(radius_arcsec=1.0, join_type=join_type)
+    spec = MatchSpec(radius_arcsec=1.0, keep_rows=keep_rows)
 
     out = hats_native.hats_native_crossmatch(
         _hats_source("L", lroot), rsrc, spec, local_lf2=right.lazy()
     )
 
-    expected = left.height if join_type == "all1" else left.height - 1
+    expected = left.height if keep_rows == "all-from-1" else left.height - 1
     assert out["id"].n_unique() == expected
 
 
@@ -381,10 +363,9 @@ def _local_collection(tmp_path: Path, primary: str) -> Path:
 
 @pytest.mark.parametrize("spelling", ["{p}", "hats:{p}"])
 def test_local_collection_resolves_to_its_primary_tree(tmp_path: Path, spelling: str) -> None:
-    from xmatcher import CrossMatch
 
     collection = _local_collection(tmp_path, "gaia")
-    source = CrossMatch().resolve_source(spelling.format(p=collection), {})
+    source = CatalogueResolver().resolve_source(spelling.format(p=collection))
     assert Path(source.path) == collection / "gaia"
     assert hats_native.load_hats_all(source).height == 200
 
@@ -393,9 +374,8 @@ def test_local_collection_resolves_to_its_primary_tree(tmp_path: Path, spelling:
 def test_local_collection_without_a_readable_primary_is_refused(
     tmp_path: Path, primary: str
 ) -> None:
-    from xmatcher import CrossMatch
     from xmatcher.exceptions import InputError
 
     collection = _local_collection(tmp_path, primary)
     with pytest.raises(InputError, match="does not name a readable primary"):
-        CrossMatch().resolve_source(str(collection), {})
+        CatalogueResolver().resolve_source(str(collection))

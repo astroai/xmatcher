@@ -19,12 +19,13 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import time
 from pathlib import Path
 from typing import Any
 
-from .exceptions import InputError
+from .exceptions import InputError, ReadOnlyRootError
 from .storage import default_cache_root
 
 logger = logging.getLogger(__name__)
@@ -41,14 +42,38 @@ def cache_file(cache_root: str | Path | None = None) -> Path:
     return root / "registry" / "hats_registry.json"
 
 
+def _valid_record(record: object) -> bool:
+    return (
+        isinstance(record, dict)
+        and isinstance(record.get("url"), str)
+        and isinstance(record.get("short_name", ""), str)
+        and isinstance(record.get("title", ""), str)
+    )
+
+
 def _read_cache(path: Path) -> dict[str, Any] | None:
+    """The snapshot at ``path``, or ``None`` when it is missing or invalid.
+
+    An invalid snapshot (a ``fetched_at`` that is not a finite number, or a
+    record without a string ``url``) is discarded, as if absent, so it is
+    refreshed rather than failing every lookup.
+    """
     try:
         snapshot = json.loads(path.read_text())
     except (OSError, ValueError):
         return None
     if not isinstance(snapshot, dict) or snapshot.get("version") != _CACHE_VERSION:
         return None
-    if not isinstance(snapshot.get("records"), list):
+    fetched_at = snapshot.get("fetched_at")
+    records = snapshot.get("records")
+    if (
+        isinstance(fetched_at, bool)
+        or not isinstance(fetched_at, int | float)
+        or not math.isfinite(fetched_at)
+        or not isinstance(records, list)
+        or not all(_valid_record(record) for record in records)
+    ):
+        logger.warning("ignoring the invalid HATS registry snapshot at %s", path)
         return None
     return snapshot
 
@@ -126,7 +151,7 @@ def hats_catalogues(
     path = cache_file(cache_root)
     cached = _read_cache(path)
     snapshot = None if refresh else cached
-    if snapshot is not None and (time.time() - float(snapshot.get("fetched_at", 0))) < ttl:
+    if snapshot is not None and time.time() - snapshot["fetched_at"] < ttl:
         records = snapshot["records"]
     else:
         try:
@@ -143,9 +168,10 @@ def hats_catalogues(
         else:
             try:
                 _write_cache(path, records)
-            except OSError as exc:
-                # A read-only cache root (shared /arc mounts, containers) must
-                # not make name resolution fail: the lookup still worked.
+            except (OSError, ReadOnlyRootError) as exc:
+                # A read-only cache root (shared /arc mounts, containers, a
+                # community root) must not make name resolution fail: the
+                # lookup still worked.
                 logger.debug("cannot cache the HATS registry at %s: %s", path, exc)
 
     catalogues: dict[str, list[dict[str, str]]] = {}
@@ -157,12 +183,22 @@ def hats_catalogues(
 
 
 def _preferred(records: list[dict[str, str]]) -> tuple[str, str] | None:
-    """Pick the entry a mirror can actually read; ``None`` when none is."""
-    for record in records:
-        url = record["url"]
-        if url.startswith(_READABLE_SCHEMES):
-            return record.get("short_name", ""), url
-    return None
+    """Pick the entry a mirror can actually read; ``None`` when none is.
+
+    Entries of one title are copies of one catalogue.  Registry short names
+    hold 16 characters, so catalogues of different titles can share one.
+    """
+    readable = {r["url"]: r for r in records if r["url"].startswith(_READABLE_SCHEMES)}
+    if not readable:
+        return None
+    if len({str(r.get("title", "")).strip().casefold() for r in readable.values()}) > 1:
+        choices = "; ".join(f"{r.get('title') or 'untitled'}: {url}" for url, r in readable.items())
+        raise InputError(
+            f"'{records[0].get('short_name', '')}' is the short name of {len(readable)} HATS "
+            f"registrations of different catalogues; pass the title or `hats:<url>` of one ({choices})."
+        )
+    url, record = next(iter(readable.items()))
+    return record.get("short_name", ""), url
 
 
 def resolve_hats_short_name(
@@ -182,9 +218,9 @@ def resolve_hats_short_name(
 
     if not matches:
         by_title = [
-            records
+            titled
             for records in catalogues.values()
-            if any(str(record.get("title", "")).strip().casefold() == query for record in records)
+            if (titled := [r for r in records if r.get("title", "").strip().casefold() == query])
         ]
         if len(by_title) == 1:
             matches = by_title[0]

@@ -54,3 +54,17 @@ def test_every_failure_is_reported(tmp_path) -> None:
     report = _validator().validate(master, expected_rows=4, progress_every=0)
     for message in ("hats_nrows=3", "null source_id", "expected 4 rows"):
         assert message in report["error"]
+
+
+def test_a_master_without_a_row_count_fails_the_gate(tmp_path) -> None:
+    """The run writes hats.properties last: without its hats_nrows the run did not finish."""
+    master = _master(tmp_path / "master", [1, 2], advertised=2)
+    module = _validator()
+    assert "error" not in module.validate(master, progress_every=0)
+    for text in ("obs_collection=master\n", "hats_nrows=many\n"):
+        (master / "hats.properties").write_text(text)
+        assert "no hats_nrows" in module.validate(master, progress_every=0)["error"]
+    # A stale file of the old name does not vouch for it.
+    (master / "properties").write_text("hats_nrows=2\n")
+    (master / "hats.properties").unlink()
+    assert "no hats_nrows" in module.validate(master, progress_every=0)["error"]

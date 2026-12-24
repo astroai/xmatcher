@@ -3,18 +3,18 @@ import json
 import polars as pl
 import pytest
 
-from xmatcher import CrossMatch
+from xmatcher import CatalogueResolver, CrossMatch
 
 
 def _source(data, **metadata):
-    return CrossMatch().resolve_source(
+    return CatalogueResolver().resolve_source(
         pl.DataFrame(data),
         {"id_column": "id", "release_namespace": "pilot:dr1", **metadata},
     )
 
 
 def test_inventory_preserves_native_values_and_release_identity():
-    from xmatcher.observations import source_inventory
+    from xmatcher.releases.observations import source_inventory
 
     source = _source({"id": [17, 18], "ra": [359.9, 0.1], "dec": [2.0, -2.0]})
     rows = source_inventory(source).collect()
@@ -29,7 +29,7 @@ def test_inventory_preserves_native_values_and_release_identity():
 
 
 def test_namespaced_ids_distinguish_integer_string_and_delimiters():
-    from xmatcher.observations import namespaced_source_id
+    from xmatcher.releases.observations import namespaced_source_id
 
     assert namespaced_source_id("a:b", "c") != namespaced_source_id("a", "b:c")
     assert namespaced_source_id("a", 17) != namespaced_source_id("a", "17")
@@ -48,7 +48,7 @@ def test_namespaced_ids_distinguish_integer_string_and_delimiters():
     ],
 )
 def test_flux_normalization_preserves_negative_flux(unit, value, expected):
-    from xmatcher.observations import normalize_photometry
+    from xmatcher.releases.observations import normalize_photometry
 
     source = _source(
         {"id": [17], "f": [value], "e": [0.5]},
@@ -70,7 +70,7 @@ def test_flux_normalization_preserves_negative_flux(unit, value, expected):
 
 
 def test_magnitudes_have_asymmetric_flux_errors_and_vega_requires_zeropoint():
-    from xmatcher.observations import normalize_photometry
+    from xmatcher.releases.observations import normalize_photometry
 
     mapping = {"passband": "pilot:g:v1", "value_column": "m", "error_column": "e", "unit": "ABmag"}
     source = _source({"id": [1], "m": [20.0], "e": [0.5]}, photometry=[mapping])
@@ -86,7 +86,7 @@ def test_magnitudes_have_asymmetric_flux_errors_and_vega_requires_zeropoint():
 
 
 def test_linear_calibration_and_inverse_variance_keep_signed_flux_and_sentinels():
-    from xmatcher.observations import normalize_photometry
+    from xmatcher.releases.observations import normalize_photometry
 
     source = _source(
         {"id": [1, 2, 3], "f": [-2.0, 2.0, -999.0], "ivar": [4.0, 0.0, 1.0]},
@@ -104,15 +104,16 @@ def test_linear_calibration_and_inverse_variance_keep_signed_flux_and_sentinels(
         ],
     )
     table = normalize_photometry(source).collect()
-    assert table["flux_jy"].to_list() == [-2e-6, 2e-6, None]
+    # An inverse variance of 0 is no measurement: missing, not an invalid error.
+    assert table["flux_jy"].to_list() == [-2e-6, None, None]
     assert table["flux_error_jy"].to_list() == [5e-7, None, None]
-    assert table["status"].to_list() == ["measured", "measured", "missing"]
+    assert table["status"].to_list() == ["measured", "missing", "missing"]
     assert table["native_error"].to_list() == [0.5, None, 1.0]
-    assert "invalid_uncertainty" in table["flags"][1]
+    assert table["flags"].to_list() == [[], [], []]
 
 
 def test_band_specific_read_flag_keeps_two_mass_limit_out_of_measurements():
-    from xmatcher.observations import normalize_photometry
+    from xmatcher.releases.observations import normalize_photometry
 
     source = _source(
         {"id": [1, 2, 3], "m": [14.0, 12.0, None], "read": ["206", "222", "292"]},
@@ -136,7 +137,7 @@ def test_band_specific_read_flag_keeps_two_mass_limit_out_of_measurements():
 
 
 def test_photometry_keeps_missing_upper_limit_and_observation_epoch_distinct():
-    from xmatcher.observations import normalize_photometry
+    from xmatcher.releases.observations import normalize_photometry
 
     source = _source(
         {
@@ -168,7 +169,7 @@ def test_photometry_keeps_missing_upper_limit_and_observation_epoch_distinct():
 
 
 def test_raw_property_evidence_keeps_conflicts_and_native_types():
-    from xmatcher.observations import normalize_property_evidence
+    from xmatcher.releases.observations import normalize_property_evidence
 
     source = _source(
         {"id": [1], "z1": [0.1], "z2": [0.2], "type": ["QSO"], "rv": [52.0]},
@@ -213,8 +214,8 @@ def test_raw_property_evidence_keeps_conflicts_and_native_types():
 
 def test_resolution_preserves_observation_metadata_for_config_and_local_sources():
     mapping = {"passband": "pilot:g", "value_column": "f", "unit": "Jy"}
-    cm = CrossMatch()
-    cm.catalogues_config["pilot"] = {
+    resolver = CatalogueResolver()
+    resolver.catalogues_config["pilot"] = {
         "archive": "cds",
         "service_id": "tap_service",
         "access_identifier": "pilot.main",
@@ -222,7 +223,7 @@ def test_resolution_preserves_observation_metadata_for_config_and_local_sources(
         "photometry": [mapping],
         "release_metadata": {"citation": "explicit upstream reference"},
     }
-    remote = cm.resolve_source("pilot", {})
+    remote = resolver.resolve_source("pilot")
     local = _source({"id": [1], "f": [1.0]}, photometry=[mapping])
     assert remote.release_namespace == local.release_namespace == "pilot:dr1"
     assert remote.photometry == local.photometry == [mapping]
@@ -237,14 +238,13 @@ def test_source_resolution_retains_explicit_astrometric_frame():
 
 
 def test_immutable_release_accounts_for_sources_without_photometry(tmp_path):
-    from xmatcher.observations import write_observation_release
+    from xmatcher.releases.observations import write_observation_release
 
     destination = tmp_path / "release"
     source = _source({"id": [1, 2]})
     manifest = write_observation_release(
         destination,
         [source],
-        release_id="pilot:r1",
         provenance={"software_version": "test", "input_checksum": "explicit"},
     )
     assert manifest["sources"][0]["source_count"] == 2
@@ -252,23 +252,21 @@ def test_immutable_release_accounts_for_sources_without_photometry(tmp_path):
     assert json.loads((destination / "manifest.json").read_text()) == manifest
     assert pl.read_parquet(destination / manifest["sources"][0]["inventory_path"]).height == 2
     with pytest.raises(FileExistsError):
-        write_observation_release(destination, [source], release_id="pilot:r1", provenance={})
+        write_observation_release(destination, [source], provenance={})
 
 
 @pytest.mark.parametrize("ids", [[1, 1], [1, None]])
 def test_invalid_native_identity_never_publishes_release(tmp_path, ids):
-    from xmatcher.observations import write_observation_release
+    from xmatcher.releases.observations import write_observation_release
 
     destination = tmp_path / "release"
     with pytest.raises(ValueError, match="[Ii][Dd]|identity|identifier"):
-        write_observation_release(
-            destination, [_source({"id": ids})], release_id="pilot:r1", provenance={}
-        )
+        write_observation_release(destination, [_source({"id": ids})], provenance={})
     assert not destination.exists()
 
 
 def test_normalization_rejects_undeclared_or_invalid_metadata():
-    from xmatcher.observations import (
+    from xmatcher.releases.observations import (
         normalize_photometry,
         normalize_property_evidence,
         source_inventory,
@@ -292,7 +290,7 @@ def test_normalization_rejects_undeclared_or_invalid_metadata():
 
 
 def test_bad_uncertainties_and_overflow_do_not_become_finite_measurements():
-    from xmatcher.observations import normalize_photometry
+    from xmatcher.releases.observations import normalize_photometry
 
     source = _source(
         {"id": [1, 2, 3], "f": [1.0, float("nan"), 2.0], "e": [-1.0, 0.2, float("inf")]},
@@ -312,7 +310,7 @@ def test_bad_uncertainties_and_overflow_do_not_become_finite_measurements():
 
 
 def test_duplicate_measurement_mapping_is_rejected():
-    from xmatcher.observations import normalize_photometry
+    from xmatcher.releases.observations import normalize_photometry
 
     mapping = {"passband": "g", "value_column": "f", "unit": "Jy"}
     with pytest.raises(ValueError, match="duplicate"):
@@ -320,7 +318,7 @@ def test_duplicate_measurement_mapping_is_rejected():
 
 
 def test_evidence_preserves_posterior_array_and_upstream_observation_id():
-    from xmatcher.observations import normalize_property_evidence
+    from xmatcher.releases.observations import normalize_property_evidence
 
     source = _source(
         {"id": [1], "posterior": [[0.2, 0.8]], "obs_id": ["spec-42"]},
@@ -343,12 +341,10 @@ def test_evidence_preserves_posterior_array_and_upstream_observation_id():
 
 
 def test_release_verification_rejects_tampering_and_escaped_paths(tmp_path):
-    from xmatcher.observations import verify_observation_release, write_observation_release
+    from xmatcher.releases.observations import verify_observation_release, write_observation_release
 
     path = tmp_path / "release"
-    manifest = write_observation_release(
-        path, [_source({"id": [1]})], release_id="pilot:r1", provenance={}
-    )
+    manifest = write_observation_release(path, [_source({"id": [1]})], provenance={})
     assert verify_observation_release(path) == manifest
     shard = path / manifest["sources"][0]["inventory_path"]
     with shard.open("ab") as stream:
@@ -357,12 +353,12 @@ def test_release_verification_rejects_tampering_and_escaped_paths(tmp_path):
         verify_observation_release(path)
     manifest["sources"][0]["inventory_path"] = "../external.parquet"
     (path / "manifest.json").write_text(json.dumps(manifest))
-    with pytest.raises(ValueError, match="escapes"):
+    with pytest.raises(ValueError, match="inside the release directory"):
         verify_observation_release(path)
 
 
 def test_photometry_keeps_passband_curve_and_limit_confidence_metadata():
-    from xmatcher.observations import normalize_photometry
+    from xmatcher.releases.observations import normalize_photometry
 
     source = _source(
         {"id": [1], "f": [5.0], "state": ["L"]},
@@ -391,7 +387,7 @@ def test_photometry_keeps_passband_curve_and_limit_confidence_metadata():
 
 
 def test_required_observation_columns_include_evidence_and_astrometric_fields():
-    from xmatcher.observations import required_observation_columns
+    from xmatcher.releases.observations import required_observation_columns
 
     source = _source(
         {"id": [1]},
@@ -399,6 +395,7 @@ def test_required_observation_columns_include_evidence_and_astrometric_fields():
         dec_column="dec",
         epoch_column="epoch",
         pm_ra_column="pmra",
+        pm_dec_column="pmdec",
         photometry=[
             {
                 "passband": "g",
@@ -425,6 +422,7 @@ def test_required_observation_columns_include_evidence_and_astrometric_fields():
         "dec",
         "epoch",
         "pmra",
+        "pmdec",
         "flux",
         "error",
         "state",
@@ -434,7 +432,7 @@ def test_required_observation_columns_include_evidence_and_astrometric_fields():
 
 
 def test_magnitude_uncertainty_conversion_avoids_intermediate_overflow_and_flags_true_overflow():
-    from xmatcher.observations import normalize_photometry
+    from xmatcher.releases.observations import normalize_photometry
 
     source = _source(
         {"id": [1, 2], "m": [1000.0, 20.0], "e": [900.0, 900.0]},
@@ -447,7 +445,7 @@ def test_magnitude_uncertainty_conversion_avoids_intermediate_overflow_and_flags
 
 
 def test_vega_flux_conversion_combines_zeropoint_before_exponentiation():
-    from xmatcher.observations import normalize_photometry
+    from xmatcher.releases.observations import normalize_photometry
 
     source = _source(
         {"id": [1], "m": [-800.0]},
@@ -461,7 +459,7 @@ def test_vega_flux_conversion_combines_zeropoint_before_exponentiation():
 
 
 def test_invalid_upper_limit_is_retained_and_flagged():
-    from xmatcher.observations import normalize_photometry
+    from xmatcher.releases.observations import normalize_photometry
 
     source = _source(
         {"id": [1], "f": [-1.0], "status": ["L"]},
@@ -480,7 +478,7 @@ def test_invalid_upper_limit_is_retained_and_flagged():
     assert row["status"] == "invalid" and row["flags"] == ["invalid_upper_limit"]
 
 
-def test_dispatch_rejects_mixed_frames_before_matching_and_keeps_id_join_available():
+def test_mixed_frames_are_rejected_before_matching_and_keeps_id_join_available():
     from xmatcher.exceptions import CrossMatchError
     from xmatcher.request import MatchRequest
 
@@ -489,9 +487,9 @@ def test_dispatch_rejects_mixed_frames_before_matching_and_keeps_id_join_availab
     cm = CrossMatch()
     request = MatchRequest(source.lazy(), other.lazy(), engine="fast")
     with pytest.raises(CrossMatchError, match="frame"):
-        cm._dispatch(source, other, request)
+        cm._match(source, other, request)
     request.id_join = True
-    assert cm._dispatch(source, other, request).collect().height == 1
+    assert cm._match(source, other, request).collect().height == 1
 
 
 def test_local_target_epoch_requires_icrs_even_when_frames_agree():
@@ -504,7 +502,7 @@ def test_local_target_epoch_requires_icrs_even_when_frames_agree():
         source.lazy(), source.lazy(), engine="fast", spec=MatchSpec(target_epoch=2020.0)
     )
     with pytest.raises(CrossMatchError, match="ICRS"):
-        CrossMatch()._local_match(source, source, source.lazy(), source.lazy(), request)
+        CrossMatch()._match(source, source, request)
 
 
 def test_nway_rejects_mixed_frames_before_remote_download():
@@ -512,7 +510,7 @@ def test_nway_rejects_mixed_frames_before_remote_download():
 
     cm = CrossMatch()
     for name, frame in [("equatorial", "icrs"), ("galactic", "galactic")]:
-        cm.catalogues_config[name] = {
+        cm.catalogues.catalogues_config[name] = {
             "archive": "cds",
             "service_id": "tap_service",
             "access_method": "unsupported",
@@ -530,4 +528,118 @@ def test_same_frame_spherical_geometry_does_not_require_icrs():
 
     source = _source({"id": [1], "ra": [10.0], "dec": [20.0]}, frame="galactic")
     request = MatchRequest(source.lazy(), source.lazy(), engine="fast")
-    assert CrossMatch()._dispatch(source, source, request).collect().height == 1
+    assert CrossMatch()._match(source, source, request).collect().height == 1
+
+
+def test_equal_photometry_settings_give_equal_measurement_ids():
+    """5 and 5.0 hash differently in JSON, and so did an unset field and a missing one."""
+    from xmatcher.releases.observations import normalize_photometry
+
+    def ids(**settings):
+        band = {"passband": "survey:g", "value_column": "f", "unit": "uJy", **settings}
+        source = _source({"id": [1], "f": [5.0]}, photometry=[band])
+        return normalize_photometry(source).collect()["measurement_id"].to_list()
+
+    whole = ids(limit_sigma=5, missing_values=[-999], status_column=None)
+    assert whole == ids(limit_sigma=5.0, missing_values=[-999.0])
+    assert whole != ids(limit_sigma=3, missing_values=[-999])
+
+
+def test_sentinels_are_found_in_a_float32_column():
+    """-99.99 in a Float32 column is -99.98999786..., and was published as measured."""
+    from xmatcher.releases.observations import normalize_photometry
+
+    band = {
+        "passband": "g",
+        "value_column": "m",
+        "unit": "ABmag",
+        "missing_values": [-99.99, 99.9, -999],
+    }
+    for dtype in (pl.Float32, pl.Float64):
+        values = pl.Series([-99.99, 99.9, -999.0, 20.0], dtype=dtype)
+        rows = normalize_photometry(
+            _source({"id": [1, 2, 3, 4], "m": values}, photometry=[band])
+        ).collect()
+        assert rows["status"].to_list() == ["missing"] * 3 + ["measured"]
+        assert rows["flux_jy"].null_count() == 3
+
+
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        ({"status_values": {"M": "missing"}}, "requires the status_column"),
+        ({"unit": "ABmag", "zeropoint_jy": 3500.0}, "zero point of Vegamag"),
+        ({"zeropoint_jy": 3500.0}, "zero point of Vegamag"),
+        (
+            {
+                "observation_time": 57000.0,
+                "observation_time_column": "t",
+                "time_format": "mjd",
+                "time_scale": "utc",
+            },
+            "not both",
+        ),
+    ],
+)
+def test_photometry_settings_without_effect_are_refused(settings, message):
+    from xmatcher.releases.observations import normalize_photometry
+
+    band = {"passband": "g", "value_column": "f", "unit": "Jy", **settings}
+    with pytest.raises(ValueError, match=message):
+        normalize_photometry(_source({"id": [1], "f": [1.0], "t": [58000.0]}, photometry=[band]))
+
+
+def test_dates_are_not_read_as_numbers():
+    """The cast gave microseconds since 1970 under time_format "mjd"."""
+    import datetime
+
+    from xmatcher.releases.observations import normalize_photometry, source_inventory
+
+    data = {"id": [1], "f": [1.0], "t": [datetime.datetime(2020, 1, 1)]}
+    band = {
+        "passband": "g",
+        "value_column": "f",
+        "unit": "Jy",
+        "observation_time_column": "t",
+        "time_format": "mjd",
+        "time_scale": "utc",
+    }
+    with pytest.raises(ValueError, match="'t' has type Datetime"):
+        normalize_photometry(_source(data, photometry=[band]))
+    with pytest.raises(ValueError, match="'t' has type Datetime"):
+        source_inventory(_source(data, epoch_column="t"))
+
+
+def test_inventory_refuses_coordinates_declared_in_other_units():
+    from astropy import units as u
+    from astropy.table import Table
+
+    from xmatcher.exceptions import InputError
+    from xmatcher.releases.observations import source_inventory
+
+    table = Table({"id": [1], "ra": [10.0] * u.hourangle, "dec": [0.0] * u.deg})
+    source = CatalogueResolver().resolve_source(
+        table, {"id_column": "id", "release_namespace": "pilot:dr1"}
+    )
+    with pytest.raises(InputError, match="'ra' .* hourangle; xmatcher reads it in deg"):
+        source_inventory(source)
+
+
+def test_evidence_spells_fixed_size_arrays_as_lists():
+    from xmatcher.releases.observations import normalize_property_evidence
+
+    mapping = {
+        "property": "redshift.posterior",
+        "value_column": "p",
+        "category": "measured",
+        "method": "test",
+    }
+    for dtype, value in (
+        (pl.Array(pl.Float64, 2), [0.2, 0.8]),
+        (pl.Array(pl.Int64, (2, 2)), [[1, 2], [3, 4]]),
+    ):
+        values = pl.Series([value, None], dtype=dtype)
+        rows = normalize_property_evidence(
+            _source({"id": [1, 2], "p": values}, property_evidence=[mapping])
+        ).collect()
+        assert rows["native_value"].to_list() == [json.dumps(value), None]

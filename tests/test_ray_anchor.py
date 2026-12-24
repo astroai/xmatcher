@@ -7,9 +7,11 @@ from dataclasses import replace
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 import pytest
 
+from xmatcher import CatalogueResolver
 from xmatcher.crossmatch import CrossMatch
 from xmatcher.exceptions import CrossMatchError
 from xmatcher.mirror import _write_hats_native
@@ -143,8 +145,168 @@ def test_ray_anchor_match_writes_metadata(survey_tree: Path, monkeypatch) -> Non
     assert is_valid_catalog(out, strict=True)
 
 
+def test_anchor_joins_the_cluster_before_it_plans(survey_tree: Path, monkeypatch) -> None:
+    """A cluster that cannot be joined is reported before the planner reads
+    the anchor's footers."""
+    from xmatcher import ray_anchor, ray_cluster
+
+    planned: list[bool] = []
+    monkeypatch.setattr(ray_anchor, "build_anchor_plan", lambda *a, **k: planned.append(True))
+
+    def refuse(ray, *, engine, settings=None):
+        raise ray_cluster.RayInitError("cluster stopped", target=ray_cluster.LOCAL)
+
+    monkeypatch.setattr(ray_cluster, "connect", refuse)
+    with pytest.raises(CrossMatchError, match="cluster stopped"):
+        ray_anchor_match(
+            _source("anchor", survey_tree / "anchor"),
+            [_source("a", survey_tree / "a", id_column="sid")],
+            sep_arcsec=1.5,
+            output_file=str(survey_tree / "out"),
+        )
+    assert planned == []
+
+
+@pytest.mark.parametrize("option", ["task_rows", "chunk_memory_gib", "read_threads"])
+def test_a_limit_of_zero_is_refused(survey_tree: Path, monkeypatch, option: str) -> None:
+    """Zero stood for the default, without a word."""
+    monkeypatch.setitem(sys.modules, "ray", None)
+    with pytest.raises(CrossMatchError, match=option):
+        ray_anchor_match(
+            _source("anchor", survey_tree / "anchor"),
+            [_source("a", survey_tree / "a", id_column="sid")],
+            sep_arcsec=1.5,
+            output_file=str(survey_tree / "out"),
+            **{option: 0},
+        )
+
+
+def test_anchor_tasks_check_the_worker_and_limit_threads(monkeypatch) -> None:
+    from xmatcher import ray_anchor, ray_cluster
+
+    calls: list[object] = []
+    monkeypatch.setattr(ray_cluster, "start_task", lambda expected: calls.append(expected))
+    monkeypatch.setattr(ray_anchor, "run_anchor_partition", lambda plan, index: {"index": index})
+    task = ray_anchor._anchor_task_factory()
+    assert task._function(None, 3, {"python": "3.13"}) == {"index": 3}
+    assert calls == [{"python": "3.13"}]
+
+
+def _moving_plan(tmp_path: Path, frames: list[pl.DataFrame]):
+    from xmatcher import ray_anchor
+    from xmatcher.ray_union import CataloguePlan, PartitionPlan
+
+    for i, frame in enumerate(frames):
+        frame.write_parquet(tmp_path / f"p{i}.parquet")
+    cols = ["ra", "dec", "pmra", "pmdec"]
+    cat = CataloguePlan(
+        "moving",
+        str(tmp_path),
+        "",
+        "ra",
+        "dec",
+        partitions=[PartitionPlan(0, i, f"p{i}.parquet") for i in range(len(frames))],
+        cols=cols,
+        final_cols=cols,
+        dtypes=dict.fromkeys(cols, pl.Float64),
+        epoch=2016.0,
+        pm_ra_column="pmra",
+        pm_dec_column="pmdec",
+    )
+    plan = ray_anchor.AnchorPlan(
+        anchor=cat,
+        surveys=[],
+        survey_tags=[],
+        sep_arcsec=1.0,
+        delta_deg=1.0,
+        out_dir=str(tmp_path),
+        anchor_id="source_id",
+        out_columns=[],
+        target_epoch=2017.0,
+    )
+    return plan, cat
+
+
+def test_rows_made_non_finite_by_propagation_are_not_kept(tmp_path: Path, monkeypatch) -> None:
+    """A position propagation leaves non-finite is caught after propagation:
+    a survey drops and counts it against its partition, an anchor aborts.
+    (np.nanmax skipped it, so it reached the matcher and the output.)"""
+    from xmatcher import alignment, ray_anchor
+
+    real = alignment._propagate_rows
+
+    def broken(rows, *args, **kwargs):
+        ra, dec, covariance = real(rows, *args, **kwargs)
+        return np.where(rows["pmra"].to_numpy() > 50.0, np.nan, ra), dec, covariance
+
+    monkeypatch.setattr(alignment, "_propagate_rows", broken)
+    rows = {"dec": [5.0, 5.0], "pmdec": [0.0, 0.0]}
+    plan, cat = _moving_plan(
+        tmp_path,
+        [
+            pl.DataFrame({"ra": [10.0, 10.1], "pmra": [1.0, 2.0]} | rows),
+            pl.DataFrame({"ra": [20.0, 20.1], "pmra": [3.0, 99.0]} | rows),
+        ],
+    )
+    invalid: dict[int, int] = {}
+    stats: dict[str, object] = {}
+    frame = ray_anchor._read_frame(cat, [0, 1], plan, invalid=invalid, stats=stats)
+    assert frame["ra"].to_list() == pytest.approx([10.0, 10.1, 20.0], abs=1e-3)
+    assert invalid == {1: 1}
+    assert stats["rows"] == 3
+    with pytest.raises(CrossMatchError, match="after propagation to epoch 2017.0"):
+        ray_anchor._read_frame(cat, [0, 1], plan)
+
+
+def test_master_columns_share_one_namespace(tmp_path: Path) -> None:
+    """Anchor columns that look like survey columns or survey metadata no
+    longer duplicate them (hstack refused the partition): the metadata keeps
+    its documented name and the later column takes an ``_x`` suffix."""
+    from xmatcher import ray_anchor
+
+    anchor = pl.DataFrame(
+        {"id": [1], "ra": [10.0], "dec": [5.0], "ra_a": [1.0], "a_sep_arcsec": [2.0]}
+    )
+    survey = pl.DataFrame({"sid": [7], "ra": [10.0], "dec": [5.0]})
+    _write_cat(tmp_path / "anchor", anchor)
+    _write_cat(tmp_path / "a", survey)
+    plan = build_anchor_plan(
+        _source("anchor", tmp_path / "anchor"),
+        [_source("a", tmp_path / "a", id_column="sid")],
+        sep_arcsec=1.0,
+        out_dir=str(tmp_path / "out"),
+    )
+    assert len(plan.out_columns) == len(set(plan.out_columns))
+    assert {"ra_a", "a_sep_arcsec_x", "ra_a_x", "a_sep_arcsec"} <= set(plan.out_columns)
+    ray_anchor.run_anchor_partition(plan, 0)
+    (written,) = (tmp_path / "out" / "dataset").rglob("*.parquet")
+    row = pl.read_parquet(written).row(0, named=True)
+    assert row["a_sep_arcsec_x"] == 2.0  # the anchor's own column
+    assert row["a_sep_arcsec"] == pytest.approx(0.0, abs=1e-6)  # the match
+    assert row["ra_a"] == 1.0 and row["ra_a_x"] == 10.0
+
+
+@pytest.mark.parametrize(
+    ("ids", "message"), [([1, 1], "0 null and 2 repeated"), ([1, None], "1 null and 0 repeated")]
+)
+def test_anchor_ids_must_be_unique_and_present(tmp_path: Path, ids, message) -> None:
+    from xmatcher import ray_anchor
+
+    anchor = pl.DataFrame({"id": ids, "ra": [10.0, 10.1], "dec": [5.0, 5.0]})
+    _write_cat(tmp_path / "anchor", anchor)
+    _write_cat(tmp_path / "a", pl.DataFrame({"sid": [7], "ra": [10.0], "dec": [5.0]}))
+    plan = build_anchor_plan(
+        _source("anchor", tmp_path / "anchor"),
+        [_source("a", tmp_path / "a", id_column="sid")],
+        sep_arcsec=1.0,
+        out_dir=str(tmp_path / "out"),
+    )
+    with pytest.raises(CrossMatchError, match=message):
+        ray_anchor.run_anchor_partition(plan, 0)
+
+
 def test_hats_aliases_resolve_without_network() -> None:
-    cm = CrossMatch()
+    resolver = CatalogueResolver()
     expected = {
         "gaia_hats": "gaia_dr3_hats",
         "gaia_lsdb": "gaia_lsdb_hats",
@@ -160,11 +322,11 @@ def test_hats_aliases_resolve_without_network() -> None:
         "ls_dr11": "legacy_dr11",
     }
     for alias, target in expected.items():
-        assert cm.resolve_name(alias) == target
-    source = cm.resolve_source("gaia_hats", {})
+        assert resolver.resolve_name(alias) == target
+    source = resolver.resolve_source("gaia_hats")
     assert source.access_method == "hats"
     assert source.access_identifier.startswith("https://vizcat.cds.unistra.fr/hats/gaia_dr3")
-    local = cm.resolve_source("gaia_lsdb", {})
+    local = resolver.resolve_source("gaia_lsdb")
     assert local.access_identifier == "https://data.lsdb.io/hats/gaia_dr3/gaia"
     assert local.id_column == "source_id"
 
@@ -172,7 +334,7 @@ def test_hats_aliases_resolve_without_network() -> None:
 def test_allwise_motion_fit_is_not_used_to_move_positions() -> None:
     # The AllWISE motion fit is not astrometry: propagating by it moved a
     # source by 1630" over 2010->2016 (Gaia-master pilot). It stays as data.
-    source = CrossMatch().resolve_source("allwise_hats", {})
+    source = CatalogueResolver().resolve_source("allwise_hats")
     assert source.pm_ra_column is None and source.pm_dec_column is None
     assert {"pmra", "pmdec"} <= set(source.default_columns or [])
 
@@ -180,13 +342,13 @@ def test_allwise_motion_fit_is_not_used_to_move_positions() -> None:
 def test_anchor_rejects_unsupported_matcher(survey_tree: Path) -> None:
     anchor = _source("anchor", survey_tree / "anchor")
     survey = _source("a", survey_tree / "a", id_column="sid")
-    with pytest.raises(CrossMatchError, match="matcher='sky'"):
+    with pytest.raises(CrossMatchError, match="match_method='angular-separation'"):
         build_anchor_plan(
             anchor,
             [survey],
             sep_arcsec=1.5,
             out_dir=str(survey_tree / "out"),
-            matcher="skyerr",
+            match_method="scaled-positional-errors",
         )
 
 
@@ -280,8 +442,8 @@ def mixed_order_trees(tmp_path: Path):
 
 
 def test_anchor_cones_are_per_partition_and_select_by_overlap(mixed_order_trees: Path) -> None:
-    from xmatcher.ray_anchor import _cell_radius_deg, anchor_cone_radius_deg
-    from xmatcher.ray_union import _pixel_center_deg
+    from xmatcher.ray_anchor import anchor_cone_radius_deg
+    from xmatcher.ray_union import _cell_radii_deg, _pixel_center_deg
 
     root = mixed_order_trees
     plan = build_anchor_plan(
@@ -307,11 +469,10 @@ def test_anchor_cones_are_per_partition_and_select_by_overlap(mixed_order_trees:
             for idx in cand[tag]:
                 sp = survey.partitions[idx]
                 s_ra, s_dec = _pixel_center_deg(sp.order, sp.pix)
-                # every selected survey cell overlaps the anchor partition's cone
-                # (cdshealpix's cone cover may add cells just beyond its edge)
-                assert _ang_deg(a_ra, a_dec, s_ra, s_dec) <= cone + 2.0 * _cell_radius_deg(
-                    sp.order, sp.pix
-                )
+                # every selected survey cell overlaps the anchor partition's cone,
+                # or the cells of an eighth of its radius that cover its edge
+                reach = 1.25 * cone + _cell_radii_deg([sp])[0]
+                assert _ang_deg(a_ra, a_dec, s_ra, s_dec) <= reach
         if part.order >= 3:
             # a deep anchor partition never reads the whole sky
             assert len(cand["s0"]) < len(plan.surveys[0].partitions)
@@ -333,15 +494,20 @@ def test_anchor_cone_scales_with_the_anchor_partition() -> None:
     assert abs(halo - 600.0 / 3600.0) < 1e-12
 
 
-def test_anchor_target_epoch_gets_a_motion_halo(survey_tree: Path) -> None:
+@pytest.mark.parametrize(("target", "limit"), [(None, 0.0), (2016.0, 300.0), (1950.0, 792.0)])
+def test_anchor_halo_covers_the_fastest_stars_over_the_baseline(
+    survey_tree: Path, target: float | None, limit: float
+) -> None:
+    """Barnard's star moves 10.4 arcsec a year: a Gaia anchor matched with
+    1950 plates holds it, and the run must not take it for a wrong unit."""
     anchor = _source(
         "anchor", survey_tree / "anchor", epoch=2016.0, pm_ra_column="pmra", pm_dec_column="pmdec"
     )
-    survey = _source("a", survey_tree / "a", id_column="sid", epoch=2016.0)
+    survey = _source("a", survey_tree / "a", id_column="sid", epoch=2000.0)
     plan = build_anchor_plan(
-        anchor, [survey], sep_arcsec=1.5, out_dir=str(survey_tree / "out"), target_epoch=2016.0
+        anchor, [survey], sep_arcsec=1.5, out_dir=str(survey_tree / "out"), target_epoch=target
     )
-    assert plan.delta_deg == pytest.approx(600.0 / 3600.0)
+    assert plan.delta_deg == pytest.approx(2.0 * limit / 3600.0)
 
 
 # --------------------------------------------------------------------------- #
@@ -465,7 +631,7 @@ def test_anchor_partition_subset_rejects_unknown_cells(survey_tree: Path) -> Non
 
 def test_anchor_partitions_need_the_anchor_engine() -> None:
     cm = CrossMatch()
-    with pytest.raises(CrossMatchError, match="only to engine='ray-anchor'"):
+    with pytest.raises(CrossMatchError, match="an option of engine='ray-anchor'"):
         cm.crossmatch_multi(
             ["a.parquet", "b.parquet", "c.parquet"],
             output_file="out.hats",
@@ -519,16 +685,15 @@ def test_cli_anchor_partitions_reach_the_engine(monkeypatch, tmp_path: Path) -> 
         == 0
     )
     assert (seen["read_threads"], seen["task_memory_scale"]) == (4, 1.5)
-    assert (
+    with pytest.raises(SystemExit) as exc:
         cli.main(
             ["match", "a.parquet", "b.parquet", "--engine", "fast", "--anchor-partitions", "2/69"]
         )
-        == 2
-    )
+    assert exc.value.code == 2
 
 
-def test_footer_row_count_sums_npix_directories(tmp_path: Path) -> None:
-    from xmatcher.ray_union import _footer_row_count
+def test_row_count_sums_npix_directories_and_names_an_unreadable_footer(tmp_path: Path) -> None:
+    from xmatcher.ray_union import _row_count
     from xmatcher.storage import LocalStorage
 
     part = tmp_path / "dataset" / "Norder=3" / "Dir=0" / "Npix=158"
@@ -536,17 +701,47 @@ def test_footer_row_count_sums_npix_directories(tmp_path: Path) -> None:
     pl.DataFrame({"a": [1, 2]}).write_parquet(part / "part0.parquet")
     pl.DataFrame({"a": [3, 4, 5]}).write_parquet(part / "part1.parquet")
     pl.DataFrame({"a": [9]}).write_parquet(part.parent / "Npix=159.parquet")
+    (part.parent / "Npix=160.parquet").write_bytes(b"not parquet")
     storage = LocalStorage(str(tmp_path))
-    assert _footer_row_count(storage, "dataset/Norder=3/Dir=0/Npix=158") == 5
-    assert _footer_row_count(storage, "dataset/Norder=3/Dir=0/Npix=159.parquet") == 1
-    assert _footer_row_count(storage, "dataset/Norder=3/Dir=0/missing.parquet") is None
+    assert _row_count(storage, "dataset/Norder=3/Dir=0/Npix=158") == 5
+    assert _row_count(storage, "dataset/Norder=3/Dir=0/Npix=159.parquet") == 1
+    for rel in (
+        "dataset/Norder=3/Dir=0/missing.parquet",
+        "dataset/Norder=3/Dir=0/Npix=160.parquet",
+    ):
+        with pytest.raises(CrossMatchError, match=rel):
+            _row_count(storage, rel)
+
+
+def test_partition_rows_come_from_footers_on_any_storage(tmp_path: Path) -> None:
+    """A non-local root's rows are its footers' counts, never a guessed size."""
+    from xmatcher.ray_union import PartitionPlan, _partition_rows, _prefetch_rows
+    from xmatcher.storage import LocalStorage, Storage
+
+    class Remote(Storage):
+        def __init__(self, root: Path) -> None:
+            self.root = f"vos:test/{root.name}"
+            self._local = LocalStorage(str(root))
+
+        def parquet_footers(self, rel: str):  # type: ignore[no-untyped-def]
+            return self._local.parquet_footers(rel)
+
+    for pix, n in ((1, 3), (2, 7)):
+        pl.DataFrame({"a": list(range(n))}).write_parquet(tmp_path / f"Npix={pix}.parquet")
+    storage = Remote(tmp_path)
+    parts = [PartitionPlan(order=0, pix=pix, rel=f"Npix={pix}.parquet") for pix in (1, 2)]
+    _prefetch_rows([(part, storage) for part in parts], threads=2)
+    assert [part.est_rows for part in parts] == [3, 7]
+    with pytest.raises(CrossMatchError, match="vos:test/.*Npix=3.parquet"):
+        _partition_rows(PartitionPlan(order=0, pix=3, rel="Npix=3.parquet"), storage)
 
 
 # --------------------------------------------------------------------------- #
 # task memory model, concurrent reads, no-op propagation
 # --------------------------------------------------------------------------- #
 def test_task_memory_estimate_tracks_the_largest_survey(mixed_order_trees: Path) -> None:
-    from xmatcher.ray_anchor import _TASK_BASE_BYTES, _task_memory_bytes
+    from xmatcher.ray_anchor import _task_memory_bytes
+    from xmatcher.ray_cluster import TASK_BASE_BYTES
 
     root = mixed_order_trees
     plan = build_anchor_plan(
@@ -559,7 +754,7 @@ def test_task_memory_estimate_tracks_the_largest_survey(mixed_order_trees: Path)
         out_dir=str(root / "out"),
     )
     assert len(plan.task_memory) == len(plan.anchor.partitions)
-    assert all(m > _TASK_BASE_BYTES for m in plan.task_memory)
+    assert all(m > TASK_BASE_BYTES for m in plan.task_memory)
     small = _task_memory_bytes(plan.anchor, 10, plan.surveys, [10, 10], None)
     big = _task_memory_bytes(plan.anchor, 10, plan.surveys, [10, 10_000_000], None)
     assert big - small > 10_000_000 * 24  # >= coordinates + id per survey row
@@ -569,17 +764,67 @@ def test_task_memory_estimate_tracks_the_largest_survey(mixed_order_trees: Path)
     assert moved > big
 
 
-def test_task_reservation_caps_and_disables() -> None:
+def test_task_reservation_scales_and_is_never_clamped() -> None:
+    """A reservation lowered to fit a node lets the task run out of memory:
+    it is reserved in full, and require_memory_fit refuses the run instead."""
     from xmatcher.ray_anchor import AnchorPlan, _task_reservation
 
     plan = AnchorPlan.__new__(AnchorPlan)
     plan.task_memory = [10 * 1024**3, 200 * 1024**3]
-    cap = 100 * 1024**3
-    assert _task_reservation(plan, 0, 1.0, cap) == 10 * 1024**3
-    assert _task_reservation(plan, 0, 1.5, cap) == 15 * 1024**3
-    assert _task_reservation(plan, 1, 1.0, cap) == cap
-    assert _task_reservation(plan, 0, 0.0, cap) == 0
-    assert _task_reservation(plan, 0, 1.0, 0) == 0
+    assert _task_reservation(plan, 0, 1.0) == 10 * 1024**3
+    assert _task_reservation(plan, 0, 1.5) == 15 * 1024**3
+    assert _task_reservation(plan, 1, 1.0) == 200 * 1024**3
+    assert _task_reservation(plan, 0, 0.0) == 0
+
+
+def _many_surveys(root: Path, n: int) -> tuple[CatalogueSource, list[CatalogueSource]]:
+    frame = pl.DataFrame({"ra": [10.0, 10.0001], "dec": [5.0, 5.0], "sid": [1, 2]})
+    _write_cat(root / "anchor", frame.rename({"sid": "id"}))
+    surveys = []
+    for i in range(n):
+        _write_cat(root / f"s{i}", frame)
+        surveys.append(_source(f"s{i}", root / f"s{i}", id_column="sid"))
+    return _source("anchor", root / "anchor"), surveys
+
+
+def test_anchor_row_guard_counts_one_survey_at_a_time(tmp_path: Path) -> None:
+    """Surveys are read one at a time, so ten 2-row surveys hold 2 + 2 rows at
+    once, not 2 + 20: a many-survey master is not refused at --task-rows."""
+    anchor, surveys = _many_surveys(tmp_path, 10)
+    plan = build_anchor_plan(
+        anchor, surveys, sep_arcsec=1.0, out_dir=str(tmp_path / "out"), task_rows=4
+    )
+    assert len(plan.candidates) == 1
+    with pytest.raises(CrossMatchError, match="holds ~4 rows at once"):
+        build_anchor_plan(
+            anchor, surveys, sep_arcsec=1.0, out_dir=str(tmp_path / "out"), task_rows=3
+        )
+
+
+def test_anchor_memory_guard_reads_the_column_types(tmp_path: Path) -> None:
+    """A wide schema needs far more than a fixed 96 bytes per row: the guard
+    compares the dtype estimate (without the process baseline) in GiB."""
+    from xmatcher.ray_cluster import TASK_BASE_BYTES
+
+    wide = pl.DataFrame(
+        {"ra": [10.0], "dec": [5.0], "sid": [1]} | {f"c{i}": [float(i)] for i in range(500)}
+    )
+    _write_cat(tmp_path / "anchor", wide.rename({"sid": "id"}))
+    _write_cat(tmp_path / "s", wide)
+    args = (_source("anchor", tmp_path / "anchor"), [_source("s", tmp_path / "s", id_column="sid")])
+    plan = build_anchor_plan(*args, sep_arcsec=1.0, out_dir=str(tmp_path / "out"))
+    data = plan.task_memory[0] - TASK_BASE_BYTES
+    assert data > 2 * 96 * 50  # far above 96 B/row for the rows held
+    build_anchor_plan(
+        *args, sep_arcsec=1.0, out_dir=str(tmp_path / "out"), chunk_memory_gib=data / 1024**3
+    )
+    with pytest.raises(CrossMatchError, match="from the column types"):
+        build_anchor_plan(
+            *args,
+            sep_arcsec=1.0,
+            out_dir=str(tmp_path / "out"),
+            chunk_memory_gib=0.999 * data / 1024**3,
+        )
 
 
 def test_concurrent_reads_match_serial_reads(mixed_order_trees: Path) -> None:
@@ -601,7 +846,7 @@ def test_concurrent_reads_match_serial_reads(mixed_order_trees: Path) -> None:
 
 
 def test_surveys_without_motion_skip_propagation(survey_tree: Path, monkeypatch) -> None:
-    from xmatcher import matchers
+    from xmatcher import alignment
     from xmatcher.ray_anchor import _read_frame
 
     anchor = _source(
@@ -612,13 +857,13 @@ def test_surveys_without_motion_skip_propagation(survey_tree: Path, monkeypatch)
         anchor, [survey], sep_arcsec=1.5, out_dir=str(survey_tree / "out"), target_epoch=2016.0
     )
     calls: list[str] = []
-    real = matchers._apply_proper_motion
+    real = alignment.align_to_epoch
 
-    def spy(left, right, left_src, *args, **kwargs):
-        calls.append(left_src.name)
-        return real(left, right, left_src, *args, **kwargs)
+    def spy(frame, src, *args, **kwargs):
+        calls.append(src.name)
+        return real(frame, src, *args, **kwargs)
 
-    monkeypatch.setattr(matchers, "_apply_proper_motion", spy)
+    monkeypatch.setattr(alignment, "align_to_epoch", spy)
     cat = plan.surveys[0]
     _read_frame(cat, list(range(len(cat.partitions))), plan, invalid={})
     assert calls == []  # no motion columns: nothing to propagate
@@ -626,9 +871,9 @@ def test_surveys_without_motion_skip_propagation(survey_tree: Path, monkeypatch)
     assert calls  # the anchor moves
 
 
-def test_prefetch_est_rows_reads_every_footer(mixed_order_trees: Path) -> None:
-    from xmatcher.ray_anchor import _prefetch_est_rows
-    from xmatcher.ray_union import _footer_row_count
+def test_prefetch_rows_reads_every_footer(mixed_order_trees: Path) -> None:
+    from xmatcher.ray_anchor import _prefetch_rows
+    from xmatcher.ray_union import _row_count
     from xmatcher.storage import open_storage
 
     plan = build_anchor_plan(
@@ -641,8 +886,7 @@ def test_prefetch_est_rows_reads_every_footer(mixed_order_trees: Path) -> None:
     storage = open_storage(survey.root)
     for part in survey.partitions:
         part.est_rows = None
-    _prefetch_est_rows([(p, storage) for p in survey.partitions], 100_000, threads=4)
-    assert [p.est_rows for p in survey.partitions] == [
-        _footer_row_count(storage, p.rel) for p in survey.partitions
-    ]
-    assert sum(p.est_rows for p in survey.partitions) == 3000
+    _prefetch_rows([(p, storage) for p in survey.partitions], threads=4)
+    counts = [_row_count(storage, p.rel) for p in survey.partitions]
+    assert [p.est_rows for p in survey.partitions] == counts
+    assert sum(counts) == 3000

@@ -1,9 +1,7 @@
 """Optional Ray-based distributed match engine.
 
 Requires ``ray`` (``pip install ray``).  When available, pixel-batch matching
-in the HEALPix zone engine is fanned out across Ray workers.  When Ray is
-unavailable, the engine falls back to the single-machine :func:`_zone_match`
-transparently.
+is fanned out across Ray workers.  Without Ray, ``engine="ray"`` is an error.
 
 Usage
 -----
@@ -26,23 +24,15 @@ import time
 import numpy as np
 
 from . import ray_cluster
-from .exceptions import CrossMatchError
-from .matchers import _first_occurrence_indices
+from .positions import _first_occurrence_indices
 
 logger = logging.getLogger(__name__)
 
 # Lazy-initialised Ray remote function (avoids import-time @ray.remote failure).
 _RAY_PIXEL_BATCH = None
-
-
-def ray_available() -> bool:
-    """Return ``True`` when Ray can be imported."""
-    try:
-        import ray  # noqa: F401
-
-        return True
-    except Exception:
-        return False
+#: Most left rows one pixel-batch task matches: a denser pixel is split into
+#: several tasks so it does not become the run's one long straggler.
+_MAX_BATCH_ROWS = 200_000
 
 
 def _get_ray_pixel_batch():
@@ -59,70 +49,56 @@ def _get_ray_pixel_batch():
 
     @ray.remote  # type: ignore[name-defined]
     def _ray_pixel_batch(
-        l_pix_int: int,
         indices_arr: np.ndarray,
-        l_xyz_ref,
-        r_xyz_refs: dict,
+        l_radec: np.ndarray,
+        r_radec_refs: dict,
         r_groups_ref: dict,
         spec,
-        chord_max: float,
+        radius_arcsec: float,
         expected: dict | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Process one left HEALPix pixel batch as a Ray task.
+        """Process one batch of left rows (one HEALPix pixel, or a slice of a
+        dense one) as a Ray task.
 
-        ``r_xyz_refs``/``r_groups_ref`` hold *only* this batch's neighbouring
+        ``r_radec_refs``/``r_groups_ref`` hold *only* this batch's neighbouring
         right pixels (the driver scopes them with a cone search), so a worker
         never materialises the whole right catalogue.  Builds one merged
         margin-cached torchsky index and queries it once, returning
         ``(left_idx, right_idx, seps)`` for this batch only.
         """
-        from .matchers import _chord_to_arcsec, _SkySearch
+        from .positions import _SkySearch
 
-        ray_cluster.check_worker(expected)
+        # One torch thread per Ray task; tasks parallelise across pixels.
+        ray_cluster.start_task(expected)
         empty = (
             np.array([], dtype=np.int64),
             np.array([], dtype=np.int64),
             np.array([], dtype=float),
         )
 
-        l_xyz = l_xyz_ref  # already numpy array via object store
-        batch_xyz = l_xyz[indices_arr]
-
         # Nested ObjectRefs are NOT resolved by Ray 2.x when passed inside a
         # dict argument — resolve this batch's neighbour buffers here.
         import ray  # noqa: PLC0415
 
-        margin_xyz_parts: list = []
+        margin_parts: list = []
         margin_global_parts: list = []
-        for rpix_int, ref in r_xyz_refs.items():
-            margin_xyz_parts.append(ray.get(ref))
+        for rpix_int, ref in r_radec_refs.items():
+            margin_parts.append(ray.get(ref))
             margin_global_parts.append(r_groups_ref[rpix_int])
 
-        if not margin_xyz_parts:
+        if not margin_parts:
             return empty
 
-        margin_xyz = np.vstack(margin_xyz_parts)
+        margin = np.vstack(margin_parts)
         margin_global = np.concatenate(margin_global_parts).astype(np.int64)
-
-        def radec(xyz: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-            ra = np.degrees(np.arctan2(xyz[:, 1], xyz[:, 0])) % 360.0
-            # atan2, not asin(z): asin loses precision near the poles.
-            dec = np.degrees(np.arctan2(xyz[:, 2], np.hypot(xyz[:, 0], xyz[:, 1])))
-            return ra, dec
-
-        # One torch thread per Ray task; tasks parallelise across pixels.
-        import torch  # noqa: PLC0415
-
-        torch.set_num_threads(1)
-        search = _SkySearch(*radec(margin_xyz))
-        local_l, local_r, seps = search.within(
-            *radec(batch_xyz), float(_chord_to_arcsec(chord_max))
-        )
+        batch = l_radec[indices_arr]
+        search = _SkySearch(margin[:, 0], margin[:, 1])
+        local_l, local_r, seps = search.within(batch[:, 0], batch[:, 1], radius_arcsec)
         if local_l.size == 0:
             return empty
         left_idx = indices_arr[local_l].astype(np.int64)
         right_idx = margin_global[local_r]
-        if spec.find == "best":
+        if spec.matches == "best":
             # Nearest per left row; exact ties go to the lowest global right row.
             order = np.lexsort((right_idx, seps, left_idx))
             first = np.ones(order.size, dtype=bool)
@@ -144,37 +120,13 @@ def ray_zone_match(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Ray-parallelised HEALPix pixel-batch zone match.
 
-    Supports all matchers (``sky``, ``skyerr``, ``skyellipse``, ``lr``, ``ml``,
-    ``xgb``, ``auf``, ``macauff``) and N-dimensional ``extra_distance_cols``.
-    Falls back to :func:`xmatcher.matchers._zone_match` when Ray is unavailable
-    (unless ``fallback_policy="error"``).
+    Supports all matchers (``angular-separation``, ``scaled-positional-errors``, ``error-ellipse``, ``likelihood-ratio``, ``ml``,
+    ``xgb``, ``auf``, ``macauff``) and N-dimensional ``extra_distance_columns``.
 
     Parameters are identical to :func:`xmatcher.matchers._local_match`.
     """
-    from .matchers import _zone_match
-
-    if not ray_available():
-        if spec.fallback_policy == "error":
-            raise CrossMatchError("engine='ray' requires Ray under fallback_policy='error'")
-        logger.info("Ray unavailable; using single-machine zone engine.")
-        return _zone_match(left, right, left_src, right_src, spec)
-
-    import ray
-
-    try:
-        session = ray_cluster.connect(ray, engine="ray")
-    except ray_cluster.RayInitError as exc:
-        # A named cluster that cannot be joined (unreachable, version
-        # mismatch, authentication) must not become a local run.
-        if exc.target.remote:
-            raise
-        if spec.fallback_policy == "error":
-            raise CrossMatchError(
-                "engine='ray' could not initialize Ray under fallback_policy='error'"
-            ) from exc
-        logger.warning("Ray init failed (%s); using single-machine zone engine.", exc)
-        return _zone_match(left, right, left_src, right_src, spec)
-
+    ray = ray_cluster.import_ray("ray")
+    session = ray_cluster.connect(ray, engine="ray")
     try:
         ray_cluster.preflight(ray, session, engine="ray")
         return _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec)
@@ -189,18 +141,19 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
     """Fan the pixel batches of :func:`ray_zone_match` out on a running Ray."""
     import math
 
+    from .hats_native import cone_cells
     from .matchers import (
-        _arcsec_to_chord,
-        _cone_search_pixels,
-        _local_match,
-        _pixellate,
+        _rank_nd_candidates,
+        _skyellipse_pair_filter,
+        _skyellipse_search_radius,
+        _skyerr_pair_filter,
+    )
+    from .positions import (
+        _MIN_RADIUS_ARCSEC,
         _pos_covariance,
         _pos_sigma_arcsec,
         _radec_to_xyz,
-        _rank_nd_candidates,
-        _skyellipse_pair_filter,
-        _skyellipse_search_chord_max,
-        _skyerr_pair_filter,
+        _search_radius,
     )
 
     empty = (np.array([], int), np.array([], int), np.array([], float))
@@ -217,66 +170,66 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
     require_finite_coordinates(l_ra, l_dec, label=f"catalogue '{left_src.name}'")
     require_finite_coordinates(r_ra, r_dec, label=f"catalogue '{right_src.name}'")
 
-    # Compute chord_max and radius_deg for the match before dispatching tasks.
+    # The search radius of the match, before dispatching tasks.
     cov_l = cov_r = None
     lsig = rsig = None
-    if spec.matcher in ("sky", "lr", "ml", "xgb", "auf", "macauff"):
-        radius_deg = spec.radius_arcsec / 3600.0
-        chord_max = _arcsec_to_chord(spec.radius_arcsec)
-    elif spec.matcher == "skyellipse":
+    if spec.match_method in (
+        "angular-separation",
+        "likelihood-ratio",
+        "ml",
+        "xgb",
+        "auf",
+        "macauff",
+    ):
+        radius = _search_radius(spec.radius_arcsec)
+    elif spec.match_method == "error-ellipse":
         cov_l = _pos_covariance(left, left_src)
         cov_r = _pos_covariance(right, right_src)
         if cov_l is None or cov_r is None:
             logger.warning(
                 "Matcher '%s' needs positional errors; none found.",
-                spec.matcher,
+                spec.match_method,
             )
             return empty
-        chord_max = _skyellipse_search_chord_max(cov_l, cov_r, spec.max_error, spec.radius_arcsec)
-        radius_deg = math.degrees(2.0 * math.asin(chord_max * 0.5)) if chord_max < 2.0 else 180.0
+        radius = _skyellipse_search_radius(
+            cov_l, cov_r, spec.max_normalized_offset, spec.radius_arcsec
+        )
     else:
         lsig = _pos_sigma_arcsec(left, left_src)
         rsig = _pos_sigma_arcsec(right, right_src)
         if lsig is None or rsig is None:
             logger.warning(
                 "Matcher '%s' needs positional errors; none found.",
-                spec.matcher,
+                spec.match_method,
             )
             return empty
-        search_radius = spec.max_error * (float(np.nanmax(lsig)) + float(np.nanmax(rsig)))
+        search_radius = spec.max_normalized_offset * (
+            float(np.nanmax(lsig)) + float(np.nanmax(rsig))
+        )
         if spec.radius_arcsec is not None:
             # Pre-query clamp: N-sigma may only narrow the hard radius ceiling.
             search_radius = min(search_radius, float(spec.radius_arcsec))
-        radius_deg = max(search_radius, 0.0) / 3600.0
-        chord_max = _arcsec_to_chord(max(search_radius, 0.0))
-    if radius_deg <= 0 or chord_max <= 0:
-        return empty
+        radius = _search_radius(max(search_radius, _MIN_RADIUS_ARCSEC))
 
-    try:
-        import cdshealpix as hp
+    from .healpix import healpix
 
-        DEPTH = 5  # nside = 2 ** DEPTH == 32
-        l_pix = _pixellate(hp, l_ra, l_dec, DEPTH, label=f"catalogue '{left_src.name}'")
-        r_pix = _pixellate(hp, r_ra, r_dec, DEPTH, label=f"catalogue '{right_src.name}'")
-    except ImportError as exc:
-        if spec.fallback_policy == "error":
-            raise CrossMatchError(
-                "engine='ray' requires optional cdshealpix under fallback_policy='error'"
-            ) from exc
-        logger.warning("cdshealpix unavailable; falling back to the in-memory fast engine.")
-        return _local_match(left, right, left_src, right_src, spec)
+    DEPTH = 5  # nside = 2 ** DEPTH == 32
+    l_pix = healpix(l_ra, l_dec, DEPTH, label=f"catalogue '{left_src.name}'")
+    r_pix = healpix(r_ra, r_dec, DEPTH, label=f"catalogue '{right_src.name}'")
 
     # Group left by pixel.
     l_sort_idx = np.argsort(l_pix, kind="stable")
     l_sorted_pix = l_pix[l_sort_idx]
     l_unique_indices = _first_occurrence_indices(l_sorted_pix)
-    l_unique_pix = l_sorted_pix[l_unique_indices]
-    l_splits = np.split(l_sort_idx, l_unique_indices[1:])
-    # Keep numpy arrays (not Python int lists) — a full-sky catalogue has
-    # millions of row indices and ``.tolist()`` triples their footprint.
-    l_by_pix: dict[int, np.ndarray] = {
-        int(k): v for k, v in zip(l_unique_pix, l_splits, strict=False)
-    }
+    # One batch per left pixel, a dense pixel split into slices of at most
+    # _MAX_BATCH_ROWS rows.  Keep numpy arrays (not Python int lists): a
+    # full-sky catalogue has millions of row indices and ``.tolist()`` triples
+    # their footprint.
+    batches = [
+        rows[start : start + _MAX_BATCH_ROWS]
+        for rows in np.split(l_sort_idx, l_unique_indices[1:])
+        for start in range(0, len(rows), _MAX_BATCH_ROWS)
+    ]
 
     # Group right by pixel.
     r_sort_idx = np.argsort(r_pix, kind="stable")
@@ -285,26 +238,26 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
     unique_pix = r_sorted_pix[r_unique_indices]
     r_splits = np.split(r_sort_idx, r_unique_indices[1:])
     r_groups = {int(k): v for k, v in zip(unique_pix, r_splits, strict=False)}
-    r_xyz_by_pix = {int(pix): _radec_to_xyz(r_ra[idx], r_dec[idx]) for pix, idx in r_groups.items()}
 
     # Place right-side pixel data in Ray's object store (zero-copy for workers).
-    r_xyz_refs: dict[int, ray.ObjectRef] = {}
-    for pix, xyz in r_xyz_by_pix.items():
-        r_xyz_refs[pix] = ray.put(xyz)
+    r_radec_refs: dict[int, ray.ObjectRef] = {
+        pix: ray.put(np.column_stack((r_ra[idx], r_dec[idx]))) for pix, idx in r_groups.items()
+    }
 
     # Put immutable data in object store.  Whenever a non-sky matcher or N-d
-    # extra_distance_cols is active, workers must hand back every candidate
+    # extra_distance_columns is active, workers must hand back every candidate
     # inside the spatial bound; the driver applies per-row / population scoring
     # and the best-per-primary reduction once the batch results are gathered.
-    need_all_candidates = spec.matcher != "sky" or bool(spec.extra_distance_cols)
-    task_spec = dataclasses.replace(spec, find="all") if need_all_candidates else spec
+    need_all_candidates = spec.match_method != "angular-separation" or bool(
+        spec.extra_distance_columns
+    )
+    task_spec = dataclasses.replace(spec, matches="all") if need_all_candidates else spec
     l_xyz = _radec_to_xyz(l_ra, l_dec)
-    l_xyz_ref = ray.put(l_xyz)
+    l_radec_ref = ray.put(np.column_stack((l_ra, l_dec)))
     spec_ref = ray_cluster.put(ray, task_spec, session=session, engine="ray", what="match spec")
-    chord_max_ref = ray.put(chord_max)
 
     # Scope every task's right-side inputs to the pixels inside its cone.
-    # Passing the full ``r_xyz_refs`` dict made each worker resolve and
+    # Passing the full ``r_radec_refs`` dict made each worker resolve and
     # materialise the ENTIRE right catalogue (O(P) object-store reads per
     # task, O(P^2) overall — and on a multi-node cluster the whole catalogue
     # over the network per task).  The cone radius is inflated by the exact
@@ -312,8 +265,7 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
     # pairs are never missed.
     pixel_batch_fn = _get_ray_pixel_batch()
 
-    def submit(batch: tuple[int, np.ndarray]):
-        l_pix_int, left_indices = batch
+    def submit(left_indices: np.ndarray):
         indices_arr = np.asarray(left_indices, dtype=np.int64)
         rep_i = int(indices_arr[indices_arr.shape[0] // 2])
         batch_xyz = l_xyz[indices_arr]
@@ -323,78 +275,83 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
                 2.0 * np.arcsin(np.clip(np.linalg.norm(batch_xyz - rep, axis=-1) * 0.5, 0.0, 1.0))
             )
         )
-        npix = _cone_search_pixels(
-            hp,
-            float(np.radians(l_ra[rep_i])),
-            float(np.radians(l_dec[rep_i])),
-            min(math.pi, float(np.radians(radius_deg)) + batch_spread_rad),
-            DEPTH,
+        # Two orders finer than the batches: a cone much smaller than a pixel
+        # then takes in few pixels it does not touch.
+        fine = cone_cells(
+            DEPTH + 2,
+            float(l_ra[rep_i]),
+            float(l_dec[rep_i]),
+            radius / 3600.0 + math.degrees(batch_spread_rad),
         )
-        task_refs = {int(p): r_xyz_refs[int(p)] for p in npix if int(p) in r_xyz_refs}
+        npix = np.unique(fine >> 4)
+        task_refs = {int(p): r_radec_refs[int(p)] for p in npix if int(p) in r_radec_refs}
         task_groups = {int(p): r_groups[int(p)] for p in npix if int(p) in r_groups}
         return pixel_batch_fn.remote(
-            l_pix_int,
             indices_arr,
-            l_xyz_ref,
+            l_radec_ref,
             task_refs,
             task_groups,
             spec_ref,
-            chord_max_ref,
+            radius,
             session.expected,
         )
 
-    total_batches = len(l_by_pix)
+    total_batches = len(batches)
     logger.info(
         "Running %d pixel batches on Ray workers (at most %d at once).",
         total_batches,
         session.settings.max_in_flight,
     )
-    results: list = []
+    # Non-empty results only, by column; a finished batch's tuple is not kept.
+    l_parts: list[np.ndarray] = []
+    r_parts: list[np.ndarray] = []
+    sep_parts: list[np.ndarray] = []
+    done = 0
     start_time = time.time()
     last_log = start_time
 
     def finished(_batch, result) -> None:
-        nonlocal last_log
-        results.append(result)
+        nonlocal last_log, done
+        done += 1
+        l_idx, r_idx, batch_seps = result
+        if l_idx.size:
+            l_parts.append(l_idx)
+            r_parts.append(r_idx)
+            sep_parts.append(batch_seps)
         now = time.time()
         # At most one progress line per second.
-        if len(results) == total_batches or now - last_log >= 1.0:
-            rate = len(results) / max(now - start_time, 1e-6)
+        if done == total_batches or now - last_log >= 1.0:
+            rate = done / max(now - start_time, 1e-6)
             logger.info(
                 "Ray progress: %d/%d batches (%.0f%%, %.1f/s, ETA %.0fs)",
-                len(results),
+                done,
                 total_batches,
-                100.0 * len(results) / total_batches,
+                100.0 * done / total_batches,
                 rate,
-                (total_batches - len(results)) / rate if rate > 0 else 0,
+                (total_batches - done) / rate if rate > 0 else 0,
             )
             last_log = now
 
     ray_cluster.run_bounded(
         ray,
-        list(l_by_pix.items()),
+        batches,
         submit,
         finished,
         settings=session.settings,
         label="engine='ray'",
         request_of=lambda _batch: {"CPU": 1.0},
-        target=session.target,
     )
-
-    # Concatenate per-pixel batch results.
-    l_parts, r_parts, sep_parts = [], [], []
-    for l_idx, r_idx, seps in results:
-        if l_idx.size == 0:
-            continue
-        l_parts.append(l_idx)
-        r_parts.append(r_idx)
-        sep_parts.append(seps)
 
     if not l_parts:
         return empty
+    # One column at a time, freeing its parts: the driver never holds two
+    # full copies of every column.
     left_idx = np.concatenate(l_parts)
+    l_parts.clear()
     right_idx = np.concatenate(r_parts)
+    r_parts.clear()
     seps = np.concatenate(sep_parts)
+    sep_parts.clear()
 
     # Sort deterministically by (left_idx, right_idx) to match _local_match order.
     order = np.lexsort((right_idx, left_idx))
@@ -402,7 +359,7 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
     right_idx = right_idx[order]
     seps = seps[order]
 
-    if spec.matcher == "skyellipse" and left_idx.size > 0:
+    if spec.match_method == "error-ellipse" and left_idx.size > 0:
         assert cov_l is not None and cov_r is not None
         left_idx, right_idx, seps = _skyellipse_pair_filter(
             left_idx,
@@ -414,12 +371,12 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
             r_dec,
             cov_l,
             cov_r,
-            spec.max_error,
-            find="all" if spec.extra_distance_cols else spec.find,
+            spec.max_normalized_offset,
+            matches="all" if spec.extra_distance_columns else spec.matches,
             radius_arcsec=spec.radius_arcsec,
         )
 
-    if spec.matcher == "skyerr" and left_idx.size > 0:
+    if spec.match_method == "scaled-positional-errors" and left_idx.size > 0:
         assert lsig is not None and rsig is not None
         left_idx, right_idx, seps = _skyerr_pair_filter(
             left_idx,
@@ -427,12 +384,12 @@ def _ray_zone_dispatch(ray, session, left, right, left_src, right_src, spec):
             seps,
             lsig,
             rsig,
-            spec.max_error,
-            find="all" if spec.extra_distance_cols else spec.find,
+            spec.max_normalized_offset,
+            matches="all" if spec.extra_distance_columns else spec.matches,
             radius_arcsec=spec.radius_arcsec,
         )
 
-    if spec.extra_distance_cols and spec.find == "best" and left_idx.size > 0:
+    if spec.extra_distance_columns and spec.matches == "best" and left_idx.size > 0:
         left_idx, right_idx, seps = _rank_nd_candidates(
             left_idx, right_idx, seps, l_ra, l_dec, r_ra, r_dec, left, right, spec
         )

@@ -44,3 +44,19 @@ def test_ci_release_job_attaches_the_checked_release_notes():
     workflow = (ROOT / ".github/workflows/ci.yml").read_text()
     template = notes.relative_to(ROOT).as_posix().replace("0.6.0", "${GITHUB_REF_NAME#v}")
     assert f'cp "{template}" dist/RELEASE_NOTES.md' in workflow
+
+
+def test_only_the_canonical_repository_publishes():
+    """A v* tag pushed to a fork must not create releases or try PyPI."""
+    import yaml
+
+    jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
+    publishing = [
+        job
+        for job in jobs.values()
+        if "release" in str(job.get("name", "")).lower()
+        or "pypi" in str(job.get("name", "")).lower()
+    ]
+    assert len(publishing) == 2
+    for job in publishing:
+        assert job["if"].startswith("github.repository == 'astroai/xmatcher' && "), job["name"]

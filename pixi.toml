@@ -8,8 +8,12 @@ platforms = [{ name = "osx-arm64-macos-14-0", platform = "osx-arm64", macos = "1
 lint = "ruff check ."
 format = "ruff format ."
 preflight-push = "ruff check . && ruff format --check . && mypy src/xmatcher tests scripts && python -m compileall -q src/xmatcher tests scripts"
-ci-local = { cmd = "python -m pytest -m 'not slow and not bench' -q --strict-markers", depends-on = ["preflight-push"] }
+ci-local = { cmd = "python -m pytest -m 'not slow and not bench' -q -rs --strict-markers", depends-on = ["preflight-push"] }
 install-git-hooks = "bash scripts/install-git-hooks.sh"
+# Correctness-checked engine timings (scripts/bench_engines.py --help); the
+# smoke run is the CI configuration.
+bench = "python scripts/bench_engines.py"
+bench-smoke = "python scripts/bench_engines.py --sizes 10k --engines fast,astropy --workloads identity,offset,crowded,scaled-positional-errors,wide,cli --n-warmup 1 --n-timed 3"
 test = "python -m pytest"
 
 [dependencies]
@@ -30,6 +34,10 @@ mypy = "*"
 # and on Linux pulls the multi-GB CUDA toolkit. cpu_generic, not cpu_mkl: MKL
 # would switch the environment from OpenBLAS.
 pytorch = { version = "2.14.*", build = "cpu_generic*" }
+# match_method="ml" (scikit-learn) and "xgb" (XGBoost) run on their real
+# classifiers in CI. The CPU build: the default resolves to CUDA on Linux.
+scikit-learn = "*"
+py-xgboost = { version = "*", build = "cpu*" }
 
 [pypi-dependencies]
 xmatcher = { path = ".", editable = true }
@@ -45,7 +53,7 @@ cdshealpix = "*"
 
 # xmatcher's matching and statistics engine. Its abi3 wheel does not link
 # libtorch, so it runs on the conda-forge PyTorch above.
-torchsky = ">=0.6.0"
+torchsky = ">=0.7.0"
 
 [activation.env]
 # Tests assert torchsky is importable instead of skipping its paths.

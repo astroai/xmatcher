@@ -12,13 +12,16 @@ from __future__ import annotations
 import importlib.util
 import math
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import polars as pl
 import pytest
 
-from xmatcher import hats_native, matchers, mirror, ray_union
+from xmatcher import hats_native, mirror, ray_union
 from xmatcher.exceptions import CrossMatchError
+from xmatcher.hats_properties import hats_dir
+from xmatcher.healpix import healpix29
 from xmatcher.sources import CatalogueSource
 
 HAVE_RAY = importlib.util.find_spec("ray") is not None
@@ -62,14 +65,14 @@ def _sep_arcsec(r1, r2) -> float:
 
 def _oracle_union3(
     a: pl.DataFrame, b: pl.DataFrame, c: pl.DataFrame, sep_arcsec: float
-) -> list[tuple[str, tuple[str, ...], float]]:
-    """Sequential 3-way full-outer union: row sets radiate from the
-    lowest-indexed catalogue present.
+) -> list[tuple[str, tuple[str, ...], tuple[float, float]]]:
+    """Sequential 3-way full-outer union: a row set sits at its member of the
+    lowest-indexed catalogue, and holds the separation of each other member
+    from there (``(sep_arcsec_2, sep_arcsec_3)``).
 
-    * A rows star outward: every combination of their B/C matches within
-      ``sep_arcsec`` (B-C pairs need not match each other: the set's edges
-      are the hub edges, ``sep`` = min over *used* edges).
-    * B rows that have NO A match star their own sets (``2`` / ``2+3``) —
+    * An A row takes a mate within ``sep_arcsec`` in both B and C where they
+      have one, in every combination (B-C pairs need not match each other).
+    * B rows that have NO A match lead their own sets (``2`` / ``2+3``) —
       a B row with an A match is folded into A's sets and never appears
       again, exactly the engine's chunk-ownership rule.
     * C rows with no match among the A rows or the *unfolded* B rows are
@@ -88,27 +91,27 @@ def _oracle_union3(
         return out
 
     nan = float("nan")
-    results: list[tuple[str, tuple[str, ...], float]] = []
+    results: list[tuple[str, tuple[str, ...], tuple[float, float]]] = []
     for ar in a_rows:
         bm = mates(ar, b_rows, sep_arcsec)
         cm = mates(ar, c_rows, sep_arcsec)
         if not bm and not cm:
-            results.append(("1", (ar["id"],), nan))
-        for bo, bs in bm:
-            results.append(("1+2", (ar["id"], bo["id"]), bs))
-        for co, cs in cm:
-            results.append(("1+3", (ar["id"], co["id"]), cs))
+            results.append(("1", (ar["id"],), (nan, nan)))
+        if not cm:
+            results += [("1+2", (ar["id"], bo["id"]), (bs, nan)) for bo, bs in bm]
+        if not bm:
+            results += [("1+3", (ar["id"], co["id"]), (nan, cs)) for co, cs in cm]
         for bo, bs in bm:
             for co, cs in cm:
-                results.append(("1+2+3", (ar["id"], bo["id"], co["id"]), min(bs, cs)))
+                results.append(("1+2+3", (ar["id"], bo["id"], co["id"]), (bs, cs)))
     for br in b_rows:
         if any(_sep_arcsec(ar, br) <= sep_arcsec for ar in a_rows):
             continue  # folded into A's sets
         cm = mates(br, c_rows, sep_arcsec)
         if not cm:
-            results.append(("2", (br["id"],), nan))
+            results.append(("2", (br["id"],), (nan, nan)))
         for co, cs in cm:
-            results.append(("2+3", (br["id"], co["id"]), cs))
+            results.append(("2+3", (br["id"], co["id"]), (nan, cs)))
     leading_b = [br for br in b_rows if not any(_sep_arcsec(ar, br) <= sep_arcsec for ar in a_rows)]
     for cr in c_rows:
         # A B row folded into an A set sits at the A position in the
@@ -117,26 +120,41 @@ def _oracle_union3(
             _sep_arcsec(br, cr) <= sep_arcsec for br in leading_b
         ):
             continue
-        results.append(("3", (cr["id"],), nan))
+        results.append(("3", (cr["id"],), (nan, nan)))
     return sorted(results)
 
 
-def _ray_rows3(df: pl.DataFrame) -> list[tuple[str, tuple[str, ...], float]]:
-    def canonical(row) -> tuple[str, tuple[str, ...], float]:
+def _row_seps(row: dict[str, Any]) -> tuple[float, float]:
+    """A row's separations in a union of three, null exactly where it has no
+    member of the catalogue or is led by it."""
+    members = row["_src_cats"].split("+")
+    seps = row["sep_arcsec_2"], row["sep_arcsec_3"]
+    assert [sep is not None for sep in seps] == [str(k) in members[1:] for k in (2, 3)]
+    second, third = (math.nan if sep is None else float(sep) for sep in seps)
+    return second, third
+
+
+def _row_sep(row: dict[str, Any]) -> float:
+    """A row's separation; an unmatched row has none (null)."""
+    sep = row["sep_arcsec"]
+    assert (sep is None) == ("+" not in row["_src_cats"])
+    return math.nan if sep is None else float(sep)
+
+
+def _ray_rows3(df: pl.DataFrame) -> list[tuple[str, tuple[str, ...], tuple[float, float]]]:
+    def canonical(row) -> tuple[str, tuple[str, ...], tuple[float, float]]:
         ids = tuple(v for v in (row.get("id"), row.get("id_2"), row.get("id_3")) if v is not None)
-        return (row["_src_cats"], ids, float(row["sep_arcsec"]))
+        return (row["_src_cats"], ids, _row_seps(row))
 
     return sorted(canonical(r) for r in df.to_dicts())
 
 
-def _assert_matches_oracle(got: list[tuple[str, tuple[str, ...], float]], want: list) -> None:
+def _assert_matches_oracle(got: list, want: list) -> None:
     assert len(got) == len(want), (len(got), len(want))
     for g, w in zip(got, want, strict=True):
         assert g[0] == w[0], (g, w)
         assert g[1] == w[1], (g, w)
-        assert (
-            (g[2] == w[2]) or (math.isnan(g[2]) and math.isnan(w[2])) or (abs(g[2] - w[2]) < 1e-2)
-        ), (g, w)
+        assert np.allclose(g[2], w[2], atol=1e-2, equal_nan=True), (g, w)
 
 
 @pytest.mark.parametrize("case", ["empty_hub", "empty_side", "all_empty"])
@@ -194,10 +212,9 @@ def test_union_plan_rejects_missing_partitions_for_nonempty_hats(tmp_path: Path)
         ray_union.build_union_plan(
             [source],
             sep_arcsec=2.0,
-            hats_threshold=100,
             task_rows=1000,
-            chunk_memory_gb=1.0,
-            max_tuples=100,
+            chunk_memory_gib=1.0,
+            max_combinations_per_source=100,
             out_dir=str(tmp_path / "never-started"),
         )
 
@@ -271,9 +288,7 @@ def test_ray_union_3catalogue_vs_oracle(tmp_path: Path) -> None:
     src_b = _tiled_catalogue(tmp_path / "b", "b", b, threshold=15)
     src_c = _tiled_catalogue(tmp_path / "c", "c", c, threshold=15)
     out = tmp_path / "out"
-    ray_union.ray_union_match(
-        [src_a, src_b, src_c], sep_arcsec=5.0, output_file=str(out), hats_threshold=15
-    )
+    ray_union.ray_union_match([src_a, src_b, src_c], sep_arcsec=5.0, output_file=str(out))
 
     plan = ray_union.last_plan()
     assert plan is not None
@@ -388,8 +403,7 @@ def test_ray_union_matches_brute_force_oracle(tmp_path: Path) -> None:
         [src_a, src_b],
         sep_arcsec=30.0,
         output_file=str(out),
-        hats_threshold=1_000_000,
-        max_tuples=100_000,
+        max_combinations_per_source=100_000,
     )
 
     df = _read_output(out)
@@ -398,7 +412,7 @@ def test_ray_union_matches_brute_force_oracle(tmp_path: Path) -> None:
 
     def canonical(row) -> tuple[str, tuple[str, ...], float]:
         ids = tuple(v for v in (row.get("id"), row.get("id_2")) if v is not None)
-        return (row["_src_cats"], ids, float(row["sep_arcsec"]))
+        return (row["_src_cats"], ids, _row_sep(row))
 
     ray_rows = sorted(canonical(r) for r in df.to_dicts())
     assert len(ray_rows) == len(oracle)
@@ -474,9 +488,7 @@ def test_far_partner_rows_survive_as_singles(tmp_path: Path) -> None:
     src_a = _catalogue(base / "a", "a", a)
     src_b = _catalogue(base / "b", "b", b)
     out = tmp_path / "out"
-    ray_union.ray_union_match(
-        [src_a, src_b], sep_arcsec=5.0, output_file=str(out), hats_threshold=1_000_000
-    )
+    ray_union.ray_union_match([src_a, src_b], sep_arcsec=5.0, output_file=str(out))
 
     pixels = hats_native.list_hats_pixels(out)
     total = sum(pl.read_parquet(p).height for _, _, p in pixels)
@@ -491,45 +503,93 @@ def test_far_partner_rows_survive_as_singles(tmp_path: Path) -> None:
     assert (df["_src_cats"] == "2").sum() == 12
 
 
-def test_cone_ranges_cover_parent_pixels_and_all_children() -> None:
-    """A cone_search parent (fully-inside subtree) must yield EVERY child at
-    the target depth, not just the first one (regression: sibling cells were
-    dropped, hiding partner partitions inside the cone)."""
-    order, pix, radius, depth = 11, 7, 3.0, 6
-    got = sorted(
-        (depth, p)
-        for lo, hi in ray_union._cone_ranges(order, pix, radius, depth)
-        for p in range(lo, hi)
+def test_union_names_columns_as_the_in_memory_union(tmp_path: Path) -> None:
+    """``id_2`` held the second catalogue's own ``id_2`` column or its ``id``,
+    whichever the file lists first."""
+    from xmatcher import CrossMatch
+
+    first = pl.DataFrame({"id": [1], "ra": [10.0], "dec": [0.0]})
+    second = pl.DataFrame({"id_2": ["own"], "id": [2], "ra": [10.0], "dec": [0.0]})
+    memory = CrossMatch().union_match([first, second], radius_arcsec=1.0, matches="all")
+    assert memory is not None
+    plan = ray_union.build_union_plan(
+        [
+            _pixeled_catalogue(tmp_path / name, name, frame, 1)
+            for name, frame in (("a", first), ("b", second))
+        ],
+        sep_arcsec=1.0,
+        task_rows=1000,
+        chunk_memory_gib=1.0,
+        max_combinations_per_source=1000,
+        out_dir=str(tmp_path / "out"),
     )
+    ray_union._run_chunk(plan, plan.chunks[0])
+    (chunk,) = (tmp_path / "out" / "chunks").glob("*.parquet")
+    names = ["id", "id_2", "id_2_2"]
+    assert pl.read_parquet(chunk).select(names).rows() == memory.select(names).rows()
+    assert memory.select(names).rows() == [(1, 2, "own")]
 
-    import cdshealpix  # noqa: PLC0415
-    from astropy import units as u  # noqa: PLC0415
-    from astropy.coordinates import Latitude, Longitude  # noqa: PLC0415
 
-    lon, lat = ray_union._pixel_center_deg(order, pix)
-    ipix, depths, _ = cdshealpix.cone_search(
-        Longitude(lon, unit="deg"), Latitude(lat, unit="deg"), radius * u.deg, depth
+def test_cone_ranges_hold_every_cell_a_cone_meets() -> None:
+    """``cdshealpix.cone_search`` left out cells a cone reaches only with a
+    corner: the partitions there were never read, and their matches lost."""
+    from xmatcher.healpix import healpix
+
+    rng = np.random.default_rng(1)
+    turn = np.linspace(0.0, 2.0 * np.pi, 720)
+    for _ in range(400):
+        order = int(rng.integers(0, 9))
+        part = ray_union.PartitionPlan(order, int(rng.integers(0, 12 * 4**order)), "")
+        depth = int(np.clip(order + rng.integers(-3, 4), 0, 10))
+        radius = ray_union._cell_radii_deg([part])[0] + 10 ** rng.uniform(-4, 3) / 3600.0
+        # Points all around the cone, on its edge and halfway to its centre.
+        lon, lat = np.radians(ray_union._pixel_center_deg(order, part.pix))
+        r = np.radians(radius) * np.array([[1.0 - 1e-9], [0.5]])
+        sin_dec = np.sin(lat) * np.cos(r) + np.cos(lat) * np.sin(r) * np.cos(turn)
+        ra = lon + np.arctan2(
+            np.sin(turn) * np.sin(r) * np.cos(lat), np.cos(r) - np.sin(lat) * sin_dec
+        )
+        cells = healpix(
+            np.degrees(ra).ravel() % 360.0, np.degrees(np.arcsin(sin_dec)).ravel(), depth
+        )
+        ranges = np.array(ray_union._cone_ranges(order, part.pix, radius, depth))
+        assert (ranges[1:, 0] > ranges[:-1, 1]).all()
+        interval = np.searchsorted(ranges[:, 0], cells, side="right") - 1
+        assert (interval >= 0).all() and (cells < ranges[interval, 1]).all()
+
+
+@pytest.mark.parametrize("engine", ["ray-union", "ray-anchor"])
+def test_pairs_across_a_cell_corner_are_found(tmp_path: Path, engine: str) -> None:
+    """The counterpart lies in a partition that meets the first one's at a corner."""
+    from dataclasses import replace
+
+    from xmatcher import ray_anchor
+
+    a = pl.DataFrame({"ra": [146.25000983], "dec": [-29.99991656], "id": [1]})
+    b = pl.DataFrame({"ra": [146.25001766], "dec": [-30.00003644], "id": [2]})
+    sources = [
+        replace(_pixeled_catalogue(tmp_path / name, name, frame, order), id_column="id")
+        for name, frame, order in (("a", a, 2), ("b", b, 4))
+    ]
+    out = str(tmp_path / "out")
+    if engine == "ray-anchor":
+        anchor_plan = ray_anchor.build_anchor_plan(
+            sources[0], sources[1:], sep_arcsec=2.0, out_dir=out
+        )
+        ray_anchor.run_anchor_partition(anchor_plan, 0)
+        (written,) = (tmp_path / "out").rglob("Npix=*.parquet")
+        assert pl.read_parquet(written).select("source_id", "id_b").rows() == [(1, 2)]
+        return
+    plan = ray_union.build_union_plan(
+        sources,
+        sep_arcsec=2.0,
+        task_rows=1000,
+        chunk_memory_gib=1.0,
+        max_combinations_per_source=1000,
+        out_dir=out,
     )
-    want = []
-    for ipx, d in zip(np.asarray(ipix).tolist(), np.asarray(depths).tolist(), strict=True):
-        dif = depth - int(d)
-        if dif <= 0:
-            want.append((depth, int(ipx)))
-        else:
-            base = int(ipx) << (2 * dif)
-            want.extend((depth, i) for i in range(base, base + (1 << (2 * dif))))
-    assert got == sorted(want)
-
-    # any sibling child of every parent must be present — the old bug kept
-    # only the first child of each fully-inside subtree
-    parents = {
-        int(ipx)
-        for ipx, d in zip(np.asarray(ipix).tolist(), np.asarray(depths).tolist(), strict=True)
-        if int(d) < depth
-    }
-    assert parents, "cone_search must return a fully-inside parent at this geometry"
-    for p in parents:
-        assert (depth, (p << 2) + 1) in got, (p, got)
+    rows = [ray_union._run_chunk(plan, chunk)["rows"] for chunk in plan.chunks]
+    assert (sum(rows), [ray_union._run_rest(plan, rest)["rows"] for rest in plan.rest]) == (1, [])
 
 
 def _tiled_catalogue(root: Path, name: str, df: pl.DataFrame, threshold: int) -> CatalogueSource:
@@ -542,7 +602,7 @@ def _tiled_catalogue(root: Path, name: str, df: pl.DataFrame, threshold: int) ->
 
 def test_rest_partition_rows_emitted_once(tmp_path: Path) -> None:
     """Regression: rows of a partition no earlier cone covers were emitted
-    TWICE (own centre chunk + rest task).  Fine tiling (hats_threshold=15)
+    TWICE (own centre chunk + rest task).  Fine input tiling (threshold=15)
     with a far-flung B cluster: the far partition is genuinely uncovered, and
     the covered near rows are identical twins of A rows (matched at 0")."""
     a = pl.DataFrame(
@@ -562,9 +622,7 @@ def test_rest_partition_rows_emitted_once(tmp_path: Path) -> None:
     src_a = _tiled_catalogue(tmp_path / "a", "a", a, threshold=15)
     src_b = _tiled_catalogue(tmp_path / "b", "b", b, threshold=15)
     out = tmp_path / "out"
-    ray_union.ray_union_match(
-        [src_a, src_b], sep_arcsec=5.0, output_file=str(out), hats_threshold=15
-    )
+    ray_union.ray_union_match([src_a, src_b], sep_arcsec=5.0, output_file=str(out))
 
     plan = ray_union.last_plan()
     assert plan is not None
@@ -579,7 +637,7 @@ def test_rest_partition_rows_emitted_once(tmp_path: Path) -> None:
 
     def canonical(row) -> tuple[str, tuple[str, ...], float]:
         ids = tuple(v for v in (row.get("id"), row.get("id_2")) if v is not None)
-        return (row["_src_cats"], ids, float(row["sep_arcsec"]))
+        return (row["_src_cats"], ids, _row_sep(row))
 
     ray_rows = sorted(canonical(r) for r in df.to_dicts())
     assert len(ray_rows) == len(oracle), (len(ray_rows), len(oracle))
@@ -609,7 +667,7 @@ def test_block_combos_gates_rows_with_lower_indexed_mate() -> None:
     (regression: the canonical filter only dropped combos *selecting* a
     lower partner, so a mated B row still emitted its {B, C} sets and
     participated twice; the sequential oracle emits one '1+2+3' row)."""
-    chord = matchers._arcsec_to_chord(5.0)
+    radius = 5.0
     centre_ra = np.array([0.0])
     centre_dec = np.array([0.0005])  # 1.8" from the lower-indexed mate
     cat_sel, seps, srcs, _ = ray_union._block_combos(
@@ -620,13 +678,13 @@ def test_block_combos_gates_rows_with_lower_indexed_mate() -> None:
             (np.array([0.0]), np.array([0.0])),  # catalogue 1 (LOWER)
             (np.array([0.0010]), np.array([0.0])),  # catalogue 3 (higher)
         ],
-        chord,
-        max_tuples=10_000,
+        radius,
+        max_combinations_per_source=10_000,
         centre_label=2,
         cat_labels=[1, 3],
         centre_cat=1,
     )
-    assert len(seps) == 0, f"mated row must be skipped entirely, got {srcs}"
+    assert srcs == [], f"mated row must be skipped entirely, got {srcs}"
     # sanity: same row with NO lower mate keeps its {2,3} set + single handling
     cat_sel2, seps2, srcs2, _ = ray_union._block_combos(
         centre_ra,
@@ -636,55 +694,57 @@ def test_block_combos_gates_rows_with_lower_indexed_mate() -> None:
             (np.array([], dtype=float), np.array([], dtype=float)),  # no A row
             (np.array([0.0010]), np.array([0.0])),
         ],
-        chord,
-        max_tuples=10_000,
+        radius,
+        max_combinations_per_source=10_000,
         centre_label=2,
         cat_labels=[1, 3],
         centre_cat=1,
     )
-    assert len(seps2) == 1 and srcs2 == ["2+3"], (seps2, srcs2)
+    assert srcs2 == ["2+3"]
+    assert np.isnan(seps2[0]).all()  # no mate in catalogue 1
+    assert seps2[1] == pytest.approx([np.hypot(1.8, 3.6)], abs=1e-3)
 
 
 def test_max_tuples_cap_full_product_under_cap_and_sep_cut() -> None:
-    """max_tuples truncation: (1) products below the cap must emit EVERY
-    combo (regression: a per-partner pow-root cap dropped 28 of 51 valid
-    combos at max_tuples=10_000); (2) above the cap, the cut is by
+    """max_combinations_per_source truncation: (1) products below the cap must emit EVERY
+    combo (a per-partner pow-root cap dropped valid
+    combos at max_combinations_per_source=10_000); (2) above the cap, the cut is by
     separation, not pool index."""
     n = 40
     ra = (0.00002 * np.arange(n)).round(9)  # 0.072" spacing, 2.9" span
     dec = np.zeros(n)
-    chord = matchers._arcsec_to_chord(5.0)
+    radius = 5.0
     centre = (np.zeros(1), np.zeros(1))
 
-    # product = 41 <= cap: every combo, in pool-index order, no singles
+    # product = 40 <= cap: every combo, in pool-index order, no singles
     cat_sel, seps, srcs, _ = ray_union._block_combos(
         centre[0],
         centre[1],
         np.array([0], dtype=np.int64),
         [(ra, dec), (np.array([], dtype=float), np.array([], dtype=float))],
-        chord,
-        max_tuples=10_000,
+        radius,
+        max_combinations_per_source=10_000,
         centre_label=1,
         cat_labels=[2, 3],
     )
-    assert len(seps) == n, (len(seps), n)
+    assert len(seps[0]) == n
     assert all(s == "1+2" for s in srcs)
-    assert np.allclose(seps, np.sort(seps))  # index order == sep order here
+    assert np.allclose(seps[0], np.sort(seps[0]))  # index order == sep order here
 
-    # product = 41 > cap 10: exactly the ten CLOSEST combos survive
+    # product = 40 > cap 10: exactly the ten CLOSEST combos survive
     cat_sel, seps, srcs, _ = ray_union._block_combos(
         centre[0],
         centre[1],
         np.array([0], dtype=np.int64),
         [(ra, dec), (np.array([], dtype=float), np.array([], dtype=float))],
-        chord,
-        max_tuples=10,
+        radius,
+        max_combinations_per_source=10,
         centre_label=1,
         cat_labels=[2, 3],
     )
-    assert len(seps) == 10, seps
+    assert len(seps[0]) == 10
     expected = 0.00002 * np.arange(10) * 3600.0  # includes the exact zero-distance match
-    assert np.allclose(np.sort(seps), expected, atol=0.01), (np.sort(seps), expected)
+    np.testing.assert_allclose(np.sort(seps[0]), expected, atol=0.01)
 
     with pytest.raises(CrossMatchError, match="would omit 30 eligible source"):
         ray_union._block_combos(
@@ -692,8 +752,8 @@ def test_max_tuples_cap_full_product_under_cap_and_sep_cut() -> None:
             centre[1],
             np.array([0], dtype=np.int64),
             [(ra, dec)],
-            chord,
-            max_tuples=10,
+            radius,
+            max_combinations_per_source=10,
             centre_label=1,
             cat_labels=[2],
             block_label="test chunk",
@@ -735,6 +795,7 @@ def test_driver_progress_state_and_run_log(tmp_path: Path) -> None:
     out = tmp_path / "driver.hats"
     msgs: list[str] = []
     cm = CrossMatch()
+    assert a.path is not None and b.path is not None
     cm.union_match(
         [a.path, b.path],
         output_file=out,
@@ -759,6 +820,95 @@ def test_driver_progress_state_and_run_log(tmp_path: Path) -> None:
 
     joined = _read_output(out)
     assert {c for c in ("ra", "dec", "m", "n", "_src_cats", "sep_arcsec")} <= set(joined.columns)
+
+    # Every task's telemetry is kept, keyed like its chunk file.
+    plan = ray_union.last_plan()
+    assert plan is not None
+    keys = {c.key for c in plan.chunks} | {r.key for r in plan.rest}
+    assert set(state["task_stats"]) == keys
+    for stats in state["task_stats"].values():
+        assert stats["seconds"] >= 0 and stats["peak_rss_gib"] > 0
+        assert "centre_rows" in stats and "pool_rows" in stats
+
+    # The end-of-run QA summary counts rows by membership.
+    by_sources = joined["_src_cats"].value_counts().iter_rows()
+    assert state["qa"]["rows_by_sources"] == dict(sorted(by_sources))
+    assert state["qa"]["matched_rows"] == 2
+    assert state["qa"]["ambiguous_centre_rows"] == 0
+    # the pipeline's done event carries it too (the driver wrapper logs its own)
+    assert [e["qa"] for e in events if e["event"] == "done" and "qa" in e] == [state["qa"]]
+
+
+def test_union_counts_centre_rows_with_several_mates(tmp_path: Path) -> None:
+    """A centre row with two candidate mates in one catalogue leads two row
+    sets: the chunk reports it as ambiguous."""
+    sources = [
+        _pixeled_catalogue(tmp_path / "a", "a", pl.DataFrame({"ra": [10.0], "dec": [0.0]}), 6),
+        _pixeled_catalogue(
+            tmp_path / "b",
+            "b",
+            pl.DataFrame({"ra": [10.0, 10.0 + 0.5 / 3600], "dec": [0.0, 0.0]}),
+            6,
+        ),
+    ]
+    plan = ray_union.build_union_plan(
+        sources,
+        sep_arcsec=1.0,
+        task_rows=100,
+        chunk_memory_gib=1.0,
+        max_combinations_per_source=10,
+        out_dir=str(tmp_path / "out"),
+    )
+    result = ray_union._run_chunk(plan, plan.chunks[0])
+    assert result["rows"] == 2
+    assert result["stats"]["ambiguous_centre_rows"] == 1
+
+
+def test_union_tasks_run_one_per_worker_process(monkeypatch) -> None:
+    """A fresh worker per task returns the pools' memory and makes the peak
+    RSS in task_stats the task's own; each task checks its worker and limits
+    its threads first."""
+    from xmatcher import ray_cluster
+
+    chunk_fn = ray_union._chunk_task_factory()
+    rest_fn = ray_union._rest_task_factory()
+    assert chunk_fn._default_options["max_calls"] == 1
+    assert rest_fn._default_options["max_calls"] == 1
+    calls: list[object] = []
+    monkeypatch.setattr(ray_cluster, "start_task", lambda expected: calls.append(expected))
+    monkeypatch.setattr(ray_union, "_run_chunk", lambda plan, chunk: {"key": "c", "rows": 1})
+    monkeypatch.setattr(ray_union, "_run_rest", lambda plan, rest: {"key": "r", "rows": 0})
+    result = chunk_fn._function(None, None, {"python": "3.13"})
+    assert result["stats"]["seconds"] >= 0 and result["stats"]["peak_rss_gib"] > 0
+    assert rest_fn._function(None, None, None)["key"] == "r"
+    assert calls == [{"python": "3.13"}, None]
+
+
+def test_union_joins_the_cluster_before_it_plans(tmp_path: Path, monkeypatch) -> None:
+    """A cluster that cannot be joined is reported before the planner reads
+    every partition footer."""
+    from xmatcher import ray_cluster
+
+    source = _catalogue(tmp_path / "a", "a", pl.DataFrame({"ra": [1.0], "dec": [2.0]}))
+    planned: list[bool] = []
+    monkeypatch.setattr(ray_union, "build_union_plan", lambda *a, **k: planned.append(True))
+
+    def refuse(ray, *, engine, settings=None):
+        raise ray_cluster.RayInitError("cluster stopped", target=ray_cluster.LOCAL)
+
+    monkeypatch.setattr(ray_cluster, "connect", refuse)
+    with pytest.raises(CrossMatchError, match="cluster stopped"):
+        ray_union.ray_union_match([source, source], sep_arcsec=1.0, output_file=str(tmp_path / "o"))
+    assert planned == []
+
+
+def test_union_without_ray_names_the_extra(tmp_path: Path, monkeypatch) -> None:
+    import sys
+
+    source = _catalogue(tmp_path / "a", "a", pl.DataFrame({"ra": [1.0], "dec": [2.0]}))
+    monkeypatch.setitem(sys.modules, "ray", None)
+    with pytest.raises(CrossMatchError, match=r"needs Ray: install xmatcher with the 'ray' extra"):
+        ray_union.ray_union_match([source, source], sep_arcsec=1.0, output_file=str(tmp_path / "o"))
 
 
 # --------------------------------------------------------------------------- #
@@ -863,8 +1013,7 @@ def test_union_mixed_orders_oracle(tmp_path: Path) -> None:
         [src_a, src_b, src_c],
         sep_arcsec=60.0,
         output_file=str(out),
-        hats_threshold=1_000_000,
-        max_tuples=100_000,
+        max_combinations_per_source=100_000,
     )
     df = _read_output(out)
     _assert_matches_oracle(_ray_rows3(df), _oracle_union3(a, b, c, 60.0))
@@ -920,8 +1069,7 @@ def test_union_ring_input_converted(tmp_path: Path) -> None:
         [src_a, src_b],
         sep_arcsec=60.0,
         output_file=str(out),
-        hats_threshold=1_000_000,
-        max_tuples=100_000,
+        max_combinations_per_source=100_000,
     )
 
     df = _read_output(out)
@@ -929,7 +1077,7 @@ def test_union_ring_input_converted(tmp_path: Path) -> None:
 
     def canonical(row) -> tuple[str, tuple[str, ...], float]:
         ids = tuple(v for v in (row.get("id"), row.get("id_2")) if v is not None)
-        return (row["_src_cats"], ids, float(row["sep_arcsec"]))
+        return (row["_src_cats"], ids, _row_sep(row))
 
     ray_rows = sorted(canonical(r) for r in df.to_dicts())
     assert len(ray_rows) == len(oracle)
@@ -968,8 +1116,7 @@ def test_ray_init_without_address_starts_private_local_cluster(tmp_path: Path, m
             [a, b],
             sep_arcsec=60.0,
             output_file=str(out),
-            hats_threshold=1_000_000,
-            max_tuples=100_000,
+            max_combinations_per_source=100_000,
         )
         assert [call["address"] for call in calls] == ["local"]
         result = _read_output(out)
@@ -984,17 +1131,17 @@ def test_ray_init_without_address_starts_private_local_cluster(tmp_path: Path, m
 # --------------------------------------------------------------------------- #
 def test_hats_dir_follows_hats_convention() -> None:
     """`Dir=` must be ``(pix // 10000) * 10000`` — the value ``hats`` derives."""
-    assert ray_union._hats_dir(0) == 0
-    assert ray_union._hats_dir(9_999) == 0
-    assert ray_union._hats_dir(10_000) == 10_000
-    assert ray_union._hats_dir(12_345) == 10_000
-    assert ray_union._hats_dir(1_234_567) == 1_230_000
+    assert hats_dir(0) == 0
+    assert hats_dir(9_999) == 0
+    assert hats_dir(10_000) == 10_000
+    assert hats_dir(12_345) == 10_000
+    assert hats_dir(1_234_567) == 1_230_000
 
     pytest.importorskip("hats")
     from hats.pixel_math import HealpixPixel
 
     for pix in (0, 9_999, 10_000, 12_345, 1_234_567):
-        assert ray_union._hats_dir(pix) == HealpixPixel(0, pix).dir, pix
+        assert hats_dir(pix) == HealpixPixel(0, pix).dir, pix
 
 
 def _deep_pixel_catalogue(root: Path, name: str, df: pl.DataFrame, order: int) -> CatalogueSource:
@@ -1069,8 +1216,7 @@ def test_union_output_dir_convention_for_deep_pixels(tmp_path: Path) -> None:
         [src_a, src_b],
         sep_arcsec=5.0,
         output_file=str(out),
-        hats_threshold=1_000_000,
-        max_tuples=1_000,
+        max_combinations_per_source=1_000,
     )
 
     files = sorted(out.rglob("Npix=*.parquet"))
@@ -1092,12 +1238,12 @@ def test_union_output_dir_convention_for_deep_pixels(tmp_path: Path) -> None:
     assert hats.read_hats(out).get_healpix_pixels(), "output must be readable"
 
 
-@pytest.mark.parametrize("matcher", ["skyerr", "skyellipse"])
-def test_ray_union_skyerr_and_skyellipse(tmp_path: Path, matcher: str) -> None:
-    """ray_union_match with matcher='skyerr' and 'skyellipse' filters pairs by
+@pytest.mark.parametrize("match_method", ["scaled-positional-errors", "error-ellipse"])
+def test_ray_union_skyerr_and_skyellipse(tmp_path: Path, match_method: str) -> None:
+    """ray_union_match with match_method='scaled-positional-errors' and 'error-ellipse' filters pairs by
     per-row N-sigma / 2-D Mahalanobis distance."""
-    # Row 0: 0.45" apart with ~1.0" errors -> matches under max_error=1.0
-    # Row 1: 0.80" apart with tiny 0.05" errors -> rejected under max_error=1.0
+    # Row 0: 0.45" apart with ~1.0" errors -> matches under max_normalized_offset=1.0
+    # Row 1: 0.80" apart with tiny 0.05" errors -> rejected under max_normalized_offset=1.0
     a = pl.DataFrame(
         {
             "id": ["a0", "a1"],
@@ -1118,15 +1264,15 @@ def test_ray_union_skyerr_and_skyellipse(tmp_path: Path, matcher: str) -> None:
             "corr": [0.0, 0.0],
         }
     )
-    src_a = dataclasses_replace_err(_catalogue(tmp_path / f"a_{matcher}", "a", a))
-    src_b = dataclasses_replace_err(_catalogue(tmp_path / f"b_{matcher}", "b", b))
-    out = tmp_path / f"out_{matcher}.hats"
+    src_a = dataclasses_replace_err(_catalogue(tmp_path / f"a_{match_method}", "a", a))
+    src_b = dataclasses_replace_err(_catalogue(tmp_path / f"b_{match_method}", "b", b))
+    out = tmp_path / f"out_{match_method}.hats"
     ray_union.ray_union_match(
         [src_a, src_b],
         sep_arcsec=2.0,
         output_file=str(out),
-        matcher=matcher,
-        max_error=1.0,
+        match_method=match_method,
+        max_normalized_offset=1.0,
     )
     df = _read_output(out)
     # a0+b0 matched ("1+2"), a1 ("1") and b1 ("2") stayed unmatched singletons
@@ -1145,9 +1291,9 @@ def dataclasses_replace_err(src: CatalogueSource) -> CatalogueSource:
     )
 
 
-def test_ray_union_target_epoch_and_pm_prior(tmp_path: Path) -> None:
-    """ray_union_match propagates proper motion to target_epoch and inflates
-    errors with pm_prior when a catalogue has epoch but no PM columns."""
+def test_ray_union_matches_at_the_target_epoch(tmp_path: Path) -> None:
+    """A source moves to target_epoch with its proper motion; a catalogue at
+    that epoch without proper motions stays where it is."""
     from dataclasses import replace
 
     # Source moves +100 mas/yr in RA over 16 years (2000 -> 2016) = +1.6 arcsec.
@@ -1187,11 +1333,21 @@ def test_ray_union_target_epoch_and_pm_prior(tmp_path: Path) -> None:
         sep_arcsec=0.5,
         output_file=str(out),
         target_epoch=2016.0,
-        pm_prior=True,
     )
     df = _read_output(out)
     assert df.height == 1
     assert df["_src_cats"][0] == "1+2"
+    # The catalogue keeps its position; the row's is the one it was matched at.
+    assert df["ra"].to_list() == [10.0]
+    assert df["_union_ra"][0] == pytest.approx(10.0 + 1.6 / 3600.0, abs=1e-8)
+    assert "hats_coordinate_epoch=J2016.0" in (out / "hats.properties").read_text()
+    assert not [column for column in df.columns if column.startswith("_xmatcher")]
+    # The planner measured the move on the cluster and kept it per partition.
+    plan = ray_union.last_plan()
+    assert plan is not None
+    moved = plan.catalogues[0].partitions[0].motion_deg * 3600.0
+    assert moved == pytest.approx(1.6, rel=1e-3)
+    assert plan.catalogues[1].partitions[0].motion_deg == 0.0  # no proper motion
 
 
 def test_resume_invalidates_changed_input_and_preserves_existing_ray(tmp_path):
@@ -1234,65 +1390,145 @@ def test_resume_rejects_missing_or_corrupt_fingerprint(tmp_path):
 # output-size guard: a dense field must fail with advice, not OOM the worker
 # --------------------------------------------------------------------------- #
 def test_block_combos_stops_before_a_dense_expansion(monkeypatch) -> None:
-    """Two pools of 40 coincident rows expand to 40 * 41 * 41 = 67k row sets.
+    """Two pools of 40 coincident rows expand to 40 * 40 * 40 = 64k row sets.
 
-    The budget is checked per row before any combination is materialised, so
-    the error names the block and the knobs that would fix it.
+    The budget is checked per row before any combination is materialised.
     """
     ra = np.linspace(10.0, 10.0 + 1e-4, 40)
     dec = np.zeros(40)
-    chord = 2 * math.sin(math.radians(2.0 / 3600.0) / 2)
-    with pytest.raises(CrossMatchError) as excinfo:
+    with pytest.raises(ray_union.BlockOverflow, match="chunk c0-00000 rows 0-40"):
         ray_union._block_combos(
             ra,
             dec,
             np.arange(40, dtype=np.int64),
             [(ra.copy(), dec.copy()), (ra.copy(), dec.copy())],
-            chord,
+            2.0,
             10_000,
             centre_label=1,
             cat_labels=(2, 3),
             max_block_rows=1_000,
             block_label="chunk c0-00000 rows 0-40",
         )
-    message = str(excinfo.value)
-    assert "chunk c0-00000 rows 0-40" in message
-    assert "--chunk-memory-gb" in message
-    assert "lower --max-tuples" in message
 
 
-def test_dense_union_fails_at_run_time_with_the_memory_knob(tmp_path: Path) -> None:
-    """A plan that passes the pool guard still stops when output explodes."""
+def _dense_pair(tmp_path: Path) -> list[CatalogueSource]:
     step = 0.1 / 3600.0  # 0.1 arcsec grid: every row has ~50 mates inside 2"
     rows = [(10.0 + (i % 10) * step, 5.0 + (i // 10) * step) for i in range(50)]
-    left = _catalogue(
-        tmp_path / "left",
-        "left",
-        pl.DataFrame(
-            {"ra": [r[0] for r in rows], "dec": [r[1] for r in rows], "id": list(range(50))}
+    ra = [r[0] for r in rows]
+    dec = [r[1] for r in rows]
+    return [
+        _catalogue(
+            tmp_path / "left", "left", pl.DataFrame({"ra": ra, "dec": dec, "id": range(50)})
         ),
-    )
-    right = _catalogue(
-        tmp_path / "right",
-        "right",
-        pl.DataFrame(
-            {"ra": [r[0] for r in rows], "dec": [r[1] for r in rows], "id2": list(range(50))}
+        _catalogue(
+            tmp_path / "right", "right", pl.DataFrame({"ra": ra, "dec": dec, "id2": range(50)})
         ),
-    )
-    with pytest.raises(CrossMatchError) as excinfo:
-        ray_union.ray_union_match(
-            [left, right],
+    ]
+
+
+def test_dense_block_is_split_to_fit_the_task_estimate(tmp_path: Path, monkeypatch) -> None:
+    """A dense field expands a block far past its inputs.  The block is split
+    until its output fits the allowance the task's memory estimate holds, and
+    the rows are those of one unsplit block, in the same order."""
+    sources = _dense_pair(tmp_path)
+
+    def run(out: Path) -> pl.DataFrame:
+        plan = ray_union.build_union_plan(
+            sources,
             sep_arcsec=2.0,
-            output_file=str(tmp_path / "out.hats"),
-            # The pool is ~100 rows (well under this budget); the 50x50 row
-            # sets per hub row are not, so the run-time guard must stop them.
-            chunk_memory_gb=1e-5,
             task_rows=10_000,
-            hats_threshold=10_000,
+            chunk_memory_gib=1.0,
+            max_combinations_per_source=100,
+            out_dir=str(out),
         )
-    message = str(excinfo.value)
-    assert "--chunk-memory-gb" in message
-    assert "output rows" in message
+        (chunk,) = [c for c in plan.chunks if c.center == 0]
+        ray_union._run_chunk(plan, chunk)
+        return pl.read_parquet(out / "chunks" / f"{chunk.key}.parquet")
+
+    sizes: list[int] = []
+    real = ray_union._block_combos
+
+    def recorded(centre_ra, *args, **kwargs):
+        sizes.append(len(centre_ra))
+        return real(centre_ra, *args, **kwargs)
+
+    monkeypatch.setattr(ray_union, "_block_combos", recorded)
+    split = run(tmp_path / "split")
+    # 50 centre rows emit one set per mate: far over a 50 * 4 + 100 budget
+    assert split.height > ray_union._block_rows(50, 100)
+    assert sizes[0] == 50 and min(sizes) < 50
+    monkeypatch.setattr(ray_union, "_BLOCK_ROWS_PER_CENTRE", 1000)
+    sizes.clear()
+    whole = run(tmp_path / "whole")
+    assert sizes == [50]
+    assert split.equals(whole)
+
+
+def test_union_refuses_a_budget_below_one_output_block(tmp_path: Path) -> None:
+    """Each task's estimate includes one output block, so a budget that
+    cannot hold it is refused while planning, before any task runs."""
+    with pytest.raises(CrossMatchError, match="--chunk-memory-gib"):
+        ray_union.build_union_plan(
+            _dense_pair(tmp_path),
+            sep_arcsec=2.0,
+            task_rows=10_000,
+            chunk_memory_gib=1e-5,
+            max_combinations_per_source=10_000,
+            out_dir=str(tmp_path / "out"),
+        )
+
+
+def test_union_reserves_each_tasks_own_estimate(tmp_path: Path, monkeypatch) -> None:
+    """Every task reserves the worker baseline plus its own data estimate
+    (not a flat --chunk-memory-gib), and a task no worker can hold stops the
+    run before anything is submitted."""
+    from xmatcher import ray_cluster
+
+    rng = np.random.default_rng(3)
+    big = pl.DataFrame({"ra": rng.uniform(10, 10.5, 300), "dec": rng.uniform(5, 5.5, 300)})
+    small = pl.DataFrame({"ra": [200.0], "dec": [-40.0]})
+    sources = [
+        _tiled_catalogue(tmp_path / "a", "a", pl.concat([big, small]), threshold=200),
+        _tiled_catalogue(tmp_path / "b", "b", big, threshold=200),
+    ]
+    seen: dict[str, float] = {}
+
+    def capture(ray, items, submit, on_result, *, request_of, **kwargs):
+        for item in items:
+            seen[item[1].key] = request_of(item)["memory"]
+        raise RuntimeError("captured")
+
+    monkeypatch.setattr(ray_cluster, "run_bounded", capture)
+    with pytest.raises(RuntimeError, match="captured"):
+        ray_union.ray_union_match(sources, sep_arcsec=1.0, output_file=str(tmp_path / "o1"))
+    plan = ray_union.last_plan()
+    assert plan is not None
+    planned: list[Any] = [*plan.chunks, *plan.rest]
+    tasks = {t.key: t for t in planned}
+    assert seen == {
+        k: float(ray_cluster.TASK_BASE_BYTES + t.memory_bytes) for k, t in tasks.items()
+    }
+    assert len(set(seen.values())) > 1  # sized per task
+
+    full = dict(seen)
+    for name, scale in (("o2", 0.5), ("o3", 0.0)):
+        seen.clear()
+        with pytest.raises(RuntimeError, match="captured"):
+            ray_union.ray_union_match(
+                sources,
+                sep_arcsec=1.0,
+                output_file=str(tmp_path / name),
+                task_memory_scale=scale,
+            )
+        assert seen == {key: int(memory * scale) for key, memory in full.items()}
+
+    monkeypatch.setattr(ray_cluster, "largest_worker_memory", lambda ray: 1024**3)
+    seen.clear()
+    with pytest.raises(
+        CrossMatchError, match=r"reserves 2\.\d GiB of memory, more than any running worker"
+    ):
+        ray_union.ray_union_match(sources, sep_arcsec=1.0, output_file=str(tmp_path / "o2"))
+    assert seen == {}
 
 
 def test_ray_union_output_is_a_strictly_valid_hats_catalogue(tmp_path: Path) -> None:
@@ -1322,20 +1558,14 @@ def test_ray_union_output_is_a_strictly_valid_hats_catalogue(tmp_path: Path) -> 
         ),
     )
     out = tmp_path / "union.hats"
-    ray_union.ray_union_match([a, b], sep_arcsec=1.0, output_file=str(out), hats_threshold=50)
+    ray_union.ray_union_match([a, b], sep_arcsec=1.0, output_file=str(out))
 
     assert is_valid_catalog(out, strict=True)
     rows = hats.read_hats(out).catalog_info.total_rows
     union = _read_output(out)
     assert rows == union.height
     assert union["_healpix_29"].null_count() == 0
-    expected_index = matchers._pixellate(
-        ray_union._cdshealpix(),
-        union["_union_ra"].to_numpy(),
-        union["_union_dec"].to_numpy(),
-        29,
-        label="expected union routing",
-    )
+    expected_index = healpix29(union["_union_ra"].to_numpy(), union["_union_dec"].to_numpy())
     np.testing.assert_array_equal(union["_healpix_29"].to_numpy(), expected_index)
     assert "hats_col_healpix=_healpix_29" in (out / "hats.properties").read_text()
     assert pds.parquet_dataset(str(out / "dataset" / "_metadata")).count_rows() == rows
@@ -1364,8 +1594,10 @@ def test_ray_union_reads_coordinate_names_from_hats_properties(tmp_path: Path) -
     assert sorted(union["_src_cats"].to_list()) == ["1", "1+2", "2"]
 
 
-@pytest.mark.parametrize("matcher", ["skyerr", "skyellipse"])
-def test_ray_union_error_matchers_never_exceed_the_radius(tmp_path: Path, matcher: str) -> None:
+@pytest.mark.parametrize("match_method", ["scaled-positional-errors", "error-ellipse"])
+def test_ray_union_error_matchers_never_exceed_the_radius(
+    tmp_path: Path, match_method: str
+) -> None:
     """sep_arcsec is the hard ceiling, as in the serial engines: 10" errors do
     not merge a pair 5" apart at a 1" radius."""
     row = {"id": ["a0"], "ra": [10.0], "dec": [0.0], "rae": [10.0], "dee": [10.0], "corr": [0.0]}
@@ -1375,7 +1607,11 @@ def test_ray_union_error_matchers_never_exceed_the_radius(tmp_path: Path, matche
     src_b = dataclasses_replace_err(_catalogue(tmp_path / "b", "b", b))
     out = tmp_path / "out.hats"
     ray_union.ray_union_match(
-        [src_a, src_b], sep_arcsec=1.0, output_file=str(out), matcher=matcher, max_error=3.0
+        [src_a, src_b],
+        sep_arcsec=1.0,
+        output_file=str(out),
+        match_method=match_method,
+        max_normalized_offset=3.0,
     )
     assert sorted(_read_output(out)["_src_cats"].to_list()) == ["1", "2"]
 
@@ -1390,6 +1626,10 @@ def test_ray_union_skyellipse_merges_a_close_pair_across_the_pole(tmp_path: Path
     src_b = dataclasses_replace_err(_catalogue(tmp_path / "b", "b", b))
     out = tmp_path / "out.hats"
     ray_union.ray_union_match(
-        [src_a, src_b], sep_arcsec=5.0, output_file=str(out), matcher="skyellipse", max_error=1.5
+        [src_a, src_b],
+        sep_arcsec=5.0,
+        output_file=str(out),
+        match_method="error-ellipse",
+        max_normalized_offset=1.5,
     )
     assert _read_output(out)["_src_cats"].to_list() == ["1+2"]

@@ -4,16 +4,15 @@ Shared by the three Ray engines (``ray``, ``ray-union``, ``ray-anchor``) and
 the HATS-native Ray path:
 
 * **Where** (:func:`resolve_target`): ``RAY_ADDRESS`` when set (inside a Ray
-  job Ray sets it), else the CANFAR cluster that canfar-lab manages, reached
-  through Ray Client at ``ray://<head ip>:10001``: the head from
-  ``CANFAR_RAY_JOBS_ADDRESS`` or from the active cluster's
-  ``~/.canfar/lab/ray/clusters/<name>/head.json``.  With neither, a private
-  cluster on this machine.  An address that cannot be joined is an error:
-  a distributed run never quietly becomes a local one.
+  job Ray sets it), else a private cluster on this machine.  An address that
+  cannot be joined is an error: a distributed run never quietly becomes a
+  local one.
 * **Token** (:func:`use_ray_token`): the token file is passed to Ray
-  explicitly (``RAY_AUTH_TOKEN_PATH``, default ``~/.ray/auth_token``), and a
+  explicitly (``RAY_AUTH_TOKEN_PATH``, default ``~/.ray/auth_token``) while
+  it connects, and the driver's environment is restored afterwards; a
   missing or refused token, or another Ray or Python on the cluster, is
-  reported as such.
+  reported as such.  :func:`check_target` makes the checks that need no
+  Ray connection, so a caller can run them before long preparatory work.
 * **Software** (:func:`compose_runtime_env`): the driver's own ``xmatcher``
   package ships to every node as a Ray ``py_modules`` package, uploaded
   through Ray itself, so no node needs a shared filesystem for xmatcher's
@@ -28,12 +27,20 @@ the HATS-native Ray path:
 * **Load** (:func:`run_bounded`): at most ``XMATCHER_RAY_MAX_IN_FLIGHT``
   tasks are submitted and unfinished at once, so an autoscaling cluster never
   sees more demand than that; when no task finishes for
-  ``XMATCHER_RAY_STALL_SECONDS`` a diagnostic says why.  Nothing is
-  cancelled: long tasks are legitimate.
+  ``XMATCHER_RAY_STALL_SECONDS`` a diagnostic says why.  A stall cancels
+  nothing (long tasks are legitimate); a failure of the driver loop (a task
+  error, an interrupt) cancels the tasks still pending.
+* **Memory** (:func:`require_memory_fit`): a task's memory reservation is
+  its own estimate.  One that this machine cannot hold stops the run before
+  any task is submitted; on a remote cluster, which may still start bigger
+  workers, it is a warning.
+* **Workers** (:func:`start_task`): every task checks its worker's software
+  and limits PyTorch to the one CPU the task reserves.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib
 import importlib.metadata
@@ -41,34 +48,26 @@ import importlib.util
 import json
 import logging
 import os
-import re
 import socket
 import sys
 import time
 import uuid
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 from .exceptions import CrossMatchError
 
 logger = logging.getLogger(__name__)
 
-#: Ray Client server port; ``ray start --head`` listens there by default.
-RAY_CLIENT_PORT = 10001
 DEFAULT_MAX_IN_FLIGHT = 64
 DEFAULT_STALL_SECONDS = 900.0
 MAX_IN_FLIGHT_ENV = "XMATCHER_RAY_MAX_IN_FLIGHT"
 STALL_SECONDS_ENV = "XMATCHER_RAY_STALL_SECONDS"
 RUNTIME_ENV_ENV = "XMATCHER_RAY_RUNTIME_ENV"
-#: Same variable and default as CANFAR Studio's head lookup.
-_HEARTBEAT_TIMEOUT_ENV = "RAY_MANAGER_HEARTBEAT_TIMEOUT_SECONDS"
-_DEFAULT_HEARTBEAT_TIMEOUT_S = 120.0
-_CLUSTER_NAME_RE = re.compile(r"^[a-z][a-z0-9]{0,19}$")
-#: canfar-lab workers advertise this fraction of a pool's RAM as Ray memory.
-_POOL_HEAP_FRACTION = 0.65
+#: Memory a Ray task reserves for its worker process, besides its data.
+TASK_BASE_BYTES = 2 * 1024**3
 _GIB = 1024**3
 #: How long one ``ray.wait`` blocks before the loop checks for a stall.
 _WAIT_S = 5.0
@@ -189,13 +188,9 @@ class ClusterTarget:
     """The cluster a run joins (``address`` is what ``ray.init`` gets)."""
 
     address: str
-    #: ``RAY_ADDRESS``, ``CANFAR_RAY_JOBS_ADDRESS``, ``head.json``, ``local``
-    #: or ``caller`` (Ray was already initialised by the caller).
+    #: ``RAY_ADDRESS``, ``local`` or ``caller`` (Ray was already initialised
+    #: by the caller).
     source: str
-    #: The CANFAR cluster's name, when known.
-    cluster: str | None = None
-    #: The ``head.json`` or Jobs URL the address came from.
-    origin: str | None = None
 
     @property
     def remote(self) -> bool:
@@ -212,109 +207,17 @@ class ClusterTarget:
             return "the Ray cluster the caller initialised"
         if not self.remote:
             return "a local Ray cluster"
-        if self.source == "head.json":
-            return f"the CANFAR Ray cluster '{self.cluster}' at {self.address} (from {self.origin})"
-        if self.source == "CANFAR_RAY_JOBS_ADDRESS":
-            return f"the Ray cluster at {self.address} (CANFAR_RAY_JOBS_ADDRESS={self.origin})"
         return f"the Ray cluster at {self.source}={self.address}"
 
 
 LOCAL = ClusterTarget("local", "local")
 
 
-def canfar_ray_home() -> Path:
-    """canfar-lab's per-user Ray state, ``~/.canfar/lab/ray``."""
-    return Path.home() / ".canfar" / "lab" / "ray"
-
-
 def resolve_target(environ: Mapping[str, str] | None = None) -> ClusterTarget:
-    """The cluster to join: ``RAY_ADDRESS``, then CANFAR, then a local one."""
+    """The cluster to join: ``RAY_ADDRESS``, else a private one on this machine."""
     env = os.environ if environ is None else environ
     address = env.get("RAY_ADDRESS", "").strip()
-    if address:
-        return ClusterTarget(address, "RAY_ADDRESS")
-    jobs = env.get("CANFAR_RAY_JOBS_ADDRESS", "").strip()
-    if jobs:
-        return ClusterTarget(
-            _client_address_from_jobs_url(jobs),
-            "CANFAR_RAY_JOBS_ADDRESS",
-            cluster=_active_cluster_name(),
-            origin=jobs,
-        )
-    return _target_from_head_record(env)
-
-
-def _client_address(host: str) -> str:
-    return f"ray://[{host}]:{RAY_CLIENT_PORT}" if ":" in host else f"ray://{host}:{RAY_CLIENT_PORT}"
-
-
-def _client_address_from_jobs_url(url: str) -> str:
-    """``http://<head ip>:8265`` -> ``ray://<head ip>:10001``."""
-    parts = urlsplit(url if "://" in url else f"http://{url}")
-    if parts.scheme != "http" or not parts.hostname:
-        raise CrossMatchError(
-            f"CANFAR_RAY_JOBS_ADDRESS={url} is not the head pod's Jobs address "
-            "(http://<head ip>:8265). Ray Client needs the head pod itself, not a session "
-            "ingress: unset CANFAR_RAY_JOBS_ADDRESS to use the active cluster's head.json, "
-            f"or set RAY_ADDRESS=ray://<head ip>:{RAY_CLIENT_PORT}."
-        )
-    return _client_address(parts.hostname)
-
-
-def _active_cluster_name() -> str | None:
-    try:
-        name = (canfar_ray_home() / "active").read_text(encoding="utf-8").strip()
-    except OSError:
-        return None
-    return name if _CLUSTER_NAME_RE.match(name) else None
-
-
-def _target_from_head_record(env: Mapping[str, str]) -> ClusterTarget:
-    """The active CANFAR cluster's head, or :data:`LOCAL` when there is none."""
-    pointer = canfar_ray_home() / "active"
-    try:
-        name = pointer.read_text(encoding="utf-8").strip()
-    except FileNotFoundError:
-        return LOCAL
-    except OSError as exc:
-        raise CrossMatchError(f"Cannot read {pointer}: {exc}") from exc
-    local_hint = "or set RAY_ADDRESS=local to run on a private cluster on this machine"
-    if not _CLUSTER_NAME_RE.match(name):
-        raise CrossMatchError(
-            f"{pointer} names no valid Ray cluster ({name!r}). Run `canfar lab cluster "
-            f"start`, {local_hint}."
-        )
-    cluster_dir = canfar_ray_home() / "clusters" / name
-    record_path = cluster_dir / "head.json"
-    try:
-        record = json.loads(record_path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        raise CrossMatchError(
-            f"The CANFAR Ray cluster '{name}' is not running: {record_path} is missing. "
-            f"Start it with `canfar lab cluster start`, {local_hint}."
-        ) from None
-    except (OSError, ValueError) as exc:
-        raise CrossMatchError(f"Cannot read {record_path}: {exc}") from exc
-    ip = str(record.get("ip") or "").strip() if isinstance(record, dict) else ""
-    if not ip:
-        raise CrossMatchError(
-            f"{record_path} records no head IP; restart the cluster with `canfar lab cluster "
-            f"start`, {local_hint}."
-        )
-    heartbeat = cluster_dir / "manager-heartbeat"
-    limit = _positive_float(env, _HEARTBEAT_TIMEOUT_ENV, _DEFAULT_HEARTBEAT_TIMEOUT_S)
-    try:
-        age = time.time() - heartbeat.stat().st_mtime
-    except FileNotFoundError:
-        age = 0.0  # a manager that does not beat yet: let Ray decide
-    if age > limit:
-        raise CrossMatchError(
-            f"The CANFAR Ray cluster '{name}' looks stopped: its manager last touched "
-            f"{heartbeat} {age:.0f} s ago (limit {limit:.0f} s, "
-            f"{_HEARTBEAT_TIMEOUT_ENV}). Check `canfar lab cluster status`, restart it with "
-            f"`canfar lab cluster start`, {local_hint}."
-        )
-    return ClusterTarget(_client_address(ip), "head.json", cluster=name, origin=str(record_path))
+    return ClusterTarget(address, "RAY_ADDRESS") if address else LOCAL
 
 
 # --------------------------------------------------------------------------- #
@@ -333,17 +236,19 @@ def _reset_ray_token_cache() -> None:
     raylet.AuthenticationTokenLoader.instance().reset_cache()
 
 
+def _sends_token(target: ClusterTarget) -> bool:
+    return target.remote and os.environ.get("RAY_AUTH_MODE", "").strip().lower() != "disabled"
+
+
 def use_ray_token(target: ClusterTarget) -> Path | None:
-    """Point Ray at the token for ``target``; return the token file (``None``: none used).
+    """The token file Ray must send to ``target`` (``None``: no file is needed).
 
     Ray sends a token to every cluster unless ``RAY_AUTH_MODE=disabled``:
-    ``RAY_AUTH_TOKEN`` when set, else the file named here explicitly.  A
-    missing token is reported before connecting, with where it was looked for.
+    ``RAY_AUTH_TOKEN`` when set, else the file named here.  A missing token
+    is reported before connecting, with where it was looked for.  Nothing is
+    changed: :func:`connect` points Ray at the file only while it connects.
     """
-    if not target.remote or os.environ.get("RAY_AUTH_MODE", "").strip().lower() == "disabled":
-        return None
-    if os.environ.get("RAY_AUTH_TOKEN", "").strip():
-        _reset_ray_token_cache()
+    if not _sends_token(target) or os.environ.get("RAY_AUTH_TOKEN", "").strip():
         return None
     path = ray_token_path()
     try:
@@ -353,14 +258,93 @@ def use_ray_token(target: ClusterTarget) -> Path | None:
     if not token:
         raise CrossMatchError(
             f"{target.describe()} needs a Ray token, and this session has none: {path} is "
-            "missing or empty and RAY_AUTH_TOKEN is not set. A canfar-lab cluster's manager "
-            "creates ~/.ray/auth_token on /arc when it starts; from another home, copy it "
-            "there or point RAY_AUTH_TOKEN_PATH at it. For a cluster without token auth, set "
-            "RAY_AUTH_MODE=disabled."
+            "missing or empty and RAY_AUTH_TOKEN is not set. Copy the token the cluster "
+            "started with there, or point RAY_AUTH_TOKEN_PATH at it. For a cluster without "
+            "token auth, set RAY_AUTH_MODE=disabled."
         )
-    os.environ["RAY_AUTH_TOKEN_PATH"] = str(path)
-    _reset_ray_token_cache()
     return path
+
+
+_TOKEN_PATH_ENV = "RAY_AUTH_TOKEN_PATH"
+
+
+@contextlib.contextmanager
+def _token_environment(target: ClusterTarget, token: Path | None) -> Iterator[None]:
+    """Point Ray at ``token`` while it connects to ``target``, then restore the environment.
+
+    Ray reads the token once, when it connects, and keeps it; leaving
+    ``RAY_AUTH_TOKEN_PATH`` set would hand this session's token to any later
+    Ray the process starts.
+    """
+    if not _sends_token(target):
+        yield
+        return
+    previous = os.environ.get(_TOKEN_PATH_ENV)
+    if token is not None:
+        os.environ[_TOKEN_PATH_ENV] = str(token)
+    _reset_ray_token_cache()
+    try:
+        yield
+    finally:
+        if token is not None:
+            if previous is None:
+                os.environ.pop(_TOKEN_PATH_ENV, None)
+            else:
+                os.environ[_TOKEN_PATH_ENV] = previous
+
+
+def import_ray(engine: str) -> Any:
+    """The ``ray`` module, or an error that names the extra providing it."""
+    try:
+        return importlib.import_module("ray")
+    except ImportError as exc:
+        raise CrossMatchError(
+            f"engine='{engine}' needs Ray: install xmatcher with the 'ray' extra "
+            f"(pip install 'xmatcher[ray]') ({exc})."
+        ) from exc
+
+
+#: Seconds a cluster's head has to accept a connection.
+_ANSWER_S = 10.0
+
+
+def _require_answer(target: ClusterTarget, engine: str) -> None:
+    """Raise when nothing listens at a ``host:port`` address.
+
+    ``ray.init`` retries such an address for many minutes.  Ray Client
+    (``ray://``) gives up by itself, and ``auto`` names no host.
+    """
+    host, _, port = target.address.rpartition(":")
+    if not target.remote or target.client or not (host and port.isdigit()):
+        return
+    try:
+        socket.create_connection((host.strip("[]"), int(port)), timeout=_ANSWER_S).close()
+    except (OSError, OverflowError) as exc:
+        raise RayInitError(
+            f"engine='{engine}': nothing answers at {target.describe()} ({exc}). Start the "
+            "cluster or correct RAY_ADDRESS; RAY_ADDRESS=local runs on a private cluster on "
+            "this machine.",
+            target=target,
+        ) from exc
+
+
+def _checked_target(engine: str) -> tuple[ClusterTarget, Path | None]:
+    target = resolve_target()
+    token = use_ray_token(target)
+    _require_answer(target, engine)
+    return target, token
+
+
+def check_target(engine: str) -> ClusterTarget:
+    """The checks :func:`connect` makes before it connects, without connecting.
+
+    Ray must be importable, the cluster :func:`resolve_target` names must
+    look alive and answer, and its token must exist.  A caller with long
+    preparatory work (mirroring inputs, planning) runs this first, so these
+    problems are reported before that work rather than after it.
+    """
+    import_ray(engine)
+    return _checked_target(engine)[0]
 
 
 def _is_auth_failure(exc: BaseException) -> bool:
@@ -389,23 +373,22 @@ def _explain_init_failure(
         return (
             f"engine='{engine}': {where} refused this session's Ray token (from {sent}). It "
             "must be the token the cluster started with (the cluster owner's "
-            "~/.ray/auth_token). If the token changed after the cluster started, restart it: "
-            f"`canfar lab cluster stop -y && canfar lab cluster start`. ({text[:300]})"
+            "~/.ray/auth_token); if that changed since, restart the cluster. "
+            f"({text[:300]})"
         )
     if "version mismatch" in text.lower():
         return (
             f"engine='{engine}': {where} runs another Ray or Python than this session "
             f"(Ray {_ray_version()}, Python {_python_minor()}). Run the driver with the "
-            "cluster's Ray and Python minor (the CANFAR cluster pins ray[default]==2.61.0 on "
-            f"Python 3.13). ({text[:400]})"
+            f"cluster's versions of both. ({text[:400]})"
         )
     if not target.remote:
         return f"engine='{engine}' could not start {where}: {text}"
     hint = ""
     if target.client:
         hint = (
-            " Is the cluster running (`canfar lab cluster status`), and can this session reach "
-            f"port {RAY_CLIENT_PORT} of the head? Under Ray Client the head runs this run's "
+            " Is the cluster running, and can this session reach that port of its head (Ray "
+            "Client listens on 10001 by default)? Under Ray Client the head runs this run's "
             "Ray side, so a runtime_env from XMATCHER_RAY_RUNTIME_ENV must also work there."
         )
     return f"engine='{engine}' could not join {where}: {text}.{hint}"
@@ -590,6 +573,32 @@ def check_worker(expected: Mapping[str, Any] | None) -> None:
     _CHECKED.add(key)
 
 
+def peak_rss_gib() -> float:
+    """Peak resident set size of this process, GiB (``ru_maxrss``).
+
+    Under Ray each xmatcher task runs in a fresh worker process
+    (``max_calls=1``), so this is the task's own peak.
+    """
+    import resource  # noqa: PLC0415 - POSIX only, like the supported platforms
+
+    peak = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    # Linux reports KiB, macOS bytes.
+    return round(peak / (_GIB if sys.platform == "darwin" else 1024**2), 3)
+
+
+def start_task(expected: Mapping[str, Any] | None) -> None:
+    """First call of every xmatcher Ray task: check the worker, limit its threads.
+
+    Each task reserves one CPU, so PyTorch (torchsky's matching and epoch
+    propagation) gets one thread; its default, one per core, would make the
+    tasks Ray packs onto a node compete for every core.
+    """
+    check_worker(expected)
+    import torch  # noqa: PLC0415 - a dependency of torchsky
+
+    torch.set_num_threads(1)
+
+
 # --------------------------------------------------------------------------- #
 # joining
 # --------------------------------------------------------------------------- #
@@ -616,8 +625,7 @@ def connect(ray: Any, *, engine: str, settings: RaySettings | None = None) -> Ra
     settings = settings or RaySettings.from_env()
     if ray.is_initialized():
         return RaySession(ClusterTarget("", "caller"), settings, owns=False)
-    target = resolve_target()
-    token = use_ray_token(target)
+    target, token = _checked_target(engine)
     kwargs: dict[str, Any] = {
         "address": target.address,
         "ignore_reinit_error": True,
@@ -628,7 +636,8 @@ def connect(ray: Any, *, engine: str, settings: RaySettings | None = None) -> Ra
         kwargs["runtime_env"] = compose_runtime_env(settings.runtime_env)
         expected = environment_report()
     try:
-        ray.init(**kwargs)
+        with _token_environment(target, token):
+            ray.init(**kwargs)
     except Exception as exc:
         ray.shutdown()
         raise RayInitError(
@@ -744,7 +753,6 @@ def preflight(
             settings=session.settings,
             label=f"{engine} preflight",
             request_of=lambda item: {"CPU": 0.0 if item[1] else 1.0},
-            target=session.target,
         )
         problems = _preflight_problems(reports, session.expected, out_dir)
     finally:
@@ -788,8 +796,8 @@ def _preflight_problems(
     if shared:
         problems.append(
             "The workers and this driver must share the inputs and the output directory: put "
-            "them on a filesystem every node mounts (on CANFAR, /arc), not a per-node one "
-            "such as /scratch or /tmp."
+            "them on a filesystem every node mounts, not a per-node one such as /scratch or "
+            "/tmp."
         )
     return problems
 
@@ -806,7 +814,6 @@ def run_bounded[T](
     settings: RaySettings,
     label: str,
     request_of: Callable[[T], Mapping[str, float]],
-    target: ClusterTarget | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> int:
     """Run ``submit(item)`` for every item, at most ``settings.max_in_flight`` at once.
@@ -814,8 +821,11 @@ def run_bounded[T](
     ``on_result(item, result)`` sees each finished task in completion order;
     a task's error propagates.  When none finishes for
     ``settings.stall_seconds`` a warning explains what the tasks wait for
-    (:func:`diagnose_stall`), again every ``stall_seconds``; nothing is
-    cancelled.  Returns the number of tasks run.
+    (:func:`diagnose_stall`), again every ``stall_seconds``; a stall cancels
+    nothing.  When the loop itself fails (a task's error, ``on_result``, an
+    interrupt), the tasks still pending are cancelled before the error
+    propagates, so they do not keep the cluster busy for a run that is over.
+    Returns the number of tasks run.
     """
     pending: dict[Any, T] = {}
     source = iter(items)
@@ -831,88 +841,134 @@ def run_bounded[T](
                 return
             pending[submit(item)] = item
 
-    top_up()
     done = 0
-    last_progress = clock()
-    warn_at = last_progress + settings.stall_seconds
-    while pending:
-        ready, _ = ray.wait(list(pending), num_returns=1, timeout=_WAIT_S)
-        if not ready:
-            now = clock()
-            if now >= warn_at:
-                logger.warning(
-                    "%s",
-                    diagnose_stall(
-                        ray,
-                        label=label,
-                        outstanding=len(pending),
-                        waited=now - last_progress,
-                        requests=[request_of(item) for item in pending.values()],
-                        target=target,
-                    ),
-                )
-                warn_at = now + settings.stall_seconds
-            continue
-        if len(pending) > 1:
-            ready, _ = ray.wait(list(pending), num_returns=len(pending), timeout=0)
-        for ref in ready:
-            item = pending.pop(ref)
-            on_result(item, ray.get(ref))
-            done += 1
+    try:
+        top_up()
         last_progress = clock()
         warn_at = last_progress + settings.stall_seconds
-        top_up()
+        while pending:
+            ready, _ = ray.wait(list(pending), num_returns=1, timeout=_WAIT_S)
+            if not ready:
+                now = clock()
+                if now >= warn_at:
+                    logger.warning(
+                        "%s",
+                        _stall_message(
+                            ray,
+                            label=label,
+                            outstanding=len(pending),
+                            waited=now - last_progress,
+                            requests=[request_of(item) for item in pending.values()],
+                        ),
+                    )
+                    warn_at = now + settings.stall_seconds
+                continue
+            if len(pending) > 1:
+                ready, _ = ray.wait(list(pending), num_returns=len(pending), timeout=0)
+            for ref in ready:
+                item = pending.pop(ref)
+                on_result(item, ray.get(ref))
+                done += 1
+            last_progress = clock()
+            warn_at = last_progress + settings.stall_seconds
+            top_up()
+    except BaseException:
+        _cancel(ray, pending)
+        raise
     return done
 
 
-@dataclass(frozen=True)
-class _Pool:
-    name: str
-    cores: float
-    memory: float  # bytes a worker advertises to Ray
+def _cancel(ray: Any, refs: Iterable[Any]) -> None:
+    """Best-effort ``ray.cancel`` of every ref; a failure to cancel is only logged."""
+    for ref in list(refs):
+        try:
+            ray.cancel(ref)
+        except Exception as exc:  # noqa: BLE001 - the original error matters more
+            logger.debug("could not cancel a pending Ray task: %s", exc)
 
 
-def _canfar_pools(cluster: str | None) -> list[_Pool] | None:
-    """The pools of a canfar-lab cluster (``cluster.json``), ``None`` if unknown."""
-    if not cluster:
-        return None
-    path = canfar_ray_home() / "clusters" / cluster / "cluster.json"
+def _stall_message(
+    ray: Any,
+    *,
+    label: str,
+    outstanding: int,
+    waited: float,
+    requests: Sequence[Mapping[str, float]],
+) -> str:
+    """:func:`diagnose_stall`, which must never end the run it reports on."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    pools = []
-    for name, spec in ((data.get("pools") if isinstance(data, dict) else None) or {}).items():
-        if not isinstance(spec, dict) or int(spec.get("max_workers", 1) or 0) <= 0:
-            continue
-        ram = float(spec.get("ram_gb", 0) or 0)
-        pools.append(
-            _Pool(str(name), float(spec.get("cores", 0) or 0), ram * _POOL_HEAP_FRACTION * _GIB)
+        return diagnose_stall(
+            ray,
+            label=label,
+            outstanding=outstanding,
+            waited=waited,
+            requests=requests,
         )
-    return pools
+    except Exception as exc:  # noqa: BLE001 - a diagnostic must not fail the run
+        return (
+            f"{label}: no task has finished for {_duration(waited)}; {outstanding} in flight. "
+            f"Nothing is cancelled. The stall could not be diagnosed ({exc})."
+        )
 
 
-def _canfar_launch_errors(cluster: str, pools: Sequence[str]) -> list[str]:
-    """Why the canfar-lab autoscaler cannot start workers for *pools*, from its status file."""
-    path = canfar_ray_home() / "clusters" / cluster / "autoscaler-status.json"
+def largest_worker_memory(ray: Any) -> float:
+    """The most Ray memory one running worker offers, in bytes (0: unknown).
+
+    A head without CPUs runs no task and does not count.
+    """
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    status = (data.get("pools") if isinstance(data, dict) else None) or {}
-    reasons = []
-    for name in pools:
-        pool = status.get(name)
-        if not isinstance(pool, dict) or int(pool.get("running", 0) or 0) > 0:
-            continue
-        if pool.get("blocked"):
-            reasons.append(f"pool {name} is blocked: {pool['blocked']}")
-        elif pool.get("last_error") and int(pool.get("consecutive_failures", 0) or 0) > 0:
-            reasons.append(
-                f"pool {name} failed its last {int(pool['consecutive_failures'])} launch(es): "
-                f"{pool['last_error']}"
-            )
-    return reasons
+        running = [float((n.get("Resources") or {}).get("memory", 0.0)) for n in _worker_nodes(ray)]
+    except Exception:  # noqa: BLE001 - unknown is an answer
+        running = []
+    return max(running, default=0.0)
+
+
+def require_memory_fit(
+    ray: Any,
+    target: ClusterTarget,
+    reservations: Mapping[str, float],
+    *,
+    engine: str,
+) -> None:
+    """Check that a worker can hold the largest task reservation.
+
+    ``reservations`` maps a task name to the Ray memory it reserves.  Ray
+    leaves a task that no worker can hold pending forever; a reservation that
+    is silently lowered to fit instead lets the task run out of memory.  So
+    such a task is an error, except on a remote cluster: that one may still
+    start bigger workers, which only its autoscaler knows, and the run goes on
+    with a warning.  Nothing is checked while no worker runs: the stall
+    diagnosis then explains a task that cannot be placed.
+    """
+    if not reservations:
+        return
+    name, need = max(reservations.items(), key=lambda item: item[1])
+    cap = largest_worker_memory(ray)
+    if cap <= 0 or need <= cap:
+        return
+    smaller = (
+        "make the task smaller (narrow wide inputs with `xmatcher project-hats` or split them "
+        "into smaller HATS partitions), "
+        if cap > TASK_BASE_BYTES
+        else ""
+    )
+    message = (
+        f"engine='{engine}': task {name} reserves {need / _GIB:.1f} GiB of memory, more than "
+        f"any running worker of {target.describe()} offers ({cap / _GIB:.1f} GiB)."
+    )
+    remedy = (
+        f"Give the cluster bigger workers, {smaller}or reserve less with --task-memory-scale "
+        f"(0 reserves nothing): {TASK_BASE_BYTES / _GIB:.0f} GiB of the reservation is a fixed "
+        "allowance per task."
+    )
+    if not target.remote:
+        raise CrossMatchError(f"{message} {remedy}")
+    logger.warning(
+        "%s The run goes on, but unless the cluster starts a bigger worker, that task never "
+        "starts. %s",
+        message,
+        remedy,
+    )
 
 
 def _duration(seconds: float) -> str:
@@ -926,9 +982,8 @@ def diagnose_stall(
     outstanding: int,
     waited: float,
     requests: Sequence[Mapping[str, float]],
-    target: ClusterTarget | None = None,
 ) -> str:
-    """Why no task has finished: infeasible, waiting for workers, or just long."""
+    """Why no task has finished: no running worker can hold one, or they are just long."""
     cpu = max((float(r.get("CPU", 0.0)) for r in requests), default=0.0)
     memory = max((float(r.get("memory", 0.0)) for r in requests), default=0.0)
     ask = f"{cpu:g} CPU" + (f" and {memory / _GIB:.1f} GiB of memory" if memory else "")
@@ -962,35 +1017,12 @@ def diagnose_stall(
         else "no worker is running"
     )
     remedy = (
-        "Lower the per-task memory (--chunk-memory-gb, --task-memory-scale) or give the "
+        "Lower the per-task memory (--chunk-memory-gib, --task-memory-scale) or give the "
         "cluster bigger workers."
     )
-    pools = _canfar_pools(target.cluster if target else None)
-    if pools is not None and target is not None:
-        able = [p.name for p in pools if p.cores >= cpu and p.memory >= memory]
-        if not able:
-            shapes = ", ".join(f"{p.name} {p.cores:g}c/{p.memory / _GIB:.1f} GiB" for p in pools)
-            return (
-                f"{head} No pool of the CANFAR cluster '{target.cluster}' can ever hold one "
-                f"({shapes or 'no pools'}): the tasks are infeasible. {remedy} For example "
-                "`canfar lab cluster start --pool <name>:ram=<GB>`."
-            )
-        waiting = (
-            f"{head} No running worker can hold one yet ({largest}); pool(s) {', '.join(able)} can"
-        )
-        failures = _canfar_launch_errors(target.cluster or "", able)
-        if failures:
-            return (
-                f"{waiting}, but the autoscaler cannot start a worker: {'; '.join(failures)}. "
-                "Until that is fixed, the tasks never start."
-            )
-        return (
-            f"{waiting}, so the autoscaler should add one. If none starts, "
-            "`canfar lab cluster status` shows the pending workers and Skaha's launch errors."
-        )
     return (
-        f"{head} No running worker can hold one ({largest}). Unless the cluster adds "
-        f"bigger workers, the tasks never start. {remedy}"
+        f"{head} No running worker can hold one ({largest}). Unless the cluster "
+        f"starts one that can, the tasks never start. {remedy}"
     )
 
 
@@ -999,23 +1031,28 @@ __all__ = [
     "DEFAULT_MAX_IN_FLIGHT",
     "DEFAULT_STALL_SECONDS",
     "MAX_IN_FLIGHT_ENV",
-    "RAY_CLIENT_PORT",
     "RUNTIME_ENV_ENV",
     "STALL_SECONDS_ENV",
     "ClusterTarget",
     "RayInitError",
     "RaySession",
     "RaySettings",
+    "check_target",
     "check_worker",
     "compose_runtime_env",
     "connect",
     "diagnose_stall",
     "environment_mismatches",
     "environment_report",
+    "import_ray",
+    "largest_worker_memory",
+    "peak_rss_gib",
     "preflight",
     "put",
+    "require_memory_fit",
     "resolve_target",
     "run_bounded",
+    "start_task",
     "use_ray_token",
     "writer_record",
 ]

@@ -2,30 +2,37 @@
 
 import logging
 import math
+import re
 from collections.abc import Callable
 from typing import Any
 
 import polars as pl
 
-from .exceptions import CrossMatchError, TapError
+from . import capabilities
+from .exceptions import ArchiveUnreachableError, CrossMatchError, TapError
+from .inputs import read_archive_table
 from .io_utils import astropy_table_to_polars
-from .matchers import _RIGHT_SUFFIX, SEP_COLUMN, MatchSpec
+from .matchers import MatchSpec
+from .results import SEP_COLUMN, result_names
 from .sources import CatalogueSource
-from .tap import execute_tap_query, get_tap_service
+from .tap import execute_tap_query, get_tap_service, shown_url
 
 logger = logging.getLogger(__name__)
 
+_REGULAR_TABLE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)*")
+
 
 def _quote_id(name: str) -> str:
-    """Quote an ADQL identifier (double-quoted per VO spec)."""
-    # If the name contains a dot, it might be a schema-qualified table name (e.g. gaiadr3.gaia_source).
-    # We should quote the parts separately so the database parser doesn't treat the dot as part of the name.
-    return ".".join('"' + part.replace('"', '""') + '"' for part in name.split("."))
-
-
-def _quote_alias(name: str) -> str:
-    """Quote an output column alias; unlike a table name it is never dot-split."""
+    """Quote a column name or alias (double-quoted per the VO's ADQL): a dot is part of it."""
     return '"' + name.replace('"', '""') + '"'
+
+
+def _quote_table(name: str) -> str:
+    """Quote a table name, each part of ``schema.table`` on its own.
+
+    A dot in a VizieR id (``J/other/Nat/567.200/table1``) separates no parts.
+    """
+    return ".".join(_quote_id(part) for part in ([name] if "/" in name else name.split(".")))
 
 
 def _select_columns(src: CatalogueSource, requested: list[str] | None) -> str:
@@ -43,16 +50,15 @@ def _uses_box_cone(tap_url: str) -> bool:
     return "datalab.noirlab.edu" in (tap_url or "").lower()
 
 
-def _table_ref(access_identifier: str, *, tap_url: str) -> str:
-    """Format a FROM target for *tap_url*.
+def _table_ref(access_identifier: str) -> str:
+    """A table name as a query's FROM target.
 
-    NOIRLab Data Lab rejects quoted ``"schema"."table"`` (TAP job ERROR);
-    VizieR needs quoting for slash ids like ``II/349/ps1``.
+    Regular identifiers (``schema.table``) are written bare: Data Lab and CADC
+    do not find a quoted ``"schema"."table"``.  Others, like VizieR's
+    ``II/349/ps1``, need the quotes.
     """
     bare = access_identifier.strip().strip('"')
-    if _uses_box_cone(tap_url):
-        return bare
-    return _quote_id(bare)
+    return bare if _REGULAR_TABLE.fullmatch(bare) else _quote_table(bare)
 
 
 def _cone_predicate(
@@ -134,7 +140,7 @@ def download_from_tap(
     # query. Numeric values are floats; safe to interpolate.
     ra_q = _quote_id(src.ra_column)
     dec_q = _quote_id(src.dec_column)
-    table_q = _table_ref(src.access_identifier, tap_url=src.tap_url)
+    table_q = _table_ref(src.access_identifier)
     select = _select_columns(src, columns)
     query = f"SELECT {select} FROM {table_q} AS t"
     if ra is not None:
@@ -148,19 +154,54 @@ def download_from_tap(
         )
     service = get_tap_service(src.tap_url, auth_session=auth_session)
     if progress_cb is not None:
-        progress_cb(f"connecting to {src.tap_url}")
+        progress_cb(f"connecting to {shown_url(src.tap_url)}")
     try:
         table = execute_tap_query(service, query, maxrec=maxrec, progress_cb=progress_cb)
+    except ArchiveUnreachableError as exc:
+        raise ArchiveUnreachableError(exc.host, other_archives(src)) from exc
     except TapError as exc:
         hint = ""
         if ra is not None and not _uses_box_cone(src.tap_url):
             hint = (
-                " Tip: pass an explicit --ra/--dec/--radius-deg region, or try a "
+                " Tip: pass an explicit --cone-ra-deg/--cone-dec-deg/--cone-radius-deg region, or try a "
                 "local file cone download first."
             )
         raise TapError(f"{exc}{hint}") from exc
     logger.info("Downloaded %d rows from %s.", len(table), src.name)
-    return astropy_table_to_polars(table)
+    frame = read_archive_table(src, table)
+    if ra is not None and _uses_box_cone(src.tap_url):
+        # The box holds more than the cone that was asked for.
+        from .crossmatch import _cone_filter_frame  # noqa: PLC0415 - avoid an import cycle
+
+        frame = _cone_filter_frame(frame, src.ra_column, src.dec_column, ra, dec, radius_deg)
+    return frame
+
+
+def other_archives(src: CatalogueSource) -> str:
+    """A sentence for an error, naming where else ``src`` can be read."""
+    if not src.also_at:
+        return ""
+    return (
+        f" Another archive has the same catalogue: use {' or '.join(src.also_at)} "
+        "(column names differ)."
+    )
+
+
+def _join_columns(src: CatalogueSource, auth_session: Any | None) -> list[str]:
+    """``default_columns``, else every column ``TAP_SCHEMA`` lists, as local engines keep."""
+    if src.default_columns:
+        return list(src.default_columns)
+    from .discovery import get_table_schema
+
+    columns = get_table_schema(src.tap_url, src.access_identifier, auth_session=auth_session)[
+        "columns_list"
+    ]
+    if not columns:
+        raise CrossMatchError(
+            f"TAP_SCHEMA lists no columns for '{src.access_identifier}'; set default_columns "
+            f"for '{src.name}' to choose the columns of the self-join."
+        )
+    return list(columns)
 
 
 def tap_self_join(
@@ -171,7 +212,11 @@ def tap_self_join(
     auth_session: Any | None = None,
     maxrec: int | None = None,
 ) -> pl.DataFrame:
-    """Spatial crossmatch of two tables on the *same* TAP service via ADQL."""
+    """Spatial crossmatch of two tables on the *same* TAP service via ADQL.
+
+    Each side returns its ``default_columns``, or every column its
+    ``TAP_SCHEMA`` lists when it has none, like the local engines.
+    """
     if not src1.tap_url or not src2.tap_url:
         raise CrossMatchError("tap_self_join requires both catalogues to declare a TAP URL.")
     if src1.tap_url != src2.tap_url:
@@ -182,50 +227,25 @@ def tap_self_join(
         )
     if not all((src1.ra_column, src1.dec_column, src2.ra_column, src2.dec_column)):
         raise CrossMatchError("tap_self_join requires RA and Dec columns on both catalogues.")
-    unsupported = []
-    if spec.matcher != "sky":
-        unsupported.append(f"matcher={spec.matcher!r}")
-    if spec.find != "all":
-        unsupported.append("find='best'")
-    if spec.join_type != "1and2":
-        unsupported.append(f"join_type={spec.join_type!r}")
-    if spec.probabilistic:
-        unsupported.append("probabilistic")
-    if spec.prior_columns:
-        unsupported.append("prior_columns")
-    if spec.extra_distance_cols:
-        unsupported.append("extra_distance_cols")
-    if spec.filter_expr:
-        unsupported.append("filter_expr")
-    if spec.target_epoch is not None or spec.pm_prior:
-        unsupported.append("proper-motion options")
-    if unsupported:
-        raise CrossMatchError("tap_self_join cannot honor " + ", ".join(unsupported))
+    capabilities.require("tap-server", capabilities.spec_features(spec))
 
     radius_deg = spec.radius_arcsec / 3600.0
-    list1 = src1.default_columns or [c for c in (src1.ra_column, src1.dec_column) if c]
-    list2 = src2.default_columns or [c for c in (src2.ra_column, src2.dec_column) if c]
+    list1 = _join_columns(src1, auth_session)
+    list2 = _join_columns(src2, auth_session)
     a_ra_q = _quote_id(src1.ra_column)
     a_dec_q = _quote_id(src1.dec_column)
     b_ra_q = _quote_id(src2.ra_column)
     b_dec_q = _quote_id(src2.dec_column)
-    a_table_q = _table_ref(src1.access_identifier, tap_url=src1.tap_url)
-    b_table_q = _table_ref(src2.access_identifier, tap_url=src2.tap_url)
+    a_table_q = _table_ref(src1.access_identifier)
+    b_table_q = _table_ref(src2.access_identifier)
     # Same schema as the local engines: left names unchanged, right-hand
     # collisions suffixed, separation in ``sep_arcsec``.
-    taken = set(list1)
-    names2 = []
-    for column in list2:
-        name = column
-        while name in taken:
-            name += _RIGHT_SUFFIX
-        taken.add(name)
-        names2.append(name)
-    cols1 = ", ".join(f"a.{_quote_id(c)} AS {_quote_alias(c)}" for c in list1)
-    cols2 = ", ".join(
-        f"b.{_quote_id(c)} AS {_quote_alias(name)}" for c, name in zip(list2, names2, strict=True)
+    names1, names2 = result_names(list1, list2)
+    cols1, cols2 = (
+        ", ".join(f"{table}.{_quote_id(c)} AS {_quote_id(names.get(c, c))}" for c in columns)
+        for table, columns, names in (("a", list1, names1), ("b", list2, names2))
     )
-    sep_col_q = _quote_alias(SEP_COLUMN)
+    sep_col_q = _quote_id(SEP_COLUMN)
     query = (
         f"SELECT {cols1}, {cols2}, "
         f"DISTANCE(POINT('ICRS', a.{a_ra_q}, a.{a_dec_q}),"

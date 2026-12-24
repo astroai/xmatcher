@@ -1,16 +1,17 @@
-"""Strict engine-fallback contracts for partition-native matching."""
+"""A match runs the engine and matcher asked for, or fails."""
 
 from __future__ import annotations
 
 import builtins
+import sys
 from types import SimpleNamespace
 
 import numpy as np
 import polars as pl
 import pytest
 
-from xmatcher import CatalogueSource, CrossMatchError, MatchSpec
-from xmatcher.matchers import _torchsky_match, _zone_match, sky_match
+from xmatcher import CatalogueSource, CrossMatchError, MatchSpec, OptionError
+from xmatcher.matchers import _local_match, _torchsky_match, sky_match
 
 
 def _source(name: str, **kwargs) -> CatalogueSource:
@@ -23,32 +24,55 @@ def _source(name: str, **kwargs) -> CatalogueSource:
     )
 
 
-def test_match_spec_rejects_unknown_fallback_policy() -> None:
-    with pytest.raises(ValueError, match="fallback_policy"):
-        MatchSpec(fallback_policy="silent")
-
-
-def test_ray_strict_policy_fails_when_ray_is_unavailable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr("xmatcher.ray_engine.ray_available", lambda: False)
+def test_ray_engine_fails_when_ray_is_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "ray", None)
     left = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
     right = pl.DataFrame({"ra": [10.00005], "dec": [5.00005]})
-    with pytest.raises(CrossMatchError, match="requires Ray"):
+    with pytest.raises(CrossMatchError, match=r"engine='ray' needs Ray.*xmatcher\[ray\]"):
         sky_match(
             _source("left"),
             _source("right"),
             left.lazy(),
             right.lazy(),
-            MatchSpec(fallback_policy="error"),
+            MatchSpec(),
             engine="ray",
         ).collect()
 
 
-def test_zone_needs_no_healpix_package(
+@pytest.mark.parametrize("match_method", ["scaled-positional-errors", "error-ellipse"])
+def test_error_matchers_never_run_without_errors(match_method) -> None:
+    """They used to run a plain ``angular-separation`` match with a warning."""
+    frame = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
+    with pytest.raises(
+        OptionError, match=r"catalogue 2 \('right'\) has none.*default_pos_error_arcsec_2"
+    ):
+        sky_match(
+            _source("left", default_pos_error_arcsec=0.1),
+            _source("right"),
+            frame.lazy(),
+            frame.lazy(),
+            MatchSpec(match_method=match_method),
+        )
+
+
+def test_stilts_failure_is_an_error() -> None:
+    frame = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
+    with pytest.raises(CrossMatchError, match="STILTS task 'tmatch2' failed"):
+        sky_match(
+            _source("left"),
+            _source("right"),
+            frame.lazy(),
+            frame.lazy(),
+            MatchSpec(),
+            engine="stilts",
+            stilts_cmd_base="false",
+        )
+
+
+def test_fast_needs_no_healpix_package(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # engine="zone" is torchsky's zone index: no cdshealpix, no fallback.
+    # engine="fast" is torchsky's zone index: no cdshealpix, no fallback.
     original_import = builtins.__import__
 
     def no_healpix(name: str, *args: object, **kwargs: object):
@@ -59,17 +83,17 @@ def test_zone_needs_no_healpix_package(
     monkeypatch.setattr(builtins, "__import__", no_healpix)
     left = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
     right = pl.DataFrame({"ra": [10.00005], "dec": [5.00005]})
-    l_idx, r_idx, _ = _zone_match(
+    l_idx, r_idx, _ = _local_match(
         left,
         right,
         _source("left"),
         _source("right"),
-        MatchSpec(fallback_policy="error"),
+        MatchSpec(),
     )
     assert l_idx.tolist() == r_idx.tolist() == [0]
 
 
-def test_auto_stilts_falls_back_for_unsupported_match_semantics(
+def test_auto_never_runs_stilts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from xmatcher import stilts
@@ -79,7 +103,7 @@ def test_auto_stilts_falls_back_for_unsupported_match_semantics(
     def stilts_must_not_run(*args: object, **kwargs: object):
         raise AssertionError("STILTS cannot implement this matcher")
 
-    monkeypatch.setattr(stilts, "stilts_sky_match", stilts_must_not_run)
+    monkeypatch.setattr(stilts, "stilts_pairs", stilts_must_not_run)
     left = pl.DataFrame({"ra": [10.0], "dec": [5.0], "rae": [0.1], "dee": [0.1]})
     right = pl.DataFrame({"ra": [10.00005], "dec": [5.0], "rae": [0.1], "dee": [0.1]})
     source_left = _source("left", ra_err_column="rae", dec_err_column="dee")
@@ -90,14 +114,14 @@ def test_auto_stilts_falls_back_for_unsupported_match_semantics(
         source_right,
         left.lazy(),
         right.lazy(),
-        MatchSpec(matcher="skyellipse"),
+        MatchSpec(match_method="error-ellipse"),
         engine="auto",
     ).collect()
 
     assert result.height == 1
 
 
-def test_stilts_strict_policy_rejects_unsupported_match_semantics(
+def test_stilts_rejects_unsupported_match_semantics(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from xmatcher import stilts
@@ -108,13 +132,13 @@ def test_stilts_strict_policy_rejects_unsupported_match_semantics(
     source_left = _source("left", ra_err_column="rae", dec_err_column="dee")
     source_right = _source("right", ra_err_column="rae", dec_err_column="dee")
 
-    with pytest.raises(CrossMatchError, match="cannot honor matcher='skyellipse'"):
+    with pytest.raises(CrossMatchError, match="cannot honor match_method='error-ellipse'"):
         sky_match(
             source_left,
             source_right,
             left.lazy(),
             right.lazy(),
-            MatchSpec(matcher="skyellipse", fallback_policy="error"),
+            MatchSpec(match_method="error-ellipse"),
             engine="stilts",
         )
 
@@ -122,7 +146,6 @@ def test_stilts_strict_policy_rejects_unsupported_match_semantics(
 def test_torchsky_engine_adapts_nearest_match_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    pytest.importorskip("torch")
     captured = {}
 
     def fake_crossmatch(left_ra, left_dec, right_ra, right_dec, *, radius_arcsec, find, **_kwargs):
@@ -161,7 +184,6 @@ def test_torchsky_engine_adapts_nearest_match_result(
 def test_torchsky_skyerr_nan_sigma_is_not_accepted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    pytest.importorskip("torch")
 
     def fake_crossmatch(left_ra, left_dec, right_ra, right_dec, *, radius_arcsec, find, **_kwargs):
         return SimpleNamespace(
@@ -173,28 +195,28 @@ def test_torchsky_skyerr_nan_sigma_is_not_accepted(
     monkeypatch.setattr("xmatcher.matchers._load_torchsky_crossmatch", lambda: fake_crossmatch)
     left = pl.DataFrame({"ra": [10.0], "dec": [5.0], "rae": [np.nan], "dee": [np.nan]})
     right = pl.DataFrame({"ra": [10.0], "dec": [5.0], "rae": [0.1], "dee": [0.1]})
-    with pytest.raises(CrossMatchError, match="non-finite or negative RA position error"):
+    with pytest.raises(CrossMatchError, match="no usable positional error in rae/dee"):
         _torchsky_match(
             left,
             right,
             _source("left", ra_err_column="rae", dec_err_column="dee"),
             _source("right", ra_err_column="rae", dec_err_column="dee"),
-            MatchSpec(matcher="skyerr", max_error=3.0),
+            MatchSpec(match_method="scaled-positional-errors", max_normalized_offset=3.0),
         )
 
 
 @pytest.mark.parametrize(
     "spec",
     [
-        MatchSpec(extra_distance_cols={"mag": 1.0}, fallback_policy="error"),
-        MatchSpec(matcher="skyellipse", fallback_policy="error"),
+        MatchSpec(extra_distance_columns={"mag": 1.0}),
+        MatchSpec(match_method="error-ellipse"),
     ],
 )
-def test_torchsky_strict_policy_rejects_unsupported_semantics(spec: MatchSpec) -> None:
-    left = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
-    right = pl.DataFrame({"ra": [10.00005], "dec": [5.00005]})
+def test_torchsky_rejects_unsupported_semantics(spec: MatchSpec) -> None:
+    left = pl.DataFrame({"ra": [10.0], "dec": [5.0], "mag": [15.0]})
+    right = pl.DataFrame({"ra": [10.00005], "dec": [5.00005], "mag": [15.1]})
 
-    with pytest.raises(CrossMatchError, match="currently supports only"):
+    with pytest.raises(CrossMatchError, match="supports only"):
         sky_match(
             _source("left", default_pos_error_arcsec=0.1),
             _source("right", default_pos_error_arcsec=0.1),

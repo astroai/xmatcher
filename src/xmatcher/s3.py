@@ -26,7 +26,7 @@ from __future__ import annotations
 import builtins
 import io
 import os
-import shutil
+import secrets
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -36,7 +36,7 @@ from typing import Any
 
 import polars as pl
 
-from .http_retry import DEFAULT_DELAY_S, backoff_sleep, retry_after_seconds
+from .http_retry import DEFAULT_DELAY_S, backoff_sleep, download, retry_after_seconds
 
 #: Environment variable selecting an S3-compatible endpoint (path-style URLs).
 ENDPOINT_ENV = "XMATCHER_S3_ENDPOINT"
@@ -96,27 +96,32 @@ def _parse_page(body: bytes) -> tuple[ET.Element, str | None]:
         )
     token = _child_text(root, "NextContinuationToken")
     truncated = _child_text(root, "IsTruncated").lower() == "true"
-    return root, (token or None) if truncated else None
+    if truncated and not token:
+        raise OSError("the S3 listing is truncated but names no next page; it cannot be completed")
+    return root, token if truncated else None
 
 
-def parse_s3_listing(body: bytes) -> tuple[list[str], str | None]:
+def parse_s3_listing(body: bytes, prefix: str = "") -> tuple[list[str], str | None]:
     """Parse a ListObjectsV2 page into ``(names, next_token)``.
 
     Names keep a trailing ``/`` for common prefixes (directories) and are bare
     object names otherwise, matching :meth:`xmatcher.storage.Storage.list`.
+    ``prefix`` is the listed prefix: its own directory marker (an object
+    named ``prefix/``) is not one of its children.
     """
     root, token = _parse_page(body)
     names: list[str] = []
+    own = prefix.strip("/")
     for node in root:
         tag = node.tag.rsplit("}", 1)[-1]
         if tag == "CommonPrefixes":
-            prefix = _child_text(node, "Prefix").strip("/")
-            if prefix:
-                names.append(prefix.rsplit("/", 1)[-1] + "/")
+            common = _child_text(node, "Prefix").strip("/")
+            if common:
+                names.append(common.rsplit("/", 1)[-1] + "/")
         elif tag == "Contents":
             raw = _child_text(node, "Key")
             key = raw.strip("/")
-            if not key:
+            if not key or (own and key == own):
                 continue
             # A zero-byte "directory marker" (`prefix/`) is a directory, not a
             # file: report it with the trailing slash so walkers do not probe
@@ -190,8 +195,12 @@ class S3Remote:
         return f"{self._base()}/{urllib.parse.quote(self.key(rel), safe='/')}"
 
     def child(self, name: str) -> S3Remote:
-        """A reader rooted at the child prefix ``name`` of this tree."""
-        return S3Remote(f"{self.uri.rstrip('/')}/{name.strip('/')}", limiter=self._limiter)
+        """A reader rooted at the child prefix ``name`` of this tree, on the same endpoint."""
+        return S3Remote(
+            f"{self.uri.rstrip('/')}/{name.strip('/')}",
+            endpoint=self.endpoint,
+            limiter=self._limiter,
+        )
 
     def _list_url(self, rel: str, token: str | None, *, recursive: bool = False) -> str:
         prefix = self.key(rel)
@@ -254,8 +263,19 @@ class S3Remote:
         raise OSError(f"S3 request failed for {self.display(url)}: {last}") from last
 
     def _read_url(self, url: str) -> bytes:
-        with self._open(url) as resp:
-            return resp.read()
+        body = io.BytesIO()
+        download(lambda: self._open(url), body, self.display(url))
+        return body.getvalue()
+
+    def _list_page(self, rel: str, token: str | None, *, recursive: bool = False) -> bytes:
+        """One listing page; S3 answers 404 only for a bucket it does not have."""
+        try:
+            return self._read_url(self._list_url(rel, token, recursive=recursive))
+        except _Missing as exc:
+            raise FileNotFoundError(
+                f"no S3 bucket '{self.bucket}' at {self.endpoint or 's3.amazonaws.com'} "
+                f"(listing s3://{self.bucket}/{self.key(rel)}: HTTP 404)"
+            ) from exc
 
     # -- Storage read surface --------------------------------------------- #
     def exists(self, rel: str = "") -> bool:
@@ -275,17 +295,23 @@ class S3Remote:
             return -1
         return int(length) if length and str(length).isdigit() else -1
 
+    def _truncated(self, rel: str) -> OSError:
+        return OSError(
+            f"the S3 listing of s3://{self.bucket}/{self.key(rel)} is still truncated after "
+            f"{_MAX_LIST_PAGES} pages; refusing to use a partial listing"
+        )
+
     def list(self, rel: str = "") -> list[str]:
         """Immediate children of ``rel``: object names and ``dir/`` prefixes."""
         names: set[str] = set()
         token: str | None = None
         for _ in range(_MAX_LIST_PAGES):
-            body = self._read_url(self._list_url(rel, token))
-            page_names, token = parse_s3_listing(body)
+            body = self._list_page(rel, token)
+            page_names, token = parse_s3_listing(body, self.key(rel))
             names.update(page_names)
             if token is None:
-                break
-        return sorted(names)
+                return sorted(names)
+        raise self._truncated(rel)
 
     def index(self, rel: str = "") -> dict[str, int]:
         """Recursive ``{tree-relative key: size}`` map under ``rel``.
@@ -301,34 +327,32 @@ class S3Remote:
         objects: dict[str, int] = {}
         token: str | None = None
         for _ in range(_MAX_LIST_PAGES):
-            body = self._read_url(self._list_url(rel, token, recursive=True))
+            body = self._list_page(rel, token, recursive=True)
             page, token = parse_s3_objects(body)
             for key, size in page.items():
                 relative = key[len(base) :] if key.startswith(base) else key
                 if relative:
                     objects[relative] = size
             if token is None:
-                break
-        return objects
+                return objects
+        raise self._truncated(rel)
 
     def stage_in(self, rel: str, dest: Path) -> None:
-        """Download the object at ``rel`` to ``dest`` (streamed, atomic rename)."""
+        """Download the object at ``rel`` to ``dest`` (streamed, atomic rename).
+
+        The body is checked against its ``Content-Length`` and requested again
+        when it is short (:func:`xmatcher.http_retry.download`). A response without
+        one cannot be checked here; the mirror compares such a download with
+        the object's :meth:`index` size. The partial file has a unique name,
+        so concurrent downloads of one target do not share it.
+        """
         url = self.object_url(rel)
         dest = Path(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        partial = dest.with_name(f".{dest.name}.s3part")
+        partial = dest.with_name(f".{dest.name}.{secrets.token_hex(8)}.s3part")
         try:
-            with self._open(url) as resp, partial.open("wb") as out:
-                expected = resp.headers.get("Content-Length")
-                # http.client returns b"" instead of raising when a sized body
-                # ends early, so a dropped connection looks like a short file.
-                shutil.copyfileobj(resp, out, length=1 << 20)
-                received = out.tell()
-            if expected and str(expected).isdigit() and received != int(expected):
-                raise OSError(
-                    f"truncated S3 download of {self.display(url)}: "
-                    f"received {received} of {expected} bytes"
-                )
+            with partial.open("wb") as out:
+                download(lambda: self._open(url), out, self.display(url))
             os.replace(partial, dest)
         finally:
             partial.unlink(missing_ok=True)

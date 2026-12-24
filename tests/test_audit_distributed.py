@@ -7,6 +7,7 @@ import math
 import shutil
 import sys
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -15,8 +16,9 @@ import polars as pl
 import pytest
 
 from xmatcher import ray_union
+from xmatcher.exceptions import CrossMatchError
 from xmatcher.mirror import _write_hats_native
-from xmatcher.ray_anchor import ray_anchor_match
+from xmatcher.ray_anchor import build_anchor_plan, ray_anchor_match
 from xmatcher.sources import CatalogueSource
 
 from .test_ray_union import _catalogue, _pixeled_catalogue, _read_output, _sep_arcsec
@@ -40,7 +42,8 @@ def _oracle_union(frames: list[pl.DataFrame], sep: float) -> Counter:
 
     A row leads a row set unless it matches a leading row of a lower
     catalogue (then it is folded into that set at the lower row's position).
-    A leading row stars over every higher-catalogue row within ``sep``.
+    A leading row takes a mate in every higher catalogue that has one within
+    ``sep``, in every combination.
     """
     rows = [f.to_dicts() for f in frames]
     leads: list[list[bool]] = []
@@ -61,16 +64,13 @@ def _oracle_union(frames: list[pl.DataFrame], sep: float) -> Counter:
             if not leads[k][i]:
                 continue
             axes: list[list[str | None]] = [
-                [None] + [o["id"] for o in rows[j] if _sep_arcsec(row, o) <= sep]
+                [o["id"] for o in rows[j] if _sep_arcsec(row, o) <= sep] or [None]
                 for j in range(k + 1, len(rows))
             ]
             combos: list[tuple[str | None, ...]] = [()]
             for axis in axes:
                 combos = [c + (v,) for c in combos for v in axis]
-            mated = any(len(axis) > 1 for axis in axes)
             for combo in combos:
-                if mated and all(v is None for v in combo):
-                    continue
                 labels = [str(k + 1)] + [
                     str(k + 2 + j) for j, v in enumerate(combo) if v is not None
                 ]
@@ -123,7 +123,9 @@ def test_union_four_catalogues_match_sequential_oracle(tmp_path: Path, small_ray
         _pixeled_catalogue(tmp_path / f"c{k}", f"c{k}", f, orders[k]) for k, f in enumerate(frames)
     ]
     out = tmp_path / "out"
-    ray_union.ray_union_match(srcs, sep_arcsec=2.0, output_file=str(out), max_tuples=10**6)
+    ray_union.ray_union_match(
+        srcs, sep_arcsec=2.0, output_file=str(out), max_combinations_per_source=10**6
+    )
     df = _read_output(out)
     assert _ray_sets(df, 4) == _oracle_union(frames, 2.0)
     for k, frame in enumerate(frames):
@@ -149,7 +151,9 @@ def _anchor_inputs(tmp_path: Path) -> None:
     _write_hats_native(survey, tmp_path / "survey", ra_column="ra", dec_column="dec")
 
 
-def _run_anchor(tmp_path: Path, out: Path, *, survey_epoch: float | None) -> pl.DataFrame:
+def _run_anchor(
+    tmp_path: Path, out: Path, *, survey_epoch: float | None, target_epoch: float | None = None
+) -> pl.DataFrame:
     common: dict[str, Any] = {
         "is_local": True,
         "access_method": "hats",
@@ -177,6 +181,7 @@ def _run_anchor(tmp_path: Path, out: Path, *, survey_epoch: float | None) -> pl.
         ],
         sep_arcsec=1.5,
         output_file=str(out),
+        target_epoch=target_epoch,
     )
     files = sorted((out / "dataset").glob("Norder=*/*/*.parquet"))
     return pl.concat([pl.read_parquet(f) for f in files]).sort("source_id")
@@ -190,6 +195,56 @@ def test_anchor_pm_warn_flags_rows_without_usable_motion(tmp_path: Path, monkeyp
     result = _run_anchor(tmp_path, tmp_path / "out", survey_epoch=2000.0)
     # 1 mas/yr * 16 yr = 16 mas: no warning; null and NaN motion: warning.
     assert result["survey_pm_warn"].to_list() == [False, True, True]
+
+
+def test_anchor_pm_warn_takes_the_epoch_a_row_without_motion_stays_at(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Rows without motion stay at 2016 when the others move to the survey's
+    epoch, so they are 16 years from it, and 2 years from a survey of 2014."""
+    monkeypatch.setitem(sys.modules, "ray", None)
+    _anchor_inputs(tmp_path)
+    moved = _run_anchor(tmp_path, tmp_path / "a", survey_epoch=2000.0, target_epoch=2000.0)
+    assert moved["survey_pm_warn"].to_list() == [False, True, True]
+    assert moved["survey_quality"].to_list() == ["good", "pm_warn", "no_match"]
+    near = _run_anchor(tmp_path, tmp_path / "b", survey_epoch=2014.0, target_epoch=2030.0)
+    assert near["survey_pm_warn"].to_list() == [False, False, False]
+
+
+def test_anchor_target_epoch_that_moves_nothing_is_reported(tmp_path: Path, caplog) -> None:
+    """An anchor with proper motions and no epoch was matched as published
+    without a word, also with ``require_motion``."""
+    _anchor_inputs(tmp_path)
+    common: dict[str, Any] = {
+        "is_local": True,
+        "access_method": "hats",
+        "ra_column": "ra",
+        "dec_column": "dec",
+    }
+    survey = CatalogueSource(name="survey", path=tmp_path / "survey", id_column="sid", **common)
+    still = CatalogueSource(
+        name="anchor", path=tmp_path / "anchor", id_column="source_id", epoch=2016.0, **common
+    )
+    undated = replace(still, epoch=None, pm_ra_column="pmra", pm_dec_column="pmdec")
+
+    def plan(anchor: CatalogueSource, target_epoch: float, **options: Any) -> None:
+        build_anchor_plan(
+            anchor,
+            [survey],
+            sep_arcsec=1.5,
+            out_dir=str(tmp_path / "out"),
+            target_epoch=target_epoch,
+            **options,
+        )
+
+    plan(undated, 2000.0)
+    assert "'anchor' cannot be moved to epoch 2000.0, it has proper motions but no" in caplog.text
+    with pytest.raises(CrossMatchError, match="proper motions but no epoch"):
+        plan(undated, 2000.0, require_motion=True)
+    with pytest.raises(CrossMatchError, match="has no proper motions"):
+        plan(still, 2000.0, require_motion=True)
+    # An anchor at the target epoch needs no motion, and neither does a survey.
+    plan(still, 2016.0, require_motion=True)
 
 
 def test_anchor_resume_fingerprint_tracks_epochs_and_input_content(
@@ -215,9 +270,9 @@ def test_anchor_resume_fingerprint_tracks_epochs_and_input_content(
 
 @needs_ray
 def test_union_resume_survives_raising_sizing_knobs(tmp_path: Path, small_ray) -> None:
-    """The run-time guard tells the user to raise --chunk-memory-gb; doing so
-    (or changing --task-rows/--hats-threshold) does not change the output and
-    must not wipe the finished chunks of a day-scale run."""
+    """The run-time guard tells the user to raise --chunk-memory-gib; doing so
+    (or changing --task-rows) does not change the output and must not wipe the
+    finished chunks of a day-scale run."""
     frames = [
         pl.DataFrame({"ra": [10.0, 10.1], "dec": [0.0, 0.0], "id": [f"{n}0", f"{n}1"]})
         for n in "AB"
@@ -231,8 +286,7 @@ def test_union_resume_survives_raising_sizing_knobs(tmp_path: Path, small_ray) -
         srcs,
         sep_arcsec=1.0,
         output_file=str(out),
-        chunk_memory_gb=16.0,
+        chunk_memory_gib=16.0,
         task_rows=4_000_000,
-        hats_threshold=50_000,
     )
     assert {p.name: p.stat().st_mtime_ns for p in (out / "chunks").glob("*.parquet")} == stamps

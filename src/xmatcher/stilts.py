@@ -1,9 +1,10 @@
-"""Thin wrapper around the STILTS ``tmatch2`` command for sky crossmatching.
+"""Candidate pairs from the STILTS ``tmatch2`` command (``engine="stilts"``).
 
-Frames are handed off as temporary FITS files; the result is read back as a
-polars ``DataFrame``. This module no longer contains any Python re-implementation
-of sky matching — see :mod:`xmatcher.matchers` for the astropy fallback engine.
+Positions go to STILTS as temporary FITS files and row numbers come back;
+:func:`xmatcher.matchers.sky_match` reduces and joins them as for every engine.
 """
+
+from __future__ import annotations
 
 import logging
 import os
@@ -12,27 +13,19 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import polars as pl
 
+from . import capabilities
 from .exceptions import StiltsError
-from .sources import position_error_to_arcsec_factor
+
+if TYPE_CHECKING:
+    from .matchers import MatchSpec
+    from .sources import CatalogueSource
 
 logger = logging.getLogger(__name__)
-
-# STILTS join keyword per xmatcher join_type.
-_STILTS_JOIN = {
-    "1and2": "1and2",
-    "1or2": "1or2",
-    "all": "1or2",
-    "all1": "all1",
-    "all2": "all2",
-    "1not2": "1not2",
-    "2not1": "2not1",
-}
-
 
 # Well-known locations of the ``stilts`` wrapper shipped with TOPCAT.
 _TOPCAT_STILTS_CANDIDATES = (
@@ -103,190 +96,103 @@ def _run_stilts(
         ) from exc
 
 
-def _write_fits(df: pl.DataFrame, path: Path) -> None:
-    from .io_utils import polars_to_astropy
-
-    polars_to_astropy(df).write(path, overwrite=True)
-
-
 def _great_circle_arcsec(ra1, dec1, ra2, dec2) -> np.ndarray:
-    """Vectorised great-circle separation in arcsec (NaN where any input is NaN)."""
+    """Great-circle separation in arcsec."""
     lon1, lat1, lon2, lat2 = (
         np.radians(np.asarray(a, dtype=float)) for a in (ra1, dec1, ra2, dec2)
     )
-    dlon = lon2 - lon1
-    dlat = lat2 - lat1
-    haversine = np.sin(dlat / 2) ** 2 + np.cos(lat1) * np.cos(lat2) * np.sin(dlon / 2) ** 2
+    haversine = (
+        np.sin((lat2 - lat1) / 2) ** 2
+        + np.cos(lat1) * np.cos(lat2) * np.sin((lon2 - lon1) / 2) ** 2
+    )
     return np.degrees(2 * np.arcsin(np.sqrt(np.clip(haversine, 0.0, 1.0)))) * 3600.0
 
 
-def _add_true_separation(result: pl.DataFrame, l_ra, l_dec, r_ra, r_dec) -> pl.DataFrame:
-    """Replace STILTS' internal score columns with a true ``sep_arcsec`` column.
-
-    STILTS reports angular separation for ``sky`` but a normalised score for
-    ``skyerr``; recompute the real arcsec separation so both engines agree.
-    """
-    for meta in ("Separation", "GroupID", "GroupSize"):
-        if meta in result.columns:
-            result = result.drop(meta)
-    if not all(c in result.columns for c in (l_ra, l_dec, r_ra, r_dec)):
-        return result.with_columns(pl.lit(None, dtype=pl.Float64).alias("sep_arcsec"))
-    sep = _great_circle_arcsec(
-        result[l_ra].to_numpy(),
-        result[l_dec].to_numpy(),
-        result[r_ra].to_numpy(),
-        result[r_dec].to_numpy(),
-    )
-    return result.with_columns(pl.Series("sep_arcsec", sep))
-
-
-def _error_value_expr(src, max_error: float, radius_arcsec: float | None = None) -> str:
-    """STILTS expression for the n-sigma positional error radius (arcsec).
-
-    Mirrors :func:`xmatcher.matchers._pos_sigma_arcsec`: the per-row error is
-    ``hypot(ra_err, dec_err)`` (unit-converted, floored), scaled by ``max_error``
-    so that STILTS' ``sep <= err1 + err2`` rule becomes
-    ``sep <= max_error * (e1 + e2)``.
-
-    When a search radius is requested, each per-row error is additionally capped
-    at ``radius_arcsec / max_error``.  STILTS bins and ranks candidates in its
-    error-normalised space, so a corrupted error (some PS1 rows declare ~1000
-    arcsec) makes an unrelated counterpart far outside the radius look like the
-    best match and evicts the real one; the other engines cap candidates at the
-    radius first.  Capping the error keeps every pair inside the radius reachable
-    (the criterion still admits ``2 * radius_arcsec``) while no far pair can win
-    the ``best1`` ranking.
-    """
-    factor = position_error_to_arcsec_factor(src.pos_err_units)
-    if src.ra_err_column and src.dec_err_column:
-        core = f"hypot({src.ra_err_column},{src.dec_err_column})*{factor}"
-    else:
-        core = "0"
-    if src.default_pos_error_arcsec is not None:
-        floor = float(src.default_pos_error_arcsec) * (2**0.5)
-        core = f"max({core},{floor})"
-    if radius_arcsec is not None and max_error > 0:
-        cap = float(radius_arcsec) / float(max_error)
-        core = f"min({core},{cap!r})"
-    return f"{max_error}*({core})"
-
-
-def _values_expr(src, spec) -> str:
-    ra, dec = src.ra_column, src.dec_column
-    if spec.matcher == "sky":
-        return f"{ra} {dec}"
-    # skyerr uses a circular n-sigma error radius. skyellipse is rejected at
-    # the STILTS entrypoint because this backend cannot honor its covariance.
-    return f"{ra} {dec} {_error_value_expr(src, spec.max_error, spec.radius_arcsec)}"
-
-
-def stilts_sky_match(
-    left_src,
-    right_src,
+def stilts_pairs(
+    left_src: CatalogueSource,
+    right_src: CatalogueSource,
     left: pl.DataFrame,
     right: pl.DataFrame,
-    spec,
+    spec: MatchSpec,
     *,
-    stilts_cmd_base=None,
-    java_opts=None,
-    tmpdir=None,
-    right_suffix: str = "_2",
-) -> pl.DataFrame:
-    unsupported = []
-    if spec.matcher not in {"sky", "skyerr"}:
-        unsupported.append(f"matcher={spec.matcher!r}")
-    if spec.extra_distance_cols:
-        unsupported.append("extra_distance_cols")
-    if spec.prior_columns:
-        unsupported.append("prior_columns")
-    if spec.probabilistic:
-        unsupported.append("probabilistic scoring")
-    if spec.filter_expr:
-        unsupported.append("filter_expr")
-    if unsupported:
-        raise StiltsError("STILTS cannot honor " + ", ".join(unsupported))
+    stilts_cmd_base: str | None = None,
+    java_opts: str | None = None,
+    tmpdir: str | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Every pair ``spec`` admits, from STILTS ``tmatch2``: row numbers and separations.
 
+    STILTS reads only row numbers, positions and, for ``match_method="scaled-positional-errors"``, each row's
+    error radius: ``max_normalized_offset`` times its positional error, so that its
+    ``sep <= err1 + err2`` rule is xmatcher's. The error radius is capped at
+    the search radius: STILTS bins the sky by the largest error, which one
+    corrupted row would otherwise blow up.
+    """
+    capabilities.require("stilts", capabilities.spec_features(spec), error=StiltsError)
     base = _resolve_base_command(stilts_cmd_base)
     if base is None:
-        raise StiltsError("No STILTS command available.")
+        raise StiltsError(
+            "engine='stilts' needs STILTS: put `stilts` on PATH, or set STILTS_JAR to "
+            "stilts.jar with Java installed."
+        )
+    empty = np.zeros(0, dtype=np.int64)
+    if not left.height or not right.height:
+        return empty, empty, np.zeros(0)
 
-    if spec.matcher == "sky":
-        stilts_matcher = "sky"
-        params_value = str(spec.radius_arcsec)
-    else:
-        # skyerr: 'params' is only a binning scale; size it from the data so no
-        # genuine match is ever binned out.
-        from .matchers import _pos_sigma_arcsec
+    from astropy.table import Table
 
-        lsig = _pos_sigma_arcsec(left, left_src)
-        rsig = _pos_sigma_arcsec(right, right_src)
-        if lsig is None or rsig is None:
-            raise StiltsError(
-                "skyerr matcher requires positional error columns on both "
-                "catalogues, or a default_pos_error_arcsec in the config."
-            )
-        scale = spec.max_error * (float(np.nanmax(lsig)) + float(np.nanmax(rsig)))
-        if spec.radius_arcsec is not None:
-            # The N-sigma criterion may only narrow the requested radius; a
-            # corrupted per-row error must not widen the candidate bin.
-            scale = min(scale, float(spec.radius_arcsec))
-        stilts_matcher = "skyerr"
-        params_value = str(max(scale, 1e-6))
+    from .positions import _pos_sigma_arcsec
 
+    radius = float(spec.radius_arcsec)
+    scaled = spec.match_method == "scaled-positional-errors"
+    sides, limits = [], []
+    for frame, src in ((left, left_src), (right, right_src)):
+        columns = {
+            "row": np.arange(frame.height, dtype=np.int64),
+            "ra": frame[src.ra_column].cast(pl.Float64).to_numpy(),
+            "dec": frame[src.dec_column].cast(pl.Float64).to_numpy(),
+        }
+        if scaled:
+            sigma = _pos_sigma_arcsec(frame, src)
+            if sigma is None:
+                raise StiltsError(
+                    f"match_method={spec.match_method!r} needs positional errors for '{src.name}'."
+                )
+            limits.append(spec.max_normalized_offset * sigma)
+            columns["err"] = np.minimum(limits[-1], radius)
+        sides.append(columns)
     with tempfile.TemporaryDirectory(prefix="xmatcher_stilts_") as tmp:
-        in1 = Path(tmp) / "in1.fits"
-        in2 = Path(tmp) / "in2.fits"
-        from astropy.table import Table
-
-        from .io_utils import astropy_table_to_polars
-
+        params: dict[str, Any] = {}
+        for n, columns in enumerate(sides, start=1):
+            path = Path(tmp) / f"in{n}.fits"
+            Table(columns).write(path)
+            params |= {
+                f"in{n}": str(path),
+                f"ifmt{n}": "fits",
+                f"values{n}": " ".join(name for name in columns if name != "row"),
+            }
         out = Path(tmp) / "out.fits"
-        _write_fits(left, in1)
-        _write_fits(right, in2)
-
-        params = {
-            "in1": str(in1),
-            "in2": str(in2),
-            "ifmt1": "fits",
-            "ifmt2": "fits",
-            "matcher": stilts_matcher,
-            "values1": _values_expr(left_src, spec),
-            "values2": _values_expr(right_src, spec),
-            "params": params_value,
-            "join": _STILTS_JOIN.get(spec.join_type, "1and2"),
-            # xmatcher selects per primary; STILTS "best" instead enforces 1:1.
-            "find": "best1" if spec.find == "best" else spec.find,
-            # Match the astropy engine's schema: left columns keep their names,
-            # right-hand collisions get a custom suffix.
-            "fixcols": "dups",
-            "suffix1": "",
-            "suffix2": right_suffix,
+        if not scaled:
+            scale = radius
+        else:  # only the size of the sky bins
+            scale = max(min(radius, sum(float(limit.max()) for limit in limits)), 1e-6)
+        params |= {
+            "matcher": "skyerr" if scaled else "sky",
+            "params": repr(scale),
+            "join": "1and2",
+            "find": "all",
+            "ocmd": "keepcols 'row_1 row_2'",
             "out": str(out),
             "ofmt": "fits",
         }
         _run_stilts(base, "tmatch2", params, java_opts, tmpdir)
-        result = astropy_table_to_polars(Table.read(out))
-
-        # STILTS compares column names case-insensitively, so ``fixcols=dups``
-        # also suffixes ``RA`` against a left ``ra``.  Undo the suffix for
-        # those case-only clashes to keep the other engines' schema.
-        exact = set(left.columns) & set(right.columns)
-        left_folded = {name.casefold() for name in left.columns}
-        case_only = {
-            f"{name}{right_suffix}": name
-            for name in right.columns
-            if name not in exact and name.casefold() in left_folded
-        }
-        result = result.rename(
-            {suffixed: name for suffixed, name in case_only.items() if suffixed in result.columns}
-        )
-        r_ra = right_src.ra_column + (right_suffix if right_src.ra_column in exact else "")
-        r_dec = right_src.dec_column + (right_suffix if right_src.dec_column in exact else "")
-        result = _add_true_separation(result, left_src.ra_column, left_src.dec_column, r_ra, r_dec)
-        if spec.matcher == "skyerr" and spec.radius_arcsec is not None:
-            # STILTS bins candidates; enforce the requested radius exactly.
-            # Unmatched outer rows have no separation and are kept.
-            result = result.filter(
-                pl.col("sep_arcsec").is_null() | (pl.col("sep_arcsec") <= float(spec.radius_arcsec))
-            )
-        return result
+        pairs = Table.read(out)
+        l_idx, r_idx = (np.asarray(pairs[f"row_{n}"]).astype(np.int64) for n in (1, 2))
+    order = np.lexsort((r_idx, l_idx))
+    l_idx, r_idx = l_idx[order], r_idx[order]
+    seps = _great_circle_arcsec(
+        sides[0]["ra"][l_idx], sides[0]["dec"][l_idx], sides[1]["ra"][r_idx], sides[1]["dec"][r_idx]
+    )
+    if scaled:
+        keep = seps <= np.minimum(limits[0][l_idx] + limits[1][r_idx], radius)
+        l_idx, r_idx, seps = l_idx[keep], r_idx[keep], seps[keep]
+    return l_idx, r_idx, seps

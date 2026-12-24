@@ -63,40 +63,22 @@ def parquet_catalogues(tmp_path: Path) -> tuple[Path, Path]:
     return a_path, b_path
 
 
-def test_id_join_lazy_streams_to_parquet(parquet_catalogues, tmp_path):
-    """parquet scan → ``cm.crossmatch(id_join=True, lazy=True)`` →
-    ``sink_parquet(engine='streaming')``.
+def test_id_join_writes_parquet_from_scans(parquet_catalogues, tmp_path):
+    """An ID join of two Parquet files is written without collecting the result.
 
-    Same recipe as the STILTS streaming test, but with the polars-only
-    ``id_join`` path so it can run on every CI runner without Java + STILTS.
-    Verifies that the streaming executor handles a pure polars pipeline
-    (scan + join + projection) and that the result contains exactly the 50
-    pre-planned matched ids.
+    The result holds exactly the 50 pre-planned matched ids.
     """
     a_path, b_path = parquet_catalogues
-
-    cm = CrossMatch()
-    result_lf = cm.crossmatch(
+    out = tmp_path / "result.parquet"
+    CrossMatch().crossmatch(
         a_path,
         b_path,
+        output_file=out,
         id_join=True,
         id_column_1="oid",
         id_column_2="oid",
-        join_type="1and2",
-        lazy=True,
+        keep_rows="matched",
     )
-    assert isinstance(result_lf, pl.LazyFrame)
-
-    # Streaming plan must be producible — polars raises ComputeError on plans
-    # that cannot be streamed, so a successful plan implies the result is
-    # streamable end-to-end.
-    plan = result_lf.explain(engine="streaming")
-    assert plan.strip()
-
-    # Sink via the streaming executor; the result is never materialised.
-    out = tmp_path / "result.parquet"
-    result_lf.sink_parquet(out, engine="streaming")
-    assert out.exists() and out.stat().st_size > 0
 
     result = pl.read_parquet(out)
     assert result.height == _INJECT
@@ -111,34 +93,22 @@ def test_id_join_lazy_streams_to_parquet(parquet_catalogues, tmp_path):
     assert sorted(result["oid"].to_list()) == expected
 
 
-def test_id_join_lazy_outer_join_streams_to_parquet(parquet_catalogues, tmp_path):
-    """Outer id-join streamed via the same polars streaming engine.
-
-    Exercises the streaming writer against a non-inner join (``all1`` keeps
-    every left row, paired with right data when an ``oid`` matches). Catches
-    regressions where streaming fails specifically on ``how="left"`` or full
-    outer joins — the diagonal_relaxed style used in spatial matches is not
-    used here, so this is a complementary streaming path.
-    """
+def test_id_join_writes_an_outer_join_from_scans(parquet_catalogues, tmp_path):
+    """``all-from-1`` keeps every left row, with right data where an ``oid`` matches."""
     a_path, b_path = parquet_catalogues
-
-    cm = CrossMatch()
-    result_lf = cm.crossmatch(
+    out = tmp_path / "all1.parquet"
+    CrossMatch().crossmatch(
         a_path,
         b_path,
+        output_file=out,
         id_join=True,
         id_column_1="oid",
         id_column_2="oid",
-        join_type="all1",
-        lazy=True,
+        keep_rows="all-from-1",
     )
-    assert result_lf.explain(engine="streaming").strip()
-
-    out = tmp_path / "all1.parquet"
-    result_lf.sink_parquet(out, engine="streaming")
 
     result = pl.read_parquet(out)
-    # ``all1`` must surface every left id (matched or unmatched). Use the
+    # ``all-from-1`` must surface every left id (matched or unmatched). Use the
     # non-key right column ``ra_2`` as the match indicator (null iff unmapped
     # left row).
     assert result["oid"].n_unique() == _N_BASE

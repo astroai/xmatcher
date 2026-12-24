@@ -7,14 +7,47 @@ from typing import Any
 
 import polars as pl
 
-from .exceptions import CrossMatchError
+from . import capabilities
+from .exceptions import ArchiveUnreachableError, CrossMatchError
+from .inputs import read_archive_table
 from .io_utils import astropy_table_to_polars
-from .matchers import _RIGHT_SUFFIX, SEP_COLUMN, MatchSpec
+from .matchers import MatchSpec
+from .remote_tap import other_archives
+from .results import SEP_COLUMN, result_names
 from .sources import CatalogueSource
+from .tap import (
+    CONNECT_TIMEOUT_S,
+    DEFAULT_QUERY_TIMEOUT_S,
+    READ_TIMEOUT_S,
+    call_with_retry,
+    deadline,
+    unreachable_host,
+)
 
 logger = logging.getLogger(__name__)
 
+# The uploaded columns and the separation the service adds, under names that no
+# column of either catalogue has.
 _XMATCH_KEY = "__xmatch_row_id__"
+_XMATCH_RA, _XMATCH_DEC = "__xmatch_ra__", "__xmatch_dec__"
+_XMATCH_SEP = "__xmatch_sep__"
+#: astroquery hands its timeout to requests: seconds to connect, seconds to read.
+_TIMEOUT = (CONNECT_TIMEOUT_S, READ_TIMEOUT_S)
+
+
+def _ask_cds(request: Callable[[], Any], src: CatalogueSource, *, service: str) -> Any:
+    """Send ``request`` to a CDS service, with retries; its failure is a CrossMatchError."""
+    import requests
+
+    try:
+        with deadline(DEFAULT_QUERY_TIMEOUT_S):
+            return call_with_retry(request, host=service)
+    except requests.RequestException as exc:
+        if host := unreachable_host(exc):
+            raise ArchiveUnreachableError(host, other_archives(src)) from exc
+        raise CrossMatchError(
+            f"The {service} request for '{src.name}' failed: {exc}.{other_archives(src)}"
+        ) from exc
 
 
 def download_from_cds(
@@ -28,6 +61,12 @@ def download_from_cds(
     **_: Any,
 ) -> pl.DataFrame:
     """Download a VizieR catalogue (cone-limited if a region is given).
+
+    Requests time out after :data:`xmatcher.tap.CONNECT_TIMEOUT_S` to connect
+    and :data:`xmatcher.tap.READ_TIMEOUT_S` to read, and are retried under the
+    :mod:`xmatcher.http_retry` policy.  VizieR answers a region without rows
+    with no table at all: the result then has no rows, and the positions and
+    the requested columns.
 
     ``progress_cb`` (when supplied) is invoked with short status strings
     before (``"querying VizieR"``) and after (``"received N tables"`` /
@@ -67,20 +106,36 @@ def download_from_cds(
             "Install it with `pip install 'xmatcher[cds]'` or `pip install astroquery`."
         ) from exc
 
-    vizier = Vizier(columns=list(columns or src.default_columns or ["*"]), row_limit=-1)
+    names = list(columns or src.default_columns or [])
+    vizier = Vizier(
+        columns=names or ["*"],
+        row_limit=-1,
+        timeout=_TIMEOUT,
+    )
     center = SkyCoord(ra=ra % 360.0 * u.deg, dec=dec * u.deg, frame="icrs")
     if progress_cb is not None:
         progress_cb("querying VizieR")
-    tables = vizier.query_region(
-        center, radius=radius_arcsec * u.arcsec, catalog=src.access_identifier
+    tables = _ask_cds(
+        lambda: vizier.query_region(
+            center, radius=radius_arcsec * u.arcsec, catalog=src.access_identifier
+        ),
+        src,
+        service="VizieR",
     )
     if not tables:
-        if progress_cb is not None:
-            progress_cb("no tables returned")
-        return pl.DataFrame()
+        logger.warning(
+            "VizieR has no rows of '%s' within %.4g arcsec of %.6f %+.6f (or no such table).",
+            src.access_identifier,
+            radius_arcsec,
+            ra % 360.0,
+            dec,
+        )
+        schema: dict[str, pl.DataType] = dict.fromkeys(names, pl.Null())
+        schema |= {name: pl.Float64() for name in (src.ra_column, src.dec_column) if name}
+        return pl.DataFrame(schema=schema)
     if progress_cb is not None:
         progress_cb(f"received {len(tables)} table(s); converting to polars")
-    return astropy_table_to_polars(tables[0])
+    return read_archive_table(src, tables[0])
 
 
 def cds_xmatch_local_remote(
@@ -105,25 +160,7 @@ def cds_xmatch_local_remote(
     """
     if not remote_src.access_identifier:
         raise CrossMatchError(f"Missing access_identifier for CDS catalogue '{remote_src.name}'.")
-    unsupported = []
-    if spec.matcher != "sky":
-        unsupported.append(f"matcher={spec.matcher!r}")
-    if spec.find != "all":
-        unsupported.append("find='best'")
-    if spec.join_type != "1and2":
-        unsupported.append(f"join_type={spec.join_type!r}")
-    if spec.probabilistic:
-        unsupported.append("probabilistic")
-    if spec.prior_columns:
-        unsupported.append("prior_columns")
-    if spec.extra_distance_cols:
-        unsupported.append("extra_distance_cols")
-    if spec.filter_expr:
-        unsupported.append("filter_expr")
-    if spec.target_epoch is not None or spec.pm_prior:
-        unsupported.append("proper-motion options")
-    if unsupported:
-        raise CrossMatchError("CDS XMatch cannot honor " + ", ".join(unsupported))
+    capabilities.require("cds-server", capabilities.spec_features(spec))
 
     import astropy.units as u
 
@@ -146,33 +183,44 @@ def cds_xmatch_local_remote(
     if ra_col not in local.columns or dec_col not in local.columns:
         raise CrossMatchError(f"RA/Dec columns '{ra_col}'/'{dec_col}' not in local catalogue.")
 
-    upload = polars_to_astropy(local.select([key_col, ra_col, dec_col]))
+    upload = polars_to_astropy(
+        local.select(key_col, pl.col(ra_col).alias(_XMATCH_RA), pl.col(dec_col).alias(_XMATCH_DEC))
+    )
 
-    result_table = XMatch().query(
-        cat1=upload,
-        cat2=f"vizier:{remote_src.access_identifier}",
-        max_distance=spec.radius_arcsec * u.arcsec,
-        colRA1=ra_col,
-        colDec1=dec_col,
+    service = XMatch()
+    service.TIMEOUT = _TIMEOUT
+    result_table = _ask_cds(
+        lambda: service.query(
+            cat1=upload,
+            cat2=f"vizier:{remote_src.access_identifier}",
+            max_distance=spec.radius_arcsec * u.arcsec,
+            colRA1=_XMATCH_RA,
+            colDec1=_XMATCH_DEC,
+        ),
+        remote_src,
+        service="CDS X-Match",
     )
     if result_table is None:
         matched = pl.DataFrame(schema={key_col: local[key_col].dtype, "angDist": pl.Float64})
     else:
         matched = astropy_table_to_polars(result_table)
-    if key_col not in matched.columns:
-        raise CrossMatchError(
-            "CDS XMatch result lacks its local-row identifier; cannot rejoin rows."
-        )
+    if missing := [name for name in (key_col, "angDist") if name not in matched.columns]:
+        raise CrossMatchError(f"The CDS XMatch result lacks its {missing} column(s).")
 
     # Join remote match columns back onto the full local rows via the surrogate id.
+    # CDS reports the separation as angDist.
     matched = matched.with_columns(pl.col(key_col).cast(local[key_col].dtype))
-    remote_only = matched.drop([c for c in (ra_col, dec_col) if c in matched.columns])
-    # Same schema as the local engines: CDS reports the separation as angDist.
-    remote_only = remote_only.rename({"angDist": SEP_COLUMN}, strict=False)
+    remote_only = matched.rename({"angDist": _XMATCH_SEP}).drop(
+        _XMATCH_RA, _XMATCH_DEC, strict=False
+    )
     left, right = (local, remote_only) if local_first else (remote_only, local)
-    joined = left.join(
-        right, on=key_col, how="inner", suffix=_RIGHT_SUFFIX, maintain_order="left"
-    ).drop(key_col)
-    if SEP_COLUMN in joined.columns:
-        joined = joined.select(pl.exclude(SEP_COLUMN), pl.col(SEP_COLUMN))
-    return joined
+    # Same schema as the local engines.
+    own = {key_col, _XMATCH_SEP}
+    left_names, right_names = result_names(
+        [c for c in left.columns if c not in own],
+        [c for c in right.columns if c not in own],
+    )
+    joined = left.rename(left_names).join(
+        right.rename(right_names), on=key_col, how="inner", maintain_order="left"
+    )
+    return joined.select(pl.exclude(key_col, _XMATCH_SEP), pl.col(_XMATCH_SEP).alias(SEP_COLUMN))

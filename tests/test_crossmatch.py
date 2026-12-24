@@ -1,10 +1,13 @@
+import sys
+import types
 from pathlib import Path
 
 import polars as pl
 import pytest
+import yaml
 
-from xmatcher import CrossMatch
-from xmatcher.exceptions import ConfigError, CrossMatchError, InputError
+from xmatcher import CatalogueResolver, CrossMatch, scan_hats
+from xmatcher.exceptions import ConfigError, CrossMatchError, InputError, OptionError
 
 
 @pytest.fixture
@@ -12,46 +15,47 @@ def cm():
     return CrossMatch()  # uses the bundled xmatcher.yaml
 
 
+@pytest.fixture
+def resolver():
+    return CatalogueResolver()  # the bundled xmatcher.yaml
+
+
 # ------------------------------------------------------------------ config
-def test_bundled_config_loads_and_validates(cm):
-    assert "gaia_dr3_cds" in cm.catalogues_config
-    assert "gaia_esa" in cm.catalogues_config
-    assert cm.resolve_name("gaia") == "gaia_dr3_cds"
+def test_bundled_config_loads_and_validates(resolver):
+    assert "gaia_dr3_cds" in resolver.catalogues_config
+    assert "gaia_esa" in resolver.catalogues_config
+    assert resolver.resolve_name("gaia") == "gaia_dr3_cds"
     # the pre-rename key still resolves
-    assert cm.resolve_name("gaia_cds") == "gaia_dr3_cds"
+    assert resolver.resolve_name("gaia_cds") == "gaia_dr3_cds"
 
 
-def test_every_alias_resolves_to_a_catalogue(cm):
+def test_every_alias_resolves_to_a_catalogue(resolver):
     """Every bundled alias chain ends at a `catalogues:` key."""
-    canonical = {name.casefold() for name in cm.catalogues_config}
-    for alias in cm.aliases_config:
-        resolved = cm.resolve_name(alias)
-        assert resolved in cm.catalogues_config, f"{alias} -> {resolved} is dangling"
+    canonical = {name.casefold() for name in resolver.catalogues_config}
+    for alias in resolver.aliases_config:
+        resolved = resolver.resolve_name(alias)
+        assert resolved in resolver.catalogues_config, f"{alias} -> {resolved} is dangling"
         assert alias.casefold() not in canonical, f"{alias} shadows a catalogue key"
 
 
-def test_alias_chain_to_a_former_key_still_resolves(tmp_path, cm):
+def test_alias_chain_to_a_former_key_still_resolves(tmp_path, resolver):
     """An overlay written before the rename keeps working after upgrading."""
     import copy
 
-    import yaml
-
-    config = copy.deepcopy(cm.config)
+    config = copy.deepcopy(resolver.config)
     config["catalogue_aliases"]["my_gaia"] = "gaia_cds"  # former canonical key
     path = tmp_path / "pre-rename-overlay.yaml"
     path.write_text(yaml.safe_dump(config))
 
-    upgraded = CrossMatch(config_file=path)
+    upgraded = CatalogueResolver(config_file=path)
     assert upgraded.resolve_name("my_gaia") == "gaia_dr3_cds"
-    assert upgraded.resolve_source("my_gaia", {}).access_identifier == "I/355/gaiadr3"
+    assert upgraded.resolve_source("my_gaia").access_identifier == "I/355/gaiadr3"
 
 
-def test_config_rejects_alias_cycles(tmp_path, cm):
+def test_config_rejects_alias_cycles(tmp_path, resolver):
     import copy
 
-    import yaml
-
-    config = copy.deepcopy(cm.config)
+    config = copy.deepcopy(resolver.config)
     config["catalogue_aliases"]["loop_a"] = "loop_b"
     config["catalogue_aliases"]["loop_b"] = "loop_a"
     path = tmp_path / "alias-cycle.yaml"
@@ -61,7 +65,7 @@ def test_config_rejects_alias_cycles(tmp_path, cm):
         CrossMatch(config_file=path)
 
 
-def test_former_catalogue_keys_remain_valid_aliases(cm):
+def test_former_catalogue_keys_remain_valid_aliases(resolver):
     """Renamed keys stay as aliases, so existing scripts keep working."""
     legacy = {
         "gaia_cds": "I/355/gaiadr3",
@@ -76,54 +80,51 @@ def test_former_catalogue_keys_remain_valid_aliases(cm):
         "des": "des_dr2.main",
         "smash": "smash_dr2.object",
         "unwise": "unwise_dr1.object",
-        "decals_objects": "ls_dr10.object",
         "desils": "ls_dr10.tractor",
         "gaia_noao": "gaia_dr3.gaia_source",
         "ukidss": "ukidss_dr11plus.lassource",
     }
     for alias, table in legacy.items():
-        src = cm.resolve_source(alias, {})
+        src = resolver.resolve_source(alias)
         assert src.access_identifier == table, f"{alias} -> {src.access_identifier}"
         assert src.name not in legacy, f"{alias} still resolves to a former key"
 
 
-def test_get_catalogue_config_merges_service(cm):
-    cfg = cm.get_catalogue_config("gaia")
+def test_get_catalogue_config_merges_service(resolver):
+    cfg = resolver.get_catalogue_config("gaia")
     assert cfg["_catalogue_name"] == "gaia_dr3_cds"
     assert cfg["access_method"] == "tap"  # inherited from the archive service
     assert cfg["ra_column"] == "RA_ICRS"
-    esa = cm.get_catalogue_config("gaia_esa")
+    esa = resolver.get_catalogue_config("gaia_esa")
     assert esa["ra_column"] == "ra"
 
 
-def test_get_catalogue_config_unknown(cm):
+def test_get_catalogue_config_unknown(resolver):
     with pytest.raises(CrossMatchError, match="not found"):
-        cm.get_catalogue_config("does_not_exist")
+        resolver.get_catalogue_config("does_not_exist")
 
 
-def test_get_catalogue_config_resolves_mixed_case_canonical_name(cm):
-    cm.catalogues_config["Odd_Case_Catalogue_One"] = cm.catalogues_config["gaia_esa"]
+def test_get_catalogue_config_resolves_mixed_case_canonical_name(resolver):
+    resolver.catalogues_config["Odd_Case_Catalogue_One"] = resolver.catalogues_config["gaia_esa"]
 
     for name in ("Odd_Case_Catalogue_One", "odd_case_catalogue_one"):
-        cfg = cm.get_catalogue_config(name)
+        cfg = resolver.get_catalogue_config(name)
         assert cfg["_catalogue_name"] == "Odd_Case_Catalogue_One"
 
 
-def test_get_catalogue_config_resolves_mixed_case_alias_key(cm):
-    cm.catalogues_config["Odd_Case_Catalogue_One"] = cm.catalogues_config["gaia_esa"]
-    cm.aliases_config["Odd_Alias"] = "Odd_Case_Catalogue_One"
+def test_get_catalogue_config_resolves_mixed_case_alias_key(resolver):
+    resolver.catalogues_config["Odd_Case_Catalogue_One"] = resolver.catalogues_config["gaia_esa"]
+    resolver.aliases_config["Odd_Alias"] = "Odd_Case_Catalogue_One"
 
     for name in ("Odd_Alias", "odd_alias", "ODD_ALIAS"):
-        cfg = cm.get_catalogue_config(name)
+        cfg = resolver.get_catalogue_config(name)
         assert cfg["_catalogue_name"] == "Odd_Case_Catalogue_One"
 
 
-def test_config_rejects_catalogue_names_ambiguous_by_case(tmp_path, cm):
+def test_config_rejects_catalogue_names_ambiguous_by_case(tmp_path, resolver):
     import copy
 
-    import yaml
-
-    config = copy.deepcopy(cm.config)
+    config = copy.deepcopy(resolver.config)
     config["catalogues"]["Odd_Case_Catalogue_One"] = config["catalogues"]["gaia_esa"]
     config["catalogues"]["odd_case_catalogue_one"] = config["catalogues"]["gaia_esa"]
     path = tmp_path / "ambiguous.yaml"
@@ -133,12 +134,10 @@ def test_config_rejects_catalogue_names_ambiguous_by_case(tmp_path, cm):
         CrossMatch(config_file=path)
 
 
-def test_config_rejects_alias_names_ambiguous_by_case(tmp_path, cm):
+def test_config_rejects_alias_names_ambiguous_by_case(tmp_path, resolver):
     import copy
 
-    import yaml
-
-    config = copy.deepcopy(cm.config)
+    config = copy.deepcopy(resolver.config)
     config["catalogue_aliases"]["Alias_Case_Collision"] = "gaia_esa"
     config["catalogue_aliases"]["alias_case_collision"] = "gaia_dr3_cds"
     path = tmp_path / "ambiguous-aliases.yaml"
@@ -148,13 +147,55 @@ def test_config_rejects_alias_names_ambiguous_by_case(tmp_path, cm):
         CrossMatch(config_file=path)
 
 
-def test_config_rejects_alias_shadowing_a_catalogue(tmp_path, cm):
+def _with_fallbacks(path: Path, **fallbacks) -> CatalogueResolver:
+    service = {"archive": "x", "ra_column": "ra", "dec_column": "dec"}
+    hats = {"access_method": "hats"}
+    tap = {"access_method": "tap", "access_url": "https://x.org/tap"}
+    catalogues = {
+        "one": service | {"service_id": "hats", "access_identifier": "https://x.org/one"},
+        "two": service | {"service_id": "hats", "access_identifier": "https://y.org/two"},
+        "table": service | {"service_id": "tap", "access_identifier": "s.table"},
+    }
+    for name, fallback in fallbacks.items():
+        catalogues[name]["fallback"] = fallback
+    config = {
+        "archives": {"x": {"hats": hats, "tap": tap}},
+        "catalogues": catalogues,
+        "catalogue_aliases": {"second": "two"},
+    }
+    (path / "x.yaml").write_text(yaml.safe_dump(config))
+    return CatalogueResolver(path / "x.yaml")
+
+
+def test_config_fallbacks(tmp_path):
+    def names(resolver: CatalogueResolver, name: str) -> list[str]:
+        found = resolver.resolve_source(name).fallbacks
+        return [fb if isinstance(fb, str) else fb.name for fb in found]
+
+    several = ["second", "https://z.org/one"]
+    assert names(_with_fallbacks(tmp_path, one=several), "one") == ["two", "https://z.org/one"]
+    # Two copies that name each other ended in a RecursionError.
+    each_other = _with_fallbacks(tmp_path, one="two", two="one")
+    assert names(each_other, "one") == ["two"] and names(each_other, "two") == ["one"]
+
+
+@pytest.mark.parametrize(
+    ("name", "fallback", "message"),
+    [
+        ("one", "three", "fallback 'three' for 'one' is not a known catalogue"),
+        ("table", "https://z.org/one", "raw URLs are only valid for HATS catalogues"),
+    ],
+)
+def test_config_rejects_a_wrong_fallback(tmp_path, name, fallback, message):
+    with pytest.raises(CrossMatchError, match=message):
+        _with_fallbacks(tmp_path, **{name: fallback}).resolve_source(name)
+
+
+def test_config_rejects_alias_shadowing_a_catalogue(tmp_path, resolver):
     """An alias must never silently redirect a canonical catalogue name."""
     import copy
 
-    import yaml
-
-    config = copy.deepcopy(cm.config)
+    config = copy.deepcopy(resolver.config)
     config["catalogue_aliases"]["gaia_dr3_cds"] = "gaia_esa"
     path = tmp_path / "shadowing-alias.yaml"
     path.write_text(yaml.safe_dump(config))
@@ -171,21 +212,21 @@ def test_validate_rejects_missing_keys(tmp_path):
 
 
 # ------------------------------------------------------------------ sources
-def test_resolve_source_local_frame(cm):
+def test_resolve_source_local_frame(resolver):
     df = pl.DataFrame({"ra": [1.0], "dec": [2.0]})
-    src = cm.resolve_source(df, {})
+    src = resolver.resolve_source(df)
     assert src.is_local and src.ra_column == "ra" and src.dec_column == "dec"
 
 
-def test_resolve_source_remote_alias(cm):
-    src = cm.resolve_source("gaia", {})
+def test_resolve_source_remote_alias(resolver):
+    src = resolver.resolve_source("gaia")
     assert not src.is_local
     assert src.access_method == "tap"
     assert src.name == "gaia_dr3_cds"
 
 
-def test_galex_access_identifier_and_columns_match_the_table(cm):
-    src = cm.resolve_source("galex", {})
+def test_galex_access_identifier_and_columns_match_the_table(resolver):
+    src = resolver.resolve_source("galex")
     assert src.access_identifier == "II/335/galex_ais"
     # VizieR spells the GALEX primary key "objid"; a wrong id/default column
     # makes every TAP cone query fail server-side.
@@ -205,9 +246,9 @@ def test_galex_access_identifier_and_columns_match_the_table(cm):
         ("nvss", {"S1.4", "e_S1.4"}, {"S1_4"}),
     ],
 )
-def test_configured_columns_match_the_live_tables(cm, catalogue, expected, forbidden):
+def test_configured_columns_match_the_live_tables(resolver, catalogue, expected, forbidden):
     """These tables rejected the configured names with a server-side ADQL error."""
-    src = cm.resolve_source(catalogue, {})
+    src = resolver.resolve_source(catalogue)
     known = set(src.default_columns or []) | {
         src.id_column,
         src.ra_err_column,
@@ -217,33 +258,33 @@ def test_configured_columns_match_the_live_tables(cm, catalogue, expected, forbi
     assert not forbidden & known
 
 
-def test_des_has_no_position_error_columns(cm):
+def test_des_has_no_position_error_columns(resolver):
     """DES DR2 publishes no ra_err/dec_err; the declared floor is the model."""
-    src = cm.resolve_source("des", {})
+    src = resolver.resolve_source("des")
     assert src.ra_err_column is None
     assert src.dec_err_column is None
     assert src.default_pos_error_arcsec == 0.1
 
 
-def test_gaia_source_exposes_complete_space_motion_metadata(cm):
+def test_gaia_source_exposes_complete_space_motion_metadata(resolver):
     # `gaia` defaults to CDS VizieR (`I/355/gaiadr3`)
-    src = cm.resolve_source("gaia", {})
+    src = resolver.resolve_source("gaia")
     assert src.parallax_column == "Plx"
     assert src.radial_velocity_column == "RV"
     assert "Plx" in src.default_columns
     assert "RV" in src.default_columns
     # VizieR spells the RA-Dec correlation "RADEcor"; a wrong name makes the
-    # skyerr TAP query fail server-side.
+    # scaled-positional-errors TAP query fail server-side.
     assert src.corr_column == "RADEcor"
     assert src.astrometric_covariance_columns is None
     # the ESA mirror keeps the archive schema + covariance block
-    esa = cm.resolve_source("gaia_esa", {})
+    esa = resolver.resolve_source("gaia_esa")
     assert esa.parallax_column == "parallax"
     assert esa.astrometric_covariance_columns is not None
     assert esa.astrometric_covariance_columns["pmra_pmdec_corr"] == "pmra_pmdec_corr"
 
 
-def test_local_source_preserves_space_motion_overrides(cm):
+def test_local_source_preserves_space_motion_overrides(resolver):
     frame = pl.DataFrame(
         {
             "ra": [1.0],
@@ -255,7 +296,7 @@ def test_local_source_preserves_space_motion_overrides(cm):
             "rv": [6.0],
         }
     )
-    src = cm.resolve_source(
+    src = resolver.resolve_source(
         frame,
         {
             "pm_ra_column": "pmra",
@@ -272,7 +313,7 @@ def test_local_source_preserves_space_motion_overrides(cm):
     assert src.radial_velocity_column == "rv"
 
 
-def test_resolve_source_datalab_alias(cm):
+def test_resolve_source_datalab_alias(resolver):
     """Data Lab catalogue aliases resolve to TAP-backed CatalogueSource."""
     for alias, expected_name, expected_table, expect_ra, expect_dec in [
         ("nsc", "nsc_dr2", "nsc_dr2.object", "ra", "dec"),
@@ -281,7 +322,7 @@ def test_resolve_source_datalab_alias(cm):
         ("unwise", "unwise_dr1", "unwise_dr1.object", "ra", "dec"),
         ("allwise_dl", "allwise", "allwise.source", "ra", "dec"),
     ]:
-        src = cm.resolve_source(alias, {})
+        src = resolver.resolve_source(alias)
         assert not src.is_local, f"{alias} should be remote"
         assert src.access_method == "tap", f"{alias} should use TAP"
         assert src.name == expected_name, f"{alias} → {expected_name}"
@@ -292,48 +333,41 @@ def test_resolve_source_datalab_alias(cm):
         assert src.dec_column == expect_dec, f"{alias}: Dec={src.dec_column}, expected {expect_dec}"
 
 
-def test_resolve_source_datalab_aliases_point_to_tractor_not_object(cm):
+def test_resolve_source_datalab_aliases_point_to_tractor(resolver):
     """decals and ls_dr10 resolve to the tractor table (with photometry)."""
     for alias in ("decals", "decals_dr10", "desils", "ls_dr10"):
-        src = cm.resolve_source(alias, {})
+        src = resolver.resolve_source(alias)
         assert src.access_identifier == "ls_dr10.tractor", (
             f"{alias} should resolve to tractor table, got {src.access_identifier}"
         )
 
-    # The object table is accessible via decals_objects / ls_dr10_objects
-    for alias in ("decals_objects", "ls_dr10_objects"):
-        src = cm.resolve_source(alias, {})
-        assert src.access_identifier == "ls_dr10.object", (
-            f"{alias} should resolve to object table, got {src.access_identifier}"
-        )
 
-
-def test_resolve_source_unknown_raises(cm):
+def test_resolve_source_unknown_raises(resolver):
     with pytest.raises(InputError):
-        cm.resolve_source("totally_unknown_thing", {})
+        resolver.resolve_source("totally_unknown_thing")
 
 
-def test_resolve_source_explicit_vizier_id_uses_configured_entry(cm):
-    src = cm.resolve_source("vizier:II/349/ps1", {})
+def test_resolve_source_explicit_vizier_id_uses_configured_entry(resolver):
+    src = resolver.resolve_source("vizier:II/349/ps1")
     assert src.name == "ps1_dr1"
     assert src.access_method == "tap"
     assert src.access_identifier == "II/349/ps1"
 
 
-def test_resolve_source_explicit_tap_id_uses_configured_entry(cm):
-    src = cm.resolve_source("tap:noirlab/nsc_dr2.object", {})
+def test_resolve_source_explicit_tap_id_uses_configured_entry(resolver):
+    src = resolver.resolve_source("tap:noirlab/nsc_dr2.object")
     assert src.name == "nsc_dr2"
     assert src.access_method == "tap"
     assert src.access_identifier == "nsc_dr2.object"
 
 
-def test_resolve_source_explicit_tap_rejects_unknown_endpoint(cm):
-    with pytest.raises(InputError, match="known public endpoints"):
-        cm.resolve_source("tap:not_an_endpoint/foo.bar", {})
+def test_resolve_source_explicit_tap_rejects_unknown_endpoint(resolver):
+    with pytest.raises(InputError, match="Unknown TAP endpoint"):
+        resolver.resolve_source("tap:not_an_endpoint/foo.bar")
 
 
-def test_resolve_source_hats_url_and_registry_name(cm, monkeypatch):
-    src = cm.resolve_source("hats:https://example.org/hats/survey/", {})
+def test_resolve_source_hats_url_and_registry_name(resolver, monkeypatch):
+    src = resolver.resolve_source("hats:https://example.org/hats/survey/")
     assert src.access_method == "hats"
     assert src.name == "survey"
     # The tree probe normalises the URL (a trailing slash is optional).
@@ -341,28 +375,28 @@ def test_resolve_source_hats_url_and_registry_name(cm, monkeypatch):
 
     # Registry short-name lookup resolves to a tree URL; both the registry and
     # the one-probe collection descent are patched so this stays offline.
-    import xmatcher.crossmatch as crossmatch_module
     import xmatcher.mirror as mirror_module
+    import xmatcher.resolver as resolver_module
 
     monkeypatch.setattr(
-        crossmatch_module,
+        resolver_module,
         "resolve_hats_short_name",
         lambda name: "https://example.org/hats/two_mass/",
     )
     monkeypatch.setattr(mirror_module, "resolve_hats_tree_root", lambda url: url)
-    src = cm.resolve_source("hats:two_mass", {})
+    src = resolver.resolve_source("hats:two_mass")
     assert src.access_method == "hats"
     assert src.name == "two_mass"
     assert src.access_identifier.rstrip("/") == "https://example.org/hats/two_mass"
 
 
-def test_resolve_source_needs_coords_when_undetectable(cm):
+def test_resolve_source_needs_coords_when_undetectable(resolver):
     df = pl.DataFrame({"object_id": [1, 2, 3], "mag_g": [1.0, 2.0, 3.0]})
-    src = cm.resolve_source(df, {})
+    src = resolver.resolve_source(df)
     assert src.is_local
     assert src.ra_column is None
     assert src.dec_column is None
-    src2 = cm.resolve_source(df, {"ra_column": "object_id", "dec_column": "mag_g"})
+    src2 = resolver.resolve_source(df, {"ra_column": "object_id", "dec_column": "mag_g"})
     assert src2.ra_column == "object_id"
 
 
@@ -383,13 +417,6 @@ def test_crossmatch_returns_eager_dataframe(cm, two_frames):
     assert out.height == 2
 
 
-def test_crossmatch_lazy_opt_in(cm, two_frames):
-    a, b = two_frames
-    out = cm.crossmatch(a, b, radius_arcsec=1.0, lazy=True)
-    assert isinstance(out, pl.LazyFrame)
-    assert out.collect().height == 2
-
-
 def test_crossmatch_writes_output_file(cm, two_frames, tmp_path):
     a, b = two_frames
     out_path = tmp_path / "result.parquet"
@@ -408,7 +435,7 @@ def test_crossmatch_id_join(cm):
 def test_crossmatch_id_join_missing_columns_errors(cm):
     a = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
     b = pl.DataFrame({"ra": [10.0], "dec": [5.0]})
-    with pytest.raises(CrossMatchError, match="id columns"):
+    with pytest.raises(CrossMatchError, match="ID column of .* is unknown: set id_column_1"):
         cm.crossmatch(a, b, id_join=True)
 
 
@@ -432,21 +459,21 @@ def test_sky_match_still_errors_when_ra_dec_missing(cm):
 
 
 # ----------------------------------------------------------------- did-you-mean
-def test_suggest_returns_close_match(cm):
-    """cm.suggest returns similar catalogue/alias names for a typo."""
-    matches = cm.suggest("gaiaesa")
+def test_suggest_returns_close_match(resolver):
+    """suggest returns similar catalogue/alias names for a typo."""
+    matches = resolver.suggest("gaiaesa")
     assert "gaia" in matches
 
 
-def test_suggest_empty_for_unrelated_input(cm):
-    """cm.suggest is empty when nothing is close enough (cutoff not met)."""
-    assert cm.suggest("zzzqxqxqxqx") == []
+def test_suggest_empty_for_unrelated_input(resolver):
+    """suggest is empty when nothing is close enough (cutoff not met)."""
+    assert resolver.suggest("zzzqxqxqxqx") == []
 
 
-def test_suggest_lowercases_argument(cm):
+def test_suggest_lowercases_argument(resolver):
     """Catalogues are stored lowercase; the helper should too."""
-    assert "gaia" in cm.suggest("GAIAESA") or "gaia_esa" in cm.suggest("GAIAESA")
-    assert "gaia" in cm.suggest("GaiaEsa") or "gaia_esa" in cm.suggest("GaiaEsa")
+    assert "gaia" in resolver.suggest("GAIAESA")
+    assert resolver.suggest("GAIAESA") == resolver.suggest("GaiaEsa") == resolver.suggest("gaiaesa")
 
 
 def test_suggest_preserves_original_case_with_mixed_case_pool():
@@ -456,7 +483,7 @@ def test_suggest_preserves_original_case_with_mixed_case_pool():
     """
     from unittest import mock
 
-    cm = CrossMatch()
+    resolver = CatalogueResolver()
     # Simulate a YAML edit that used mixed-case catalogue names; pool now
     # contains both the bundled lowercase names and a few mixed-case extras.
     mixed_pool = {
@@ -465,19 +492,19 @@ def test_suggest_preserves_original_case_with_mixed_case_pool():
         "allWISE_src": "fake_config",
     }
     with (
-        mock.patch.object(cm, "catalogues_config", mixed_pool),
-        mock.patch.object(cm, "aliases_config", {}),
+        mock.patch.object(resolver, "catalogues_config", mixed_pool),
+        mock.patch.object(resolver, "aliases_config", {}),
     ):
         # Mixed-case input: should still match and return ORIGINAL casing.
-        out_upper = cm.suggest("GAIA_DR3")
+        out_upper = resolver.suggest("GAIA_DR3")
         assert "Gaia_DR3" in out_upper
         # And should NOT echo the lowercase form.
         assert "gaia_dr3" not in out_upper
 
-        out_mixed = cm.suggest("Gaia_dr3")
+        out_mixed = resolver.suggest("Gaia_dr3")
         assert "Gaia_DR3" in out_mixed
 
-        out_close = cm.suggest("twomass_psc")
+        out_close = resolver.suggest("twomass_psc")
         assert "twoMASS_psc" in out_close
 
 
@@ -485,34 +512,34 @@ def test_suggest_empty_pool_returns_empty():
     """suggest() against an empty pool must return [], not raise."""
     from unittest import mock
 
-    cm = CrossMatch()
+    resolver = CatalogueResolver()
     with (
-        mock.patch.object(cm, "catalogues_config", {}),
-        mock.patch.object(cm, "aliases_config", {}),
+        mock.patch.object(resolver, "catalogues_config", {}),
+        mock.patch.object(resolver, "aliases_config", {}),
     ):
-        assert cm.suggest("anything") == []
-        assert cm.suggest("") == []
+        assert resolver.suggest("anything") == []
+        assert resolver.suggest("") == []
 
 
-def test_suggest_case_insensitive_aliases(cm):
+def test_suggest_case_insensitive_aliases(resolver):
     """Aliases pool entries are matched case-insensitively too."""
     from unittest import mock
 
     aliases_mixed = {"DECaLS_DR10": "decals", "ls_DR10_Extra": "decals"}
     with (
-        mock.patch.object(cm, "aliases_config", aliases_mixed),
-        mock.patch.dict(cm.catalogues_config, {}, clear=True),
+        mock.patch.object(resolver, "aliases_config", aliases_mixed),
+        mock.patch.dict(resolver.catalogues_config, {}, clear=True),
     ):
-        out = cm.suggest("decals_dr10_extra")
+        out = resolver.suggest("decals_dr10_extra")
         assert "ls_DR10_Extra" in out
 
 
-def test_input_error_carries_source(cm):
+def test_input_error_carries_source(resolver):
     """InputError raised from resolve_source carries the user input as `.source`."""
     from xmatcher.exceptions import InputError
 
     with pytest.raises(InputError) as info:
-        cm.resolve_source("gaia_typo_xyz", {})
+        resolver.resolve_source("gaia_typo_xyz")
     assert info.value.source == "gaia_typo_xyz"
 
 
@@ -543,7 +570,7 @@ def three_frames():
 def test_crossmatch_multi_three_way_intersection(cm, three_frames):
     """3-way sequential crossmatch: A×B×C intersection should return 3 rows."""
     a, b, c = three_frames
-    out = cm.crossmatch_multi([a, b, c], radius_arcsec=1.0, join_type="1and2")
+    out = cm.crossmatch_multi([a, b, c], radius_arcsec=1.0, keep_rows="matched")
     assert isinstance(out, pl.DataFrame)
     # All 3 of A match B, and those 3 also match C (at small radius)
     assert out.height == 3
@@ -551,17 +578,9 @@ def test_crossmatch_multi_three_way_intersection(cm, three_frames):
     assert "ra" in out.columns  # from cat-1
     assert "ra_2" in out.columns  # from cat-2 (renamed)
     assert "ra_3" in out.columns  # from cat-3 (renamed)
-    assert "sep_arcsec" in out.columns
-    # Verify sep_arcsec appears exactly once (not duplicated from chain).
-    assert out.columns.count("sep_arcsec") == 1
-
-
-def test_crossmatch_multi_lazy(cm, three_frames):
-    """multi-way with lazy=True returns a LazyFrame."""
-    a, b, c = three_frames
-    out = cm.crossmatch_multi([a, b, c], radius_arcsec=1.0, lazy=True)
-    assert isinstance(out, pl.LazyFrame)
-    assert out.collect().height == 3
+    # Each step has its own separation from cat-1, and no internal column shows.
+    assert [c for c in out.columns if "sep" in c] == ["sep_arcsec_2", "sep_arcsec_3"]
+    assert not [c for c in out.columns if c.startswith("_")]
 
 
 def test_crossmatch_multi_writes_output(cm, three_frames, tmp_path):
@@ -594,9 +613,7 @@ def test_crossmatch_multi_preserves_first_ra_dec(cm, three_frames):
     """The first catalogue's RA/Dec column names survive un-renamed through the chain."""
     a, b, c = three_frames
     out = cm.crossmatch_multi([a, b, c], radius_arcsec=1.0)
-    # First catalogue's RA/Dec are preserved
-    assert "ra" in out.columns
-    assert "dec" in out.columns
+    assert out.select("ra", "dec").row(0) == a.select("ra", "dec").row(0)
 
 
 # ----------------------------------------------------------- remote-first multi
@@ -608,8 +625,8 @@ def test_crossmatch_multi_remote_first_over_real_tap_protocol(cm, tmp_path, monk
         [{"source_id": 999, "ra": 10.0, "dec": 5.0}], cols=("source_id", "ra", "dec")
     )
     server.key = "source_id"
-    cfg = cm.catalogues_config["gaia_esa"]
-    service = cm.archives_config[cfg["archive"]][cfg["service_id"]]
+    cfg = cm.catalogues.catalogues_config["gaia_esa"]
+    service = cm.catalogues.archives_config[cfg["archive"]][cfg["service_id"]]
     monkeypatch.setitem(service, "access_url", server.url)
     local2 = tmp_path / "local2.csv"
     local3 = tmp_path / "local3.csv"
@@ -618,16 +635,15 @@ def test_crossmatch_multi_remote_first_over_real_tap_protocol(cm, tmp_path, monk
     try:
         out = cm.crossmatch_multi(
             ["gaia_esa", str(local2), str(local3)],
-            ra=10.0,
-            dec=5.0,
-            radius_deg=0.005,
+            cone_ra_deg=10.0,
+            cone_dec_deg=5.0,
+            cone_radius_deg=0.005,
             radius_arcsec=1.0,
             columns_1=["source_id", "ra", "dec"],
             engine="fast",
-            fallback_policy="error",
         )
         assert out.select("source_id", "id", "id_3").rows() == [(999, 1, 101)]
-        assert out.columns.count("sep_arcsec") == 1
+        assert out["sep_arcsec_2"].to_list() == [0.0]
         assert len(server.queries) == 1
         assert server.jobs == {}
     finally:
@@ -671,11 +687,11 @@ def test_crossmatch_multi_remote_first_catalogue(cm, tmp_path, gaia_csv):
     # --- 3-way: gaia_esa × local2 × local3 ----------------------------------
     out = cm.crossmatch_multi(
         ["gaia_esa", str(local2_path), str(local3_path)],
-        ra=ra_seed,
-        dec=dec_seed,
-        radius_deg=cone_deg,
+        cone_ra_deg=ra_seed,
+        cone_dec_deg=dec_seed,
+        cone_radius_deg=cone_deg,
         radius_arcsec=1.0,
-        join_type="1and2",
+        keep_rows="matched",
     )
 
     assert isinstance(out, pl.DataFrame)
@@ -688,8 +704,8 @@ def test_crossmatch_multi_remote_first_catalogue(cm, tmp_path, gaia_csv):
     assert "id" in out.columns
     # Local cat-3 "id" — collides with cat-2's "id" → _3 suffix
     assert "id_3" in out.columns
-    # sep_arcsec appears exactly once
-    assert out.columns.count("sep_arcsec") == 1
+    # One separation from catalogue 1 for each later catalogue.
+    assert {"sep_arcsec_2", "sep_arcsec_3"} <= set(out.columns)
 
 
 # ----------------------------------------------------------- union match
@@ -767,7 +783,6 @@ def test_union_aligns_accumulated_positions_only_once():
     result = CrossMatch().union_match(
         [moving, catalogue("b", 2), catalogue("c", 2)],
         engine="fast",
-        fallback_policy="error",
         radius_arcsec=0.5,
         target_epoch=2020.0,
         epoch_1=2000.0,
@@ -776,13 +791,18 @@ def test_union_aligns_accumulated_positions_only_once():
     )
     assert isinstance(result, pl.DataFrame)
     assert result["_src_cats"].to_list() == ["1+2+3"]
-    assert result["_accum_ra"][0] == pytest.approx(45 + 2 / 3600, abs=1e-10)
+    # Positions are matched at the target epoch and written as catalogued.
+    assert result["ra"].to_list() == [45.0]
+    assert result["sep_arcsec_3"][0] == pytest.approx(0.0, abs=1e-6)
 
 
 def test_ray_union_rejects_explicit_best_selection(union_frames, tmp_path):
-    with pytest.raises(CrossMatchError, match="does not support --matches best"):
+    with pytest.raises(CrossMatchError, match="ray-union' cannot honor matches='best'"):
         CrossMatch().union_match(
-            list(union_frames), output_file=tmp_path / "out.hats", engine="ray-union", find="best"
+            list(union_frames),
+            output_file=tmp_path / "out.hats",
+            engine="ray-union",
+            matches="best",
         )
 
 
@@ -796,16 +816,6 @@ def test_union_match_output_file(union_frames, tmp_path):
     result = pl.read_parquet(out_path)
     assert "_src_cats" in result.columns
     assert result.height >= 2
-
-
-def test_union_match_lazy(union_frames):
-    """union_match with lazy=True returns a LazyFrame."""
-    a, b, _ = union_frames
-    cm = CrossMatch()
-    out = cm.union_match([a, b], radius_arcsec=1.0, lazy=True)
-    assert isinstance(out, pl.LazyFrame)
-    df = out.collect()
-    assert "_src_cats" in df.columns
 
 
 def test_union_match_all_unmatched_islands():
@@ -986,7 +996,7 @@ def test_fof_match_preserves_primary_columns(fof_frames):
     assert "ra" in out.columns
     assert "dec" in out.columns
     # Cat-2/3 columns should have suffixes when colliding
-    assert "id_2" in out.columns or "id" in out.columns
+    assert {"id_2", "id_3"} <= set(out.columns)
 
 
 def test_fof_match_column_averaging_and_strings():
@@ -1031,30 +1041,31 @@ def _fake_remote(name: str = "remote-survey"):
     )
 
 
-def test_union_match_auto_routes_all_remote_full_sky(monkeypatch, tmp_path):
+def test_union_match_auto_routes_all_remote_full_sky(monkeypatch, tmp_path, caplog):
     """No region + every input remote -> union routes to engine='ray-union'."""
     cm = CrossMatch()
-    monkeypatch.setattr(cm, "resolve_source", lambda value, overrides: _fake_remote())
+    monkeypatch.setattr(cm.catalogues, "resolve_source", lambda *_, **__: _fake_remote())
     seen = {}
 
     def spy_ray(*args, **kwargs):
         seen["n"] = len(args[0])
         seen["engine"] = kwargs.get("engine")
         seen["out"] = args[1] if len(args) > 1 else kwargs.get("output_file")
-        seen["join_type"] = kwargs.get("join_type")
+        seen["keep_rows"] = kwargs.get("keep_rows")
 
     monkeypatch.setattr(cm, "_ray_union_multi", spy_ray)
     out = tmp_path / "fullsky.hats"
     cm.union_match(["gaia", "desils", "allwise"], output_file=out, radius_arcsec=1.5)
     assert seen.get("n") == 3
     assert seen.get("engine") == "ray-union"
-    assert seen.get("join_type") in ("1or2", "all")
+    assert seen.get("keep_rows") == "all-sources"
     assert seen.get("out") == out
+    assert "keeps every counterpart within the radius" in caplog.text
 
 
 def test_union_match_all_remote_without_output_gives_actionable_error(monkeypatch):
     cm = CrossMatch()
-    monkeypatch.setattr(cm, "resolve_source", lambda value, overrides: _fake_remote())
+    monkeypatch.setattr(cm.catalogues, "resolve_source", lambda *_, **__: _fake_remote())
     with pytest.raises(CrossMatchError, match=r"-o/--output"):
         cm.union_match(["gaia", "desils"], radius_arcsec=1.5)
 
@@ -1062,7 +1073,7 @@ def test_union_match_all_remote_without_output_gives_actionable_error(monkeypatc
 def test_union_match_with_region_does_not_auto_route(monkeypatch):
     """An explicit region keeps the sequential path even for remote inputs."""
     cm = CrossMatch()
-    monkeypatch.setattr(cm, "resolve_source", lambda value, overrides: _fake_remote())
+    monkeypatch.setattr(cm.catalogues, "resolve_source", lambda *_, **__: _fake_remote())
     seen = {}
 
     def spy_multi(*args, **kwargs):
@@ -1070,7 +1081,13 @@ def test_union_match_with_region_does_not_auto_route(monkeypatch):
         return pl.DataFrame()
 
     monkeypatch.setattr(cm, "_multi_match_impl", spy_multi)
-    cm.union_match(["gaia", "desils"], ra=180, dec=-30, radius_deg=0.01, radius_arcsec=1.5)
+    cm.union_match(
+        ["gaia", "desils"],
+        cone_ra_deg=180,
+        cone_dec_deg=-30,
+        cone_radius_deg=0.01,
+        radius_arcsec=1.5,
+    )
     assert seen.get("engine") in (None, "auto")
 
 
@@ -1157,6 +1174,65 @@ def test_ray_union_driver_retries_exhausted_reraise(monkeypatch, tmp_path):
         )
 
 
+@pytest.mark.parametrize("engine", ["ray-union", "ray-anchor"])
+def test_ray_cluster_is_checked_before_mirroring(monkeypatch, tmp_path, engine):
+    """A stopped cluster or a missing token stops the run before any mirroring."""
+    pytest.importorskip("ray")
+    import xmatcher.mirror as mirror
+    import xmatcher.ray_cluster as rc
+
+    def unreachable(name):
+        raise CrossMatchError(f"{name}: no cluster")
+
+    monkeypatch.setattr(rc, "check_target", unreachable)
+    for name in ("ensure_mirrored", "locate_mirrored"):
+        monkeypatch.setattr(mirror, name, lambda *a, **k: pytest.fail("mirrored first"))
+    run = CrossMatch().union_match if engine == "ray-union" else CrossMatch().anchor_match
+    with pytest.raises(CrossMatchError, match=f"{engine}: no cluster"):
+        run(
+            [str(_tiny_hats(tmp_path, "a", 0.0, 0.0)), str(_tiny_hats(tmp_path, "b", 0.0, 0.0))],
+            output_file=tmp_path / "out.hats",
+            engine=engine,
+            radius_arcsec=1.5,
+        )
+
+
+@pytest.mark.parametrize("engine", ["ray-union", "ray-anchor"])
+def test_ray_output_expands_the_home_directory(monkeypatch, tmp_path, engine):
+    """The engines wrote to a directory named ``~`` in the working directory."""
+    pytest.importorskip("ray")
+    import xmatcher.ray_anchor as ra
+    import xmatcher.ray_cluster as rc
+    import xmatcher.ray_union as ru
+
+    written = []
+    monkeypatch.setattr(rc, "check_target", lambda name: None)
+    for module, name in ((ru, "ray_union_match"), (ra, "ray_anchor_match")):
+        monkeypatch.setattr(module, name, lambda *a, **k: written.append(k["output_file"]))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    run = CrossMatch().union_match if engine == "ray-union" else CrossMatch().anchor_match
+    run(
+        [str(_tiny_hats(tmp_path, "a", 0.0, 0.0)), str(_tiny_hats(tmp_path, "b", 0.0, 0.0))],
+        output_file="~/out.hats",
+        engine=engine,
+        no_sync=True,
+        cache_root=str(tmp_path / "cache"),
+        radius_arcsec=1.5,
+    )
+    assert written == [str(tmp_path / "home" / "out.hats")]
+    assert not (tmp_path / "~").exists()
+
+
+def test_union_match_is_not_an_anchor_join(tmp_path):
+    """union_match with engine='ray-anchor' used to write an anchor left join
+    silently; the anchor join keeps every anchor row, not a union."""
+    with pytest.raises(CrossMatchError, match="ray-anchor' cannot honor keep_rows='all-sources'"):
+        CrossMatch().union_match(
+            ["a.parquet", "b.parquet"], output_file=tmp_path / "out.hats", engine="ray-anchor"
+        )
+
+
 def test_ray_union_no_sync_reads_surviving_replica(tmp_path):
     """--no-sync + remote catalogue: the union reads the first surviving
     copy across cache roots (primary -> replicas), not just the primary.
@@ -1171,7 +1247,7 @@ def test_ray_union_no_sync_reads_surviving_replica(tmp_path):
     cm = CrossMatch()
     primary = tmp_path / "primary"
     replica = tmp_path / "replica"
-    src = cm.resolve_source("gaia_cds", {})
+    src = cm.catalogues.resolve_source("gaia_cds")
     rel = f"{_safe_name(src.name)}/{_version_dir(src)}"
     part = replica / rel / "dataset" / "Norder=0" / "Dir=2" / "Npix=0"
     part.mkdir(parents=True)
@@ -1181,7 +1257,7 @@ def test_ray_union_no_sync_reads_surviving_replica(tmp_path):
     (replica / rel / "properties").write_text(
         "hats_col_ra=RA_ICRS\nhats_col_dec=DE_ICRS\nhats_ordering=NESTED\n"
     )
-    cm.config["cache"] = {"roots": [str(replica)]}
+    cm.catalogues.config["cache"] = {"replica_roots": [str(replica)]}
     out = tmp_path / "union.hats"
     cm.union_match(
         ["gaia_cds", str(_tiny_hats(tmp_path, "b", 10.001, 5.001))],
@@ -1195,50 +1271,29 @@ def test_ray_union_no_sync_reads_surviving_replica(tmp_path):
     assert n == 2  # gaia mirror row + local b row, each its own island
 
 
-def test_union_vos_output_stages_local_and_uploads(monkeypatch, tmp_path):
-    """-o vos:... output: the engine writes a local staging dir (an existing
-    remote tree is pulled back first, so resume continues) and the completed
-    tree is uploaded on success."""
-    import xmatcher.ray_union as ru
-    from xmatcher.storage import LocalStorage
-
-    seen: dict = {}
-
-    def fake_union(*args, **kwargs):
-        out = Path(kwargs["output_file"])
-        seen["engine_output"] = str(out)
-        seen["staged_files"] = sorted(
-            p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()
-        )
-        (out / "dataset" / "Norder=0" / "Dir=0").mkdir(parents=True)
-        pl.DataFrame({"ra": [0.0], "dec": [0.0], "_src_cats": ["1+2"]}).write_parquet(
-            out / "dataset" / "Norder=0" / "Dir=0" / "Npix=0.parquet"
-        )
-        (out / "properties").write_text("dataproduct_type=object\nhats_nrows=1\n")
-        (out / "resume.state").write_text("ok\n")
-        ru._LAST_PLAN = None
-
-    monkeypatch.setattr(ru, "ray_union_match", fake_union)
-    vos_root = tmp_path / "vosroot"
-    (vos_root / "full.hats").mkdir(parents=True)
-    (vos_root / "full.hats" / "old_marker").write_text("pre-existing\n")
-    monkeypatch.setattr("xmatcher.storage.open_storage", lambda root: LocalStorage(vos_root))
-
+@pytest.mark.parametrize("engine", ["ray-union", "ray-anchor"])
+def test_no_sync_still_converts_local_files(tmp_path, engine):
+    """Nothing is downloaded for a local file: ``no_sync`` left it unconverted,
+    and the engine found "no HATS partitions under ''"."""
+    pytest.importorskip("ray")
+    first, second = tmp_path / "a.parquet", tmp_path / "b.csv"
+    pl.DataFrame({"ra": [10.0, 50.0], "dec": [5.0, 5.0], "source_id": [1, 2]}).write_parquet(first)
+    pl.DataFrame({"ra": [10.0001], "dec": [5.0], "name": ["x"]}).write_csv(second)
+    out = tmp_path / "out.hats"
     cm = CrossMatch()
-    cm.union_match(
-        [str(_tiny_hats(tmp_path, "a", 0.0, 0.0)), str(_tiny_hats(tmp_path, "b", 0.01, 0.01))],
-        output_file="vos:hats/xmatcher/full.hats",
-        engine="ray-union",
+    match = cm.union_match if engine == "ray-union" else cm.anchor_match
+    match(
+        [str(first), str(second)],
+        output_file=out,
+        engine=engine,
         no_sync=True,
-        radius_arcsec=1.5,
+        cache_root=str(tmp_path / "cache"),
+        radius_arcsec=2.0,
     )
-    # the engine worked on a local staging dir, with the old tree pulled back
-    assert seen["engine_output"] != "vos:hats/xmatcher/full.hats"
-    assert seen["engine_output"].endswith("full.hats")
-    assert "old_marker" in seen["staged_files"]
-    # and the completed tree was uploaded to the vos: root
-    assert (vos_root / "full.hats" / "properties").is_file()
-    assert (vos_root / "full.hats" / "resume.state").is_file()
+    rows = scan_hats(out).collect().sort("source_id")
+    assert rows["source_id"].to_list() == [1, 2]
+    column = "name" if engine == "ray-union" else "name_b"
+    assert rows[column].to_list() == ["x", None]
 
 
 def test_io_vos_output_staged_upload(monkeypatch, tmp_path):
@@ -1249,6 +1304,7 @@ def test_io_vos_output_staged_upload(monkeypatch, tmp_path):
 
     fake = LocalStorage(tmp_path / "vosroot")
     monkeypatch.setattr("xmatcher.storage.open_storage", lambda root: fake)
+    monkeypatch.setitem(sys.modules, "vos", types.SimpleNamespace())
 
     io_utils.write_frame(
         pl.DataFrame({"ra": [1.0], "dec": [2.0], "m": [3.0]}),
@@ -1293,3 +1349,11 @@ def test_union_match_heterogeneous_names_four_way():
     out = cm.union_match([a, b, c, d], radius_arcsec=1.0)
     assert isinstance(out, pl.DataFrame)
     assert set(out["_src_cats"].to_list()) == {"1+2+3+4"}
+
+
+def test_memory_budget_on_hats_inputs_is_an_error(tmp_path):
+    """The budget bounds the local spill only; HATS inputs used to ignore it."""
+    a = str(_tiny_hats(tmp_path, "a", 0.0, 0.0))
+    b = str(_tiny_hats(tmp_path, "b", 0.0, 0.0))
+    with pytest.raises(OptionError, match="HATS or remote inputs cannot honor memory_budget_bytes"):
+        CrossMatch().crossmatch(a, b, memory_budget_bytes=4096)
