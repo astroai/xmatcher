@@ -102,8 +102,12 @@ A remote catalogue goes by its name (`xmatcher list` shows them all). xmatcher
 downloads the rows around your sources, and nothing else:
 
 ```bash
-xmatcher match targets.csv gaia --radius-arcsec 1 --keep-rows all-from-1 -o targets_gaia.parquet
+xmatcher match targets.csv gaia_esa --radius-arcsec 1 --keep-rows all-from-1 -o targets_gaia.parquet
 ```
+
+`gaia_esa` is Gaia DR3 from the ESA archive. `gaia` is the same catalogue from the
+CDS in Strasbourg, which has been partly offline since November 2026 and may not
+answer.
 
 ### Positional errors and proper motions
 

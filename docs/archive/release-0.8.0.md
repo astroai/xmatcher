@@ -104,6 +104,9 @@ It breaks code written for 0.7: see [Upgrading](#upgrading-from-07).
 
 - N-way associations and likelihood ratios run in memory. For catalogues larger
   than that, use a positional method with `memory_budget_bytes` or `ray-union`.
+- The CDS in Strasbourg has been partly offline since November 2026. Until it is
+  back, `gaia` and the other catalogues served from VizieR stop with an error that
+  names another archive where there is one: `gaia_esa` or `gaia_noirlab` for `gaia`.
 
 ## Upgrading from 0.7
 
