@@ -349,9 +349,9 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/6e/5f/01c1224ed1b5837b97b2ac3090bad33f192e66d2ccfb6c9b07dc31663a96/opentelemetry_proto-1.46.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/72/b8/b864503789ef5c58597d2a7b4adbee62c26440ab1e682581fc6838df8947/pydantic-2.14.3-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/75/6f/55bc5837e9fe7a86a5acb553adec901257d709062bfaef7debd4d8cfee12/jproperties-2.1.2-py2.py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/7c/87/c4677f97580669fc18d85a552bf5bb1bec4f889a3794bcc134975e69416b/torchsky-0.6.0-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/82/f0/07de837adfa09d592747b82fd74316e88285d2d7057551f30e4b5ef81bd8/deprecated-3.0.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/86/79/f9dd026aae9d361774fcf697c8494dd89f9817636bbccb23bc884ef92f02/opentelemetry_semantic_conventions-0.67b1-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/97/f8/40655403f9a8550de7af4b66bc1afb93acc4baba529ad2d1508de7fd4f54/torchsky-0.7.0-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/98/3b/40a68de458904bcc143622015fff2352b6461cd92fd66d3527bf1c6f5716/aiohttp_cors-0.8.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/99/91/8acff4f5e50511b911bbccb72b8628a49c68ce14148cd9f6431094859a90/annotated_types-0.8.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a0/36/76fab39973ee11e7f9f357c55138197bb01c86f6502cb76487e3b4f42db0/rpds_py-2026.9.1-cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
@@ -670,6 +670,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/17/20/fe58b0aa1fbf79b9f667e4eeb504ae0350e011f20fe07d27933a7137dbfd/google_api_core-2.45.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/19/1f/3eefd5c84c35cae44549ce1c7f7e58f7945b34f5a6bce07a135438522073/pyasn1-0.6.5-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/2c/58/ca301544e1fa93ed4f80d724bf5b194f6e4b945841c5bfd555878eea9fcb/referencing-0.37.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/31/aa/43c51ce20ec0a111a60c46af894b63f48bc61a376001ffdd7c922fc4ebaf/torchsky-0.7.0-cp312-abi3-macosx_14_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/31/b1/9f330ae4fdeea3cc6bfa125c0f2b0753b09ff201056c8d85d7c00b7d477b/nested_pandas-0.7.3-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/32/72/98342feb672507c8f3a69e34b4fa8961f608edba5c1a48a6f47156d92cb5/protobuf-7.36.2-cp310-abi3-macosx_10_9_universal2.whl
       - pypi: https://files.pythonhosted.org/packages/39/2c/4a23f22b4593149b8f95c79272be751f470c1e25c6701710eae5d8448dbd/hats-0.12.0-py3-none-any.whl
@@ -692,7 +693,6 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/8b/9e/7b6f98bb2fc8149ad81e0b2f18ec61a2df88cb4525a41b9dd13af09c3c4a/grpcio-1.86.0-cp313-cp313-macosx_11_0_universal2.whl
       - pypi: https://files.pythonhosted.org/packages/90/a9/fc89a632331882c4cb91b949003418e6f5085ddcf2c9b875d499682bca91/pydantic_core-2.50.4-cp313-cp313-macosx_11_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/98/3b/40a68de458904bcc143622015fff2352b6461cd92fd66d3527bf1c6f5716/aiohttp_cors-0.8.1-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/98/8f/66880b561c90d5b883faebf06cd8d40e88816ed3385e23031c9a08b6c749/torchsky-0.6.0-cp312-abi3-macosx_14_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/99/91/8acff4f5e50511b911bbccb72b8628a49c68ce14148cd9f6431094859a90/annotated_types-0.8.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/9c/b8/9660be6d120820bc05106f291e824c73d35f4ab77d927788ae67ea80889c/msgpack-1.2.4-cp313-cp313-macosx_11_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/a0/55/e3e81201f42b9e04e397ab169bc4630b9e72c947f4b36d5dcb2e4c7fe6ba/numba-0.68.1-cp313-cp313-macosx_12_0_arm64.whl
@@ -1052,11 +1052,11 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/6b/c1/042dcf2faeaf9f70b1e0b6a5aaf98e91b3da3399791bec09ddfff3567036/grpcio-1.86.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/6e/5f/01c1224ed1b5837b97b2ac3090bad33f192e66d2ccfb6c9b07dc31663a96/opentelemetry_proto-1.46.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/75/6f/55bc5837e9fe7a86a5acb553adec901257d709062bfaef7debd4d8cfee12/jproperties-2.1.2-py2.py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/7c/87/c4677f97580669fc18d85a552bf5bb1bec4f889a3794bcc134975e69416b/torchsky-0.6.0-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/82/eb/df5eb656847542d8576f15dcc3883c774a84df7dee337a256442af7414f5/nested_pandas-0.7.4-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/82/f0/07de837adfa09d592747b82fd74316e88285d2d7057551f30e4b5ef81bd8/deprecated-3.0.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/86/79/f9dd026aae9d361774fcf697c8494dd89f9817636bbccb23bc884ef92f02/opentelemetry_semantic_conventions-0.67b1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/8a/8c/824a686c4ba815ddb0722f9e66272088bccd4e1ae1d2f7015375e4a4fc7f/pydantic-2.14.4-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/97/f8/40655403f9a8550de7af4b66bc1afb93acc4baba529ad2d1508de7fd4f54/torchsky-0.7.0-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/98/3b/40a68de458904bcc143622015fff2352b6461cd92fd66d3527bf1c6f5716/aiohttp_cors-0.8.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/99/91/8acff4f5e50511b911bbccb72b8628a49c68ce14148cd9f6431094859a90/annotated_types-0.8.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a5/fa/fd42d6041d74817771f5928e9d141c462980c360131c58522041196e6984/mocpy-0.21.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
@@ -1372,6 +1372,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/26/3f/a08d3b134340ad4e0edc2f1042d3e0e869ca047cb625bb1fa2c2072be605/universal_pathlib-0.3.11-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/2c/58/ca301544e1fa93ed4f80d724bf5b194f6e4b945841c5bfd555878eea9fcb/referencing-0.37.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/30/84/1d7e51f077926ff31d341e453faa24843b236551ca7388fa3403e2b190d0/ray-2.61.0-cp312-cp312-macosx_12_0_arm64.whl
+      - pypi: https://files.pythonhosted.org/packages/31/aa/43c51ce20ec0a111a60c46af894b63f48bc61a376001ffdd7c922fc4ebaf/torchsky-0.7.0-cp312-abi3-macosx_14_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/32/72/98342feb672507c8f3a69e34b4fa8961f608edba5c1a48a6f47156d92cb5/protobuf-7.36.2-cp310-abi3-macosx_10_9_universal2.whl
       - pypi: https://files.pythonhosted.org/packages/39/2c/4a23f22b4593149b8f95c79272be751f470c1e25c6701710eae5d8448dbd/hats-0.12.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/41/45/1a4ed80516f02155c51f51e8cedb3c1902296743db0bbc66608a0db2814f/jsonschema_specifications-2025.9.1-py3-none-any.whl
@@ -1393,7 +1394,6 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/8d/b7/395c36155990a7da8d61fcfa21b1972da2d83d1eabe2dba6dd9c43f149c9/grpcio-1.86.0-cp312-cp312-macosx_11_0_universal2.whl
       - pypi: https://files.pythonhosted.org/packages/90/81/ac6a0d064982251856ce009c9e1dd51a34110b3c055aa7d1aad18b4899a3/rpds_py-2026.9.1-cp312-cp312-macosx_11_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/98/3b/40a68de458904bcc143622015fff2352b6461cd92fd66d3527bf1c6f5716/aiohttp_cors-0.8.1-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/98/8f/66880b561c90d5b883faebf06cd8d40e88816ed3385e23031c9a08b6c749/torchsky-0.6.0-cp312-abi3-macosx_14_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/99/91/8acff4f5e50511b911bbccb72b8628a49c68ce14148cd9f6431094859a90/annotated_types-0.8.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/9f/6f/4e172894c2a4ca3bacd6c5f823ea5576df25eafe7593ffeb3576895b92aa/pydantic_core-2.50.5-cp312-cp312-macosx_11_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/b1/05/a3ef5b1161498e7b5a2a60288a9cf41b9149e94555423a43ec536737ac1a/proto_plus-1.29.0-py3-none-any.whl
@@ -1750,11 +1750,11 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/6e/5f/01c1224ed1b5837b97b2ac3090bad33f192e66d2ccfb6c9b07dc31663a96/opentelemetry_proto-1.46.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/75/6f/55bc5837e9fe7a86a5acb553adec901257d709062bfaef7debd4d8cfee12/jproperties-2.1.2-py2.py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/79/e3/df03dc4e10c460d37dad8921ec9c6f177bc33d4f2da808d5ae4d8f11acfe/pydantic_core-2.50.5-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
-      - pypi: https://files.pythonhosted.org/packages/7c/87/c4677f97580669fc18d85a552bf5bb1bec4f889a3794bcc134975e69416b/torchsky-0.6.0-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/82/eb/df5eb656847542d8576f15dcc3883c774a84df7dee337a256442af7414f5/nested_pandas-0.7.4-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/82/f0/07de837adfa09d592747b82fd74316e88285d2d7057551f30e4b5ef81bd8/deprecated-3.0.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/86/79/f9dd026aae9d361774fcf697c8494dd89f9817636bbccb23bc884ef92f02/opentelemetry_semantic_conventions-0.67b1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/8a/8c/824a686c4ba815ddb0722f9e66272088bccd4e1ae1d2f7015375e4a4fc7f/pydantic-2.14.4-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/97/f8/40655403f9a8550de7af4b66bc1afb93acc4baba529ad2d1508de7fd4f54/torchsky-0.7.0-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/98/3b/40a68de458904bcc143622015fff2352b6461cd92fd66d3527bf1c6f5716/aiohttp_cors-0.8.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/99/91/8acff4f5e50511b911bbccb72b8628a49c68ce14148cd9f6431094859a90/annotated_types-0.8.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a5/fa/fd42d6041d74817771f5928e9d141c462980c360131c58522041196e6984/mocpy-0.21.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
@@ -2071,6 +2071,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/1e/c4/f080d629b6d0daf66171b881b599ab51fa774aeecfdcdb22a6d3e4ea9a6e/numba-0.68.1-cp314-cp314-macosx_12_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/26/3f/a08d3b134340ad4e0edc2f1042d3e0e869ca047cb625bb1fa2c2072be605/universal_pathlib-0.3.11-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/2c/58/ca301544e1fa93ed4f80d724bf5b194f6e4b945841c5bfd555878eea9fcb/referencing-0.37.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/31/aa/43c51ce20ec0a111a60c46af894b63f48bc61a376001ffdd7c922fc4ebaf/torchsky-0.7.0-cp312-abi3-macosx_14_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/32/72/98342feb672507c8f3a69e34b4fa8961f608edba5c1a48a6f47156d92cb5/protobuf-7.36.2-cp310-abi3-macosx_10_9_universal2.whl
       - pypi: https://files.pythonhosted.org/packages/39/2c/4a23f22b4593149b8f95c79272be751f470c1e25c6701710eae5d8448dbd/hats-0.12.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/41/45/1a4ed80516f02155c51f51e8cedb3c1902296743db0bbc66608a0db2814f/jsonschema_specifications-2025.9.1-py3-none-any.whl
@@ -2090,7 +2091,6 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/86/79/f9dd026aae9d361774fcf697c8494dd89f9817636bbccb23bc884ef92f02/opentelemetry_semantic_conventions-0.67b1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/8a/8c/824a686c4ba815ddb0722f9e66272088bccd4e1ae1d2f7015375e4a4fc7f/pydantic-2.14.4-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/98/3b/40a68de458904bcc143622015fff2352b6461cd92fd66d3527bf1c6f5716/aiohttp_cors-0.8.1-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/98/8f/66880b561c90d5b883faebf06cd8d40e88816ed3385e23031c9a08b6c749/torchsky-0.6.0-cp312-abi3-macosx_14_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/99/91/8acff4f5e50511b911bbccb72b8628a49c68ce14148cd9f6431094859a90/annotated_types-0.8.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/b1/05/a3ef5b1161498e7b5a2a60288a9cf41b9149e94555423a43ec536737ac1a/proto_plus-1.29.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/b1/29/c028a0731e202035f0e2e0bfbf1a3e46ad6c628cbb17f6f1cc9eea5d9ff1/pathlib_abc-0.5.2-py3-none-any.whl
@@ -15524,7 +15524,7 @@ packages:
   - scipy>=1.18
   - pyyaml>=6.0.3
   - pyvo>=1.8
-  - torchsky>=0.6.0
+  - torchsky>=0.7.0
   - cdshealpix>=0.8
   - torchfits>=1.3.3
   - astroquery>=0.4.11 ; extra == 'cds'
@@ -15971,6 +15971,49 @@ packages:
   - pandas>=2.2.3 ; extra == 'llm'
   - ninja ; extra == 'llm'
   requires_python: '>=3.10'
+- pypi: https://files.pythonhosted.org/packages/31/aa/43c51ce20ec0a111a60c46af894b63f48bc61a376001ffdd7c922fc4ebaf/torchsky-0.7.0-cp312-abi3-macosx_14_0_arm64.whl
+  name: torchsky
+  version: 0.7.0
+  sha256: a7281b334c6c52ac6172e308aa2ea59fe3ff998df16e87bdd6b4053603653ab0
+  requires_dist:
+  - torch>=2.13
+  - numpy>=2.0
+  - torchfits>=1.3.3
+  - zensical>=0.0.71,<0.1 ; extra == 'docs'
+  - mkdocstrings-python>=1.16,<2 ; extra == 'docs'
+  - fastapi>=0.110 ; extra == 'viz'
+  - uvicorn[standard]>=0.29 ; extra == 'viz'
+  - pillow>=10.0 ; extra == 'viz'
+  - matplotlib>=3.8 ; extra == 'viz'
+  - pytest>=6.0 ; extra == 'dev'
+  - pytest-cov>=2.0 ; extra == 'dev'
+  - ruff>=0.15.5,<0.16 ; extra == 'dev'
+  - ipykernel ; extra == 'dev'
+  - pyright>=1.1.350 ; extra == 'dev'
+  - pytest>=6.0 ; extra == 'test'
+  - pytest-cov>=2.0 ; extra == 'test'
+  - pytest-xdist>=3.0 ; extra == 'test'
+  - psutil>=5.0 ; extra == 'test'
+  - fastapi>=0.110 ; extra == 'test'
+  - httpx>=0.27 ; extra == 'test'
+  - pillow>=10.0 ; extra == 'test'
+  - scipy>=1.9.0 ; extra == 'test'
+  - polars>=1.0 ; extra == 'test'
+  - pyarrow>=14.0 ; extra == 'test'
+  - astropy>=5.0 ; extra == 'test'
+  - matplotlib>=3.8 ; extra == 'test'
+  - pyright>=1.1.350 ; extra == 'test'
+  - polars>=1.0 ; extra == 'examples'
+  - pyarrow>=14.0 ; extra == 'examples'
+  - astropy>=5.0 ; extra == 'examples'
+  - astropy>=5.0 ; extra == 'map'
+  - astroquery>=0.4.6 ; extra == 'map'
+  - jplephem>=2.17 ; extra == 'ephem'
+  - sgp4>=2.21 ; extra == 'tle'
+  - gwcs>=0.18 ; extra == 'gwcs'
+  - torchregress>=0.3.0 ; extra == 'spectral-fit'
+  - torchgaiaxp>=0.3.0 ; extra == 'gaia-xp'
+  requires_python: '>=3.12'
 - pypi: https://files.pythonhosted.org/packages/31/b1/9f330ae4fdeea3cc6bfa125c0f2b0753b09ff201056c8d85d7c00b7d477b/nested_pandas-0.7.3-py3-none-any.whl
   name: nested-pandas
   version: 0.7.3
@@ -16604,50 +16647,6 @@ packages:
   - ninja ; extra == 'llm'
   - nixl-cu13==1.5.2 ; extra == 'llm'
   requires_python: '>=3.10'
-- pypi: https://files.pythonhosted.org/packages/7c/87/c4677f97580669fc18d85a552bf5bb1bec4f889a3794bcc134975e69416b/torchsky-0.6.0-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
-  name: torchsky
-  version: 0.6.0
-  sha256: 471eea765ae57fd7c36a77818aa98a56a378af09707790ed651d75fb2d3af265
-  requires_dist:
-  - torch>=2.13
-  - numpy>=1.20.0
-  - torchfits>=1.3.3
-  - zensical>=0.0.71,<0.1 ; extra == 'docs'
-  - mkdocstrings-python>=1.16,<2 ; extra == 'docs'
-  - fastapi>=0.110 ; extra == 'viz'
-  - uvicorn[standard]>=0.29 ; extra == 'viz'
-  - pillow>=10.0 ; extra == 'viz'
-  - matplotlib>=3.8 ; extra == 'viz'
-  - pytest>=6.0 ; extra == 'dev'
-  - pytest-cov>=2.0 ; extra == 'dev'
-  - ruff>=0.15.5,<0.16 ; extra == 'dev'
-  - ipykernel ; extra == 'dev'
-  - pyright>=1.1.350 ; extra == 'dev'
-  - pytest>=6.0 ; extra == 'test'
-  - pytest-cov>=2.0 ; extra == 'test'
-  - pytest-xdist>=3.0 ; extra == 'test'
-  - psutil>=5.0 ; extra == 'test'
-  - fastapi>=0.110 ; extra == 'test'
-  - httpx>=0.27 ; extra == 'test'
-  - pillow>=10.0 ; extra == 'test'
-  - scipy>=1.9.0 ; extra == 'test'
-  - requests>=2.28.0 ; extra == 'test'
-  - polars>=1.0 ; extra == 'test'
-  - pyarrow>=14.0 ; extra == 'test'
-  - pandas>=2.2 ; extra == 'test'
-  - astropy>=5.0 ; extra == 'test'
-  - matplotlib>=3.8 ; extra == 'test'
-  - pyright>=1.1.350 ; extra == 'test'
-  - polars>=1.0 ; extra == 'examples'
-  - pyarrow>=14.0 ; extra == 'examples'
-  - pandas>=2.2 ; extra == 'examples'
-  - astropy>=5.0 ; extra == 'examples'
-  - astropy>=5.0 ; extra == 'map'
-  - astroquery>=0.4.6 ; extra == 'map'
-  - jplephem>=2.17 ; extra == 'ephem'
-  - sgp4>=2.21 ; extra == 'tle'
-  - gwcs>=0.18 ; extra == 'gwcs'
-  requires_python: '>=3.12'
 - pypi: https://files.pythonhosted.org/packages/7f/89/169c2a0b1ffeafe68a4f13d8d96b6ed1cd8d40d8262b3a6690851da7eda1/msgpack-1.2.4-cp312-cp312-macosx_11_0_arm64.whl
   name: msgpack
   version: 1.2.4
@@ -16739,20 +16738,13 @@ packages:
   requires_dist:
   - typing-extensions>=4.16.0
   requires_python: '>=3.10'
-- pypi: https://files.pythonhosted.org/packages/98/3b/40a68de458904bcc143622015fff2352b6461cd92fd66d3527bf1c6f5716/aiohttp_cors-0.8.1-py3-none-any.whl
-  name: aiohttp-cors
-  version: 0.8.1
-  sha256: 3180cf304c5c712d626b9162b195b1db7ddf976a2a25172b35bb2448b890a80d
-  requires_dist:
-  - aiohttp>=3.9
-  requires_python: '>=3.9'
-- pypi: https://files.pythonhosted.org/packages/98/8f/66880b561c90d5b883faebf06cd8d40e88816ed3385e23031c9a08b6c749/torchsky-0.6.0-cp312-abi3-macosx_14_0_arm64.whl
+- pypi: https://files.pythonhosted.org/packages/97/f8/40655403f9a8550de7af4b66bc1afb93acc4baba529ad2d1508de7fd4f54/torchsky-0.7.0-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
   name: torchsky
-  version: 0.6.0
-  sha256: 33cae04bcd4c06a237b1f0e9cea02138023767f431f85fc6b82371827feca3ca
+  version: 0.7.0
+  sha256: a4fd5d160fbd2412ca5ff571c3a20b516b032ad03bfa77808197cf75c51cd97e
   requires_dist:
   - torch>=2.13
-  - numpy>=1.20.0
+  - numpy>=2.0
   - torchfits>=1.3.3
   - zensical>=0.0.71,<0.1 ; extra == 'docs'
   - mkdocstrings-python>=1.16,<2 ; extra == 'docs'
@@ -16773,23 +16765,29 @@ packages:
   - httpx>=0.27 ; extra == 'test'
   - pillow>=10.0 ; extra == 'test'
   - scipy>=1.9.0 ; extra == 'test'
-  - requests>=2.28.0 ; extra == 'test'
   - polars>=1.0 ; extra == 'test'
   - pyarrow>=14.0 ; extra == 'test'
-  - pandas>=2.2 ; extra == 'test'
   - astropy>=5.0 ; extra == 'test'
   - matplotlib>=3.8 ; extra == 'test'
   - pyright>=1.1.350 ; extra == 'test'
   - polars>=1.0 ; extra == 'examples'
   - pyarrow>=14.0 ; extra == 'examples'
-  - pandas>=2.2 ; extra == 'examples'
   - astropy>=5.0 ; extra == 'examples'
   - astropy>=5.0 ; extra == 'map'
   - astroquery>=0.4.6 ; extra == 'map'
   - jplephem>=2.17 ; extra == 'ephem'
   - sgp4>=2.21 ; extra == 'tle'
   - gwcs>=0.18 ; extra == 'gwcs'
+  - torchregress>=0.3.0 ; extra == 'spectral-fit'
+  - torchgaiaxp>=0.3.0 ; extra == 'gaia-xp'
   requires_python: '>=3.12'
+- pypi: https://files.pythonhosted.org/packages/98/3b/40a68de458904bcc143622015fff2352b6461cd92fd66d3527bf1c6f5716/aiohttp_cors-0.8.1-py3-none-any.whl
+  name: aiohttp-cors
+  version: 0.8.1
+  sha256: 3180cf304c5c712d626b9162b195b1db7ddf976a2a25172b35bb2448b890a80d
+  requires_dist:
+  - aiohttp>=3.9
+  requires_python: '>=3.9'
 - pypi: https://files.pythonhosted.org/packages/99/91/8acff4f5e50511b911bbccb72b8628a49c68ce14148cd9f6431094859a90/annotated_types-0.8.0-py3-none-any.whl
   name: annotated-types
   version: 0.8.0

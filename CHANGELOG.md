@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [0.8.0] — 2026-12-22
+## [0.8.0] — 2026-12-24
 
 The [release note](docs/archive/release-0.8.0.md) has the highlights and tables
 of every renamed option and value.
