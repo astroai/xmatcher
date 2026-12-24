@@ -49,7 +49,7 @@ It breaks code written for 0.7: see [Upgrading](#upgrading-from-07).
 - The probabilities of `likelihood-ratio` and of the N-way association are exact
   where sources compete for the same counterparts. They were approximate, by a
   few per cent on average in a crowded field and much more for some sources
-  ([details](../algorithms.md#a-sutherland--saunders-1992-likelihood-ratio-match_methodlikelihood-ratio)).
+  ([details](https://github.com/astroai/xmatcher/blob/v0.8.0/docs/algorithms.md#a-sutherland--saunders-1992-likelihood-ratio-match_methodlikelihood-ratio)).
 
 ## Remote catalogues
 
