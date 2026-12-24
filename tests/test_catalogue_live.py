@@ -26,11 +26,13 @@ from xmatcher.exceptions import ArchiveUnreachableError, ConfigError, TapError
 from xmatcher.inputs import check_units, use_units
 
 # Archive outages are not registry defects: Data Lab returns 502 for every
-# endpoint when it is down (observed 2026-10-22). Retry briefly, then skip
-# with the reason instead of hiding a real schema drift behind an outage.
+# endpoint when it is down (observed 2026-10-22), and its jobs fail with "Could
+# not get JDBC Connection" when it is overloaded (2026-12-24). Retry briefly, then
+# skip with the reason instead of hiding a real schema drift behind an outage.
 _TRANSIENT = re.compile(
     r"\b5\d\d\b|Bad Gateway|Service Unavailable|Gateway Timeout|timed out|"
-    r"Connection (?:refused|reset)|Temporary failure|Remote end closed",
+    r"Connection (?:refused|reset)|Temporary failure|Remote end closed|"
+    r"Could not get JDBC Connection",
 )
 _MAX_ATTEMPTS = 3
 
