@@ -38,6 +38,10 @@ STARS = pl.DataFrame(
 )
 
 
+#: What an error says when the archive, not xmatcher, is at fault.
+ARCHIVE_DOWN = ("No connection to", "timed out", "502", "503", "504", "Connection")
+
+
 def live[T](call: Callable[[], T]) -> T:
     """The result of ``call``; an archive that is down skips the test."""
     try:
@@ -45,7 +49,7 @@ def live[T](call: Callable[[], T]) -> T:
     except ArchiveUnreachableError as exc:
         pytest.skip(str(exc))
     except TapError as exc:
-        if any(text in str(exc) for text in ("timed out", "502", "503", "504", "Connection")):
+        if any(text in str(exc) for text in ARCHIVE_DOWN):
             pytest.skip(f"archive unavailable: {exc}")
         raise
 
@@ -54,7 +58,7 @@ def run(argv: list[str], capsys: pytest.CaptureFixture[str]) -> str:
     """The output of a command that must succeed, unless its archive is down."""
     status = main(argv)
     captured = capsys.readouterr()
-    if status and "No connection to" in captured.err:
+    if status and any(text in captured.err for text in ARCHIVE_DOWN):
         pytest.skip(captured.err.strip())
     assert status == 0, captured.err
     return captured.out
