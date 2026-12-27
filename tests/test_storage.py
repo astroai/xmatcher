@@ -27,6 +27,7 @@ from xmatcher.storage import (
     default_output_root,
     min_free_gib,
     open_storage,
+    rate_limit_rps,
 )
 
 
@@ -577,6 +578,18 @@ def test_the_least_free_space_is_the_first_one_given(monkeypatch) -> None:
     assert min_free_gib(None, {"min_free_gib": 3}) == 5.0
     # 0 turns the check off; it was read as "not given".
     assert min_free_gib(0.0, {"min_free_gib": 3}) == 0.0
+    monkeypatch.setenv("XMATCHER_MIN_FREE_GIB", "ten")
+    with pytest.raises(ConfigError, match="XMATCHER_MIN_FREE_GIB must be a number, not 'ten'"):
+        min_free_gib(None)
+
+
+def test_rate_limit_rps_resolution():
+    assert rate_limit_rps(None) == 1.0
+    assert rate_limit_rps(None, {"rate_limit_rps": 5}) == 5.0
+    assert rate_limit_rps(2, {"rate_limit_rps": 5}) == 2.0
+    # 0 is no limit, not "unset".
+    assert rate_limit_rps(None, {"rate_limit_rps": 0}) == 0.0
+    assert rate_limit_rps(0, {"rate_limit_rps": 5}) == 0.0
 
 
 def test_default_output_root_uses_explicit_env(monkeypatch) -> None:

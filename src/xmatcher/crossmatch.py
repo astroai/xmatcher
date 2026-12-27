@@ -71,7 +71,6 @@ from .tap import run_queries
 logger = logging.getLogger(__name__)
 
 # Defaults shared with the CLI for the engine='ray-union' route (mirror + plan).
-DEFAULT_SYNC_RATE_LIMIT = 1.0
 DEFAULT_SYNC_WORKERS = 8
 DEFAULT_HATS_THRESHOLD = 100_000
 DEFAULT_RADIUS_ARCSEC = 1.0
@@ -1536,18 +1535,14 @@ class CrossMatch:
             assert_writable,
             community_roots,
             min_free_gib,
+            rate_limit_rps,
         )
 
         cache_cfg = self.catalogues.cache_config()
         roots = all_cache_roots(cache_cfg, params.get("cache_root"))
         read_roots = community_roots(cache_cfg)
         cache_root = roots[0]
-        rate_limit_rps = params.get("rate_limit_rps")
-        rate_limit = float(
-            rate_limit_rps
-            if rate_limit_rps is not None
-            else (cache_cfg.get("rate_limit_rps") or DEFAULT_SYNC_RATE_LIMIT)
-        )
+        rate_limit = rate_limit_rps(params.get("rate_limit_rps"), cache_cfg)
         sync_workers = params.get("sync_workers")
         workers = int(sync_workers if sync_workers is not None else DEFAULT_SYNC_WORKERS)
         min_free = min_free_gib(params.get("min_free_gib"), cache_cfg)
@@ -1712,18 +1707,14 @@ class CrossMatch:
             assert_writable,
             community_roots,
             min_free_gib,
+            rate_limit_rps,
         )
 
         cache_cfg = self.catalogues.cache_config()
         roots = all_cache_roots(cache_cfg, params.get("cache_root"))
         read_roots = community_roots(cache_cfg)
         cache_root = roots[0]
-        rate_limit_rps = params.get("rate_limit_rps")
-        rate_limit = float(
-            rate_limit_rps
-            if rate_limit_rps is not None
-            else (cache_cfg.get("rate_limit_rps") or DEFAULT_SYNC_RATE_LIMIT)
-        )
+        rate_limit = rate_limit_rps(params.get("rate_limit_rps"), cache_cfg)
         sync_workers = params.get("sync_workers")
         workers = int(sync_workers if sync_workers is not None else DEFAULT_SYNC_WORKERS)
         min_free = min_free_gib(params.get("min_free_gib"), cache_cfg)

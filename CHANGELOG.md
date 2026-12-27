@@ -9,13 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Breaking
 
-- An unknown setting in `xmatcher.yaml` is an error that names the closest known one,
-  in a catalogue entry, in `stilts_config` and at the top level, as in `cache` already.
-  A misspelt `ra_err_column` was ignored, and the match then ran without those errors.
+- An unknown setting in `xmatcher.yaml` is an error that names the file and the closest
+  known setting, in a catalogue entry, in its `sync` block, in `stilts_config` and at the
+  top level, as in `cache` already. A misspelt `ra_err_column` was ignored, and the match
+  then ran without those errors.
+- So is a value of the wrong kind (`epoch: J2016`, `also_at: gaia_esa` for a list), and
+  an unknown `pos_err_units`. They failed much later, or were misread.
 
 ### Added
 
 - [Configuration file](docs/configuration.md): every setting of `xmatcher.yaml`.
+
+### Fixed
+
+- `cache.rate_limit_rps: 0`, no limit, was taken for the default of 1 by a match that
+  mirrors catalogues first. `xmatcher sync` was right.
+- The `java_opts` and `tmpdir` of STILTS were ignored unless its command was `java`: with
+  `stilts` on the `PATH`, or the one inside TOPCAT, `-Xmx4G` did nothing. `tmpdir` now
+  also holds the tables written for STILTS.
+- A block of `xmatcher.yaml` with nothing in it, such as `catalogue_aliases:` above lines
+  commented out, stopped every command with a traceback or an error.
+- `XMATCHER_MIN_FREE_GIB` with something other than a number is an error that says so.
 
 ### Removed
 

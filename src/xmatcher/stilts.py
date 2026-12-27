@@ -65,11 +65,14 @@ def _build_command(
     tmpdir: str | None,
 ) -> list[str]:
     cmd = list(base)
-    if base[0] == "java":
-        opts = shlex.split(java_opts) if java_opts else []
-        if tmpdir:
-            opts.append(f"-Djava.io.tmpdir={tmpdir}")
+    opts = shlex.split(java_opts) if java_opts else []
+    if tmpdir:
+        opts.append(f"-Djava.io.tmpdir={tmpdir}")
+    if Path(base[0]).name == "java":
         cmd[1:1] = opts
+    else:
+        # The ``stilts`` script hands what follows a leading -J to java.
+        cmd += [f"-J{opt}" for opt in opts]
     cmd.append(task)
     for key, value in params.items():
         if value is not None:
@@ -134,6 +137,10 @@ def stilts_pairs(
             "engine='stilts' needs STILTS: put `stilts` on PATH, or set STILTS_JAR to "
             "stilts.jar with Java installed."
         )
+    if tmpdir is not None:
+        tmpdir = os.path.expandvars(os.path.expanduser(tmpdir))
+        if not os.path.isdir(tmpdir):
+            raise StiltsError(f"The tmpdir of STILTS, '{tmpdir}', is not a folder.")
     empty = np.zeros(0, dtype=np.int64)
     if not left.height or not right.height:
         return empty, empty, np.zeros(0)
@@ -160,7 +167,7 @@ def stilts_pairs(
             limits.append(spec.max_normalized_offset * sigma)
             columns["err"] = np.minimum(limits[-1], radius)
         sides.append(columns)
-    with tempfile.TemporaryDirectory(prefix="xmatcher_stilts_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="xmatcher_stilts_", dir=tmpdir) as tmp:
         params: dict[str, Any] = {}
         for n, columns in enumerate(sides, start=1):
             path = Path(tmp) / f"in{n}.fits"

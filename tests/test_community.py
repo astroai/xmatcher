@@ -252,9 +252,9 @@ def test_community_index_ttl_and_invalidation(
 def _config_with_entry(tmp_path: Path, entry: dict) -> Path:
     import yaml
 
-    from xmatcher.user_config import bundled_config_path, load_yaml_mapping
+    from xmatcher.user_config import bundled_config_path, load_config_file
 
-    bundled = load_yaml_mapping(bundled_config_path())
+    bundled = load_config_file(bundled_config_path())
     cfg = {
         "archives": bundled["archives"],
         "catalogues": {"local_cat": entry},

@@ -1050,7 +1050,7 @@ def run_sync(argv: Sequence[str]) -> int:
     def body() -> int:
         from ..community import resolve_in_place
         from ..mirror import SyncStats, sync_catalogue
-        from ..storage import all_cache_roots, community_roots
+        from ..storage import all_cache_roots, community_roots, rate_limit_rps
 
         cache_cfg = resolver.cache_config()
         cache_root: str | None = None
@@ -1061,9 +1061,6 @@ def run_sync(argv: Sequence[str]) -> int:
             # --cache-root replaces the default root: only configured replicas get a copy.
             cache_root, *replicas = all_cache_roots(cache_cfg, args.cache_root)
             read_roots = community_roots(cache_cfg)
-        rate_limit = args.rate_limit_rps
-        if rate_limit is None:
-            rate_limit = float(cache_cfg.get("rate_limit_rps", 1.0))
         total = SyncStats()
         for name in args.catalogues:
             resolved = resolver.resolve_name(name)
@@ -1078,9 +1075,9 @@ def run_sync(argv: Sequence[str]) -> int:
                         "nothing to sync"
                     )
                     continue
-            one_limit = rate_limit
-            if args.rate_limit_rps is None:
-                one_limit = float((cat_cfg.get("sync") or {}).get("rate_limit_rps", rate_limit))
+            rate_limit = args.rate_limit_rps
+            if rate_limit is None:
+                rate_limit = cat_cfg.get("sync", {}).get("rate_limit_rps")
             dest_label = (
                 f"output directory: {args.output_dir}"
                 if args.output_dir
@@ -1093,7 +1090,7 @@ def run_sync(argv: Sequence[str]) -> int:
                     cache_root=cache_root,
                     output_dir=args.output_dir,
                     replica_roots=replicas,
-                    rate_limit_rps=one_limit,
+                    rate_limit_rps=rate_limit_rps(rate_limit, cache_cfg),
                     workers=int(args.workers),
                     force=bool(args.force_sync),
                     progress_cb=progress.update,

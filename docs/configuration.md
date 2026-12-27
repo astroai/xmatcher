@@ -17,9 +17,10 @@ other value, lists included, replaces the one before. With `--config FILE`
 (`CrossMatch(config_file=...)`), that file is read alone, so it must have its own
 `archives` and `catalogues`.
 
-A setting that this page does not list is an error, so a misspelt name never goes
-unnoticed; `archives` alone are not checked. `xmatcher doctor` shows how the merged
-configuration differs from the bundled one.
+A setting that this page does not list, or a value of the wrong kind, is an error
+that names the file; the settings of `archives` alone are not checked. `null` unsets a
+bundled setting (`pm_ra_column: null`), and a block with nothing in it changes nothing.
+`xmatcher doctor` shows how the merged configuration differs from the bundled one.
 
 ## An example
 
@@ -127,6 +128,6 @@ Used with `engine="stilts"` only.
 
 | Setting | What it is |
 |---|---|
-| `stilts_cmd_base` | The command, such as `java -jar /opt/stilts.jar`. By default, `stilts` on the `PATH`, the jar that `STILTS_JAR` names, or the one inside TOPCAT on a Mac. |
+| `stilts_cmd_base` | The command, such as `java -jar /opt/stilts.jar`. By default, `stilts` on the `PATH`, the jar that `STILTS_JAR` names, or the `stilts` inside TOPCAT on a Mac. |
 | `java_opts` | Options for Java, such as `-Xmx4G`. |
-| `tmpdir` | The folder of the intermediate files. |
+| `tmpdir` | An existing folder for the intermediate files. By default, the system's. |

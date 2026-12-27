@@ -41,6 +41,8 @@ logger = logging.getLogger(__name__)
 
 #: The free space a sync or a union starts with unless told otherwise, in GiB.
 DEFAULT_MIN_FREE_GIB = 10.0
+#: Requests per second to one host while mirroring, unless configured otherwise.
+DEFAULT_RATE_LIMIT_RPS = 1.0
 
 
 class Storage:
@@ -792,11 +794,24 @@ def min_free_gib(explicit: float | None, cache_cfg: dict | None = None) -> float
     ``explicit`` → ``$XMATCHER_MIN_FREE_GIB`` → ``cache_cfg["min_free_gib"]``
     → 10; 0 turns the check off.
     """
-    configured = os.environ.get("XMATCHER_MIN_FREE_GIB") or (cache_cfg or {}).get("min_free_gib")
-    for value in (explicit, configured):
-        if value is not None:
-            return float(value)
-    return DEFAULT_MIN_FREE_GIB
+    if explicit is not None:
+        return float(explicit)
+    if text := os.environ.get("XMATCHER_MIN_FREE_GIB"):
+        try:
+            return float(text)
+        except ValueError:
+            raise ConfigError(f"XMATCHER_MIN_FREE_GIB must be a number, not {text!r}.") from None
+    return float((cache_cfg or {}).get("min_free_gib", DEFAULT_MIN_FREE_GIB))
+
+
+def rate_limit_rps(explicit: float | None, cache_cfg: dict | None = None) -> float:
+    """Requests per second to one host while mirroring; 0 is no limit.
+
+    ``explicit`` → ``cache_cfg["rate_limit_rps"]`` → 1.
+    """
+    if explicit is not None:
+        return float(explicit)
+    return float((cache_cfg or {}).get("rate_limit_rps", DEFAULT_RATE_LIMIT_RPS))
 
 
 def assert_headroom(path: str | Path, min_free: float, label: str) -> None:

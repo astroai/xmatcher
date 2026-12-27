@@ -475,7 +475,7 @@ def run(argv: Sequence[str]) -> int:
     Exit codes: 0 (matches baseline / informational only), 1 (drift detected),
     2 (cannot load / invalid).
     """
-    from ..user_config import deep_merge, load_yaml_mapping, overlay_paths  # noqa: PLC0415
+    from ..user_config import deep_merge, load_config_file, overlay_paths  # noqa: PLC0415
 
     parser = build_parser()
     args = parser.parse_args(list(argv))
@@ -499,12 +499,12 @@ def run(argv: Sequence[str]) -> int:
         CatalogueResolver(args.config_file).close()
         if args.config_file:
             active_path = Path(args.config_file)
-            active_cfg = load_yaml_mapping(active_path)
+            active_cfg = load_config_file(active_path)
         else:
             overlays = overlay_paths()
             active_cfg = bundled_cfg
             for overlay in overlays:
-                active_cfg = deep_merge(active_cfg, load_yaml_mapping(overlay))
+                active_cfg = deep_merge(active_cfg, load_config_file(overlay))
     except (ConfigError, OSError, yaml.YAMLError) as exc:
         console.error(f"Error: could not load active config: {exc}")
         return EXIT_USAGE

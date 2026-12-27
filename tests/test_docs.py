@@ -22,7 +22,7 @@ import pytest
 import xmatcher
 import xmatcher.cli as cli
 import xmatcher.cli.match as match_cli
-from xmatcher import CatalogueResolver, resolver
+from xmatcher import CatalogueResolver, user_config
 from xmatcher.io_utils import check_output, write_frame
 from xmatcher.options import SIDE_SOURCE_OPTIONS
 from xmatcher.request import MATCH_OPTIONS
@@ -296,10 +296,10 @@ def test_the_configuration_reference_lists_every_setting():
     entry = _settings_tables("`catalogues`: where the data is")
     columns = _settings_tables("`catalogues`: what the columns are")
     assert not entry & columns
-    assert entry | columns == resolver._CATALOGUE_KEYS
-    assert _settings_tables("Top-level blocks") == resolver._TOP_LEVEL_KEYS
-    assert _settings_tables("`cache`") == resolver._CACHE_KEYS
-    assert _settings_tables("`stilts_config`") == resolver._STILTS_KEYS
+    assert entry | columns == set(user_config.CATALOGUE_SETTINGS)
+    assert _settings_tables("Top-level blocks") == set(user_config.TOP_LEVEL_SETTINGS)
+    assert _settings_tables("`cache`") == set(user_config.CACHE_SETTINGS)
+    assert _settings_tables("`stilts_config`") == set(user_config.STILTS_SETTINGS)
 
 
 def test_the_bundled_archives_have_only_documented_settings():

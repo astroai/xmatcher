@@ -1835,7 +1835,7 @@ catalogues:
 # Used by `engine="stilts"` only.
 stilts_config:
   # The command, e.g. "java -jar /opt/stilts.jar". null: `stilts` on the PATH, the jar
-  # that STILTS_JAR names, or the one inside TOPCAT.app.
+  # that STILTS_JAR names, or the `stilts` inside TOPCAT.app.
   stilts_cmd_base: null
   # Options for Java, e.g. "-Xmx4G".
   java_opts: null
