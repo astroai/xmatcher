@@ -627,6 +627,12 @@ def _local_basis(ra_deg: np.ndarray, dec_deg: np.ndarray) -> tuple[np.ndarray, n
     return east, north
 
 
+def _over_limit(seps: np.ndarray, limit: np.ndarray) -> np.ndarray:
+    """``seps`` over each pair's error limit: 0 for a coincident pair, also without errors."""
+    beyond = np.where(seps > 0.0, np.inf, 0.0)
+    return np.divide(seps, limit, out=beyond, where=limit > 0.0)
+
+
 def _skyellipse_d2(
     l_ra: np.ndarray,
     l_dec: np.ndarray,
@@ -778,7 +784,7 @@ def _skyerr_pair_filter(
     )
     if matches != "best" or left_idx.size == 0:
         return left_idx, right_idx, seps
-    scores = np.divide(seps, limit, out=np.full_like(seps, np.inf), where=limit > 0.0)
+    scores = _over_limit(seps, limit)
     return _best_per_primary(left_idx, right_idx, seps, scores)
 
 
@@ -1090,7 +1096,7 @@ def _unique_rank(
                 spec.max_normalized_offset * (lsig[left_idx] + rsig[right_idx]),
                 float(spec.radius_arcsec),
             )
-            return np.divide(seps, limit, out=np.full_like(seps, np.inf), where=limit > 0.0)
+            return _over_limit(seps, limit)
     if spec.match_method == "error-ellipse":
         cov_l = _pos_covariance(left, left_src)
         cov_r = _pos_covariance(right, right_src)

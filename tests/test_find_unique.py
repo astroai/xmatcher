@@ -1,6 +1,8 @@
 """``matches="unique"`` (a one-to-one assignment, best-ranked pairs first) and
 ``matches="mutual"`` (only the pairs that are the best of both their rows)."""
 
+from typing import Any
+
 import numpy as np
 import polars as pl
 import pytest
@@ -602,3 +604,30 @@ def test_real_stilts_find_best_equals_mutual(tmp_path):
     assert sorted(zip(native["lid"].to_list(), native["rid"].to_list(), strict=True)) == _pairs(
         mutual
     )
+
+
+@pytest.mark.parametrize("matches", ["best", "unique", "mutual"])
+@pytest.mark.parametrize("engine", ["fast", "torchsky"])
+def test_a_coincident_counterpart_without_errors_is_the_best(matches: str, engine: str) -> None:
+    left = pl.DataFrame({"id": [1], "ra": [10.0], "dec": [5.0], "e": [0.0]})
+    right = pl.DataFrame(
+        {"id": [11, 12], "ra": [10.0, 10.0], "dec": [5.0, 5.0 + 0.1 / 3600], "e": [0.0, 0.2]}
+    )
+    columns = {"ra_column": "ra", "dec_column": "dec", "ra_err_column": "e", "dec_err_column": "e"}
+    options: dict[str, Any] = {
+        f"{name}_{k}": value for name, value in columns.items() for k in (1, 2)
+    }
+    for first, second, expected in ((left, right, 1), (right, left, 11)):
+        out = CrossMatch().crossmatch(
+            first,
+            second,
+            radius_arcsec=1.0,
+            match_method="scaled-positional-errors",
+            matches=matches,
+            engine=engine,
+            pos_err_units_1="arcsec",
+            pos_err_units_2="arcsec",
+            **options,
+        )
+        nearest = out.sort("sep_arcsec").row(0, named=True)
+        assert (nearest["id"], nearest["id_2"]) == (expected, 12 - expected)

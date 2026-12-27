@@ -58,6 +58,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A misspelt `pm_prior_magnitude_column` was ignored in a bounded-memory match.
 - `union_match` set the position correlation of rows without a measured error to 0, in the
   result and in the caller's own table.
+- `scaled-positional-errors` ranked a counterpart at the same position last when neither source
+  has a positional error (0): the best match was one further away.
 - `match_method="macauff"` ignored the magnitudes where no unrelated source lies near any
   primary: `auf_prob` was exactly 1, and a pair 6 magnitudes apart kept a probability of 1.
 - `fof_match` cut the mean position of a group to whole degrees where a catalogue holds
