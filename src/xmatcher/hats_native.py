@@ -26,7 +26,8 @@ import logging
 import math
 import re
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -39,7 +40,7 @@ from . import _torchsky, alignment, capabilities, positions
 from .alignment import align_to_epoch, drop_epoch_columns, epoch_source
 from .exceptions import CrossMatchError, InputError
 from .hats_properties import _pixel_parquet_files, reading_partitions
-from .io_utils import parquet_schema
+from .io_utils import common_schema, parquet_schema, read_tables
 from .matchers import (
     _ONE_TO_ONE_MATCHES,
     MatchSpec,
@@ -53,6 +54,9 @@ from .results import filter_pairs, pair_columns, result_names
 from .sources import CatalogueSource, is_remote_hats_uri
 
 logger = logging.getLogger(__name__)
+
+#: Parquet footers read at once (I/O bound: threads, not CPUs).
+_FOOTER_THREADS = 16
 
 # Row identities on the pixel path: a pixel's position in its catalogue's
 # pixel inventory (-1 for a local right catalogue) and the row's number in
@@ -229,26 +233,35 @@ def _listed_partitions(root: Path) -> tuple[str, dict[tuple[int, int], int | Non
     return ("dataset/_metadata", dict(cells)) if cells else None
 
 
+def npix_suffixes(props: Mapping[str, str]) -> set[str]:
+    """What may follow ``Npix=N`` in the name of a partition's file."""
+    return {".parquet", props.get("hats_npix_suffix", "").strip().strip("/\\")} - {""}
+
+
+def split_npix(name: str) -> tuple[int | None, str]:
+    """The pixel number of a ``Npix=`` entry (``None`` without one), and the rest of its name."""
+    text = name.removeprefix("Npix=")
+    digits = re.match(r"\d*", text)[0]  # type: ignore[index]
+    return (int(digits) if digits else None), text[len(digits) :]
+
+
 def scan_hats_pixels(root: Path) -> tuple[list[tuple[int, int, Path]], list[Path]]:
     """The ``(order, pixel, path)`` partitions on disk, and the ``Npix=`` entries that are none.
 
     A partition is ``Npix=N`` followed by the tree's ``hats_npix_suffix``, a
     ``Npix=N.parquet`` file or a ``Npix=N/`` directory.
     """
-    suffix = _read_properties(root).get("hats_npix_suffix", "").strip().strip("/\\")
-    suffixes = {".parquet", suffix} - {""}
+    suffixes = npix_suffixes(_read_properties(root))
     dataset = root / "dataset"
     base = dataset if dataset.exists() else root
     found: list[tuple[int, int, Path]] = []
     strays: list[Path] = []
     for path in sorted(base.glob("Norder=*/Dir=*/Npix=*")):
         order = path.parent.parent.name.removeprefix("Norder=")
-        name = path.name.removeprefix("Npix=")
-        pix = re.match(r"\d*", name)[0]
-        rest = name[len(pix) :]
+        pix, rest = split_npix(path.name)
         named = rest in suffixes or (rest == "" and path.is_dir())
-        if order.isdecimal() and pix and named:
-            found.append((int(order), int(pix), path))
+        if order.isdecimal() and pix is not None and named:
+            found.append((int(order), pix, path))
         else:
             strays.append(path)
     return found, strays
@@ -309,12 +322,11 @@ def list_hats_pixels(root: Path) -> list[tuple[int, int, Path]]:
     return found
 
 
-def _load_pixel_path(path: Path) -> pl.DataFrame:
+def _load_pixel_path(path: Path, schema: pl.Schema) -> pl.DataFrame:
+    """The rows of one partition, with the columns and types of its tree (:func:`_pixel_schema`)."""
     files = _pixel_parquet_files(path)
-    if not files:
-        return pl.DataFrame()
     with reading_partitions(files):
-        return pl.read_parquet(files, glob=False)
+        return read_tables(files, schema)
 
 
 def _empty_hats_metadata(root: Path) -> Path:
@@ -345,11 +357,22 @@ def _empty_hats_frame(root: Path) -> pl.DataFrame:
 
 
 def _pixel_schema(root: Path, pixels: Sequence[tuple[int, int, Path]]) -> pl.Schema:
-    for _, _, path in pixels:
-        if files := _pixel_parquet_files(path):
-            with reading_partitions(files[:1]):
-                return parquet_schema(files[0])
-    return _empty_hats_frame(root).schema
+    """The columns of all the files of ``pixels``, each with a type that holds its values.
+
+    Files can differ: some trees leave out the columns that a partition has
+    no value of. A match that took one file's columns for the tree's would
+    drop the others, or take the other catalogue's column for them.
+    """
+
+    def read(file: Path) -> pl.Schema:
+        with reading_partitions([file]):
+            return parquet_schema(file)
+
+    files = [file for _, _, path in pixels for file in _pixel_parquet_files(path)]
+    if not files:
+        return _empty_hats_frame(root).schema
+    with ThreadPoolExecutor(max_workers=min(_FOOTER_THREADS, len(files))) as pool:
+        return common_schema(pool.map(read, files))
 
 
 def load_hats_all(src: CatalogueSource) -> pl.DataFrame:
@@ -358,10 +381,15 @@ def load_hats_all(src: CatalogueSource) -> pl.DataFrame:
     return _load_hats_pixels(root, list_hats_pixels(root))
 
 
-def _load_hats_pixels(root: Path, pixels: Sequence[tuple[int, int, Path]]) -> pl.DataFrame:
-    frames = [_load_pixel_path(path) for _, _, path in pixels]
-    frames = [frame for frame in frames if frame.width]
-    return pl.concat(frames, how="diagonal_relaxed") if frames else _empty_hats_frame(root)
+def _load_hats_pixels(
+    root: Path, pixels: Sequence[tuple[int, int, Path]], schema: pl.Schema | None = None
+) -> pl.DataFrame:
+    """The rows of ``pixels``, with their common schema or the given one (the whole tree's)."""
+    if schema is None:
+        schema = _pixel_schema(root, pixels)
+    return pl.concat(
+        [pl.DataFrame(schema=schema), *(_load_pixel_path(path, schema) for _, _, path in pixels)]
+    )
 
 
 def cone_cells(order: int, ra_deg: float, dec_deg: float, radius_deg: float) -> np.ndarray:
@@ -512,6 +540,7 @@ def _match_frames(
     engine: str,
     right_suffix: str,
     *,
+    stilts: Mapping[str, str | None] | None = None,
     worker_task: bool = False,
     rank_column: str | None = None,
 ) -> pl.DataFrame:
@@ -528,6 +557,7 @@ def _match_frames(
         rsrc.lazy(),
         spec,
         engine=eng,
+        **(stilts or {}),
         right_suffix=right_suffix,
         # Ray allocates one CPU per pixel task; no nested tree pool.
         _tree_workers=1 if worker_task and engine == "ray" else -1,
@@ -773,17 +803,19 @@ class _PixelPlan:
     """Tag rows with their identities (``unique``/``mutual``, or right rows kept)."""
     rank: bool
     """Return each pair's ``unique``/``mutual`` rank."""
+    stilts: Mapping[str, str | None] | None = None
+    """The settings of the ``stilts`` engine (:func:`~xmatcher.matchers.sky_match`)."""
 
 
 def _right_pixels_frame(plan: _PixelPlan, right_pixels: Sequence[tuple[int, str]]) -> pl.DataFrame:
     """The right HATS pixels ``(inventory position, path)``, moved to the target epoch."""
     frames = []
     for j, path in right_pixels:
-        frame = _load_pixel_path(Path(path))
+        frame = _load_pixel_path(Path(path), plan.right_schema)
         if frame.height > 0:
             frames.append(_with_row_ids(frame, j, _RPIX, _RROW) if plan.pair_ids else frame)
     if frames:
-        right = pl.concat(frames, how="diagonal_relaxed")
+        right = pl.concat(frames)
     else:
         right = pl.DataFrame(schema=plan.right_schema)
         if plan.pair_ids:
@@ -805,6 +837,7 @@ def _match_pixel(
         plan.task_spec,
         plan.engine,
         plan.right_suffix,
+        stilts=plan.stilts,
         worker_task=True,
         rank_column=_RANK if plan.rank else None,
     )
@@ -823,9 +856,7 @@ def _pixel_task_payload(
         if plan.right_hats
         else _merge_shards(right_shards, plan.right_schema)
     )
-    left = _load_pixel_path(Path(left_path))
-    if left.width == 0:  # a pixel directory without files
-        left = pl.DataFrame(schema=plan.left_schema)
+    left = _load_pixel_path(Path(left_path), plan.left_schema)
     return _match_pixel(plan, left, pix_id, right)
 
 
@@ -930,7 +961,7 @@ def _unmatched_right(
     if plan.right_hats:
         frames = [pl.DataFrame(schema=plan.right_schema)]
         for j, (_, _, path) in enumerate(right_pixels):
-            frame = _load_pixel_path(path)
+            frame = _load_pixel_path(path, plan.right_schema)
             if frame.height == 0:
                 continue
             frame = _with_row_ids(frame, j, _RPIX, _RROW).join(
@@ -1024,8 +1055,13 @@ def hats_native_crossmatch(
     local_lf1: pl.LazyFrame | None = None,
     local_lf2: pl.LazyFrame | None = None,
     right_suffix: str = "_2",
+    stilts: Mapping[str, str | None] | None = None,
 ) -> pl.DataFrame:
-    """Crossmatch with real matchers; HATS sides read as parquet pixels."""
+    """Crossmatch with real matchers; HATS sides read as parquet pixels.
+
+    ``stilts`` holds the settings that :func:`~xmatcher.matchers.sky_match`
+    takes for its ``stilts`` engine.
+    """
     left_hats = src1.access_method == "hats"
     right_hats = src2.access_method == "hats"
     if not left_hats and not right_hats:
@@ -1055,12 +1091,8 @@ def hats_native_crossmatch(
             src2.name,
             src1.name,
         )
-        right = (
-            _load_hats_pixels(right_root, near)
-            if near
-            else pl.DataFrame(schema=_pixel_schema(right_root, right_pixels))
-        )
-        return _match_frames(src1, src2, left, right, spec, eng, right_suffix)
+        right = _load_hats_pixels(right_root, near, _pixel_schema(right_root, right_pixels))
+        return _match_frames(src1, src2, left, right, spec, eng, right_suffix, stilts=stilts)
     if reason is not None:
         logger.info(
             "HATS native global match (join=%s, match_method=%s, engine=%s): %s; "
@@ -1088,6 +1120,7 @@ def hats_native_crossmatch(
             spec,
             eng,
             right_suffix,
+            stilts=stilts,
         )
 
     assert left_root is not None
@@ -1098,6 +1131,7 @@ def hats_native_crossmatch(
         spec,
         eng,
         right_suffix,
+        stilts,
         left_root,
         left_pixels,
         right_root,
@@ -1112,6 +1146,7 @@ def _partitioned(
     spec: MatchSpec,
     eng: str,
     right_suffix: str,
+    stilts: Mapping[str, str | None] | None,
     left_root: Path,
     left_pixels: list[tuple[int, int, Path]],
     right_root: Path | None,
@@ -1188,6 +1223,7 @@ def _partitioned(
         right_schema=right_schema,
         pair_ids=pair_ids,
         rank=unique,
+        stilts=stilts,
     )
     # Joins that keep no unmatched left row skip pixels with nothing in reach.
     prune = task_join == "matched"

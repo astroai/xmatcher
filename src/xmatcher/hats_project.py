@@ -18,7 +18,6 @@ import io
 import json
 import logging
 import shutil
-import tempfile
 import urllib.error
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
@@ -40,11 +39,11 @@ from .io_utils import is_hats_dir, kept_units, output_path, parquet_schema, sele
 from .ray_union import (
     _atomic_write_parquet,
     _catalogue_root,
-    _catalogue_schema,
     _list_partitions,
     _local_partition_fingerprint,
     _parquet_row_count,
     _read_hats_properties,
+    _tree_schema,
     _validate_partition_inventory,
 )
 from .resolver import CatalogueResolver
@@ -52,18 +51,6 @@ from .sources import CatalogueSource
 from .storage import LocalStorage, open_storage
 
 logger = logging.getLogger(__name__)
-
-
-def _read_projected(storage: Any, part_rel: str, columns: Sequence[str]) -> pl.DataFrame:
-    if isinstance(storage, LocalStorage):
-        return storage.read_parquet(part_rel, columns=list(columns))
-    tmpdir = Path(tempfile.mkdtemp(prefix="xmatcher-project-"))
-    try:
-        local = tmpdir / "part.parquet"
-        storage.stage_in(part_rel, local)
-        return pl.read_parquet(local, columns=list(columns), glob=False)
-    finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 _STATE_NAME = "project.state"
@@ -360,12 +347,12 @@ def project_hats(
 
     root, rel = _catalogue_root(mirrored, cache_root)
     storage = open_storage(root)
-    parts = _list_partitions(rel, storage)
+    props = _read_hats_properties(storage, rel)
+    parts, strays = _list_partitions(rel, storage, props)
     if not parts:
         raise CrossMatchError(f"catalogue '{source.name}' has no HATS partitions")
-    props = _read_hats_properties(storage, rel)
-    _validate_partition_inventory(rel, storage, parts, props, source=source.name)
-    schema = _catalogue_schema(storage, parts[0].rel)
+    schema = _tree_schema(storage, rel, parts)
+    _validate_partition_inventory(rel, storage, parts, props, source=source.name, strays=strays)
     if not schema:
         raise CrossMatchError(f"catalogue '{source.name}': cannot read its HATS schema")
     selected = select_columns(schema, columns, source=source.name)
@@ -395,7 +382,7 @@ def project_hats(
             if part.est_rows is not None and count != part.est_rows:
                 raise CrossMatchError(f"project-hats resume row count differs from input: {dest}")
         else:
-            frame = _read_projected(storage, part.rel, selected)
+            frame = storage.read_partition(part.rel, expected)
             dest.parent.mkdir(parents=True, exist_ok=True)
             _atomic_write_parquet(frame, dest, units=units)
             count = frame.height

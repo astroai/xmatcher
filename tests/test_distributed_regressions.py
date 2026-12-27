@@ -42,10 +42,12 @@ def test_union_chunk_builds_each_pool_index_once(tmp_path, monkeypatch, counted_
     monkeypatch.setattr(ray_union, "_HUB_BLOCK", 10)
     chunk = next(c for c in plan.chunks if c.center == 2)
     ray_union._run_chunk(plan, chunk)
-    # two lower pools: one leader index for catalogue 1 (queried by 2's pool),
-    # then one index per pool for the centre blocks
-    assert counted_search.built == [30, 30, 30]
-    assert counted_search.queries == [30, 10, 10, 10, 10, 10, 10]
+    # Two lower pools: one leader index for catalogue 1 (queried by 2's pool),
+    # then one index per pool for the centre blocks. Each query of a lower pool
+    # is followed by one of the matched rows alone, measured from that pool.
+    assert counted_search.built == [30, 30, 30, 30, *[10] * 6]
+    assert counted_search.queries[::2] == [30, *[10] * 6]
+    assert all(n < 15 for n in counted_search.queries[3::2])
 
 
 def test_union_pairs_use_torchsky_separations_and_radius_rule():
@@ -340,13 +342,13 @@ def test_union_motion_bounds_read_only_the_propagation_columns(tmp_path, monkeyp
     moving = dataclasses.replace(moving, epoch=2000.0, pm_ra_column="pmra", pm_dec_column="pmdec")
     fixed = _pixeled_catalogue(tmp_path / "b", "b", pl.DataFrame({"ra": [0.0], "dec": [0.0]}), 10)
     reads = []
-    real_read = LocalStorage.read_parquet
+    real_read = LocalStorage.read_partition
 
-    def recorded(self, rel, columns=None):
-        reads.append(columns)
-        return real_read(self, rel, columns)
+    def recorded(self, rel, schema):
+        reads.append(list(schema))
+        return real_read(self, rel, schema)
 
-    monkeypatch.setattr(LocalStorage, "read_parquet", recorded)
+    monkeypatch.setattr(LocalStorage, "read_partition", recorded)
     seen = []
 
     def bounds(plan, items):

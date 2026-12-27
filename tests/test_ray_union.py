@@ -1002,7 +1002,7 @@ def test_union_mixed_orders_oracle(tmp_path: Path) -> None:
 
     # the depth exercise is real: 1 / >=2 / >=4 partitions at orders 0/1/2
     def n_parts(src: CatalogueSource) -> int:
-        return len(ray_union._list_partitions("", open_storage(str(src.path))))
+        return len(ray_union._list_partitions("", open_storage(str(src.path)), {})[0])
 
     assert n_parts(src_a) == 1
     assert n_parts(src_b) >= 2

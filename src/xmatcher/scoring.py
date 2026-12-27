@@ -258,7 +258,7 @@ def _magnitudes(frame: pl.DataFrame, column: str, name: str) -> np.ndarray:
     measurement (99, -999): they count as missing (a warning). A column with
     mostly such values does not hold magnitudes, which is an error.
     """
-    values = frame[column].cast(pl.Float64).to_numpy(writable=True)
+    values = frame[column].cast(pl.Float64).to_numpy()
     finite = np.isfinite(values)
     low, high = _MAGNITUDE_RANGE
     odd = finite & ((values < low) | (values > high))
@@ -279,7 +279,8 @@ def _magnitudes(frame: pl.DataFrame, column: str, name: str) -> np.ndarray:
             low,
             high,
         )
-        values[odd] = np.nan
+        # A new array: the values can still be the caller's memory.
+        values = np.where(odd, np.nan, values)
     return values
 
 

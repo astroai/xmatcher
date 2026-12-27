@@ -121,6 +121,11 @@ def with_units(schema: pa.Schema, units: Mapping[str, str]) -> pa.Schema:
     )
 
 
+def schema_with_units(schema: pl.Schema, units: Mapping[str, str]) -> pa.Schema | None:
+    """The ``arrow_schema`` with which polars keeps ``units`` in a Parquet file (``None``: none)."""
+    return with_units(pl.DataFrame(schema=schema).to_arrow().schema, units) if units else None
+
+
 def parquet_units(path: str | Path) -> dict[str, str]:
     """:func:`kept_units` of a Parquet file."""
     return kept_units(pq.read_schema(path))
@@ -141,6 +146,28 @@ def hats_units(root: Path) -> dict[str, str]:
 def parquet_schema(path: str | Path) -> pl.Schema:
     """The schema of one Parquet file, by its exact name (polars expands ``[`` in a path)."""
     return pl.scan_parquet(path, glob=False).collect_schema()
+
+
+def common_schema(schemas: Iterable[Mapping[str, Any]]) -> pl.Schema:
+    """Every column of ``schemas``, with a type that holds the values of each of them."""
+    distinct = {tuple(schema.items()): dict(schema) for schema in schemas}
+    frames = [pl.DataFrame(schema=schema) for schema in distinct.values()]
+    return pl.concat(frames, how="diagonal_relaxed").schema if frames else pl.Schema()
+
+
+def read_tables(files: Sequence[Path], schema: Mapping[str, Any]) -> pl.DataFrame:
+    """The rows of Parquet ``files``, with the columns and types of ``schema``.
+
+    A column that a file lacks is null in its rows.
+    """
+    tables = []
+    for file in files:
+        held = parquet_schema(file).names()
+        lf = pl.scan_parquet(file, glob=False).with_columns(
+            pl.lit(None, dtype).alias(name) for name, dtype in schema.items() if name not in held
+        )
+        tables.append(lf.select(pl.col(name).cast(dtype) for name, dtype in schema.items()))
+    return pl.concat(tables).collect() if tables else pl.DataFrame(schema=dict(schema))
 
 
 def output_path(path: str | Path) -> Path:

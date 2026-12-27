@@ -852,9 +852,9 @@ def _read_pixels(monkeypatch) -> list[int]:
     seen: list[int] = []
     real = hats_native._load_hats_pixels
 
-    def recorded(root, pixels):
+    def recorded(root, pixels, schema=None):
         seen.append(len(pixels))
-        return real(root, pixels)
+        return real(root, pixels, schema)
 
     monkeypatch.setattr(hats_native, "_load_hats_pixels", recorded)
     return seen

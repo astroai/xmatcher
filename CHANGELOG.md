@@ -42,6 +42,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   a source at its edge lost a counterpart just outside, and counted as unmatched.
 - A local catalogue with right ascensions from -180 to 180 could not be matched to a remote
   one (`RA values outside [0, 360]`); between local catalogues it always could.
+- `union_match` with `engine="ray-union"` lost sources, and listed others twice, where a pair
+  lies exactly at the radius, as many do between positions rounded to 0.1 arcsec. The two
+  partitions of such a pair could judge it differently.
+- A column that some partitions of a HATS tree lack was filled from the other catalogue: where
+  a partition of catalogue 1 had no `mag`, its rows got the `mag` of catalogue 2. The Ray
+  engines dropped a column that the first partition lacks, and failed at the end where the
+  number types of the partitions differ.
+- `epoch_candidates` lost most candidates of a RING-ordered tree.
+- HATS inputs ignored the STILTS settings of `CrossMatch`.
+- The Ray engines and `project-hats` refused trees that other matches read: a partition listed
+  with no rows and no file, a stray `Npix=0.parquet.bak`, hidden files.
+- `ray-anchor` failed after the match on decimal and nanosecond columns, and the
+  `_common_metadata` of every tree gave nanosecond times as microseconds.
+- A misspelt `pm_prior_magnitude_column` was ignored in a bounded-memory match.
+- `union_match` set the position correlation of rows without a measured error to 0, in the
+  result and in the caller's own table.
 - `match_method="macauff"` ignored the magnitudes where no unrelated source lies near any
   primary: `auf_prob` was exactly 1, and a pair 6 magnitudes apart kept a probability of 1.
 - `fof_match` cut the mean position of a group to whole degrees where a catalogue holds
@@ -278,8 +294,8 @@ Matching:
 - The probabilities of `likelihood-ratio` and of the N-way association are exact
   where sources compete for the same counterparts. They were off by up to 0.4
   in a crowded field of two catalogues, and by more with four.
-- A pair exactly `radius_arcsec` apart is always found. About half of such pairs
-  were lost to rounding.
+- A pair whose computed separation equals `radius_arcsec` is always found. About half of such
+  pairs were lost to rounding.
 - A result matched again, or a chain, kept the separation and scores of an
   earlier step on rows without a new counterpart.
 - STILTS with positional errors lost the unmatched rows of an outer join, and

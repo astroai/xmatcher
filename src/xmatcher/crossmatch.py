@@ -689,8 +689,9 @@ def _try_mirrored_cone(
     if str(root).startswith("vos:") or not Path(root).is_dir():
         return None  # vos: roots need staging; the ray-union engine owns those
     try:
-        from .hats_native import _ra_dec_columns, _read_properties, list_hats_pixels
+        from .hats_native import _is_ring, _ra_dec_columns, list_hats_pixels
         from .hats_properties import _pixel_parquet_files
+        from .healpix import ring_to_nested
         from .ray_union import _pixel_center_deg, _pixel_diagonal_deg
 
         hats_dir = Path(root) / rel
@@ -708,13 +709,11 @@ def _try_mirrored_cone(
         ra_col, dec_col = _ra_dec_columns(src, hats_dir)
         if ra_col not in schema or dec_col not in schema:
             return None
-        ring_ordering = _read_properties(hats_dir).get("hats_ordering", "NESTED").upper() == "RING"
         lazy_parts: list[pl.LazyFrame] = []
-        for order, pix, files in partitions:
-            if ring_ordering:
-                from .ray_union import _cdshealpix
-
-                pix = int(_cdshealpix().from_ring(np.asarray([pix], dtype=np.uint64), order)[0])
+        numbers = [pix for _, pix, _ in partitions]
+        if _is_ring(hats_dir):
+            numbers = ring_to_nested([order for order, _, _ in partitions], numbers)
+        for (order, _, files), pix in zip(partitions, numbers, strict=True):
             cen_ra, cen_dec = _pixel_center_deg(order, pix)
             if _angsep_deg(cen_ra, cen_dec, ra, dec) > radius_deg + _pixel_diagonal_deg(order, pix):
                 continue
@@ -2544,6 +2543,7 @@ class CrossMatch:
                 local_lf1=src1.lazy() if src1.is_local else None,
                 local_lf2=src2.lazy() if src2.is_local else None,
                 right_suffix=right_suffix,
+                stilts=self._stilts_settings(),
             ).lazy()
         return sky_match(
             src1,

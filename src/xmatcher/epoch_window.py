@@ -63,6 +63,8 @@ from . import _torchsky
 from .astro_utils import check_jyear_epochs, epoch_to_jyear
 from .exceptions import InputError
 from .hats_properties import properties_epoch
+from .healpix import ring_to_nested
+from .io_utils import read_tables
 
 logger = logging.getLogger(__name__)
 
@@ -122,10 +124,9 @@ def _partition_candidates(task: tuple[Any, ...]) -> tuple[pl.DataFrame | None, i
     Returns them (``None`` when there are none), the partition's positioned
     rows and, of those, the rows without a proper motion.
     """
-    files, ra_col, dec_col, pm, columns, epoch, max_pm, rows, q_ra, q_dec, t0, t1, r = task
+    files, schema, ra_col, dec_col, pm, columns, epoch, max_pm, rows, q_ra, q_dec, t0, t1, r = task
     catalogs = _torchsky.require("catalogs", "epoch candidates")
-    read = list(dict.fromkeys([ra_col, dec_col, *pm, *columns]))
-    ref = pl.read_parquet(files, columns=read, glob=False)
+    ref = read_tables(files, schema)
     placed = ref.filter(pl.col(ra_col).is_not_null() & pl.col(dec_col).is_not_null())
     if placed.height < ref.height:
         logger.info(
@@ -263,6 +264,7 @@ def epoch_candidates(
     Returns the candidates sorted by ``row`` and ``rank`` (module docstring).
     """
     from .hats_native import (  # noqa: PLC0415
+        _is_ring,
         _pixel_parquet_files,
         _pixel_schema,
         _read_properties,
@@ -315,16 +317,22 @@ def epoch_candidates(
     pixels = list_hats_pixels(root)
     if not pixels:
         raise InputError(f"{root} has no HATS partitions", source=str(root))
-    plan = catalogs.PartitionPlan.from_pixels([o for o, _, _ in pixels], [p for _, p, _ in pixels])
-    where = {(o, p): path for o, p, path in pixels}
+    orders, numbers = [o for o, _, _ in pixels], [p for _, p, _ in pixels]
+    if _is_ring(root):
+        numbers = ring_to_nested(orders, numbers)
+    plan = catalogs.PartitionPlan.from_pixels(orders, numbers)
+    where = {(o, p): path for o, p, (_, _, path) in zip(orders, numbers, pixels, strict=True)}
     paths = [
         where[(int(o), int(p))]
         for o, p in zip(plan.orders.tolist(), plan.pixels.tolist(), strict=True)
     ]
     schema = _pixel_schema(root, pixels)
-    missing = [c for c in columns if c not in schema]
+    ra_col = props.get("hats_col_ra", "ra")
+    dec_col = props.get("hats_col_dec", "dec")
+    read = list(dict.fromkeys([ra_col, dec_col, *(pm or ()), *columns]))
+    missing = [c for c in read if c not in schema]
     if missing:
-        raise InputError(f"the reference has no columns {missing}")
+        raise InputError(f"the reference has no columns {missing}", source=str(root))
     empty = pl.DataFrame(
         schema={
             "row": pl.Int64,
@@ -353,8 +361,7 @@ def epoch_candidates(
     by_cell = np.argsort(cell, kind="stable")
     cell, query = cell[by_cell], query[by_cell]
     cuts = np.flatnonzero(np.diff(cell)) + 1
-    ra_col = props.get("hats_col_ra", "ra")
-    dec_col = props.get("hats_col_dec", "dec")
+    read_schema = {c: schema[c] for c in read}
     tasks = []
     for c, qs in zip(np.split(cell, cuts), np.split(query, cuts), strict=True):
         if not c.size:
@@ -363,6 +370,7 @@ def epoch_candidates(
         tasks.append(
             (
                 _pixel_parquet_files(paths[int(c[0])]),
+                read_schema,
                 ra_col,
                 dec_col,
                 tuple(pm or ()),
