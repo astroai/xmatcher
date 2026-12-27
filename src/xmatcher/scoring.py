@@ -27,6 +27,7 @@ import polars as pl
 
 from . import _torchsky
 from .exceptions import CrossMatchError, InputError
+from .healpix import healpix
 from .positions import (
     _MAX_RADIUS_ARCSEC,
     _chord_to_arcsec,
@@ -162,8 +163,55 @@ def _likelihood_ratio_scoring(
     return li[order], rj[order], sep[order], log_lr[order], reliability[order]
 
 
-# HEALPix order of the footprints: cells of 3.4 arcmin.
+# HEALPix order of the footprints: cells of 3.4 arcmin, whose corners are at
+# most _FOOTPRINT_CELL_ARCSEC from their centre.
 _FOOTPRINT_ORDER = 10
+_FOOTPRINT_CELL_ARCSEC = 216.0
+
+
+def background_reach_arcsec(spec: MatchSpec, *, footprint: bool) -> float:
+    """How far around a source a match reads the other catalogue, for its pairs and background.
+
+    With ``footprint`` (a likelihood ratio) the density is that of whole
+    footprint cells. The other magnitude terms learn the field's magnitude
+    distribution, which the candidates alone do not show: they read as far.
+    """
+    radius = float(spec.radius_arcsec)
+    if (
+        footprint
+        or spec.prior_columns
+        or (spec.match_method == "macauff" and spec.macauff_magnitude_columns)
+    ):
+        cells = radius + 2.0 * _FOOTPRINT_CELL_ARCSEC
+        return max(cells, _background_radius_arcsec(radius))
+    if spec.diagnostics or spec.match_method in ("auf", "macauff"):
+        return _background_radius_arcsec(radius)
+    if spec.match_method in ("ml", "xgb"):
+        return 2.0 * radius
+    return radius
+
+
+def in_whole_cells(
+    ra: np.ndarray, dec: np.ndarray, regions: Sequence[tuple[float, float, float]]
+) -> np.ndarray:
+    """Rows whose footprint cell lies wholly in one of the cones (RA, Dec, radius in degrees).
+
+    A cell cut by the edge of a download would count its area but not its rows.
+    """
+    import cdshealpix.nested as cds  # noqa: PLC0415
+
+    keep = np.zeros(ra.size, dtype=bool)
+    if not ra.size:
+        return keep
+    cells, inverse = np.unique(healpix(ra, dec, _FOOTPRINT_ORDER), return_inverse=True)
+    lon, lat = cds.healpix_to_lonlat(cells.astype(np.uint64), _FOOTPRINT_ORDER)
+    centres = _radec_to_xyz(lon.deg, lat.deg)
+    whole = np.zeros(cells.size, dtype=bool)
+    for ra0, dec0, radius in regions:
+        cone = _radec_to_xyz(np.array([ra0]), np.array([dec0]))
+        distance = _chord_to_arcsec(np.linalg.norm(centres - cone, axis=-1))
+        whole |= distance + _FOOTPRINT_CELL_ARCSEC <= radius * 3600.0
+    return whole[inverse]
 
 
 def _footprint(catalogs, primary, secondary, radius_arcsec: float):
@@ -550,10 +598,10 @@ def _ml_score(
 # Empirical counterpart probability (match_method="auf", and the positional term
 # of match_method="macauff")
 # --------------------------------------------------------------------------- #
-# Background annulus around every primary: [R, max(5 R, R + 10")].
-_AUF_BACKGROUND_FACTOR = 5.0
+def _background_radius_arcsec(radius: float) -> float:
+    """Outer radius of the annulus ``[R, max(5 R, R + 10")]`` that measures the background."""
+    return min(max(5.0 * radius, radius + 10.0), _MAX_RADIUS_ARCSEC)
 
-_AUF_BACKGROUND_PAD_ARCSEC = 10.0
 
 # Combined 1-sigma magnitude difference of a true pair when the catalogues
 # carry no ``<column>_err`` columns.
@@ -608,7 +656,9 @@ def _compute_auf_probabilities(
     density falls with separation for any unimodal positional error;
     :func:`_true_fraction`), and each pair gets its bin's value.  ``n_bg`` is counted in the annulus
     ``[R, max(5 R, R + 10")]`` around every primary, so it follows the
-    secondary's density inside the primary's footprint.
+    secondary's density inside the primary's footprint, plus one source: empty
+    annuli do not make a chance pair impossible, and a probability of 1 would
+    leave ``macauff`` deaf to the magnitudes.
 
     Returns ``(probability, n_bg)``; a field with no excess of close pairs
     over the background gives probabilities of 0, not a substitute score.
@@ -620,13 +670,10 @@ def _compute_auf_probabilities(
         right[right_src.ra_column].cast(pl.Float64).to_numpy(),
         right[right_src.dec_column].cast(pl.Float64).to_numpy(),
     )
-    outer = min(
-        max(_AUF_BACKGROUND_FACTOR * radius, radius + _AUF_BACKGROUND_PAD_ARCSEC),
-        _MAX_RADIUS_ARCSEC,
-    )
+    outer = _background_radius_arcsec(radius)
     annulus = int(search.count(l_ra, l_dec, outer).sum() - search.count(l_ra, l_dec, radius).sum())
     area = left.height * math.pi * (outer**2 - radius**2)
-    n_bg = annulus / area if area > 0 else 0.0
+    n_bg = (annulus + 1.0) / area if area > 0 else 0.0
 
     n_bins = int(np.clip(np.sqrt(seps.size), 4, 40))
     edges = np.linspace(0.0, radius, n_bins + 1)

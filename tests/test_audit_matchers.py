@@ -312,6 +312,15 @@ def test_fof_preserves_int64_ids_and_wraps_coordinate_means():
     assert out["mag"].to_list()[1] is None
 
 
+def test_fof_keeps_the_position_of_a_single_member_and_averages_integer_ones():
+    first = pl.DataFrame({"ra": [350.0, 10.0], "dec": [6.0, 5.0]})
+    second = pl.DataFrame({"ra": [-10, 10, 10, 11], "dec": [6, 5, 6, 5]})
+    out = CrossMatch().fof_match([first, second], radius_arcsec=3700.0)
+    # The mean of (10, 5), (10, 6) and (11, 5) was cut to the integers (10, 5), and -10 became 350.
+    assert out["ra_2"].to_list() == [-10.0, pytest.approx(10.3335, abs=1e-4)]
+    assert out["dec_2"].to_list() == [6.0, pytest.approx(5.3335, abs=1e-4)]
+
+
 def test_fof_keeps_columns_of_catalogues_first_seen_after_many_bundles():
     n = 150
     first = pl.DataFrame({"ra": np.arange(n) * 0.01, "dec": np.zeros(n)})

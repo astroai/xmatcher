@@ -618,7 +618,7 @@ These matchers are named after the astrometric uncertainty function (AUF) of Wil
 
 ### `auf`
 
-1. The background density $n_{\text{bg}}$ (arcsec⁻²) is the number of secondary sources in the annulus $[R, \max(5R, R + 10'')]$ around every primary, divided by the annuli's total area. It follows the secondary's density inside the primary's footprint.
+1. The background density $n_{\text{bg}}$ (arcsec⁻²) is the number of secondary sources in the annulus $[R, \max(5R, R + 10'')]$ around every primary, plus one, divided by the annuli's total area: never 0, however sparse the field. It follows the secondary's density inside the primary's footprint.
 2. The candidate separations are histogrammed in $\min(40, \max(4, \lfloor\sqrt{K}\rfloor))$ linear bins over $[0, R]$, for $K$ candidate pairs. The expected background count in a bin $[r_{\text{lo}}, r_{\text{hi}}]$ is $B = N_1\,n_{\text{bg}}\,\pi(r_{\text{hi}}^2 - r_{\text{lo}}^2)$.
 3. The fraction of counterparts in a bin with $H$ candidates is $(H - B)/H$, fitted non-increasing in $r$ (isotonic regression weighted by $H$) and then clipped to $[0, 1]$, and each pair takes its bin's value as `auf_prob`.
 

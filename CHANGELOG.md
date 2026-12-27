@@ -22,6 +22,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Scores that measure the background around each source were wrong for a remote catalogue
+  matched to scattered targets: only the match radius around each target was downloaded, so
+  the field looked empty and chance pairs scored as counterparts. This concerns
+  `chance_match_prob`, `auf_prob`, `macauff_prob`, `ml_score`, `xgb_score`, `reliability`,
+  `p_match` with `prior_columns`, and the scores of `nway_match`. The download now covers
+  the field each score reads.
+- Two remote catalogues matched over a cone (`cone_radius_deg`) were cut at the same circle:
+  a source at its edge lost a counterpart just outside, and counted as unmatched.
+- A local catalogue with right ascensions from -180 to 180 could not be matched to a remote
+  one (`RA values outside [0, 360]`); between local catalogues it always could.
+- `match_method="macauff"` ignored the magnitudes where no unrelated source lies near any
+  primary: `auf_prob` was exactly 1, and a pair 6 magnitudes apart kept a probability of 1.
+- `fof_match` cut the mean position of a group to whole degrees where a catalogue holds
+  integer coordinates, and rewrote the right ascension of a single member (-10 as 350).
 - `cache.rate_limit_rps: 0`, no limit, was taken for the default of 1 by a match that
   mirrors catalogues first. `xmatcher sync` was right.
 - The `java_opts` and `tmpdir` of STILTS were ignored unless its command was `java`: with

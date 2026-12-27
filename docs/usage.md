@@ -212,7 +212,11 @@ silently short table: narrow the region, or mirror the table with
 `xmatcher sync`, which pages through it.
 
 The cones around the local sources reach `radius_arcsec` beyond them, which
-also bounds `scaled-positional-errors` and `error-ellipse` pairs. With
+also bounds `scaled-positional-errors` and `error-ellipse` pairs. A score that
+compares the candidates with the field around them reads more of it: `auf`,
+`macauff` and `--diagnostics` reach the outer edge of the annulus where they
+count background sources, `ml` and `xgb` twice the radius, and scores that use
+magnitudes or a likelihood ratio 7.2′ beyond the radius. With
 `target_epoch` or `pairwise_epochs` they reach further, by how far a row can
 move over the epochs compared: 10.4″/yr (Barnard's star, the largest known
 proper motion) times the span between the target epoch and each catalogue's
@@ -223,7 +227,11 @@ catalogue that dates each row (`epoch_column`) is taken to be at its declared
 `epoch`, and the downloaded rows are checked: rows at other dates are an error,
 since the region may then miss some.
 
-An explicit cone (`cone_ra_deg`, `cone_dec_deg` and `cone_radius_deg`) is
+An explicit cone (`cone_ra_deg`, `cone_dec_deg` and `cone_radius_deg`) replaces
+these regions. When catalogue 1 is remote too, the cone selects its sources, and
+the other remote catalogues are read as far beyond it as the match reaches, so
+that a source at the edge keeps its counterpart; joins that keep the unmatched
+rows of catalogue 2 read every catalogue over the cone itself. A cone is
 required when:
 
 - both inputs are remote and the server-side join does not apply (there is no
@@ -1293,7 +1301,7 @@ catalogues are aggregated over the bundle's members from that catalogue:
 
 - float columns: mean, ignoring NaN;
 - the catalogue's RA/Dec pair: unit-vector mean, so bundles across RA=0/360
-  and near the poles stay where they are;
+  and near the poles stay where they are; a single member keeps its values;
 - every other column (integer IDs such as a Gaia `source_id`, strings,
   booleans): the first member's value, with its original dtype.
 

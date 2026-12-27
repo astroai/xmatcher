@@ -86,9 +86,8 @@ from .results import (
     result_names,
 )
 from .scoring import (
-    _AUF_BACKGROUND_FACTOR,
-    _AUF_BACKGROUND_PAD_ARCSEC,
     _auf_score,
+    _background_radius_arcsec,
     _bayesian_qualify,
     _likelihood_ratio_scoring,
     _macauff_score,
@@ -2053,10 +2052,7 @@ def _match_diagnostics(
     is_first[first] = True
     second_sep = np.where(is_first, runner[left_idx], nearest[left_idx])
     radius = float(spec.radius_arcsec)
-    outer = min(
-        max(_AUF_BACKGROUND_FACTOR * radius, radius + _AUF_BACKGROUND_PAD_ARCSEC),
-        _MAX_RADIUS_ARCSEC,
-    )
+    outer = _background_radius_arcsec(radius)
     primaries = np.unique(left_idx)
     l_ra = left[left_src.ra_column].cast(pl.Float64).to_numpy()[primaries]
     l_dec = left[left_src.dec_column].cast(pl.Float64).to_numpy()[primaries]
