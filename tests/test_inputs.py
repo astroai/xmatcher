@@ -218,3 +218,18 @@ def test_a_resolved_catalogue_is_a_catalogue(cm):
     given = cm.crossmatch(source, RIGHT, epoch_1=2016.0)
     assert given.equals(cm.crossmatch(RIGHT, RIGHT))
     assert source.epoch is None  # the options of a match stay in that match
+
+
+def test_a_unit_that_cannot_be_read_is_reported(cm, caplog):
+    """``MAS`` and ``radians`` were taken for the unit the column is read in, without a word."""
+    from xmatcher.inputs import check_units, use_units
+    from xmatcher.sources import CatalogueSource
+
+    units = {"ra": "radians", "e": "MAS"}
+    options = {"ra_column": "ra", "dec_column": "dec", "ra_err_column": "e", "dec_err_column": "e"}
+    source = CatalogueSource(name="t", is_local=True, column_units=units, **options)
+    with caplog.at_level(logging.WARNING, logger="xmatcher"):
+        use_units(source, {})
+        check_units(source)
+    assert "Column 'e' of 't' declares the unit 'MAS', which is not a known one" in caplog.text
+    assert "'radians', which is not a known one: it is read in deg" in caplog.text

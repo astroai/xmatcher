@@ -49,6 +49,7 @@ def _status(argv):
         ("--require-motion", "nothing is moved without --target-epoch or --pairwise-epochs"),
         ("-o o.csv --summary-json o.csv", "--summary-json would replace -o o.csv"),
         ("-o o.csv --summary-json b.csv", "--summary-json would replace the input b.csv"),
+        ("--lr-magnitude-column-1 g", "--lr-magnitude-column-1 has no effect"),
     ],
 )
 def test_an_invalid_or_unused_option_is_a_usage_error(files, capsys, options, message):
@@ -191,3 +192,67 @@ def test_a_mistyped_command_is_named(files, capsys):
         assert f"did you mean `xmatcher {'match' if argv[0] == 'mach' else 'convert'}`?" in error
     assert _status(["match", "mach", "a.csv"]) == 1  # a catalogue is asked for
     assert "Did you mean:" in capsys.readouterr().err
+
+
+def test_the_summary_does_not_replace_an_output_under_the_output_root(files, capsys, monkeypatch):
+    monkeypatch.setenv("XMATCHER_OUTPUT_ROOT", str(files))
+    (files / "sub").mkdir()
+    monkeypatch.chdir(files / "sub")
+    argv = ["match", "../a.csv", "../b.csv", "-o", "m.csv", "--summary-json", "../m.csv"]
+    assert _status(argv) == 2
+    assert "--summary-json would replace -o" in capsys.readouterr().err
+    assert not (files / "m.csv").exists()
+
+
+def test_the_partitions_of_a_hats_output_are_planned(files, capsys):
+    """``--plan`` refused the option as if the output were no HATS tree."""
+    argv = ["match", "a.csv", "b.csv", "-o", "o.hats", "--hats-split-rows", "1"]
+    assert main([*argv, "--plan"]) == 0
+    assert "o.hats" in capsys.readouterr().out
+    assert main(argv) == 0
+
+
+def test_a_plan_names_the_index_of_a_bounded_memory_hats_output(files, capsys):
+    from xmatcher.hats_export import scan_hats
+
+    pl.DataFrame({"ra": [10.0] * 9000, "dec": [1.0] * 9000}).write_csv("big.csv")
+    argv = ["match", "a.csv", "big.csv", "-o", "o.hats", "--memory-budget-bytes", "4096"]
+    assert main([*argv, "--plan", "--summary-json", "-"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["route"] == "spill" and main(argv) == 0
+    written = scan_hats("o.hats").collect_schema().names()
+    assert [column["name"] for column in plan["output"]["columns"]] == written
+
+
+@pytest.mark.parametrize("option", [{"cache_root": "x"}, {"retries": 3}, {"min_free_gib": 4.0}])
+def test_a_request_refuses_the_options_it_does_not_hold(option):
+    """They were accepted and dropped."""
+    with pytest.raises(OptionError, match=f"does not hold {next(iter(option))}"):
+        MatchRequest.from_params("a.csv", "b.csv", **option)
+    assert MatchRequest.from_params("a.csv", "b.csv", retries=0, cache_root=None).engine == "auto"
+
+
+def test_a_csv_output_that_no_reader_accepts_is_refused(files, capsys):
+    """A first column named ``#id`` makes a comment of the header."""
+    pl.read_csv("a.csv").rename({"id": "#id"}).write_parquet("h.parquet")
+    assert main(["match", "h.parquet", "b.csv", "-o", "o.csv"]) == 1
+    assert "cannot start with column '#id'" in capsys.readouterr().err
+    assert main(["convert", "h.parquet", "o.csv"]) == 1
+    assert not (files / "o.csv").exists()
+
+
+def test_a_distributed_union_takes_files_only(files):
+    from xmatcher.crossmatch import _ray_union_takes
+
+    table = pl.read_csv("a.csv")
+    source = CrossMatch().catalogues.resolve_source(files / "a.csv")
+    for inputs, expected in (
+        (["a.csv", files / "b.csv"], True),
+        ([source, "b.csv"], True),
+        ([table, "b.csv"], False),
+        ([table.to_dict(as_series=False), "b.csv"], False),
+        ([table.to_arrow(), "b.csv"], False),
+        ([CrossMatch().catalogues.resolve_source(table), "b.csv"], False),
+    ):
+        found = _ray_union_takes(inputs, "o.hats", {"matches": "all"}, union_match=True)
+        assert found is expected

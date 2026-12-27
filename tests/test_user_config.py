@@ -497,3 +497,50 @@ def test_an_adopted_archive_with_former_settings_still_loads(tmp_path, monkeypat
     monkeypatch.setenv("HOME", str(tmp_path))
     source = CatalogueResolver().resolve_source("gaia")
     assert source.tap_url == "https://tapvizier.cds.unistra.fr/TAPVizieR/tap"
+
+
+_ENTRY = {
+    "archive": "cds",
+    "service_id": "tap_service",
+    "access_identifier": "II/999/test",
+    "ra_column": "RAJ2000",
+    "dec_column": "DEJ2000",
+}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "# ours\ncache:\n  min_free_gib: 5  # agreed\n",
+        "# ours\narchives:\n    # one\n    cds: {}\ncatalogues: {}  # none yet\n",
+        "# ours\ncatalogues:\n\n    # first\n    other:\n        archive: cds\n"
+        "        service_id: x\n        access_identifier: y\n        ra_column: ra\n"
+        "        dec_column: dec\n# the end\ncatalogue_aliases:\n",
+    ],
+)
+def test_adopt_keeps_the_rest_of_the_file(tmp_path, text):
+    """It wrote the file anew, without its comments, and replaced a link by a copy."""
+    target = tmp_path / "dotfiles" / "xm.yaml"
+    target.parent.mkdir()
+    target.write_text(text)
+    link = tmp_path / "xmatcher.yaml"
+    link.symlink_to(target)
+    before = yaml.safe_load(text)
+    append_catalogue_to_user_config("mine", _ENTRY, path=link, alias="m")
+    assert link.is_symlink()
+    written = target.read_text()
+    data = yaml.safe_load(written)
+    assert data["catalogues"] == {**(before.get("catalogues") or {}), "mine": _ENTRY}
+    assert data["catalogue_aliases"] == {"m": "mine"} and "cds" in data["archives"]
+    assert data.get("cache") == before.get("cache")
+    kept = iter(written.splitlines())
+    comments = [line.split("#")[1] for line in text.splitlines() if "#" in line]
+    assert all(any(comment in line for line in kept) for comment in comments)
+
+
+def test_adopt_into_blocks_in_braces(tmp_path):
+    path = tmp_path / "xmatcher.yaml"
+    other = {**_ENTRY, "access_identifier": "II/1/x"}
+    path.write_text(yaml.safe_dump({"catalogues": {"other": other}}, default_flow_style=True))
+    append_catalogue_to_user_config("mine", _ENTRY, path=path)
+    assert yaml.safe_load(path.read_text())["catalogues"] == {"other": other, "mine": _ENTRY}

@@ -33,13 +33,19 @@ def _write(path, values, *, header="id,ra,dec,x"):
         ("1", str(2**63 + 5), pl.UInt64),
         ("1", str(2**64 + 5), pl.String),
         ("-1", str(2**63 + 5), pl.String),
+        ("+1", "-2", pl.Int64),  # polars infers text from a plus sign and from Inf
+        ("+1", "+2.5", pl.Float64),
+        ("Inf", "1.5", pl.Float64),
+        ("+1", "HD 7", pl.String),
+        ("+1", str(2**63 + 5), pl.String),
+        ("+01", "2", pl.String),
     ],
 )
 def test_types_hold_for_the_whole_file(tmp_path, early, late, dtype):
     path = _write(tmp_path / "a.csv", [early] * 40 + [late])
     frame = scan_csv(path).collect()
     assert frame.schema["x"] == dtype
-    assert str(frame["x"][-1]) == late
+    assert str(frame["x"][-1]) == (late if dtype == pl.String else late.lstrip("+"))
     assert frame["x"].null_count() == (40 if early == "" else 0)
 
 

@@ -1,7 +1,7 @@
 """CSV and TSV catalogues: one reader, and one schema, for every command.
 
 A column's type is the narrowest that holds every value in the file: integer,
-float, boolean, else string.  Types are inferred from the first
+float, boolean, else string; numbers may have a plus sign, or be ``Inf``.  Types are inferred from the first
 :data:`SAMPLE_ROWS` rows and checked against the whole file, which is read
 again to infer them when a later value does not fit or a column is blank
 throughout the sample.  A column of integers written with leading zeros
@@ -146,6 +146,7 @@ def _infer(source: Path | bytes, options: dict[str, Any]) -> tuple[pl.Schema, bo
         except pl.exceptions.ComputeError:
             trial = pl.Schema({**schema, column: pl.String()})
         schema = trial
+    schema = pl.Schema({**schema, **_signed(source, schema, options)})
     return pl.Schema({**schema, **_zero_padded(source, schema, options)}), *found
 
 
@@ -169,6 +170,43 @@ def _parse(source: Path | bytes, schema: pl.Schema, options: dict[str, Any]) -> 
     )
     blanks, comments = found.collect(engine="streaming").row(0)
     return bool(blanks), bool(comments)
+
+
+def _signed(
+    source: Path | bytes, schema: pl.Schema, options: dict[str, Any]
+) -> dict[str, pl.DataType]:
+    """The types of the number columns that polars takes for text: ``+2``, ``Inf``."""
+    text = [name for name, dtype in schema.items() if dtype == pl.String]
+    rows = _scan(source, options, schema=schema)
+    types: dict[str, pl.DataType] = {}
+    # The first rows rule out most columns of words, before the whole file is read.
+    for part in (rows.head(SAMPLE_ROWS), rows):
+        if not text:
+            return {}
+        number, marked = r"(?i)^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$", r"(?i)^(\+|[+-]?inf)"
+        columns = pl.col(text).str
+        found = pl.concat(
+            [
+                part.select(query)
+                for query in (
+                    (columns.contains(number) | columns.contains(r"(?i)^[+-]?inf(inity)?$")).all(),
+                    columns.contains(marked).any(),
+                    columns.contains(r"^[+-]?\d+$").all(),
+                )
+            ]
+        ).collect(engine="streaming")
+        types = {
+            name: pl.Int64() if whole else pl.Float64()
+            for name, (numeric, signed, whole) in found.to_dict(as_series=False).items()
+            if numeric and signed
+        }
+        text = list(types)
+    for name, dtype in list(types.items()):
+        try:
+            _parse(source, pl.Schema({**schema, name: dtype}), options)
+        except pl.exceptions.ComputeError:  # integers above the Int64 range stay exact
+            del types[name]
+    return types
 
 
 def _zero_padded(

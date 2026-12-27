@@ -370,6 +370,11 @@ def format_problem(fmt: str, schema: pa.Schema) -> str | None:
     """Why a file of format ``fmt`` cannot hold ``schema``, if it cannot."""
     if fmt == "fits":
         return _fits_problem(schema)
+    if fmt == "csv" and schema.names and schema.names[0].lstrip().startswith("#"):
+        return (
+            f"A CSV file cannot start with column {schema.names[0]!r}: a line that starts with # "
+            "is a comment. Rename or move the column, or write Parquet."
+        )
     for field in schema if fmt == "csv" else ():
         t = field.type
         if (

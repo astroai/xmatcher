@@ -118,6 +118,10 @@ def _multi_features(
     return capabilities.request_features(req, columns=columns)
 
 
+def _on_disk(catalogue: Any) -> bool:
+    return isinstance(catalogue, CatalogueSource) and catalogue._frame is None
+
+
 def _ray_union_takes(
     catalogues: list[Any],
     output_file: str | Path | None,
@@ -136,7 +140,7 @@ def _ray_union_takes(
         (union_match or params.get("keep_rows") == "all-sources")
         and output_file is not None
         and (str(output_file).endswith(".hats") or str(output_file).startswith("vos:"))
-        and not any(isinstance(c, (pl.DataFrame, pl.LazyFrame)) for c in catalogues)
+        and all(isinstance(c, (str, Path)) or _on_disk(c) for c in catalogues)
         and capabilities.first_gap(
             "ray-union",
             _multi_features(catalogues, params, matches="best", keep_rows="all-sources"),

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import copy
 import difflib
 import math
 import os
+import re
 import tempfile
+import textwrap
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -14,6 +17,12 @@ import yaml
 
 from .exceptions import ConfigError
 from .options import SIDE_SOURCE_OPTIONS
+
+_YAML_STYLE: dict[str, Any] = {
+    "default_flow_style": False,
+    "sort_keys": False,
+    "allow_unicode": True,
+}
 
 # What a setting holds, in the words of an error, and the check of a value.
 _Kind = tuple[str, Callable[[Any], bool]]
@@ -289,6 +298,38 @@ def _check_new_names(name: str, alias: str | None, config: dict[str, Any]) -> No
         used[new.casefold()] = "the name of the new catalogue"
 
 
+def _with_added(text: str, before: Mapping[str, Any], after: dict[str, Any]) -> str:
+    """The configuration ``text``, which holds ``before``, with what ``after`` adds to its blocks.
+
+    The rest of the text is kept, comments included. Only a file that the
+    added lines do not fit (blocks in braces) is written anew.
+    """
+    for block, settings in after.items():
+        had = before.get(block, {})
+        added = {name: value for name, value in settings.items() if name not in had}
+        if not added:
+            continue
+        lines = text.splitlines()
+        head = re.compile(rf"{block}:\s*(\{{\s*\}}|null|~)?\s*(?P<comment>#.*)?$")
+        found = next(((i, m) for i, line in enumerate(lines) if (m := head.match(line))), None)
+        if found is None:
+            lines += yaml.safe_dump({block: added}, **_YAML_STYLE).splitlines()
+        else:
+            start, match = found
+            lines[start] = f"{block}:  {match['comment'] or ''}".rstrip()
+            body = (line for line in lines[start + 1 :] if line.split("#")[0].strip())
+            first = next(body, "")
+            indent = first[: len(first) - len(first.lstrip())] or "  "
+            entries = textwrap.indent(yaml.safe_dump(added, **_YAML_STYLE), indent)
+            lines[start + 1 : start + 1] = entries.splitlines()
+        text = "\n".join(lines) + "\n"
+    try:
+        kept = {k: v for k, v in yaml.safe_load(text).items() if v is not None}
+    except (yaml.YAMLError, AttributeError):
+        kept = {}
+    return text if kept == after else yaml.safe_dump(after, **_YAML_STYLE)
+
+
 def append_catalogue_to_user_config(
     name: str,
     entry: dict[str, Any],
@@ -302,15 +343,14 @@ def append_catalogue_to_user_config(
     Ensures ``archives`` exist (copied from *archives* or the bundled file)
     so validation succeeds when the user file is loaded alone or as overlay.
     A name or alias that a catalogue or alias already has, in any case, is a
-    :class:`~xmatcher.exceptions.ConfigError` and nothing is written.
+    :class:`~xmatcher.exceptions.ConfigError` and nothing is written. The
+    rest of the file is kept as it is, and a link to a file stays one.
     """
     dest = path or user_config_path()
     dest.parent.mkdir(parents=True, exist_ok=True)
 
-    if dest.is_file():
-        data = load_config_file(dest)
-    else:
-        data = {}
+    data = load_config_file(dest) if dest.is_file() else {}
+    before = copy.deepcopy(data)
 
     # Always merge needed archives so a second adopt from another endpoint
     # (e.g. cds then noao_datalab) does not leave a dangling archive ref.
@@ -349,21 +389,23 @@ def append_catalogue_to_user_config(
             raise ConfigError(f"'catalogue_aliases' in {dest} must be a mapping.")
         aliases[alias.lower()] = name
 
+    text = _with_added(dest.read_text(encoding="utf-8") if dest.is_file() else "", before, data)
+    written = dest.resolve()
     temporary: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
-            dir=dest.parent,
-            prefix=f".{dest.name}.",
+            dir=written.parent,
+            prefix=f".{written.name}.",
             suffix=".tmp",
             delete=False,
         ) as fh:
             temporary = Path(fh.name)
-            yaml.safe_dump(data, fh, default_flow_style=False, sort_keys=False, allow_unicode=True)
+            fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(temporary, dest)
+        os.replace(temporary, written)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)

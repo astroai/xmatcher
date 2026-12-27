@@ -58,6 +58,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   written as `.hats`, and exit status 1 with a traceback, not 2, for a file whose rows
   cannot be read.
 - `construct_association_components` did not expand `~`.
+- `--summary-json` of an ID join, `--fof` or `--nway` reported, and judged, the separations
+  of an earlier match when an input holds a `sep_arcsec` column. With `XMATCHER_OUTPUT_ROOT`
+  set it could replace the output of the match itself.
+- `--plan` refused `--hats-split-rows` for a `.hats` output, and did not name the
+  `_healpix_29` column of a bounded-memory one.
+- Options without an effect are errors: `--lr-magnitude-column-1`, and those that
+  `MatchRequest.from_params` accepted and dropped (`cache_root`, `retries`, ...).
+- A declared unit that astropy does not know (`MAS`, `radians`) is reported. It was ignored.
+- CSV columns with plus signs on whole numbers (`+1.5, +2`) or with `Inf` were read as text.
+- A CSV output whose first column is named `#...` is refused: no reader takes it.
+- `adopt` removed the comments of `xmatcher.yaml`, and replaced a link to it with a copy.
+- `engine="ray"` failed on pandas, astropy and other in-memory tables with a `.hats` output.
 - FITS strings that are not ASCII (`Sérsic`), which `convert` and `match` write, could not be
   read, or lost those characters. A FITS table with an astropy `SkyCoord` or `Time` column
   could not be read either.

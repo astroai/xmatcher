@@ -58,7 +58,7 @@ flowchart LR
 How values are read, the same in a match and in `xmatcher convert`:
 
 - **CSV and TSV**: a column's type is the narrowest that holds every value of
-  the file. Integers written with leading zeros (`00123`) are identifiers and
+  the file, with or without plus signs. Integers written with leading zeros (`00123`) are identifiers and
   stay strings. In a file written with spaces after its separators, column
   names included (`id, ra, dec`), the spaces around the names and values are
   ignored; under a plain header they are part of the values. Comment lines that
@@ -69,9 +69,11 @@ How values are read, the same in a match and in `xmatcher convert`:
   declares none: name its `pos_err_units` to match it again). Positional errors are read in the
   declared unit; a different `pos_err_units` wins, with a warning. Positions not
   in degrees, proper motions not in mas/yr, parallaxes not in mas and radial
-  velocities not in km/s are refused.
-- **HATS output**: right ascensions are written in [0, 360), and the
-  `_healpix_29` index is computed from the positions of the tree itself.
+  velocities not in km/s are refused. A unit that astropy does not know (`MAS`)
+  is reported, and the column read in the unit a match expects.
+- **HATS output**: right ascensions are written in [0, 360). A `_healpix_29`
+  index column, which `convert` and a bounded-memory match add, is computed from
+  the positions of the tree itself.
 
 A remote HATS tree (HTTP(S), `vos:`, `s3://`, `hf://`) is matched from its
 local mirror: run `xmatcher sync` first

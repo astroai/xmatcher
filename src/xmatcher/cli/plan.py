@@ -71,7 +71,7 @@ def _output_schema(
     import polars as pl  # noqa: PLC0415
 
     from ..crossmatch import _is_hats_output  # noqa: PLC0415
-    from ..hats_export import scan_hats  # noqa: PLC0415
+    from ..hats_export import HEALPIX29, scan_hats  # noqa: PLC0415
     from .match import run_match  # noqa: PLC0415
 
     if route in ("ray-union", "ray-anchor"):
@@ -104,7 +104,10 @@ def _output_schema(
             return None, f"not derived: {exc}"
         finally:
             package_logger.setLevel(level)
-    return [{"name": name, "dtype": str(dtype)} for name, dtype in schema.items()], None
+    columns = [{"name": name, "dtype": str(dtype)} for name, dtype in schema.items()]
+    if written and route == "spill" and HEALPIX29 not in schema:
+        columns.append({"name": HEALPIX29, "dtype": "Int64"})  # its writer adds the index
+    return columns, None
 
 
 def _route(
@@ -172,7 +175,7 @@ def build_plan(
         for key, value in params.items()
         if not (key.rsplit("_", 1)[-1].isdigit() and int(key.rsplit("_", 1)[-1]) > 2)
     }
-    req = MatchRequest.from_params(
+    req = MatchRequest._from_checked_params(
         catalogues[0], catalogues[1], output_file=output_file, **pair_params
     )
     preflight_request(req)
