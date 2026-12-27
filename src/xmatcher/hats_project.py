@@ -36,7 +36,7 @@ from .hats_properties import (
     write_text_atomic,
 )
 from .healpix import HEALPIX29, ORDER29
-from .io_utils import is_hats_dir, output_path, parquet_schema, select_columns
+from .io_utils import is_hats_dir, kept_units, output_path, parquet_schema, select_columns
 from .ray_union import (
     _atomic_write_parquet,
     _catalogue_root,
@@ -56,7 +56,7 @@ logger = logging.getLogger(__name__)
 
 def _read_projected(storage: Any, part_rel: str, columns: Sequence[str]) -> pl.DataFrame:
     if isinstance(storage, LocalStorage):
-        return pl.read_parquet(Path(storage.root) / part_rel, columns=list(columns), glob=False)
+        return storage.read_parquet(part_rel, columns=list(columns))
     tmpdir = Path(tempfile.mkdtemp(prefix="xmatcher-project-"))
     try:
         local = tmpdir / "part.parquet"
@@ -220,6 +220,7 @@ def _project_remote_http(
     props = _remote_properties(root, files, bucket)
     narrow_props = _projected_props(props, selected, source=source)
     expected = cast(pl.DataFrame, pl.from_arrow(schema.empty_table())).select(selected).schema
+    units = kept_units(schema)
     # The resume state is written once everything is validated. It names the
     # validated selection and the remote files, so a tree that changed since
     # (a new release) is never resumed into a mix of both.
@@ -271,7 +272,7 @@ def _project_remote_http(
         else:
             frame = pl.concat([read_file(rel) for rel in rels])
             dest.parent.mkdir(parents=True, exist_ok=True)
-            _atomic_write_parquet(frame, dest)
+            _atomic_write_parquet(frame, dest, units=units)
             count = frame.height
         info_rows.append((order, pix, count))
         if progress_cb and (i + 1 == len(pixels) or (i + 1) % 100 == 0):
@@ -370,6 +371,7 @@ def project_hats(
     selected = select_columns(schema, columns, source=source.name)
     narrow_props = _projected_props(props, selected, source=source)
     expected = {c: schema[c] for c in selected}
+    units = kept_units(storage.parquet_footers(parts[0].rel)[0].schema.to_arrow_schema())
 
     input_path = Path(storage.root) / rel if isinstance(storage, LocalStorage) else None
     if input_path is not None:
@@ -395,7 +397,7 @@ def project_hats(
         else:
             frame = _read_projected(storage, part.rel, selected)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            _atomic_write_parquet(frame, dest)
+            _atomic_write_parquet(frame, dest, units=units)
             count = frame.height
         info_rows.append((part.order, part.pix, count))
         if progress_cb and (i + 1 == len(parts) or (i + 1) % 100 == 0):

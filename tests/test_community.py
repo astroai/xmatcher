@@ -374,7 +374,7 @@ def test_every_write_path_refuses_a_read_only_root(
         lambda: store.stage_out(local, "copied.parquet"),
         lambda: store.rename("properties", "moved"),
         lambda: store.rm("properties"),
-        lambda: LocalStorage(community_root / "brand" / "new"),
+        lambda: LocalStorage(community_root / "brand" / "new").mkdir("x"),
         lambda: assert_headroom(community_root / "sub", 0.0, "cache root"),
         lambda: mirror.sync_catalogue(_remote_src(), cache_root=str(community_root / "cache")),
         lambda: mirror.sync_catalogue(
@@ -587,3 +587,67 @@ def test_a_match_reads_the_mirror_under_the_configured_cache_root(tmp_path, monk
     targets = pl.DataFrame({"id": [1, 2], "ra": [10.0, 50.0], "dec": [0.0, 0.0]})
     out = cm.crossmatch(targets, URL, radius_arcsec=0.5)
     assert out.select("id", "designation").rows() == [(1, "a")]
+
+
+def test_draft_hats_entry_leaves_declared_units_to_the_tree(tmp_path: Path) -> None:
+    """A unit written in the entry would win over the one the columns declare."""
+    from astropy.table import Table
+
+    from xmatcher.convert import convert
+
+    table = Table({"ra": [1.0], "dec": [0.0], "sigra": [100.0], "sigdec": [100.0]})
+    table["sigra"].unit = table["sigdec"].unit = "mas"
+    table.write(tmp_path / "t.fits")
+    convert(tmp_path / "t.fits", tmp_path / "t.hats")
+    _, entry, notes = draft_hats_entry(str(tmp_path / "t.hats"))
+    assert entry["ra_err_column"] == "sigra" and "pos_err_units" not in entry
+    assert "pos_err_units for sigra/sigdec: declared by the columns (mas), so not set here" in notes
+
+
+@pytest.mark.parametrize("root", ["~/shared", "$SHARED/shared"])
+def test_a_community_root_named_by_home_or_variable_is_searched(tmp_path, monkeypatch, root):
+    """It was protected, and never searched."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SHARED", str(tmp_path))
+    monkeypatch.setenv("XMATCHER_COMMUNITY_ROOTS", root)
+    src = _remote_src()
+    tree = _fake_tree(tmp_path / "shared" / "2mass")
+    _sync_record(tree)
+    assert locate_mirrored(src, cache_roots=[str(tmp_path / "c")]) == (str(tree), "")
+
+
+def test_the_mirroring_functions_use_the_roots_of_the_configuration(tmp_path, monkeypatch):
+    """Only matches and ``xmatcher sync`` did: ``project-hats`` mirrored to the home folder."""
+    from xmatcher.community import find_read_only_copy
+
+    monkeypatch.delenv("XMATCHER_CACHE_ROOT", raising=False)
+    monkeypatch.delenv("XMATCHER_COMMUNITY_ROOTS", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    cache = {"root": str(tmp_path / "store"), "community_roots": [str(tmp_path / "shared")]}
+    monkeypatch.setattr(mirror, "_sync_with_failover", lambda *_a, **_k: None)
+    src = _remote_src(cache_config=cache)
+    mirror.sync_catalogue(src)
+    assert ensure_mirrored(src).hats_cache_root == str(tmp_path / "store")
+    assert not (tmp_path / "home").exists()
+    tree = _fake_tree(tmp_path / "shared" / "2mass")
+    _sync_record(tree)
+    copy = find_read_only_copy(src)
+    assert copy is not None and copy.path == tree
+
+
+def test_a_replica_that_is_not_there_is_passed_over(tmp_path, monkeypatch):
+    """Looking for a mirror tried to make the folder, and stopped the match."""
+    monkeypatch.delenv("XMATCHER_CACHE_ROOT", raising=False)
+    (tmp_path / "file").write_text("")
+    replica = str(tmp_path / "file" / "cache")  # as under a disk that is not mounted
+    src = _remote_src(cache_config={"root": str(tmp_path / "c"), "replica_roots": [replica]})
+    with pytest.raises(CrossMatchError, match="is not mirrored yet"):
+        locate_mirrored(src)
+
+
+def test_an_output_folder_named_by_a_variable(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(mirror, "_sync_with_failover", lambda *_a, **_k: None)
+    mirror.sync_catalogue(_remote_src(), output_dir="$DATA/out")
+    assert (tmp_path / "out").is_dir() and not (tmp_path / "$DATA").exists()

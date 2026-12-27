@@ -5,10 +5,9 @@ keep that layout; this module flattens it to ``.parquet`` or ``.fits`` for
 tools that only speak ordinary tables (STILTS, notebooks, small-catalog
 pipelines).
 
-Parquet export prefers a Polars ``scan_parquet`` over the Npix leaves and
-``write_frame``'s streaming sink so medium trees need not be fully
-materialized first. FITS is written by :func:`xmatcher.convert.convert` in one
-bounded-memory pass (a standard binary table, ``TNULL`` for integer nulls).
+Both formats are written by :func:`xmatcher.convert.convert` in one
+bounded-memory pass, which keeps the units of the columns (FITS: a standard
+binary table, ``TNULL`` for integer nulls).
 The ``_healpix_29`` index column is dropped unless requested, as in
 ``convert``. The source must be a HATS tree (a ``properties`` file); one
 without partitions is an empty catalogue only when it declares
@@ -27,10 +26,11 @@ from typing import Any
 
 import polars as pl
 
+from .convert import convert
 from .exceptions import CrossMatchError, InputError
 from .hats_native import _empty_hats_frame, _hats_root, _pixel_parquet_files, list_hats_pixels
 from .hats_properties import reading_partitions
-from .io_utils import output_path, resolve_local_hats_root, select_columns, write_frame
+from .io_utils import output_path, resolve_local_hats_root, select_columns
 from .sources import CatalogueSource
 
 HEALPIX29 = "_healpix_29"
@@ -86,9 +86,7 @@ def export_hats(
 ) -> dict[str, Any]:
     """Export a local HATS catalogue to a single ``.parquet`` or ``.fits`` file.
 
-    Parquet partitions are scanned lazily and written with
-    :func:`xmatcher.io_utils.write_frame`'s streaming sink. FITS is streamed by
-    :func:`xmatcher.convert.convert`. Without ``columns``, the ``_healpix_29``
+    The partitions are streamed by :func:`xmatcher.convert.convert`. Without ``columns``, the ``_healpix_29``
     index column is dropped unless ``keep_healpix29`` is true. An existing
     ``output`` is refused unless ``overwrite`` is true; it is then replaced
     only once the new file is complete. For survey-scale trees, keep the HATS
@@ -106,54 +104,30 @@ def export_hats(
     source = _as_hats_source(src)
     root = _hats_root(source, task="export")
     files = hats_partition_parquet_paths(root)
-    if not files:
-        lf = _empty_hats_lazy(root, columns=columns)
-        if columns is None and not keep_healpix29:
-            lf = lf.select(pl.exclude(HEALPIX29))
-        write_frame(lf, out)
-        names = lf.collect_schema().names()
-        logger.info("export-hats: wrote empty catalogue (%d columns) to %s", len(names), out)
-        return {
-            "rows": 0,
-            "columns": names,
-            "partitions": 0,
-            "output": str(out),
-        }
-
     with reading_partitions(files[:1]):
-        schema = pl.scan_parquet(files[0], glob=False).collect_schema()
+        schema = scan_hats(source).collect_schema()
     selected = (
         select_columns(schema, columns, source=source.name)
         if columns is not None
         else [name for name in schema if keep_healpix29 or name != HEALPIX29]
     )
-
-    if suffix == ".parquet":
-        with reading_partitions(files):
-            write_frame(pl.scan_parquet(files, glob=False).select(selected), out)
-        rows = int(pl.scan_parquet(out, glob=False).select(pl.len()).collect().item())
-    else:
-        from .convert import convert  # noqa: PLC0415 - FITS path only
-
-        report = convert(
-            root,
-            out,
-            columns=selected,
-            keep_healpix29=HEALPIX29 in selected,
-            overwrite=overwrite,
-        )
-        rows = report.rows
-    names = selected
+    report = convert(
+        root,
+        out,
+        columns=selected,
+        keep_healpix29=HEALPIX29 in selected,
+        overwrite=overwrite,
+    )
     logger.info(
         "export-hats: wrote %d rows x %d columns from %d partition(s) to %s",
-        rows,
-        len(names),
+        report.rows,
+        len(selected),
         len(files),
         out,
     )
     return {
-        "rows": rows,
-        "columns": list(names),
+        "rows": report.rows,
+        "columns": selected,
         "partitions": len(files),
         "output": str(out),
     }

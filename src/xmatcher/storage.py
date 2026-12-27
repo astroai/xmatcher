@@ -175,9 +175,6 @@ class LocalStorage(Storage):
         #: The read-only root holding this storage, if any.  Reads work as
         #: usual; every write method refuses (see :func:`assert_writable`).
         self.read_only_root = read_only_root_for(self.root)
-        if not self.root.exists():
-            self._check_writable()
-            self.root.mkdir(parents=True, exist_ok=True)
 
     def _check_writable(self) -> None:
         if getattr(self, "read_only_root", None) is not None:
@@ -214,10 +211,10 @@ class LocalStorage(Storage):
         return sorted(entry.name for entry in p.iterdir())
 
     def read_parquet(self, rel: str, columns: builtins.list[str] | None = None) -> pl.DataFrame:
-        return pl.read_parquet(self._path(rel), columns=columns, glob=False)
+        return pl.read_parquet(_parquet_files(self._path(rel)), columns=columns, glob=False)
 
     def parquet_schema(self, rel: str) -> dict[str, object]:
-        return dict(parquet_schema(self._path(rel)))
+        return dict(parquet_schema(_parquet_files(self._path(rel))[0]))
 
     def parquet_footers(self, rel: str) -> builtins.list[pq.FileMetaData]:
         import pyarrow.parquet as pq  # noqa: PLC0415
@@ -288,14 +285,14 @@ def _vos_missing(exc: BaseException) -> bool:
 
 
 def _parquet_files(local: Path) -> builtins.list[Path]:
-    """The Parquet file at ``local``, or the files of a staged partition directory."""
+    """The Parquet file at ``local``, or the files of a partition directory."""
     if not local.is_dir():
         return [local]
     from .hats_properties import _pixel_parquet_files  # noqa: PLC0415
 
     files = _pixel_parquet_files(local)
     if not files:
-        raise FileNotFoundError(f"no Parquet files in the staged partition {local}")
+        raise FileNotFoundError(f"no Parquet files in the partition {local}")
     return files
 
 
@@ -663,10 +660,10 @@ def community_roots(cache_cfg: dict | None = None) -> list[str]:
     disables them) wins over ``cache_cfg["community_roots"]``. The default is
     an empty list. An index of sync records is kept under the writable cache.
     """
-    env = os.environ.get("XMATCHER_COMMUNITY_ROOTS")
-    if env is not None:
-        return _split_roots(env)
-    return _split_roots((cache_cfg or {}).get("community_roots"))
+    roots: object = os.environ.get("XMATCHER_COMMUNITY_ROOTS")
+    if roots is None:
+        roots = (cache_cfg or {}).get("community_roots")
+    return [cache_root_path(root) for root in _split_roots(roots)]
 
 
 def register_read_only_roots(roots: object) -> None:
@@ -715,7 +712,7 @@ def read_only_root_for(path: str | Path, cache_cfg: dict | None = None) -> str |
     for root in read_only_roots(cache_cfg):
         if root.startswith("vos:"):
             continue
-        if _inside(text, os.path.expandvars(os.path.expanduser(root))):
+        if _inside(text, cache_root_path(root)):
             return root
     return None
 

@@ -64,8 +64,9 @@ How values are read, the same in a match and in `xmatcher convert`:
   ignored; under a plain header they are part of the values. Comment lines that
   start with `#` are refused, above the header and below it: remove them first.
 - **FITS**: an undefined logical value is null, not false.
-- **Units**: a FITS table, an astropy table and a Parquet file converted from
-  one declare the units of their columns. Positional errors are read in the
+- **Units**: a FITS table, an astropy table, and a Parquet file or HATS tree
+  converted from one declare the units of their columns (the output of a match
+  declares none: name its `pos_err_units` to match it again). Positional errors are read in the
   declared unit; a different `pos_err_units` wins, with a warning. Positions not
   in degrees, proper motions not in mas/yr, parallaxes not in mas and radial
   velocities not in km/s are refused.

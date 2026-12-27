@@ -282,3 +282,12 @@ def test_a_short_name_shared_by_two_catalogues_is_refused(monkeypatch):
         hats_registry.resolve_hats_short_name("some_long_survey")
     # A title picks one, and its first copy.
     assert hats_registry.resolve_hats_short_name("survey dr2") == "https://a.example/dr2"
+
+
+def test_a_vospace_cache_root_holds_no_snapshot(tmp_path, monkeypatch):
+    """A local folder named ``vos:`` was made for it."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XMATCHER_CACHE_ROOT", "vos:me/cache")
+    monkeypatch.setattr(hats_registry, "_registry_records", lambda: RECORDS)
+    assert "two_mass" in hats_registry.hats_catalogues()
+    assert hats_registry.cache_file() is None and not list(tmp_path.iterdir())

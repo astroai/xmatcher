@@ -23,9 +23,9 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import polars as pl
@@ -91,7 +91,10 @@ def is_fits(path: str | Path) -> bool:
 
 def fits_units(path: str | Path, hdu: int | str | None = None) -> dict[str, str]:
     """The units (``TUNIT``) that the columns of a FITS table declare."""
-    _, header = fits_table_header(path, hdu)
+    return _header_units(fits_table_header(path, hdu)[1])
+
+
+def _header_units(header: Any) -> dict[str, str]:
     units = {
         str(header.get(f"TTYPE{i}", "")).strip(): str(header.get(f"TUNIT{i}", "")).strip()
         for i in range(1, header["TFIELDS"] + 1)
@@ -99,13 +102,40 @@ def fits_units(path: str | Path, hdu: int | str | None = None) -> dict[str, str]
     return {name: unit for name, unit in units.items() if unit}
 
 
-def parquet_units(path: str | Path) -> dict[str, str]:
-    """The FITS units that :func:`~xmatcher.convert.convert` kept with the columns of a file."""
-    units = {
-        field.name: (field.metadata or {}).get(b"fits_tunit", b"").decode()
-        for field in pq.read_schema(path)
-    }
+def kept_units(schema: pa.Schema) -> dict[str, str]:
+    """The FITS units that :func:`~xmatcher.convert.convert` kept with the columns of a table."""
+    units = {f.name: (f.metadata or {}).get(b"fits_tunit", b"").decode() for f in schema}
     return {name: unit for name, unit in units.items() if unit}
+
+
+def with_units(schema: pa.Schema, units: Mapping[str, str]) -> pa.Schema:
+    """``schema`` with the FITS units of its columns, as :func:`kept_units` reads them."""
+    return pa.schema(
+        [
+            f.with_metadata({**(f.metadata or {}), b"fits_tunit": units[f.name].encode()})
+            if f.name in units
+            else f
+            for f in schema
+        ],
+        metadata=schema.metadata,
+    )
+
+
+def parquet_units(path: str | Path) -> dict[str, str]:
+    """:func:`kept_units` of a Parquet file."""
+    return kept_units(pq.read_schema(path))
+
+
+def hats_units(root: Path) -> dict[str, str]:
+    """:func:`kept_units` of a local HATS tree, whose ``_common_metadata`` holds its schema."""
+    for base in (root / "dataset", root):
+        path = base / "_common_metadata"
+        if path.is_file():
+            try:
+                return parquet_units(path)
+            except (OSError, pa.ArrowException) as exc:
+                logger.warning("Cannot read the units of the columns from %s: %s", path, exc)
+    return {}
 
 
 def parquet_schema(path: str | Path) -> pl.Schema:
@@ -434,6 +464,8 @@ def read_fits_batches(
                     columns=list(names or schema.names),
                     batch_size=batch_rows,
                     include_fits_metadata=True,
+                    encoding="utf-8",
+                    decode_errors="replace",
                 )
                 for batch in _null_logicals(batches, path, hdu, header):
                     yield _mask_invalid(batch) if mask_invalid else batch
@@ -451,7 +483,11 @@ def read_fits_batches(
     logger.warning(
         "Reading %s with Astropy because %s; the table is loaded into memory.", path, reason
     )
-    table = _astropy_table_to_arrow(loaded)
+    from .inputs import read_table  # noqa: PLC0415 - it imports this module
+
+    frame = cast(tuple[pl.LazyFrame, dict[str, str]], read_table(loaded))[0]
+    table = frame.collect().to_arrow()
+    table = table.cast(with_units(table.schema, _header_units(header)))
     table = table.select(_select_fields(table.schema, cols, path).names)
 
     def from_memory(names: Sequence[str] | None = None) -> Iterator[pa.RecordBatch]:

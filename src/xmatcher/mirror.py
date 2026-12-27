@@ -2431,9 +2431,8 @@ def _refuse_community_self_mirror(src: CatalogueSource) -> None:
         return
     mounted = [
         root
-        for root in community_roots()
-        if not root.startswith("vos:")
-        and os.path.isdir(os.path.expandvars(os.path.expanduser(root)))
+        for root in community_roots(src.cache_config)
+        if not root.startswith("vos:") and os.path.isdir(root)
     ]
     if not mounted:
         return
@@ -2546,7 +2545,7 @@ def sync_catalogue(
     sync: a second concurrent sync of the same tree fails fast.
     """
     from .community import resolve_in_place
-    from .storage import assert_headroom, assert_writable, cache_root_path, default_cache_root
+    from .storage import assert_headroom, assert_writable, cache_root_path
 
     _check_sync_options(
         rate_limit_rps=rate_limit_rps,
@@ -2566,11 +2565,11 @@ def sync_catalogue(
             )
         if replica_roots:
             raise ValueError("replica_roots replicate cache trees; they cannot follow output_dir")
-        root = str(Path(output_dir).expanduser())
+        root = cache_root_path(output_dir)
         label = "output directory"
         target_prefix = ""
     else:
-        root = cache_root_path(cache_root or default_cache_root())
+        root = all_cache_roots(src.cache_config, cache_root)[0]
         label = "cache root"
     assert_writable(root, label)
     for replica in replica_roots or []:
@@ -2781,16 +2780,16 @@ def ensure_mirrored(
     union reader), as do the other options.
     """
     from .community import resolve_in_place
-    from .storage import assert_headroom, cache_root_path, default_cache_root
+    from .storage import assert_headroom
 
-    root = cache_root_path(cache_root or default_cache_root())
+    root = all_cache_roots(src.cache_config, cache_root)[0]
     in_place = resolve_in_place(src, read_roots=read_roots, cache_root=root)
     if in_place is not None:
         return in_place
-    min_free = storage.min_free_gib(min_free_gib, src.cache_config)
-    assert_headroom(root, min_free, f"cache root '{root}'")
     if src.access_method == "hats" and not _is_remote_hats(src):
         return src
+    min_free = storage.min_free_gib(min_free_gib, src.cache_config)
+    assert_headroom(root, min_free, f"cache root '{root}'")
     if src.is_local:
         if src.path is None:
             raise CrossMatchError(

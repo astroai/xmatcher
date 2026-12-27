@@ -40,6 +40,7 @@ from typing import Any
 
 from .exceptions import CrossMatchError
 from .hats_properties import properties_epoch
+from .io_utils import hats_units
 from .sources import CatalogueSource, is_remote_hats_uri
 
 logger = logging.getLogger(__name__)
@@ -363,7 +364,7 @@ def find_read_only_copy(
     from .mirror import _version_dir  # noqa: PLC0415 - avoid an import cycle
     from .storage import community_roots  # noqa: PLC0415
 
-    roots = community_roots() if read_roots is None else list(read_roots)
+    roots = community_roots(src.cache_config) if read_roots is None else list(read_roots)
     for raw in src.local_paths or []:
         text = os.path.expandvars(os.path.expanduser(str(raw)))
         if "$" in text:
@@ -577,6 +578,7 @@ def draft_hats_entry(
                 break
         location = str(tree)
     cols = set(schema or [])
+    units = hats_units(Path(location)) if schema else {}
 
     def pick(*candidates: str) -> str | None:
         return next((c for c in candidates if c in cols), None)
@@ -629,6 +631,13 @@ def draft_hats_entry(
     for ra_err, dec_err, unit in _ERR_CANDIDATES:
         if ra_err in cols and dec_err in cols:
             entry["ra_err_column"], entry["dec_err_column"] = ra_err, dec_err
+            declared = {units.get(ra_err), units.get(dec_err)} - {None}
+            if declared:
+                notes.append(
+                    f"pos_err_units for {ra_err}/{dec_err}: declared by the columns "
+                    f"({' and '.join(sorted(map(str, declared)))}), so not set here"
+                )
+                break
             if unit:
                 entry["pos_err_units"] = unit
             notes.append(f"pos_err_units for {ra_err}/{dec_err}: confirm the unit")

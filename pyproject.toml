@@ -41,7 +41,7 @@ dependencies = [
     # The HEALPix rule of HATS (_healpix_29, partitions): every writer, repair and QA check.
     "cdshealpix >= 0.8",
     # FITS tables (torchsky depends on it as well).
-    "torchfits >= 1.3.3",
+    "torchfits >= 1.4.1",
 ]
 
 [project.optional-dependencies]

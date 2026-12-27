@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - So is a value of the wrong kind (`epoch: J2016`, `also_at: gaia_esa` for a list), and
   an unknown `pos_err_units`. They failed much later, or were misread.
 
+### Changed
+
+- `torchfits >= 1.4.1` is required: earlier versions drop the characters of a FITS string
+  that are not ASCII.
+
 ### Added
 
 - [Configuration file](docs/configuration.md): every setting of `xmatcher.yaml`.
@@ -28,6 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `chance_match_prob`, `auf_prob`, `macauff_prob`, `ml_score`, `xgb_score`, `reliability`,
   `p_match` with `prior_columns`, and the scores of `nway_match`. The download now covers
   the field each score reads.
+- A HATS tree lost the units its columns declare: positional errors in mas were read as
+  arcsec and proper motions in arcsec/yr as mas/yr, where the FITS file it was converted
+  from matched correctly or was refused. `export-hats`, `project-hats` and `adopt` keep them
+  too, and `convert` keeps those of the FITS tables that Astropy reads (mask columns, arrays
+  of strings).
 - Two remote catalogues matched over a cone (`cone_radius_deg`) were cut at the same circle:
   a source at its edge lost a counterpart just outside, and counted as unmatched.
 - A local catalogue with right ascensions from -180 to 180 could not be matched to a remote
@@ -45,8 +55,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `qa-hats` failed good trees with text columns named after a magnitude (VizieR's `l_Vmag`,
   `q_Vmag`, `r_Vmag`): text counts as photometry when it reads as decimal numbers.
 - `qa-match` gave a wrong `matched_fraction` for `--union` and for `--keep-rows all-sources`
-  written as `.hats`, and exit status 1 with a traceback, not 2, for a file whose rows cannot be read.
+  written as `.hats`, and exit status 1 with a traceback, not 2, for a file whose rows
+  cannot be read.
 - `construct_association_components` did not expand `~`.
+- FITS strings that are not ASCII (`Sérsic`), which `convert` and `match` write, could not be
+  read, or lost those characters. A FITS table with an astropy `SkyCoord` or `Time` column
+  could not be read either.
+- `project-hats`, `sync_catalogue` and `ensure_mirrored` ignored `root` and `community_roots`
+  of the `cache:` block of `xmatcher.yaml`, and a community root written with `~` or a
+  variable was never searched.
+- A replica root that cannot be reached (a disk that is not mounted) stopped the match of
+  any catalogue without a mirror.
+- `project-hats` of a local tree was refused when the cache disk, which it does not use, had
+  less than 10 GiB free, and stopped at a hidden `._*.parquet` file (macOS) in a partition.
+- `sync --output-dir '$DATA/x'` made a folder named `$DATA`, and a `vos:` cache root one
+  named `vos:`.
 - `cache.rate_limit_rps: 0`, no limit, was taken for the default of 1 by a match that
   mirrors catalogues first. `xmatcher sync` was right.
 - The `java_opts` and `tmpdir` of STILTS were ignored unless its command was `java`: with

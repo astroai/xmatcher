@@ -64,7 +64,7 @@ import shutil
 import tempfile
 import time
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -84,7 +84,7 @@ from .hats_properties import (
     write_hats_metadata,
 )
 from .healpix import HEALPIX29, ORDER29, healpix29
-from .io_utils import parquet_schema
+from .io_utils import parquet_schema, with_units
 from .matchers import MatchSpec
 from .options import SIDE_SOURCE_OPTIONS
 from .results import SEP_COLUMN
@@ -1857,18 +1857,26 @@ def _run_chunk(plan: UnionPlan, chunk: ChunkPlan) -> dict[str, Any]:
 
 
 def _atomic_write_parquet(
-    table: pl.DataFrame | pl.LazyFrame, dest: Path, *, metadata: dict[str, str] | None = None
+    table: pl.DataFrame | pl.LazyFrame,
+    dest: Path,
+    *,
+    metadata: dict[str, str] | None = None,
+    units: Mapping[str, str] | None = None,
 ) -> None:
     """Write ``table`` to ``dest`` via a temp file, fsync and rename.
 
-    ``metadata`` lands in the Parquet footer's key-value metadata.
+    ``metadata`` lands in the Parquet footer's key-value metadata, and
+    ``units`` are kept with the columns (:func:`~xmatcher.io_utils.kept_units`).
     """
     tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
+    schema = None
+    if units:
+        schema = with_units(pl.DataFrame(schema=table.collect_schema()).to_arrow().schema, units)
     try:
         if isinstance(table, pl.LazyFrame):
-            table.sink_parquet(tmp, metadata=metadata)
+            table.sink_parquet(tmp, metadata=metadata, arrow_schema=schema)
         else:
-            table.write_parquet(tmp, metadata=metadata)
+            table.write_parquet(tmp, metadata=metadata, arrow_schema=schema)
         durable_replace(tmp, dest)
     finally:
         tmp.unlink(missing_ok=True)

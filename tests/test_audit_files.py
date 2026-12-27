@@ -1,5 +1,6 @@
 """Audit regressions: what files, trees and remote tables hold is what a match reads."""
 
+import json
 import logging
 import sys
 import types
@@ -259,3 +260,57 @@ def test_parquet_files_without_units_declare_none(tmp_path):
     _field().write_parquet(tmp_path / "plain.parquet")
     assert parquet_units(tmp_path / "plain.parquet") == {}
     assert pq.read_schema(tmp_path / "plain.parquet").names[0] == "id"
+
+
+@pytest.fixture
+def fits_pair(tmp_path):
+    """Two FITS tables with errors of 100 mas: one pair 0.9 arcsec apart, one 0.05 arcsec."""
+    from astropy.table import Table
+
+    paths = []
+    for name, offsets in (("a", [0.0, 0.0]), ("b", [0.9 / 3600, 0.05 / 3600])):
+        table = Table({"id": [1, 2], "ra": [10.0, 20.0], "dec": offsets, "e": [100.0, 100.0]})
+        table["ra"].unit = table["dec"].unit = "deg"
+        table["e"].unit = "mas"
+        paths.append(tmp_path / f"{name}.fits")
+        table.write(paths[-1])
+    return paths
+
+
+def test_a_hats_tree_keeps_the_units_of_its_columns(tmp_path, fits_pair):
+    """Errors in mas were read as arcsec from a tree, and an unrelated pair matched."""
+    from xmatcher.hats_project import project_hats
+
+    for path in fits_pair:
+        tree = path.with_suffix(".hats")
+        convert(path, tree)
+        project_hats(tree, path.with_suffix(".narrow.hats"), ["id", "ra", "dec", "e"])
+        export_hats(tree, path.with_suffix(".parquet"))
+    options = {f"{axis}_err_column_{i}": "e" for axis in ("ra", "dec") for i in (1, 2)}
+    for suffix in (".fits", ".hats", ".narrow.hats", ".parquet"):
+        pair = [path.with_suffix(suffix) for path in fits_pair]
+        found = CrossMatch().crossmatch(
+            *pair, radius_arcsec=1.0, match_method="scaled-positional-errors", **options
+        )
+        assert found["id"].to_list() == [2], suffix
+
+
+def test_a_hats_tree_in_other_units_is_refused_or_read_in_them(tmp_path, fits_pair):
+    from xmatcher import CatalogueResolver
+    from xmatcher.user_config import bundled_config_path, load_config_file
+
+    path = fits_pair[0]
+    tree = path.with_suffix(".hats")
+    convert(path, tree)
+    with pytest.raises(
+        InputError, match="Column 'e' of .* is in mas; xmatcher reads it in mas / yr"
+    ):
+        CrossMatch().crossmatch(
+            tree, tree, radius_arcsec=1.0, pm_ra_column_1="e", pm_dec_column_1="e"
+        )
+    entry = {"archive": "hats", "service_id": "hats_service", "access_identifier": str(tree)}
+    entry |= {"ra_column": "ra", "dec_column": "dec", "ra_err_column": "e", "dec_err_column": "e"}
+    archives = load_config_file(bundled_config_path())["archives"]
+    config = tmp_path / "c.yaml"
+    config.write_text(json.dumps({"archives": archives, "catalogues": {"mine": entry}}))
+    assert CatalogueResolver(config).resolve_source("mine").pos_err_units == "mas"
