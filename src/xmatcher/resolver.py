@@ -35,7 +35,12 @@ from .exceptions import ConfigError, CrossMatchError, InputError, UnknownCatalog
 from .hats_registry import resolve_hats_short_name
 from .inputs import ACCEPTED, read_table, use_units
 from .options import SIDE_SOURCE_OPTIONS
-from .sources import ASTROMETRIC_COVARIANCE_KEYS, CatalogueSource, is_remote_hats_uri
+from .sources import (
+    ASTROMETRIC_COVARIANCE_KEYS,
+    CatalogueSource,
+    is_remote_hats_uri,
+    position_error_to_arcsec_factor,
+)
 from .user_config import bundled_config_path, load_merged_config
 
 logger = logging.getLogger(__name__)
@@ -87,12 +92,6 @@ _SOURCE_METADATA_KEYS = frozenset(SIDE_SOURCE_OPTIONS) | {
     "photometry",
     "property_evidence",
 }
-
-
-# The settings of the configuration's ``cache:`` block.
-_CACHE_KEYS = frozenset(
-    {"root", "replica_roots", "community_roots", "rate_limit_rps", "min_free_gib"}
-)
 
 
 def _source_metadata(overrides: dict[str, Any]) -> dict[str, Any]:
@@ -150,26 +149,13 @@ class CatalogueResolver:
 
     def cache_config(self) -> dict[str, Any]:
         """The configuration's ``cache:`` block (empty when it has none)."""
-        return self.config.get("cache") or {}
+        return self.config.get("cache", {})
 
     # ------------------------------------------------------------------ config
     def _validate_config(self) -> None:
-        if not isinstance(self.config, dict):
-            raise ConfigError("Configuration must be a mapping.")
         for key in ("archives", "catalogues"):
             if key not in self.config:
                 raise ConfigError(f"Missing required top-level key: '{key}'")
-            if not isinstance(self.config[key], dict):
-                raise ConfigError(f"Top-level key '{key}' must be a mapping.")
-
-        cache = self.config.get("cache") or {}
-        if not isinstance(cache, dict):
-            raise ConfigError("Top-level key 'cache' must be a mapping.")
-        if unknown := sorted(set(cache) - _CACHE_KEYS):
-            raise ConfigError(
-                f"Unknown 'cache' setting(s) {', '.join(map(str, unknown))}; "
-                f"known: {', '.join(sorted(_CACHE_KEYS))}."
-            )
 
         canonical_names: dict[str, str] = {}
         for name in self.catalogues_config:
@@ -182,8 +168,6 @@ class CatalogueResolver:
             canonical_names[folded] = name
 
         for name, cat in self.catalogues_config.items():
-            if not isinstance(cat, dict):
-                raise ConfigError(f"Catalogue '{name}' must be a mapping.")
             for required in (
                 "archive",
                 "service_id",
@@ -197,35 +181,15 @@ class CatalogueResolver:
                 raise ConfigError(
                     f"Catalogue '{name}' references unknown archive '{cat['archive']}'."
                 )
-            if cat["service_id"] not in self.archives_config[cat["archive"]]:
+            service = self.archives_config[cat["archive"]].get(cat["service_id"])
+            if not isinstance(service, dict):
                 raise ConfigError(
                     f"Catalogue '{name}' references unknown service '{cat['service_id']}'."
                 )
-            local_paths = cat.get("local_paths")
-            if local_paths is not None and not (
-                isinstance(local_paths, str)
-                or (
-                    isinstance(local_paths, list)
-                    and all(isinstance(p, str) and p.strip() for p in local_paths)
-                )
-            ):
-                raise ConfigError(
-                    f"Catalogue '{name}' has invalid 'local_paths'; expected a list of paths."
-                )
-            nrows = cat.get("hats_nrows")
-            if nrows is not None and (isinstance(nrows, bool) or not str(nrows).strip().isdigit()):
-                raise ConfigError(
-                    f"Catalogue '{name}' has invalid 'hats_nrows'; expected a row count."
-                )
-            for field_name in ("parallax_column", "radial_velocity_column"):
-                value = cat.get(field_name)
-                if value is not None and (not isinstance(value, str) or not value.strip()):
-                    raise ConfigError(
-                        f"Catalogue '{name}' has invalid '{field_name}'; expected a column name."
-                    )
             for field_name, check in (
                 ("epoch_unit", validate_epoch_unit),
                 ("observer", validate_observer),
+                ("pos_err_units", position_error_to_arcsec_factor),
             ):
                 if field_name in cat:
                     try:
@@ -234,9 +198,7 @@ class CatalogueResolver:
                         raise ConfigError(f"Catalogue '{name}': {exc}") from exc
             covariance_columns = cat.get("astrometric_covariance_columns")
             if covariance_columns is not None:
-                if not isinstance(covariance_columns, dict) or set(covariance_columns) != set(
-                    ASTROMETRIC_COVARIANCE_KEYS
-                ):
+                if set(covariance_columns) != set(ASTROMETRIC_COVARIANCE_KEYS):
                     raise ConfigError(
                         f"Catalogue '{name}' has invalid astrometric_covariance_columns; "
                         f"expected exactly {list(ASTROMETRIC_COVARIANCE_KEYS)}."

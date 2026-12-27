@@ -398,3 +398,102 @@ def test_the_default_endpoint_comes_before_the_guess(monkeypatch):
     assert urls == asked
     hosts = ("datalab.noirlab.edu", "cadc-ccda", "gea.esac.esa.int")
     assert all(host in url for host, url in zip(hosts, urls, strict=True))
+
+
+def _gaia(**settings):
+    return {"catalogues": {"gaia_dr3_cds": settings}}
+
+
+@pytest.mark.parametrize(
+    ("overlay", "message"),
+    [
+        (
+            _gaia(ra_err_colum="e_RA"),
+            "unknown setting 'ra_err_colum' in catalogue 'gaia_dr3_cds' "
+            "(did you mean ra_err_column or dec_err_column?)",
+        ),
+        (_gaia(sync={"rate_limit": 2}), "'rate_limit' under 'sync' in catalogue 'gaia_dr3_cds'"),
+        ({"catalogue_alias": {"g": "gaia"}}, "'catalogue_alias' at the top level (did you mean"),
+        ({"cache": {"roots": ["/data"]}}, "'roots' in 'cache' (did you mean root"),
+        ({"stilts_config": {"java_opt": "-Xmx4G"}}, "'java_opt' in 'stilts_config' (did you mean"),
+        # Values that a match would misread, or fail on much later.
+        ({"stilts_config": ["-Xmx4G"]}, "'stilts_config' at the top level must be a mapping"),
+        ({"archives": {"cds": None}}, "archive 'cds' is empty"),
+        ({"catalogue_aliases": ["g"]}, "'catalogue_aliases' at the top level must be a mapping"),
+        ({"catalogue_aliases": {"g": 3}}, "the catalogue of alias 'g' must be text, not 3"),
+        (_gaia(archive=["cds"]), "'archive' in catalogue 'gaia_dr3_cds' must be text"),
+        (_gaia(ra_column=["ra"]), "'ra_column' in catalogue 'gaia_dr3_cds' must be text"),
+        (_gaia(also_at="gaia_esa"), "must be a list of names, not 'gaia_esa'"),
+        (_gaia(default_columns="ra, dec"), "must be a list of names, not 'ra, dec'"),
+        (_gaia(epoch="J2016"), "must be a number, not 'J2016'."),
+        (_gaia(default_pos_error_arcsec="1e-3"), "not '1e-3' (text to YAML; write a number"),
+        (_gaia(default_pos_error_arcsec=-1), "must be a number, 0 or more, not -1"),
+        (_gaia(hats_nrows=1.5), "must be a whole number, not 1.5"),
+        (_gaia(local_paths={"a": 1}), "must be a name or path, or a list of them"),
+        (_gaia(photometry={"passband": "g"}), "must be a list of mappings"),
+        ({"cache": {"rate_limit_rps": -1}}, "'rate_limit_rps' in 'cache' must be a number, 0 or"),
+        ({"cache": {"min_free_gib": True}}, "'min_free_gib' in 'cache' must be a number, 0 or"),
+    ],
+)
+def test_a_misspelt_or_unusable_setting_is_an_error_that_names_its_file(
+    tmp_path, monkeypatch, overlay, message
+):
+    path = tmp_path / "xmatcher.yaml"
+    path.write_text(yaml.safe_dump(overlay))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with pytest.raises(ConfigError) as error:
+        CatalogueResolver()
+    assert str(error.value).startswith(f"{path}: ")
+    assert message in str(error.value)
+
+
+def test_the_error_names_the_file_at_fault_and_every_problem_in_it(tmp_path, monkeypatch):
+    user = tmp_path / "user.yaml"
+    monkeypatch.setattr("xmatcher.user_config.user_config_path", lambda: user)
+    user.write_text("cache: {roots: /data}\ncatalogues: {gaia_dr3_cds: {epoch: J2016}}\n")
+    (tmp_path / "xmatcher.yaml").write_text("catalogue_aliases: {g: gaia_dr3_cds}\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with pytest.raises(ConfigError, match="'roots'.*; 'epoch'") as error:
+        CatalogueResolver()
+    assert str(error.value).startswith(f"{user}: ")
+
+
+def test_an_unknown_error_unit_is_found_when_the_file_is_read(tmp_path, monkeypatch):
+    (tmp_path / "xmatcher.yaml").write_text(yaml.safe_dump(_gaia(pos_err_units="marcsec")))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with pytest.raises(ConfigError, match="gaia_dr3_cds.*'marcsec'"):
+        CatalogueResolver()
+
+
+def test_an_empty_block_changes_nothing_and_a_null_unsets_a_setting(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    bundled = CatalogueResolver()
+    blocks = "archives:\ncatalogues:\ncatalogue_aliases:\ncache:\nstilts_config:\n"
+    (tmp_path / "xmatcher.yaml").write_text(blocks)
+    assert CatalogueResolver().config == bundled.config
+
+    assert bundled.resolve_source("gaia").pm_ra_column == "pmRA"
+    (tmp_path / "xmatcher.yaml").write_text(
+        yaml.safe_dump(_gaia(pm_ra_column=None, pm_dec_column=None) | {"cache": {"root": None}})
+    )
+    changed = CatalogueResolver()
+    assert changed.resolve_source("gaia").pm_ra_column is None
+    assert changed.cache_config() == {}
+
+    (tmp_path / "xmatcher.yaml").write_text(yaml.safe_dump(_gaia(ra_column=None)))
+    with pytest.raises(ConfigError, match="missing 'ra_column'"):
+        CatalogueResolver()
+
+
+def test_an_adopted_archive_with_former_settings_still_loads(tmp_path, monkeypatch):
+    """``adopt`` copies whole archives into the user's file, so those are not checked."""
+    archive = {"tap_service": {"adql_features": ["cone_search"]}, "service_priority": []}
+    (tmp_path / "xmatcher.yaml").write_text(yaml.safe_dump({"archives": {"cds": archive}}))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    source = CatalogueResolver().resolve_source("gaia")
+    assert source.tap_url == "https://tapvizier.cds.unistra.fr/TAPVizieR/tap"

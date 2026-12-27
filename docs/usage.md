@@ -291,6 +291,7 @@ xmatcher adopt noirlab ls_dr9.tractor --name legacy_dr9
 ```
 
 `xmatcher adopt --dry-run` prints the YAML snippet without writing it.
+[Configuration file](configuration.md) describes every setting of an entry.
 
 ---
 

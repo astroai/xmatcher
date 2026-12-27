@@ -1,15 +1,144 @@
-"""User config path, deep-merge over bundled YAML, and ``adopt`` helpers."""
+"""The configuration files: their settings, the merge of the overlays, and ``adopt``."""
 
 from __future__ import annotations
 
+import difflib
+import math
 import os
 import tempfile
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from .exceptions import ConfigError
+from .options import SIDE_SOURCE_OPTIONS
+
+# What a setting holds, in the words of an error, and the check of a value.
+_Kind = tuple[str, Callable[[Any], bool]]
+
+
+def _is_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _is_number_as_text(value: Any) -> bool:
+    try:
+        return isinstance(value, str) and math.isfinite(float(value))
+    except ValueError:
+        return False
+
+
+def _is_list_of(check: Callable[[Any], bool]) -> Callable[[Any], bool]:
+    return lambda value: isinstance(value, list) and all(map(check, value))
+
+
+_TEXT: _Kind = ("text", _is_text)
+_LABEL: _Kind = ("text", lambda value: not isinstance(value, dict | list))
+_NUMBER: _Kind = ("a number", _is_number)
+_NOT_NEGATIVE: _Kind = ("a number, 0 or more", lambda value: _is_number(value) and value >= 0)
+_COUNT: _Kind = ("a whole number", lambda value: _NOT_NEGATIVE[1](value) and value == int(value))
+_NAMES: _Kind = ("a list of names", _is_list_of(_is_text))
+_ONE_OR_MORE: _Kind = (
+    "a name or path, or a list of them",
+    lambda value: _is_text(value) or _NAMES[1](value),
+)
+_MAPPING: _Kind = ("a mapping", lambda value: isinstance(value, dict))
+_MAPPINGS: _Kind = ("a list of mappings", _is_list_of(_MAPPING[1]))
+
+# The settings of each block, described in docs/configuration.md (a test keeps
+# the two in step). Archives are not checked beyond being mappings: ``adopt``
+# copies whole ones into the user's file, former settings included.
+TOP_LEVEL_SETTINGS: dict[str, _Kind] = dict.fromkeys(
+    ("archives", "catalogues", "catalogue_aliases", "cache", "stilts_config"), _MAPPING
+)
+CATALOGUE_SETTINGS: dict[str, _Kind] = {
+    **{
+        name: {str: _TEXT, float: _NUMBER, None: _MAPPING}[caster]
+        for name, caster in SIDE_SOURCE_OPTIONS.items()
+    },
+    "default_pos_error_arcsec": _NOT_NEGATIVE,
+    "archive": _TEXT,
+    "service_id": _TEXT,
+    "access_identifier": _TEXT,
+    "table_name": _TEXT,
+    "default_columns": _NAMES,
+    "also_at": _NAMES,
+    "fallback": _ONE_OR_MORE,
+    "local_paths": _ONE_OR_MORE,
+    "hats_nrows": _COUNT,
+    "obs_collection": _TEXT,
+    "sync": _MAPPING,
+    "description": _LABEL,
+    "release": _LABEL,
+    "estimated_size": _LABEL,
+    "release_namespace": _TEXT,
+    "release_metadata": _MAPPING,
+    "photometry": _MAPPINGS,
+    "property_evidence": _MAPPINGS,
+}
+SYNC_SETTINGS: dict[str, _Kind] = {"rate_limit_rps": _NOT_NEGATIVE}
+CACHE_SETTINGS: dict[str, _Kind] = {
+    "root": _TEXT,
+    "replica_roots": _ONE_OR_MORE,
+    "community_roots": _ONE_OR_MORE,
+    "rate_limit_rps": _NOT_NEGATIVE,
+    "min_free_gib": _NOT_NEGATIVE,
+}
+STILTS_SETTINGS: dict[str, _Kind] = dict.fromkeys(("stilts_cmd_base", "java_opts", "tmpdir"), _TEXT)
+
+
+def _value_problem(value: Any, kind: _Kind, what: str) -> list[str]:
+    """The complaint about ``value``, if any; ``null`` leaves a setting unset."""
+    if value is None or kind[1](value):
+        return []
+    problem = f"{what} must be {kind[0]}, not {value!r}"
+    if kind in (_NUMBER, _NOT_NEGATIVE) and _is_number_as_text(value):
+        # YAML takes 1e-3 for text, without a word.
+        problem += " (text to YAML; write a number without quotes, like 0.001 or 1.0e-3)"
+    return [problem]
+
+
+def _problems(settings: Mapping[Any, Any], known: Mapping[str, _Kind], where: str) -> list[str]:
+    """Unknown settings, which would be ignored without a word, and unusable values."""
+    problems = []
+    for key, value in settings.items():
+        if key in known:
+            problems += _value_problem(value, known[key], f"'{key}' {where}")
+            continue
+        close = difflib.get_close_matches(str(key), known, n=2)
+        hint = f"did you mean {' or '.join(close)}?" if close else f"known: {', '.join(known)}"
+        problems.append(f"unknown setting '{key}' {where} ({hint})")
+    return problems
+
+
+def _config_problems(config: dict[Any, Any]) -> list[str]:
+    """What is wrong with one configuration file, whatever it is merged with."""
+    problems = _problems(config, TOP_LEVEL_SETTINGS, "at the top level")
+    blocks = {key: value for key, value in config.items() if isinstance(value, dict)}
+    for name, known in (("cache", CACHE_SETTINGS), ("stilts_config", STILTS_SETTINGS)):
+        problems += _problems(blocks.get(name, {}), known, f"in '{name}'")
+    for block, kind, what in (
+        ("archives", _MAPPING, "archive"),
+        ("catalogues", _MAPPING, "catalogue"),
+        ("catalogue_aliases", _TEXT, "the catalogue of alias"),
+    ):
+        for name, value in blocks.get(block, {}).items():
+            if value is None:
+                problems.append(f"{what} '{name}' is empty")
+            problems += _value_problem(value, kind, f"{what} '{name}'")
+    for name, entry in blocks.get("catalogues", {}).items():
+        if isinstance(entry, dict):
+            where = f"in catalogue '{name}'"
+            problems += _problems(entry, CATALOGUE_SETTINGS, where)
+            if isinstance(entry.get("sync"), dict):
+                problems += _problems(entry["sync"], SYNC_SETTINGS, f"under 'sync' {where}")
+    return problems
 
 
 def bundled_config_path() -> Path:
@@ -47,7 +176,11 @@ def deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def load_yaml_mapping(path: Path) -> dict[str, Any]:
+def load_config_file(path: Path) -> dict[str, Any]:
+    """One configuration file, checked by itself so that an error can name it.
+
+    A block with nothing in it is left out, as if the file did not mention it.
+    """
     try:
         with open(path) as fh:
             data = yaml.safe_load(fh)
@@ -57,7 +190,23 @@ def load_yaml_mapping(path: Path) -> dict[str, Any]:
         return {}
     if not isinstance(data, dict):
         raise ConfigError(f"Configuration file is not a YAML mapping: {path}")
-    return data
+    if problems := _config_problems(data):
+        raise ConfigError(f"{path}: {'; '.join(problems)}.")
+    return {block: value for block, value in data.items() if value is not None}
+
+
+def _without_nulls(config: dict[str, Any]) -> dict[str, Any]:
+    """``config`` without the settings that a ``null`` leaves unset."""
+
+    def drop(settings: dict[str, Any]) -> dict[str, Any]:
+        return {key: value for key, value in settings.items() if value is not None}
+
+    out = dict(config)
+    for block in {"cache", "stilts_config"} & set(out):
+        out[block] = drop(out[block])
+    if "catalogues" in out:
+        out["catalogues"] = {name: drop(entry) for name, entry in out["catalogues"].items()}
+    return out
 
 
 def load_merged_config(
@@ -74,18 +223,18 @@ def load_merged_config(
         path = Path(config_file)
         if not path.is_file():
             raise ConfigError(f"Config file not found: {path}")
-        return load_yaml_mapping(path), path
+        return _without_nulls(load_config_file(path)), path
 
     bundled = bundled_config_path()
     if not bundled.is_file():
         raise ConfigError("No bundled xmatcher.yaml found; pass config_file explicitly.")
-    config = load_yaml_mapping(bundled)
+    config = load_config_file(bundled)
     primary = bundled
     if include_user_overlay:
         for overlay in overlay_paths():
-            config = deep_merge(config, load_yaml_mapping(overlay))
+            config = deep_merge(config, load_config_file(overlay))
             primary = overlay
-    return config, primary
+    return _without_nulls(config), primary
 
 
 def overlay_paths() -> list[Path]:
@@ -159,7 +308,7 @@ def append_catalogue_to_user_config(
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     if dest.is_file():
-        data = load_yaml_mapping(dest)
+        data = load_config_file(dest)
     else:
         data = {}
 
@@ -173,13 +322,13 @@ def append_catalogue_to_user_config(
             if archive_name not in existing_archives:
                 existing_archives[archive_name] = archive_body
     elif not existing_archives:
-        bundled = load_yaml_mapping(bundled_config_path())
+        bundled = load_config_file(bundled_config_path())
         data["archives"] = bundled.get("archives", {})
 
     cats = data.setdefault("catalogues", {})
     if not isinstance(cats, dict):
         raise ConfigError(f"'catalogues' in {dest} must be a mapping.")
-    _check_new_names(name, alias, deep_merge(load_yaml_mapping(bundled_config_path()), data))
+    _check_new_names(name, alias, deep_merge(load_config_file(bundled_config_path()), data))
     cats[name] = entry
 
     needed_archive = entry.get("archive")
@@ -187,7 +336,7 @@ def append_catalogue_to_user_config(
         if archives and needed_archive in archives:
             data.setdefault("archives", {})[needed_archive] = archives[needed_archive]
         else:
-            bundled = load_yaml_mapping(bundled_config_path())
+            bundled = load_config_file(bundled_config_path())
             bundled_archives = bundled.get("archives", {})
             if needed_archive in bundled_archives:
                 data.setdefault("archives", {})[needed_archive] = bundled_archives[needed_archive]

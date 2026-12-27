@@ -1,62 +1,34 @@
-# --- Archive Capabilities ---
-# Defines known data archives and their services/capabilities relevant for crossmatching.
+# Every setting of this file is described in docs/configuration.md
+# (https://github.com/astroai/xmatcher/blob/main/docs/configuration.md).
+
+# --- Archives ---
+# The services a catalogue entry names with `archive:` and `service_id:`.
 archives:
   cds:
     description: "Strasbourg Astronomical Data Center (CDS)"
-    # TAP Service (Preferred for column selection and complex queries)
     tap_service:
       access_url: "https://tapvizier.cds.unistra.fr/TAPVizieR/tap"
       access_method: tap
-      column_selection_supported: true
-      # Assumed ADQL features, verify if specific ones like UPLOAD are needed/supported
-      # TEMPORARILY REMOVED 'table_upload' for testing fallback
-      adql_features: [cone_search, polygon_search, table_join]
-    # CDS X-Match Service (Alternative, potentially faster for simple matches)
+    # An entry with `service_id: xmatch_service` is matched by the CDS X-Match service.
     xmatch_service:
-      # Astroquery uses a specific mechanism, not just a URL
       access_method: cds_xmatch
-      # Check astroquery docs for exact limitations. Assumed it might not allow easy column selection.
-      column_selection_supported: false
-      # Can it accept uploaded tables? Or only VizieR table IDs?
-      crossmatch_input_methods: [remote_table_query] # Add 'table_upload' if supported
-    has_crossmatch_service: true # Primarily via X-Match service
-    service_priority: [tap_service, xmatch_service] # Preference order
 
   noao_datalab:
     description: "NOIRLab Astro Data Lab"
-    # TAP Service is the primary access method here
     tap_service:
       access_url: "https://datalab.noirlab.edu/tap"
       access_method: tap
-      column_selection_supported: true
-      # Assumed ADQL features. VOSpace integration might allow uploads.
-      adql_features: [cone_search, polygon_search, table_join, table_upload] # Assuming upload possible via TAP/VOSpace
-    # Crossmatching is typically done via TAP queries (self-join or joining uploaded tables)
-    has_crossmatch_service: true # Via TAP capabilities
-    crossmatch_service_name: "TAP Crossmatch"
-    # Can join remote tables, search shapes, and accept uploads
-    crossmatch_input_methods: [remote_table_join, cone_search, polygon_search, table_upload]
-    service_priority: [tap_service]
 
-  # Add other relevant archives here later (e.g., ESA Gaia Archive)
   esa_gaia:
     description: "ESA Gaia Archive"
     tap_service:
       access_url: "https://gea.esac.esa.int/tap-server/tap"
       access_method: tap
-      column_selection_supported: true
-      # Gaia TAP supports async jobs, uploads, UDFs etc.
-      adql_features: [cone_search, polygon_search, table_join, table_upload, async_jobs, user_defined_functions]
-    has_crossmatch_service: true # Via TAP capabilities (upload, join)
-    crossmatch_service_name: "TAP Crossmatch"
-    crossmatch_input_methods: [remote_table_join, cone_search, polygon_search, table_upload]
-    service_priority: [tap_service]
 
   hats:
     description: "IVOA HATS catalogues (registered or pinned URLs and local trees)"
     hats_service:
       access_method: hats
-      column_selection_supported: true
 
 # --- Catalogue Aliases ---
 # Maps simple names to specific catalogue versions
@@ -1849,11 +1821,7 @@ catalogues:
     # The actual table name on the NOAO TAP service
     access_identifier: "ukidss_dr11plus.x1p5__lassource__gaia_dr3__gaia_source"
     table_name: "ukidss_dr11plus.x1p5__lassource__gaia_dr3__gaia_source"
-    # This table typically only contains IDs and potentially coords/sep
-    # Define the key ID columns based on expected NOAO naming convention
-    # We'll use these keys in the `--join-keys` argument later
-    ukidss_id_column: "id1"
-    gaia_id_column: "id2"
+    # `id1` is the UKIDSS source, `id2` the Gaia DR3 source.
     ra_column: "ra1"
     dec_column: "dec1"
     # Define some default columns for viewing, including the crucial IDs
@@ -1863,20 +1831,13 @@ catalogues:
     estimated_size: 'large' # Size depends on the overlap
 
 
-# --- STILTS Configuration ---
+# --- STILTS ---
+# Used by `engine="stilts"` only.
 stilts_config:
-  # Optional: Path to stilts.jar or base command (e.g., 'java -jar stilts.jar')
-  # If not set, it assumes 'stilts' is in the system PATH
-  # stilts_cmd_base: "/path/to/stilts.jar"
+  # The command, e.g. "java -jar /opt/stilts.jar". null: `stilts` on the PATH, the jar
+  # that STILTS_JAR names, or the `stilts` inside TOPCAT.app.
   stilts_cmd_base: null
-
-  # Optional: Java options for STILTS
-  # java_opts: "-Xmx4G"
+  # Options for Java, e.g. "-Xmx4G".
   java_opts: null
-
-  # Optional: Temporary directory for STILTS intermediate files
-  # tmpdir: "/path/to/tmp"
+  # Folder of the intermediate files (null: the system's).
   tmpdir: null
-
-  # Global default positional error floor (arcseconds) applied if no catalogue-specific default found
-  default_floor_error_arcsec: 0.01 # Small value, e.g., 10 mas
