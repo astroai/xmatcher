@@ -131,6 +131,8 @@ Every torchsky path was skipped in CI before. Nothing installed torchsky, and th
 
 #### Not fixed (minor, tracked for follow-up)
 
+All of these are fixed in 0.8.0 (checked on 2026-12-27).
+
 - `find="best"` tie-breaking with exact duplicate positions differs between engines.
 - `nway_match` truncation keeps tuples in neighbour order, not by score.
 - ray-anchor:

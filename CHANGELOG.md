@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Breaking
+
+- An unknown setting in `xmatcher.yaml` is an error that names the closest known one,
+  in a catalogue entry, in `stilts_config` and at the top level, as in `cache` already.
+  A misspelt `ra_err_column` was ignored, and the match then ran without those errors.
+
+### Added
+
+- [Configuration file](docs/configuration.md): every setting of `xmatcher.yaml`.
+
+### Removed
+
+- Settings of the bundled `xmatcher.yaml` that nothing read: `has_crossmatch_service`,
+  `crossmatch_service_name`, `crossmatch_input_methods`, `service_priority`,
+  `adql_features` and `column_selection_supported` of the archives,
+  `default_floor_error_arcsec` of `stilts_config`, and `ukidss_id_column` and
+  `gaia_id_column` of `ukidss_x_gaia`.
+
 ## [0.8.0] — 2026-12-24
 
 The [release note](docs/archive/release-0.8.0.md) has the highlights and tables

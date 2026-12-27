@@ -22,7 +22,7 @@ import pytest
 import xmatcher
 import xmatcher.cli as cli
 import xmatcher.cli.match as match_cli
-from xmatcher import CatalogueResolver
+from xmatcher import CatalogueResolver, resolver
 from xmatcher.io_utils import check_output, write_frame
 from xmatcher.options import SIDE_SOURCE_OPTIONS
 from xmatcher.request import MATCH_OPTIONS
@@ -281,3 +281,39 @@ def test_the_proper_motion_command_finds_every_moving_star(
     # Both examples keep pairs within a few errors; chance leaves out 1 % of the true ones.
     assert pairs.height > 290
     assert pairs["sep_arcsec"].median() < 0.1
+
+
+def _settings_tables(section: str) -> set[str]:
+    """The settings in the first column of the tables of one configuration.md section."""
+    text = (ROOT / "docs" / "configuration.md").read_text()
+    body = re.split(r"^## ", text, flags=re.MULTILINE)
+    (found,) = [part for part in body if part.startswith(section + "\n")]
+    rows = [line for line in found.splitlines() if line.startswith("| `")]
+    return {name for row in rows for name in re.findall(r"`([^`]+)`", row.split("|")[1])}
+
+
+def test_the_configuration_reference_lists_every_setting():
+    entry = _settings_tables("`catalogues`: where the data is")
+    columns = _settings_tables("`catalogues`: what the columns are")
+    assert not entry & columns
+    assert entry | columns == resolver._CATALOGUE_KEYS
+    assert _settings_tables("Top-level blocks") == resolver._TOP_LEVEL_KEYS
+    assert _settings_tables("`cache`") == resolver._CACHE_KEYS
+    assert _settings_tables("`stilts_config`") == resolver._STILTS_KEYS
+
+
+def test_the_bundled_archives_have_only_documented_settings():
+    documented = _settings_tables("`archives`")
+    for archive in CatalogueResolver().archives_config.values():
+        for name, value in archive.items():
+            assert name == "description" or set(value) <= documented, name
+
+
+def test_the_example_configuration_loads(tmp_path, monkeypatch):
+    text = (ROOT / "docs" / "configuration.md").read_text()
+    (example,) = re.findall(r"```yaml\n(.*?)```", text, flags=re.DOTALL)
+    (tmp_path / "xmatcher.yaml").write_text(example)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    source = CatalogueResolver().resolve_source("mine")
+    assert (source.name, source.epoch, source.pos_err_units) == ("my_survey", 2019.5, "mas")

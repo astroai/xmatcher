@@ -38,8 +38,6 @@ archives:
     tap_service:
       access_url: "{tap_url}"
       access_method: tap
-      column_selection_supported: true
-    service_priority: [tap_service]
 catalogues:
   probe:
     archive: probe_archive

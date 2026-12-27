@@ -89,10 +89,45 @@ _SOURCE_METADATA_KEYS = frozenset(SIDE_SOURCE_OPTIONS) | {
 }
 
 
-# The settings of the configuration's ``cache:`` block.
+# The settings each block of the configuration accepts, described in
+# docs/configuration.md (a test keeps the two in step).
+_TOP_LEVEL_KEYS = frozenset(
+    {"archives", "catalogues", "catalogue_aliases", "cache", "stilts_config"}
+)
+_CATALOGUE_KEYS = _SOURCE_METADATA_KEYS | {
+    "archive",
+    "service_id",
+    "access_identifier",
+    "table_name",
+    "default_columns",
+    "also_at",
+    "fallback",
+    "local_paths",
+    "hats_nrows",
+    "obs_collection",
+    "sync",
+    "description",
+    "release",
+    "estimated_size",
+}
 _CACHE_KEYS = frozenset(
     {"root", "replica_roots", "community_roots", "rate_limit_rps", "min_free_gib"}
 )
+_STILTS_KEYS = frozenset({"stilts_cmd_base", "java_opts", "tmpdir"})
+
+
+def _reject_unknown(settings: Mapping[Any, Any], known: frozenset[str], where: str) -> None:
+    """A misspelt setting is an error: ignored, it would change results without a word."""
+    unknown = sorted(map(str, set(settings) - known))
+    if not unknown:
+        return
+    details = []
+    for key in unknown:
+        close = difflib.get_close_matches(key, sorted(known), n=2)
+        details.append(f"'{key}' (did you mean {' or '.join(close)}?)" if close else f"'{key}'")
+    raise ConfigError(
+        f"Unknown setting(s) in {where}: {', '.join(details)}. Known: {', '.join(sorted(known))}."
+    )
 
 
 def _source_metadata(overrides: dict[str, Any]) -> dict[str, Any]:
@@ -162,14 +197,12 @@ class CatalogueResolver:
             if not isinstance(self.config[key], dict):
                 raise ConfigError(f"Top-level key '{key}' must be a mapping.")
 
-        cache = self.config.get("cache") or {}
-        if not isinstance(cache, dict):
-            raise ConfigError("Top-level key 'cache' must be a mapping.")
-        if unknown := sorted(set(cache) - _CACHE_KEYS):
-            raise ConfigError(
-                f"Unknown 'cache' setting(s) {', '.join(map(str, unknown))}; "
-                f"known: {', '.join(sorted(_CACHE_KEYS))}."
-            )
+        _reject_unknown(self.config, _TOP_LEVEL_KEYS, "the configuration")
+        for key, known in (("cache", _CACHE_KEYS), ("stilts_config", _STILTS_KEYS)):
+            block = self.config.get(key) or {}
+            if not isinstance(block, dict):
+                raise ConfigError(f"Top-level key '{key}' must be a mapping.")
+            _reject_unknown(block, known, f"'{key}'")
 
         canonical_names: dict[str, str] = {}
         for name in self.catalogues_config:
@@ -184,6 +217,7 @@ class CatalogueResolver:
         for name, cat in self.catalogues_config.items():
             if not isinstance(cat, dict):
                 raise ConfigError(f"Catalogue '{name}' must be a mapping.")
+            _reject_unknown(cat, _CATALOGUE_KEYS, f"catalogue '{name}'")
             for required in (
                 "archive",
                 "service_id",

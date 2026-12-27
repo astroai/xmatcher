@@ -799,7 +799,6 @@ def _archive_for(
         tap.service_id: {
             "access_url": tap.url,
             "access_method": "tap",
-            "column_selection_supported": True,
         },
     }
     return name, body

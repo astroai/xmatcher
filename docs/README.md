@@ -42,6 +42,8 @@ flowchart LR
   `discover`, `search`, `adopt`, `sync`, `project-hats`, `export-hats`,
   `convert`, `qa-hats`, `qa-match`, `completion`, `doctor`, `help`) and its
   options.
+- [Configuration file](configuration.md): every setting of `xmatcher.yaml`, to add
+  a catalogue or change a bundled one.
 - [Python API](api.md): `CrossMatch`, `MatchRequest`, `MatchSpec`, the engines,
   I/O helpers, mirroring, association records and exceptions.
 

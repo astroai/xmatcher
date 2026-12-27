@@ -398,3 +398,37 @@ def test_the_default_endpoint_comes_before_the_guess(monkeypatch):
     assert urls == asked
     hosts = ("datalab.noirlab.edu", "cadc-ccda", "gea.esac.esa.int")
     assert all(host in url for host, url in zip(hosts, urls, strict=True))
+
+
+@pytest.mark.parametrize(
+    ("overlay", "message"),
+    [
+        (
+            {"catalogues": {"gaia_dr3_cds": {"ra_err_colum": "e_RA"}}},
+            r"catalogue 'gaia_dr3_cds': 'ra_err_colum' \(did you mean ra_err_column",
+        ),
+        (
+            {"catalogue_alias": {"g": "gaia"}},
+            r"the configuration: 'catalogue_alias' \(did you mean",
+        ),
+        ({"cache": {"roots": ["/data"]}}, r"'cache': 'roots' \(did you mean root"),
+        ({"stilts_config": {"java_opt": "-Xmx4G"}}, r"'stilts_config': 'java_opt' \(did you mean"),
+        ({"stilts_config": ["-Xmx4G"]}, "'stilts_config' must be a mapping"),
+    ],
+)
+def test_a_misspelt_setting_is_an_error(tmp_path, monkeypatch, overlay, message):
+    (tmp_path / "xmatcher.yaml").write_text(yaml.safe_dump(overlay))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with pytest.raises(ConfigError, match=message):
+        CatalogueResolver()
+
+
+def test_an_adopted_archive_with_former_settings_still_loads(tmp_path, monkeypatch):
+    """``adopt`` copies whole archives into the user's file, so those are not checked."""
+    archive = {"tap_service": {"adql_features": ["cone_search"]}, "service_priority": []}
+    (tmp_path / "xmatcher.yaml").write_text(yaml.safe_dump({"archives": {"cds": archive}}))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    source = CatalogueResolver().resolve_source("gaia")
+    assert source.tap_url == "https://tapvizier.cds.unistra.fr/TAPVizieR/tap"
