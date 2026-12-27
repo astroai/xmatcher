@@ -1,6 +1,7 @@
 """Audit regressions: an option does what it says, or the command says why not."""
 
 import json
+from pathlib import Path
 
 import polars as pl
 import pyarrow as pa
@@ -256,3 +257,35 @@ def test_a_distributed_union_takes_files_only(files):
     ):
         found = _ray_union_takes(inputs, "o.hats", {"matches": "all"}, union_match=True)
         assert found is expected
+
+
+@pytest.mark.parametrize("keep_rows", ["matched", "all-sources"])
+def test_an_id_join_with_a_table_without_rows(tmp_path: Path, keep_rows: str) -> None:
+    (tmp_path / "empty.csv").write_text("id,ra,dec\n")
+    (tmp_path / "two.csv").write_text("id,ra,dec\n1,10,20\n2,11,21\n")
+    files = [str(tmp_path / "two.csv"), str(tmp_path / "empty.csv")]
+    for inputs in (files, files[::-1]):
+        out = CrossMatch().crossmatch(
+            *inputs, id_join=True, id_column_1="id", id_column_2="id", keep_rows=keep_rows
+        )
+        assert out["id"].to_list() == ([1, 2] if keep_rows == "all-sources" else [])
+
+
+def test_a_hats_output_needs_the_positions_of_the_unmatched_rows_it_keeps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "a.csv").write_text("id,ra,dec\n1,10,20\n2,,\n")
+    (tmp_path / "b.csv").write_text("id,ra,dec\n1,10,20\n")
+    a, b, out = (str(tmp_path / name) for name in ("a.csv", "b.csv", "out.hats"))
+    matcher = CrossMatch()
+    with monkeypatch.context() as patch:
+        patch.setattr(CrossMatch, "_match", lambda *_, **__: pytest.fail("matched first"))
+        for inputs, keep_rows in (((a, b), "all-from-1"), ((b, a), "all-sources")):
+            with pytest.raises(InputError, match=r"1 row\(s\) of 'a' have no position"):
+                matcher.crossmatch(*inputs, output_file=out, radius_arcsec=1.0, keep_rows=keep_rows)
+    with pytest.raises(InputError, match="'a' has no column 'alpha'"):
+        matcher.crossmatch(
+            a, b, output_file=out, radius_arcsec=1.0, keep_rows="all-from-1", ra_column_1="alpha"
+        )
+    matcher.crossmatch(a, b, output_file=out, radius_arcsec=1.0)
+    assert Path(out).is_dir()

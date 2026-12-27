@@ -497,6 +497,7 @@ def _merge_cones(
 
 # Joins that keep rows without a catalogue-1 match, whose catalogue-1
 # position is therefore null.
+_JOINS_WITH_LEFT_ONLY_ROWS = frozenset({"all-sources", "all-from-1", "unmatched-1"})
 _JOINS_WITH_RIGHT_ONLY_ROWS = frozenset({"all-sources", "all-from-2", "unmatched-2"})
 
 
@@ -557,6 +558,29 @@ def _with_position_columns(src: CatalogueSource) -> CatalogueSource:
 
 def _is_hats_output(output_file: str | Path) -> bool:
     return Path(str(output_file).rstrip("/")).suffix.lower() == ".hats"
+
+
+def _require_positions_everywhere(sources: Iterable[CatalogueSource]) -> None:
+    """Refuse, before the match, a row without a position that a HATS output would keep."""
+    for src in sources:
+        if not src.is_local or src.access_method == "hats":
+            continue  # every row of a HATS tree has a position
+        names = _position_columns(src)
+        if not {*names} <= {*_source_columns(src)}:
+            continue  # the match names the columns it cannot find
+        coordinates = [pl.col(name) for name in names]
+        missing = pl.any_horizontal(
+            coordinate.is_null() | coordinate.cast(pl.Float64, strict=False).is_nan()
+            for coordinate in coordinates
+        )
+        count = src.lazy().select(missing.sum()).collect(engine="streaming").item()
+        if count:
+            raise InputError(
+                f"{count} row(s) of '{src.name}' have no position, and a HATS catalogue needs one for "
+                "every row: filter them first, keep only the matched rows, or write a .parquet "
+                "file.",
+                source=src.name,
+            )
 
 
 def _source_columns(src: CatalogueSource) -> list[str]:
@@ -2301,6 +2325,14 @@ class CrossMatch:
             id_join=req.id_join,
             pairwise_epochs=req.spec.pairwise_epochs,
         )
+
+        if req.output_file and _is_hats_output(req.output_file):
+            kept = []
+            if req.spec.keep_rows in _JOINS_WITH_LEFT_ONLY_ROWS:
+                kept.append(src1)
+            if req.spec.keep_rows in _JOINS_WITH_RIGHT_ONLY_ROWS:
+                kept.append(src2)
+            _require_positions_everywhere(kept)
 
         if req.memory_budget_bytes is not None and src1.is_local and src2.is_local:
             from .out_of_core import match_to_output, spill_required

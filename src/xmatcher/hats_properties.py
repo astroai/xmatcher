@@ -6,8 +6,8 @@ Every writer of a new tree (``convert``, the mirror, ``ray-union``,
 :func:`write_hats_metadata`: root ``hats.properties`` (adding the row
 count, depth, ``hats_npix_suffix`` and ``hats_version=v1.0``) and
 ``partition_info.csv``, and ``dataset/_common_metadata`` and
-``dataset/_metadata`` (every footer). ``repair-hats``, which updates an
-existing tree in its own layout, uses the same :func:`partition_info` and
+``dataset/_metadata`` (every footer). ``scripts/canfar/repair_hats.py``, which
+updates an existing tree in its own layout, uses the same :func:`partition_info` and
 :func:`write_dataset_metadata`.
 
 The coordinate epoch is written as ``hats_coordinate_epoch`` (a Julian

@@ -16,10 +16,11 @@ import csv
 import functools
 import gzip
 import io
+import re
 import zlib
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import polars as pl
 
@@ -43,11 +44,31 @@ def scan_csv(path: str | Path) -> pl.LazyFrame:
             return _padded(path)
         schema, blank, comment = _schema(str(path), status.st_size, status.st_mtime_ns)
     except (pl.exceptions.PolarsError, OSError) as exc:
-        raise InputError(f"Could not read {path}: {str(exc).strip().splitlines()[0]}") from exc
+        reason = _quote_problem(path) or str(exc).strip().splitlines()[0]
+        raise InputError(f"Could not read {path}: {reason}") from exc
     if comment:
         raise _comment_error(path)
     frame = pl.scan_csv(path, schema=schema, **_options(path))
     return frame.filter(~pl.all_horizontal(pl.all().is_null())) if blank else frame
+
+
+def _quote_problem(path: Path) -> str | None:
+    """What is wrong with the quotation marks of a file that cannot be read, if they are."""
+    mark = re.escape(_separator(path))
+    field = rf'(?:"(?:[^"]|"")*"|[^"{mark}]*)'
+    line_of_fields = re.compile(rf"{field}(?:{mark}{field})*")
+    try:
+        with _open_text(path) as lines:
+            for number, line in enumerate(lines, start=1):
+                text = line.rstrip("\r\n")
+                if '"' in text and not line_of_fields.fullmatch(text):
+                    return (
+                        f"line {number} has a quotation mark inside a field ({text[:60]}). A field "
+                        'that holds one is written in quotes, with the mark doubled: "5"" lens".'
+                    )
+    except (OSError, EOFError, zlib.error):
+        pass  # the file itself is damaged, as the first error says
+    return None
 
 
 def _comment_error(path: Path) -> InputError:
@@ -77,11 +98,15 @@ def _options(path: Path) -> dict[str, Any]:
     }
 
 
+def _open_text(path: Path) -> IO[str]:
+    opener = gzip.open if path.name.lower().endswith(".gz") else open
+    return opener(path, "rt", newline="", encoding="utf-8-sig", errors="replace")
+
+
 def _header(path: Path) -> list[str]:
     """The column names; a header that leaves them ambiguous is refused."""
-    opener = gzip.open if path.name.lower().endswith(".gz") else open
     try:
-        with opener(path, "rt", newline="", encoding="utf-8-sig", errors="replace") as handle:
+        with _open_text(path) as handle:
             names = next(csv.reader(handle, delimiter=_separator(path)), [])
     except (EOFError, zlib.error, gzip.BadGzipFile) as exc:
         raise InputError(f"Could not read {path}: {exc}") from exc

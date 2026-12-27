@@ -38,7 +38,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from .exceptions import CrossMatchError
+from .exceptions import ConfigError, CrossMatchError
 from .hats_properties import properties_epoch
 from .io_utils import hats_units
 from .sources import CatalogueSource, is_remote_hats_uri
@@ -280,11 +280,13 @@ def index_file(cache_root: str | None) -> Path | None:
 
 
 def _index_ttl() -> float:
-    env = os.environ.get("XMATCHER_COMMUNITY_INDEX_TTL")
+    text = os.environ.get("XMATCHER_COMMUNITY_INDEX_TTL")
     try:
-        return float(env) if env else DEFAULT_INDEX_TTL_S
+        return float(text) if text else DEFAULT_INDEX_TTL_S
     except ValueError:
-        return DEFAULT_INDEX_TTL_S
+        raise ConfigError(
+            f"XMATCHER_COMMUNITY_INDEX_TTL must be a number of seconds, not {text!r}."
+        ) from None
 
 
 def community_index(

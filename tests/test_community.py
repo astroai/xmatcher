@@ -12,7 +12,7 @@ import pytest
 
 from xmatcher import CatalogueResolver, community, hats_registry, mirror, storage
 from xmatcher.community import community_index, draft_hats_entry, find_read_only_copy
-from xmatcher.exceptions import CrossMatchError, ReadOnlyRootError
+from xmatcher.exceptions import ConfigError, CrossMatchError, ReadOnlyRootError
 from xmatcher.mirror import _version_dir, _write_hats_native, ensure_mirrored, locate_mirrored
 from xmatcher.sources import CatalogueSource
 from xmatcher.storage import (
@@ -651,3 +651,9 @@ def test_an_output_folder_named_by_a_variable(tmp_path, monkeypatch):
     monkeypatch.setattr(mirror, "_sync_with_failover", lambda *_a, **_k: None)
     mirror.sync_catalogue(_remote_src(), output_dir="$DATA/out")
     assert (tmp_path / "out").is_dir() and not (tmp_path / "$DATA").exists()
+
+
+def test_the_lifetime_of_the_index_must_be_a_number(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XMATCHER_COMMUNITY_INDEX_TTL", "1 day")
+    with pytest.raises(ConfigError, match="must be a number of seconds, not '1 day'"):
+        community.community_index([])

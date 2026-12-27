@@ -83,6 +83,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `MatchRequest.from_params` accepted and dropped (`cache_root`, `retries`, ...).
 - A declared unit that astropy does not know (`MAS`, `radians`) is reported. It was ignored.
 - CSV columns with plus signs on whole numbers (`+1.5, +2`) or with `Inf` were read as text.
+- A CSV file with a quotation mark inside a field (`5" lens`) is refused with its line number;
+  the error said only `CSV malformed`.
+- An ID join with a table without rows failed on the type of its empty ID column.
+- A `.hats` output that keeps unmatched rows is refused before the match, not after it, when
+  some have no position.
+- `XMATCHER_COMMUNITY_INDEX_TTL` with a value that is not a number is an error. The default was
+  used.
 - A CSV output whose first column is named `#...` is refused: no reader takes it.
 - `adopt` removed the comments of `xmatcher.yaml`, and replaced a link to it with a copy.
 - `engine="ray"` failed on pandas, astropy and other in-memory tables with a `.hats` output.

@@ -123,3 +123,14 @@ def test_malformed_files_are_one_line_errors(tmp_path, capsys, text, message):
     assert main(["match", str(path), str(path)]) == 1
     captured = capsys.readouterr().err
     assert "Traceback" not in captured and len(captured.strip().splitlines()) == 1
+
+
+@pytest.mark.parametrize(
+    "line", ['2,5" lens,11,21', '2,5",11,21', '2,"a" b,11,21', '2,"a,11,21'], ids=str
+)
+def test_a_quotation_mark_inside_a_field_is_reported_with_its_line(tmp_path, line):
+    path = tmp_path / "marks.csv"
+    path.write_text(f'id,name,ra,dec\n1,"5"" lens, blue",10,20\n{line}\n3,c,12,22\n')
+    with pytest.raises(InputError, match=r"line 3 has a quotation mark inside a field") as error:
+        scan_csv(path)
+    assert line in str(error.value)

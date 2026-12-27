@@ -2075,6 +2075,11 @@ def _match_diagnostics(
     }
 
 
+def _has_values(lf: pl.LazyFrame, column: str) -> bool:
+    query = lf.select(pl.col(column).is_not_null().any())
+    return bool(query.collect(engine="streaming").item())
+
+
 def id_join(
     left_lf: pl.LazyFrame,
     right_lf: pl.LazyFrame,
@@ -2106,6 +2111,14 @@ def id_join(
                 source=name,
             )
     left_type, right_type = left_schema[id_left], right_schema[id_right]
+    if left_type != right_type and not (left_type.is_integer() and right_type.is_integer()):
+        # A column without an ID (a table without rows) matches nothing, whatever its type.
+        if not _has_values(right_lf, id_right):
+            right_lf = right_lf.with_columns(pl.lit(None, left_type).alias(id_right))
+            right_type = left_type
+        elif not _has_values(left_lf, id_left):
+            left_lf = left_lf.with_columns(pl.lit(None, right_type).alias(id_left))
+            left_type = right_type
     if left_type != right_type:
         if not (left_type.is_integer() and right_type.is_integer()):
             raise InputError(
