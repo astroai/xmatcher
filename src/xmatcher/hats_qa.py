@@ -180,13 +180,14 @@ _PHOT_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 _PHOT_EXCLUDE_RE = re.compile(
-    r"(?:flag|qual|sys|mask|nobs|n_obs|nb_transits|nb_stat_transits|npt|std|min|max|"
+    r"^e_|(?:flag|qual|sys|mask|nobs|n_obs|nb_transits|nb_stat_transits|npt|std|min|max|"
     r"over_error|snr|chi|bit|status|type|class|prob|origin|filter|name|id|err|sig|ivar|"
     r"difference|diff|z_phot|image|mjd|epoch|cov|radius|weight|chisq)",
     re.IGNORECASE,
 )
 _PS1_MAG_COL_RE = re.compile(r"^[grizy]Mean(?:PSF|Kron|Ap)Mag$")
-_ERR_NAME_RE = re.compile(r"(?:err|sig|ivar)", re.IGNORECASE)
+# VizieR's error of a column has its name after ``e_``.
+_ERR_NAME_RE = re.compile(r"^e_|err|sig|ivar", re.IGNORECASE)
 _ERR_EXCLUDE_RE = re.compile(r"(?:over_error)", re.IGNORECASE)
 #: Words that mark a photometric quantity; a word ending in ``mag`` (``gmag``) does too.
 _PHOT_TOKENS = ("flux", "fluxerr", "magerr", "cmodel")
@@ -211,15 +212,38 @@ def _is_ivar(name: str) -> bool:
 
 
 def _is_string_photometry(name: str) -> bool:
-    """True when a string column named ``name`` looks like photometry stored as text.
-
-    Layer 1 flags these columns.
-    """
+    """True when ``name`` looks like photometry, which a string column should not hold."""
     tokens = _name_tokens(name)
     phot = "class_star" in name.lower() or any(
         t.endswith("mag") or t in _PHOT_TOKENS for t in tokens
     )
     return phot and not any(t.startswith(_STRING_PHOT_ALLOW_TOKENS) for t in tokens)
+
+
+def _holds_decimals(files: Sequence[Path], column: str) -> bool:
+    """True when the text of ``column`` reads as measured numbers (``"18.1"``, ``"18.1,17.9"``).
+
+    Text named after a magnitude is often its flag, limit sign or reference
+    (VizieR's ``q_Vmag``, ``l_Vmag``, ``r_Vmag``): letters, or whole numbers.
+    The first file with values decides.
+    """
+    for path in files:
+        try:
+            batch = next(pq.ParquetFile(path).iter_batches(10_000, columns=[column]), None)
+        except (OSError, pa.ArrowException):
+            continue  # the layers that read the rows report it
+        if batch is None:
+            continue
+        text = pl.Series(batch.column(0)).cast(pl.String).drop_nulls()
+        words = text.str.extract_all(r"[^\s,;()\[\]{}]+")
+        words = words.filter(words.list.len() > 0)
+        if not words.len():
+            continue
+        numbers = words.list.eval(pl.element().cast(pl.Float64, strict=False).is_not_null())
+        numeric = numbers.list.all()
+        decimal = words.list.eval(pl.element().str.contains(".", literal=True)).list.any()
+        return 2 * int(numeric.sum()) >= len(words) and bool((numeric & decimal).any())
+    return False
 
 
 def _is_mag_column(name: str) -> bool:
@@ -258,6 +282,14 @@ def _peak_rss_mb() -> float:
     # macOS reports bytes; Linux reports KiB.
     divisor = (1024.0 * 1024.0) if os.uname().sysname == "Darwin" else 1024.0
     return round(usage / divisor, 2)
+
+
+def _is_placeholder(arr: np.ndarray, sentinels: Sequence[float]) -> np.ndarray:
+    """True where ``arr`` holds one of ``sentinels``, stored in double or single precision."""
+    out = np.zeros(arr.size, dtype=bool)
+    for value in sentinels:
+        out |= np.isclose(arr, value, rtol=0.0, atol=1e-6) | (arr == float(np.float32(value)))
+    return out
 
 
 class _ReservoirStats:
@@ -307,7 +339,7 @@ class _ReservoirStats:
         if gt_threshold is not None:
             self.gt_threshold += int(np.sum(fin > gt_threshold))
         for s in sentinels:
-            cnt = int(np.sum(np.isclose(fin, s, rtol=0.0, atol=1e-6)))
+            cnt = int(np.sum(_is_placeholder(fin, (s,))))
             if cnt > 0:
                 key = f"{s:g}"
                 self.sentinels[key] = self.sentinels.get(key, 0) + cnt
@@ -514,6 +546,8 @@ class _Tree:
     ra_column: str
     dec_column: str
     reader: _Reader
+    #: The columns that hold photometry as text.
+    text_photometry: list[str]
 
     @property
     def is_margin(self) -> bool:
@@ -943,6 +977,7 @@ def _run_layer1(cfg: QAConfig) -> tuple[dict[str, Any], _Tree]:
         )
 
     ref_schema: pa.Schema | None = None
+    ref_files: list[Path] = []
     schema_mismatches: list[dict[str, Any]] = []
     n_schema_mismatches = 0
     column_names = {name for key in by_schema for name, _ in key}
@@ -985,6 +1020,24 @@ def _run_layer1(cfg: QAConfig) -> tuple[dict[str, Any], _Tree]:
     issues.extend(meta_issues)
     warnings.extend(meta_warnings)
 
+    default_columns = (props.get("hats_cols_default") or "").split()
+    absent = [name for name in default_columns if name not in column_names]
+    if absent and column_names:
+        issues.append(f"hats_cols_default names columns not in the files: {', '.join(absent)}")
+    npix_suffix = (props.get("hats_npix_suffix") or "").strip()
+    if npix_suffix:
+        odd = [
+            path
+            for _, _, path in disk_parts
+            if (npix_suffix == "/") != path.is_dir()
+            or not (npix_suffix == "/" or path.name.endswith(npix_suffix))
+        ]
+        if odd:
+            issues.append(
+                f"hats_npix_suffix={npix_suffix!r}, but {len(odd)} partition(s) are named otherwise "
+                f"(first: {odd[0].relative_to(root)})"
+            )
+
     # String-typed photometric column check (explicitly catches J-PLUS / J-PAS style bugs).
     string_phot_cols: list[dict[str, str]] = []
     if ref_schema is not None:
@@ -996,7 +1049,8 @@ def _run_layer1(cfg: QAConfig) -> tuple[dict[str, Any], _Tree]:
             if (
                 kind in _PHOT_KINDS
                 if kind is not None
-                else fld.name in explicit_phot or _is_string_photometry(fld.name)
+                else fld.name in explicit_phot
+                or (_is_string_photometry(fld.name) and _holds_decimals(ref_files, fld.name))
             ):
                 string_phot_cols.append({"column": fld.name, "arrow_type": str(fld.type)})
     if string_phot_cols:
@@ -1173,7 +1227,16 @@ def _run_layer1(cfg: QAConfig) -> tuple[dict[str, Any], _Tree]:
         "issues": issues,
         "warnings": warnings,
     }
-    tree = _Tree(props, disk_parts, ref_schema, column_names, ra_column, dec_column, reader)
+    tree = _Tree(
+        props,
+        disk_parts,
+        ref_schema,
+        column_names,
+        ra_column,
+        dec_column,
+        reader,
+        [item["column"] for item in string_phot_cols],
+    )
     return result, tree
 
 
@@ -1582,14 +1645,6 @@ def _plausible_epoch(jyear: np.ndarray) -> np.ndarray:
     return np.isfinite(jyear) & (jyear >= _EPOCH_RANGE[0]) & (jyear <= _EPOCH_RANGE[1])
 
 
-def _is_placeholder(arr: np.ndarray, sentinels: Sequence[float]) -> np.ndarray:
-    """True where ``arr`` holds one of ``sentinels``."""
-    out = np.zeros(arr.size, dtype=bool)
-    for value in sentinels:
-        out |= np.isclose(arr, value, rtol=0.0, atol=1e-6)
-    return out
-
-
 def _to_arcsec(arr: np.ndarray, unit: str) -> np.ndarray:
     if unit == "mas":
         return arr * 1e-3
@@ -1889,6 +1944,9 @@ def _run_layer4(
             static_epoch = properties_epoch(tree.props)
         except ValueError as exc:
             warnings.append(f"{exc}; no static epoch is used")
+    if static_epoch is not None and not _plausible_epoch(np.array(static_epoch)):
+        issues.append(f"{static_source} is {static_epoch:g}, outside [1900, 2100]: it is not used")
+        static_epoch = None
 
     # A column that only looks like an epoch is audited, but it dates the
     # positions only when nothing else does: it may be when a row was observed
@@ -1953,7 +2011,7 @@ def _run_layer4(
                     raw_ep = df[epoch_column].cast(pl.Float64).fill_null(np.nan).to_numpy()
                     sent_mask = np.zeros(raw_ep.size, dtype=bool)
                     for s in _EPOCH_SENTINELS:
-                        hit = np.isfinite(raw_ep) & np.isclose(raw_ep, s, rtol=0.0, atol=1e-6)
+                        hit = _is_placeholder(raw_ep, (s,))
                         cnt = int(np.sum(hit))
                         if cnt:
                             key = f"{s:g}"
@@ -2035,6 +2093,8 @@ def _run_layer4(
                 f"({frac_oor:.2%}) outside [1900, 2100]"
             )
             (issues if frac_oor > 0.05 and not guessed else warnings).append(msg)
+        if not epoch_stats.finite and not guessed:
+            warnings.append(f"Epoch column {epoch_column!r} holds no epoch")
         if epoch_raw_sentinels:
             warnings.append(f"Epoch sentinels detected in {epoch_column!r}: {epoch_raw_sentinels}")
 
@@ -2130,32 +2190,25 @@ def _run_layer4(
 # --------------------------------------------------------------------------- #
 # Layer 5: Photometry, units, morphology & colour-locus
 # --------------------------------------------------------------------------- #
-def _select_phot_and_err_cols(
-    cfg: QAConfig, schema: pa.Schema
-) -> tuple[list[str], list[str], list[str]]:
-    """Return ``(numeric_phot_cols, numeric_err_cols, string_phot_cols)``."""
+def _select_phot_and_err_cols(cfg: QAConfig, schema: pa.Schema) -> tuple[list[str], list[str]]:
+    """The numeric columns that hold photometry, and those that hold its errors."""
     col_set = set(schema.names)
     phot_columns: list[str] = []
     err_columns: list[str] = []
-    str_phot: list[str] = []
 
     if cfg.phot_columns:
         for c in cfg.phot_columns:
-            if c not in col_set:
-                continue
-            dt = schema.field(c).type
-            if _is_arrow_numeric(dt):
+            if c in col_set and _is_arrow_numeric(schema.field(c).type):
                 phot_columns.append(c)
-            elif _is_arrow_string_or_binary(dt):
-                str_phot.append(c)
     else:
         for fld in schema:
             name = fld.name
-            if _PHOT_NAME_RE.search(name) and not _PHOT_EXCLUDE_RE.search(name):
-                if _is_arrow_numeric(fld.type):
-                    phot_columns.append(name)
-                elif _is_arrow_string_or_binary(fld.type):
-                    str_phot.append(name)
+            if (
+                _PHOT_NAME_RE.search(name)
+                and not _PHOT_EXCLUDE_RE.search(name)
+                and _is_arrow_numeric(fld.type)
+            ):
+                phot_columns.append(name)
 
     if cfg.err_columns:
         for c in cfg.err_columns:
@@ -2178,20 +2231,16 @@ def _select_phot_and_err_cols(
     # A column given a kind goes only to that kind's checks.
     kinds = cfg.column_kinds
     phot_columns = [c for c in phot_columns if kinds.get(c, "mag") in _PHOT_KINDS]
-    str_phot = [c for c in str_phot if kinds.get(c, "mag") in _PHOT_KINDS]
     err_columns = [c for c in err_columns if kinds.get(c, "phot_error") in _PHOT_ERR_KINDS]
     for fld in schema:
         kind = kinds.get(fld.name)
-        if kind in _PHOT_KINDS and fld.name not in phot_columns and fld.name not in str_phot:
-            if _is_arrow_numeric(fld.type):
-                phot_columns.append(fld.name)
-            elif _is_arrow_string_or_binary(fld.type):
-                str_phot.append(fld.name)
-        elif (
-            kind in _PHOT_ERR_KINDS and fld.name not in err_columns and _is_arrow_numeric(fld.type)
-        ):
+        if not _is_arrow_numeric(fld.type):
+            continue
+        if kind in _PHOT_KINDS and fld.name not in phot_columns:
+            phot_columns.append(fld.name)
+        elif kind in _PHOT_ERR_KINDS and fld.name not in err_columns:
             err_columns.append(fld.name)
-    return phot_columns, err_columns, str_phot
+    return phot_columns, err_columns
 
 
 def _is_ivar_col(cfg: QAConfig, name: str) -> bool:
@@ -2457,7 +2506,8 @@ def _run_layer5(
     if schema is None:
         return {"verdict": "FAIL", "issues": ["No readable Parquet schema"], "warnings": []}
 
-    phot_columns, err_columns, str_phot_cols = _select_phot_and_err_cols(cfg, schema)
+    phot_columns, err_columns = _select_phot_and_err_cols(cfg, schema)
+    str_phot_cols = tree.text_photometry
     if str_phot_cols:
         issues.append(
             f"String-typed photometric column(s) cannot be audited numerically: {str_phot_cols}"

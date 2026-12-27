@@ -14,6 +14,7 @@ from typing import Any
 import polars as pl
 
 from .exceptions import InputError
+from .healpix import HEALPIX29
 
 #: Per-pair columns that ``diagnostics=True`` adds.
 DIAGNOSTIC_COLUMNS = ("n_within", "second_sep_arcsec", "shared_right_count", "chance_match_prob")
@@ -23,6 +24,9 @@ DIAGNOSTIC_COLUMNS = ("n_within", "second_sep_arcsec", "shared_right_count", "ch
 CROWDED_WARN_FRACTION = 0.1
 #: Pairs whose chance-match probability exceeds this count as likely chance.
 CHANCE_THRESHOLD = 0.05
+
+#: The columns a union or a HATS output adds to every row, whichever catalogue it comes from.
+_ROW_COLUMNS = ("_src_cats", "_union_ra", "_union_dec", HEALPIX29)
 
 _ORDER = {"PASS": 0, "WARN": 1, "FAIL": 2}
 
@@ -52,7 +56,8 @@ def _matched_fraction(lf: pl.LazyFrame, paired: pl.Expr) -> float | None:
     without a counterpart has values of one catalogue only, which tells its
     columns; a source with several counterparts counts once.
     """
-    names = [c for c in lf.collect_schema().names() if c not in ("sep_arcsec", *DIAGNOSTIC_COLUMNS)]
+    added = {"sep_arcsec", *DIAGNOSTIC_COLUMNS, *_ROW_COLUMNS}
+    names = [c for c in lf.collect_schema().names() if c not in added]
     alone = lf.filter(~paired)
     columns: list[str] = []
     kept = alone
@@ -85,9 +90,16 @@ def summarize_match(
     whose primary had several candidates, ``shared_counterpart_fraction``
     those whose secondary had several primaries, and
     ``likely_chance_fraction`` those with ``chance_match_prob`` above
-    :data:`CHANCE_THRESHOLD`.
+    :data:`CHANCE_THRESHOLD`. A result that cannot be read is an :class:`InputError`.
     """
-    lf = _frame(result)
+    try:
+        return _summary(_frame(result), radius_arcsec)
+    except pl.exceptions.PolarsError as exc:
+        reason = str(exc).splitlines()[0]
+        raise InputError(f"The match result cannot be read: {reason}") from exc
+
+
+def _summary(lf: pl.LazyFrame, radius_arcsec: float | None) -> dict[str, Any]:
     schema = lf.collect_schema()
     columns = set(schema.names())
     if "sep_arcsec" not in columns:

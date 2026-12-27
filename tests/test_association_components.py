@@ -20,6 +20,21 @@ from xmatcher.releases.association import (
 )
 
 
+def test_component_construction_reads_a_release_in_the_home_folder(tmp_path, monkeypatch) -> None:
+    from xmatcher.releases.association import AssociationDecision, construct_association_components
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    directory, _ = _association_release(tmp_path, "association")
+    left_release, right_release = _records()[0].provenance.input_release_ids
+    options = {
+        "source_input_release_id": left_release,
+        "candidate_input_release_id": right_release,
+        "included_decisions": [AssociationDecision.SELECTED],
+    }
+    found = construct_association_components("~/association", **options)
+    assert found == construct_association_components(directory, **options)
+
+
 def test_component_construction_includes_sources_without_selected_edges(tmp_path) -> None:
     from xmatcher.releases.association import AssociationDecision, construct_association_components
 

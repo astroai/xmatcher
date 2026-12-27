@@ -36,6 +36,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   primary: `auf_prob` was exactly 1, and a pair 6 magnitudes apart kept a probability of 1.
 - `fof_match` cut the mean position of a group to whole degrees where a catalogue holds
   integer coordinates, and rewrote the right ascension of a single member (-10 as 350).
+- `nway_match` stopped with an error of torchsky on a position correlation of exactly 1 or
+  -1, which `error-ellipse` accepts.
+- `qa-hats` missed the placeholders 99.9 and 999.9 in single-precision columns, as
+  magnitudes mostly are; took VizieR's `e_gmag` for a magnitude, not an error; and passed a
+  `hats_coordinate_epoch` no match accepts (`J20160`), default columns that do not exist, a
+  wrong `hats_npix_suffix`, and an `--epoch-column` without values.
+- `qa-hats` failed good trees with text columns named after a magnitude (VizieR's `l_Vmag`,
+  `q_Vmag`, `r_Vmag`): text counts as photometry when it reads as decimal numbers.
+- `qa-match` gave a wrong `matched_fraction` for `--union` and for `--keep-rows all-sources`
+  written as `.hats`, and exit status 1 with a traceback, not 2, for a file whose rows cannot be read.
+- `construct_association_components` did not expand `~`.
 - `cache.rate_limit_rps: 0`, no limit, was taken for the default of 1 by a match that
   mirrors catalogues first. `xmatcher sync` was right.
 - The `java_opts` and `tmpdir` of STILTS were ignored unless its command was `java`: with
