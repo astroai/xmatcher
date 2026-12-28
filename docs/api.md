@@ -1,6 +1,6 @@
 # xmatcher Python API reference
 
-This page covers the public API of xmatcher 0.8.0, including the names in
+This page covers the public API of xmatcher 0.8.1, including the names in
 `xmatcher.__all__`, plus the modules named in their own sections below
 (`xmatcher.convert`, `xmatcher.mirror`, `xmatcher.releases`). Any other
 module or name is internal.

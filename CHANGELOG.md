@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.8.1] — 2026-12-27
+
+The [release note](docs/archive/release-0.8.1.md) lists the results to compute again.
+
 ### Breaking
 
 - An unknown setting in `xmatcher.yaml` is an error that names the file and the closest
