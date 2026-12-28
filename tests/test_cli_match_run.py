@@ -231,3 +231,15 @@ def test_library_option_errors_are_usage_errors(inputs, capsys):
     argv = ["match", *inputs[:2], "--pairwise-epochs", "--match-method", "likelihood-ratio"]
     assert main(argv) == 2
     assert "--pairwise-epochs supports" in capsys.readouterr().err
+
+
+def test_the_summary_of_an_id_join_leaves_out_an_earlier_match(inputs, tmp_path, capsys):
+    """The separations of the match that made its input were reported, and judged, as its own."""
+    first, joined = tmp_path / "first.parquet", tmp_path / "joined.parquet"
+    assert main(["match", *inputs[:2], "-r", "1", "-o", str(first), "-q"]) == 0
+    argv = ["match", str(first), inputs[1], "--id-join", "--id-column-1", "oid"]
+    argv += ["--id-column-2", "oid", "-o", str(joined), "-q", "--summary-json", "-"]
+    assert main(argv) == 0
+    record = json.loads(capsys.readouterr().out)
+    assert "sep_arcsec" in pl.read_parquet_schema(joined)
+    assert record["rows"] == 2 and record["pairs"] is None and "qa_status" not in record

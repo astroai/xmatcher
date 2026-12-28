@@ -66,7 +66,7 @@ from .hats_properties import (
 )
 from .healpix import HEALPIX29, healpix29, wrapped_ra
 from .inputs import check_units
-from .io_utils import FITS_SUFFIXES, file_suffix, fits_units, output_path
+from .io_utils import FITS_SUFFIXES, file_suffix, fits_units, kept_units, output_path
 from .sources import CatalogueSource
 
 logger = logging.getLogger(__name__)
@@ -370,6 +370,11 @@ def format_problem(fmt: str, schema: pa.Schema) -> str | None:
     """Why a file of format ``fmt`` cannot hold ``schema``, if it cannot."""
     if fmt == "fits":
         return _fits_problem(schema)
+    if fmt == "csv" and schema.names and schema.names[0].lstrip().startswith("#"):
+        return (
+            f"A CSV file cannot start with column {schema.names[0]!r}: a line that starts with # "
+            "is a comment. Rename or move the column, or write Parquet."
+        )
     for field in schema if fmt == "csv" else ():
         t = field.type
         if (
@@ -793,12 +798,6 @@ def _write_hats(
 # ---------------------------------------------------------------- driver
 
 
-def _kept_units(schema: pa.Schema) -> dict[str, str]:
-    """The FITS units (``TUNIT``) kept with the columns of a table converted from FITS."""
-    units = {f.name: (f.metadata or {}).get(b"fits_tunit", b"").decode() for f in schema}
-    return {name: unit for name, unit in units.items() if unit}
-
-
 def _position_columns(source: _Source, ra: str | None, dec: str | None) -> tuple[str, str]:
     """The RA and Dec columns of a HATS output: the given ones, else the source's own."""
     names = source.schema.names
@@ -1097,7 +1096,7 @@ def convert(
                     dec_column=dec,
                     column_units=fits_units(src_p, hdu)
                     if src_fmt == "fits"
-                    else _kept_units(source.schema),
+                    else kept_units(source.schema),
                 )
             )
             tmp.mkdir(parents=True)

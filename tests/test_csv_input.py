@@ -33,13 +33,19 @@ def _write(path, values, *, header="id,ra,dec,x"):
         ("1", str(2**63 + 5), pl.UInt64),
         ("1", str(2**64 + 5), pl.String),
         ("-1", str(2**63 + 5), pl.String),
+        ("+1", "-2", pl.Int64),  # polars infers text from a plus sign and from Inf
+        ("+1", "+2.5", pl.Float64),
+        ("Inf", "1.5", pl.Float64),
+        ("+1", "HD 7", pl.String),
+        ("+1", str(2**63 + 5), pl.String),
+        ("+01", "2", pl.String),
     ],
 )
 def test_types_hold_for_the_whole_file(tmp_path, early, late, dtype):
     path = _write(tmp_path / "a.csv", [early] * 40 + [late])
     frame = scan_csv(path).collect()
     assert frame.schema["x"] == dtype
-    assert str(frame["x"][-1]) == late
+    assert str(frame["x"][-1]) == (late if dtype == pl.String else late.lstrip("+"))
     assert frame["x"].null_count() == (40 if early == "" else 0)
 
 
@@ -117,3 +123,14 @@ def test_malformed_files_are_one_line_errors(tmp_path, capsys, text, message):
     assert main(["match", str(path), str(path)]) == 1
     captured = capsys.readouterr().err
     assert "Traceback" not in captured and len(captured.strip().splitlines()) == 1
+
+
+@pytest.mark.parametrize(
+    "line", ['2,5" lens,11,21', '2,5",11,21', '2,"a" b,11,21', '2,"a,11,21'], ids=str
+)
+def test_a_quotation_mark_inside_a_field_is_reported_with_its_line(tmp_path, line):
+    path = tmp_path / "marks.csv"
+    path.write_text(f'id,name,ra,dec\n1,"5"" lens, blue",10,20\n{line}\n3,c,12,22\n')
+    with pytest.raises(InputError, match=r"line 3 has a quotation mark inside a field") as error:
+        scan_csv(path)
+    assert line in str(error.value)

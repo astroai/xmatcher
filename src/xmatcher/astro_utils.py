@@ -63,19 +63,6 @@ def find_coord_columns(columns: Sequence[str]) -> tuple[str | None, str | None]:
     return found[0]
 
 
-def validate_coordinates(ra: np.ndarray, dec: np.ndarray) -> None:
-    """Raise ``ValueError`` if RA/Dec arrays are non-finite or out of range."""
-    ra = np.asarray(ra, dtype=float)
-    dec = np.asarray(dec, dtype=float)
-    if not np.isfinite(ra).all() or not np.isfinite(dec).all():
-        raise ValueError("RA/Dec contain non-finite values.")
-    eps = 1e-9
-    if ((ra < -eps) | (ra > 360 + eps)).any():
-        raise ValueError("RA values outside [0, 360].")
-    if ((dec < -90 - eps) | (dec > 90 + eps)).any():
-        raise ValueError("Dec values outside [-90, 90].")
-
-
 def require_finite_coordinates(ra, dec, *, label: str, rows: np.ndarray | None = None) -> None:
     """Raise :class:`CrossMatchError` when RA/Dec are non-finite or Dec is invalid.
 
@@ -106,13 +93,13 @@ def sky_extent(ra: np.ndarray, dec: np.ndarray) -> dict[str, float] | None:
     """Return the center and radius (degrees) of a cone covering all points.
 
     Uses a unit-vector mean so it is correct across the RA=0/360 boundary and
-    near the poles.
+    near the poles. RA may lie in any range (-180 to 180 too), as in a match;
+    the caller checks the points (:func:`require_finite_coordinates`).
     """
     ra = np.asarray(ra, dtype=float)
     dec = np.asarray(dec, dtype=float)
     if ra.size == 0:
         return None
-    validate_coordinates(ra, dec)
 
     ra_rad = np.radians(ra)
     dec_rad = np.radians(dec)
@@ -123,7 +110,7 @@ def sky_extent(ra: np.ndarray, dec: np.ndarray) -> dict[str, float] | None:
     norm = np.linalg.norm(mean)
     if norm < 1e-12:  # antipodal spread; fall back to whole sky
         return {
-            "ra_center_deg": float(ra.mean()),
+            "ra_center_deg": float(ra.mean()) % 360.0,
             "dec_center_deg": float(dec.mean()),
             "radius_deg": 180.0,
         }

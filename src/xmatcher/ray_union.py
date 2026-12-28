@@ -64,7 +64,7 @@ import shutil
 import tempfile
 import time
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -75,7 +75,14 @@ import polars as pl
 
 from . import alignment, matchers, positions, ray_cluster
 from .exceptions import CrossMatchError, InputError, OptionError
-from .hats_native import _pixel_parquet_files, cone_cells
+from .hats_native import (
+    PARTITION_INDEXES,
+    _pixel_parquet_files,
+    cone_cells,
+    npix_suffixes,
+    read_partition_index,
+    split_npix,
+)
 from .hats_properties import (
     TREE_METADATA,
     hats_properties,
@@ -83,8 +90,8 @@ from .hats_properties import (
     properties_epoch,
     write_hats_metadata,
 )
-from .healpix import HEALPIX29, ORDER29, healpix29
-from .io_utils import parquet_schema
+from .healpix import HEALPIX29, ORDER29, healpix29, ring_to_nested
+from .io_utils import common_schema, parquet_schema, schema_with_units
 from .matchers import MatchSpec
 from .options import SIDE_SOURCE_OPTIONS
 from .results import SEP_COLUMN
@@ -268,15 +275,10 @@ def _cell_radii_deg(parts: Sequence[PartitionPlan]) -> list[float]:
 
 
 def _ring_to_nested(parts: Sequence[PartitionPlan]) -> None:
-    """Renumber RING partition pixels as NESTED: one cdshealpix call per order."""
-    cds = _cdshealpix()
-    by_order: dict[int, list[PartitionPlan]] = {}
-    for part in parts:
-        by_order.setdefault(part.order, []).append(part)
-    for order, group in by_order.items():
-        nested = cds.from_ring(np.asarray([p.pix for p in group], dtype=np.uint64), order)
-        for part, pix in zip(group, nested, strict=True):
-            part.pix = int(pix)
+    """Renumber RING partition pixels as NESTED."""
+    nested = ring_to_nested([part.order for part in parts], [part.pix for part in parts])
+    for part, pix in zip(parts, nested, strict=True):
+        part.pix = pix
 
 
 def _pixel_center_deg(order: int, pix: int) -> tuple[float, float]:
@@ -359,9 +361,13 @@ def _row_count(storage: Storage, rel: str) -> int:
     try:
         return storage.parquet_row_count(rel)
     except (OSError, ValueError) as exc:
-        raise CrossMatchError(
-            f"cannot read the Parquet footer of {str(storage.root).rstrip('/')}/{rel}: {exc}"
-        ) from exc
+        raise _unreadable_footer(storage, rel, exc) from exc
+
+
+def _unreadable_footer(storage: Storage, rel: str, exc: Exception) -> CrossMatchError:
+    return CrossMatchError(
+        f"cannot read the Parquet footer of {str(storage.root).rstrip('/')}/{rel}: {exc}"
+    )
 
 
 def _absolute_root(root: str) -> str:
@@ -448,13 +454,21 @@ def union_columns(src: CatalogueSource, number: int, spec: MatchSpec) -> list[st
     return list(matchers.match_columns(src, spec, side=min(number, 2) - 1))
 
 
-def _list_partitions(rel: str, storage: Storage) -> list[PartitionPlan]:
-    """Locate the standard HATS layout: ``Norder=*/Dir=*/Npix=*.parquet``.
+def _list_partitions(
+    rel: str, storage: Storage, props: Mapping[str, str]
+) -> tuple[list[PartitionPlan], list[str]]:
+    """The partitions of a HATS tree, and its ``Npix=`` entries that are none.
+
+    :func:`~xmatcher.hats_native.scan_hats_pixels` for any storage: a
+    partition is ``Norder=*/Dir=*/Npix=N`` followed by ``.parquet``, by the
+    ``hats_npix_suffix`` of ``props``, or by nothing (a directory).
 
     Supports both ``<root>/Norder=…`` (flat) and ``<root>/dataset/Norder=…``
     (the layout `hats` tools write) top-level arrangements.
     """
     out: list[PartitionPlan] = []
+    strays: list[str] = []
+    suffixes = {"", *npix_suffixes(props)}
 
     def walk_order(order_name: str, order_rel: str) -> None:
         if not order_name.startswith("Norder="):
@@ -470,7 +484,10 @@ def _list_partitions(rel: str, storage: Storage) -> list[PartitionPlan]:
             for pix_name in sorted(storage.list(dir_rel)):
                 if not pix_name.startswith("Npix="):
                     continue
-                pix = int(pix_name.split("=")[1].rstrip("/").split(".")[0])
+                pix, rest = split_npix(pix_name.rstrip("/"))
+                if pix is None or rest not in suffixes:
+                    strays.append(f"{dir_rel}/{pix_name}")
+                    continue
                 out.append(PartitionPlan(order=order, pix=pix, rel=f"{dir_rel}/{pix_name}"))
 
     root_entries = sorted(storage.list(rel) if rel else storage.list(""))
@@ -484,35 +501,28 @@ def _list_partitions(rel: str, storage: Storage) -> list[PartitionPlan]:
     for base in bases:
         for order_name in sorted(storage.list(base)):
             walk_order(order_name, f"{base}/{order_name}" if base else order_name)
-    return out
+    return out, strays
 
 
 def _declared_pixels(rel: str, storage: Storage) -> set[tuple[int, int]] | None:
-    for name in (
-        "dataset/partition_info.parquet",
-        "partition_info.parquet",
-        "partition_info.csv",
-        "dataset/partition_info.csv",
-    ):
+    """The pixels that a tree's partition index says have rows (``None`` without an index)."""
+    for name in PARTITION_INDEXES:
         path = f"{rel}/{name}" if rel else name
         if not storage.exists(path):
             continue
-        if name.endswith(".parquet"):
-            info = storage.read_parquet(path)
-        elif isinstance(storage, LocalStorage):
-            info = pl.read_csv(Path(storage.root) / path)
+        if isinstance(storage, LocalStorage):
+            info = read_partition_index(Path(storage.root) / path)
         else:
             with tempfile.TemporaryDirectory(prefix="xmatcher-partitions-") as scratch:
-                local = Path(scratch) / "partition_info.csv"
+                local = Path(scratch) / Path(name).name
                 storage.stage_in(path, local)
-                info = pl.read_csv(local)
-        if not {"Norder", "Npix"} <= set(info.columns):
-            raise CrossMatchError(f"Invalid HATS partition inventory: {path}")
-        pixels = info.select(pl.col("Norder", "Npix").cast(pl.Int64)).rows()
-        unique = set(pixels)
-        if len(unique) != len(pixels) or any(order is None or pix is None for order, pix in pixels):
+                info = read_partition_index(local)
+        pixels = info.select("Norder", "Npix").rows()
+        if len(set(pixels)) != len(pixels) or any(None in pixel for pixel in pixels):
             raise CrossMatchError(f"Duplicate or null pixel in HATS partition inventory: {path}")
-        return unique
+        if "count" in info.columns:  # an empty pixel needs no file
+            info = info.filter(pl.col("count").ne_missing(0))
+        return set(info.select("Norder", "Npix").rows())
     return None
 
 
@@ -523,9 +533,13 @@ def _validate_partition_inventory(
     props: dict[str, str],
     *,
     source: str,
+    strays: Sequence[str] = (),
     count_rows: bool = True,
 ) -> None:
     """Check the partition files against the tree's declared inventory.
+
+    ``strays`` are the ``Npix=`` entries that are no partitions: without an
+    inventory, nothing tells whether rows are missing.
 
     With ``count_rows`` every footer is read: each partition's ``est_rows``
     is set and the total must match ``hats_nrows``. Without it only the
@@ -533,6 +547,12 @@ def _validate_partition_inventory(
     a planner that reads footers lazily keeps doing so.
     """
     declared = _declared_pixels(rel, storage)
+    if declared is None and strays:
+        raise CrossMatchError(
+            f"Catalogue '{source}' has {len(strays)} Npix= entries that are not partitions named "
+            f"Npix=N.parquet or Npix=N/ (first: {strays[0]}); rename them, or set "
+            "hats_npix_suffix in its properties."
+        )
     on_disk = {(part.order, part.pix) for part in parts}
     if not parts and (props.get("hats_nrows") != "0" or declared != set()):
         raise CrossMatchError(f"Catalogue '{source}' has no HATS partitions under {rel!r}.")
@@ -578,20 +598,32 @@ def _catalogue_schema(storage: Storage, rel: str) -> dict[str, pl.DataType]:
 
 
 def _tree_schema(
-    storage: Storage, rel: str, parts: Sequence[PartitionPlan]
-) -> tuple[str, dict[str, pl.DataType]]:
-    """The file that gives a tree's schema, and that schema ('{}' when unreadable).
+    storage: Storage, rel: str, parts: Sequence[PartitionPlan], *, declared: bool = False
+) -> dict[str, pl.DataType]:
+    """Every column of a tree, with a type that holds its values ('{}' when unknown).
 
-    It is the first partition or, in a tree without rows, ``_common_metadata``.
+    From the footers of all ``parts``, whose rows are counted on the way: files
+    can differ, as some trees leave out the columns that a partition has no
+    value of. With ``declared``, and in a tree without partitions,
+    ``_common_metadata`` gives the schema when the tree has that file.
     """
-    if parts:
-        return parts[0].rel, _catalogue_schema(storage, parts[0].rel)
-    prefix = f"{rel}/" if rel else ""
-    file, schema = "", {}
-    for file in (f"{prefix}dataset/_common_metadata", f"{prefix}_common_metadata"):
-        if schema := _catalogue_schema(storage, file):
-            break
-    return file, schema
+    if declared or not parts:
+        prefix = f"{rel}/" if rel else ""
+        for file in (f"{prefix}dataset/_common_metadata", f"{prefix}_common_metadata"):
+            if schema := _catalogue_schema(storage, file):
+                return schema
+    if not parts:
+        return {}
+
+    def read(part: PartitionPlan) -> pl.Schema:
+        try:
+            schema, part.est_rows = storage.partition_summary(part.rel)
+        except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
+            raise _unreadable_footer(storage, part.rel, exc) from exc
+        return schema
+
+    with ThreadPoolExecutor(max_workers=min(_FOOTER_THREADS, len(parts))) as pool:
+        return dict(common_schema(pool.map(read, parts)))
 
 
 def _partition_rows(part: PartitionPlan, storage: Storage) -> int:
@@ -770,9 +802,10 @@ def build_union_plan(
     for ci, src in enumerate(sources):
         root, rel = _catalogue_root(src, cache_root)
         storage = open_storage(root)
-        parts = _list_partitions(rel, storage)
         props = _read_hats_properties(storage, rel)
-        _validate_partition_inventory(rel, storage, parts, props, source=src.name)
+        parts, strays = _list_partitions(rel, storage, props)
+        schema = _tree_schema(storage, rel, parts)
+        _validate_partition_inventory(rel, storage, parts, props, source=src.name, strays=strays)
         # RING-ordered copies (remote mirrors preserve the source's own
         # hats_ordering property) are converted to NESTED in the plan
         # geometry: every downstream pixel computation (_pixel_center_deg,
@@ -787,8 +820,6 @@ def build_union_plan(
                 len(parts),
             )
         parts.sort(key=lambda p: (p.order, p.pix))
-        _prefetch_rows([(part, storage) for part in parts])
-        schema_rel, schema = _tree_schema(storage, rel, parts)
         if "file_loc" in schema:  # partition_info-style file is not data
             schema = {}
         cols = list(schema)
@@ -800,7 +831,7 @@ def build_union_plan(
             # through Storage.parquet_schema.
             raise CrossMatchError(
                 f"Cannot read the HATS schema of catalogue '{src.name}' "
-                f"({root!r}/{schema_rel!r}); the union plan needs each catalogue's "
+                f"({root!r}/{rel!r}); the union plan needs each catalogue's "
                 "column list before it starts. Check the cache copy is readable."
             )
         # HATS trees name their coordinates (PS1 raMean, ZTF objra).
@@ -1058,18 +1089,14 @@ def _read_cat(
     partition's files lack is null.
     """
     storage = open_storage(cat.root)
-    rename = dict(zip(cat.cols, cat.final_cols, strict=True))
-    wanted = None if columns is None else set(columns)
-    read = None if wanted is None else [orig for orig, final in rename.items() if final in wanted]
-    frames = [storage.read_parquet(cat.partitions[i].rel, columns=read) for i in idxs]
-    frame = pl.concat(frames, how="diagonal_relaxed")
-    present = [orig for orig in rename if orig in frame.columns]
-    frame = frame.select(present).rename({orig: rename[orig] for orig in present})
-    return frame.select(
-        pl.col(col) if col in frame.columns else pl.lit(None, cat.dtypes[col]).alias(col)
-        for col in cat.final_cols
-        if wanted is None or col in wanted
-    )
+    names = {
+        orig: final
+        for orig, final in zip(cat.cols, cat.final_cols, strict=True)
+        if columns is None or final in columns
+    }
+    schema = {orig: cat.dtypes[final] for orig, final in names.items()}
+    frames = [storage.read_partition(cat.partitions[i].rel, schema) for i in idxs]
+    return pl.concat(frames).rename(names)
 
 
 def _matched_position(frame: pl.DataFrame, cat: CataloguePlan) -> tuple[np.ndarray, np.ndarray]:
@@ -1237,11 +1264,20 @@ def _pairs_within(
     ra: np.ndarray,
     dec: np.ndarray,
     radius_arcsec: float,
+    *,
+    lower_pool: bool,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """``(row, pool row, sep)`` of every pair within the radius, by (row, pool row)."""
+    """``(row, pool row, sep)`` of every pair within the radius, by (row, pool row).
+
+    A pair is judged by the tasks of both its rows, which must agree: it is
+    always measured from the lower catalogue, as in the sequential union.
+    ``lower_pool`` says that this is the pool's.
+    """
     if search is None or not len(ra):
         empty = np.zeros(0, dtype=np.int64)
         return empty, empty, np.zeros(0, dtype=float)
+    if lower_pool:
+        return search.within_from_right(ra, dec, radius_arcsec)
     return search.within(ra, dec, radius_arcsec)
 
 
@@ -1267,23 +1303,27 @@ def _pair_keep(
     p_err: Any,
     idx: np.ndarray,
     seps: np.ndarray,
+    *,
+    lower_pool: bool,
 ) -> np.ndarray:
     """Which candidate pairs pass the matcher's pair criterion.
 
     Pair ``i`` joins a centre at ``(c_ra[i], c_dec[i])`` with errors
     ``c_err`` (already taken per pair, see :func:`_err_take`) to pool row
-    ``idx[i]`` at separation ``seps[i]``.
+    ``idx[i]`` at separation ``seps[i]``. ``lower_pool``: see :func:`_pairs_within`.
     """
     if match_method == "scaled-positional-errors" and c_err is not None and p_err is not None:
         limit = float(max_normalized_offset) * (c_err + np.asarray(p_err, dtype=float)[idx])
         return np.isfinite(limit) & np.isfinite(seps) & (seps <= limit)
     if match_method == "error-ellipse" and c_err is not None and p_err is not None:
-        sra2_p, sde2_p, rho_p = p_err
         # Exact tangent-plane offset and rotated covariances: ΔRA·cos(mean Dec)
         # is wrong near the poles, where a close pair can differ by 180° in RA.
-        d2 = matchers._skyellipse_d2(
-            c_ra, c_dec, ra[idx], dec[idx], c_err, (sra2_p[idx], sde2_p[idx], rho_p[idx])
+        centre = (c_ra, c_dec, c_err)
+        pool = (ra[idx], dec[idx], tuple(part[idx] for part in p_err))
+        (a_ra, a_dec, a_err), (b_ra, b_dec, b_err) = (
+            (pool, centre) if lower_pool else (centre, pool)
         )
+        d2 = matchers._skyellipse_d2(a_ra, a_dec, b_ra, b_dec, a_err, b_err)
         return np.isfinite(d2) & (d2 <= float(max_normalized_offset) ** 2)
     return np.ones(idx.size, dtype=bool)
 
@@ -1297,6 +1337,8 @@ def _kept_pairs(
     pool: tuple[np.ndarray, np.ndarray],
     p_err: Any,
     pairs: tuple[np.ndarray, np.ndarray, np.ndarray],
+    *,
+    lower_pool: bool,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """The ``pairs`` (centre row, pool row, sep) that pass :func:`_pair_keep`."""
     li, rj, sep = pairs
@@ -1313,6 +1355,7 @@ def _kept_pairs(
         p_err,
         rj,
         sep,
+        lower_pool=lower_pool,
     )
     return li[keep], rj[keep], sep[keep]
 
@@ -1353,7 +1396,7 @@ def _lower_position_rows(
                 leader_search[jj] = (leaders, _sky_search(j_ra[leaders], j_dec[leaders]))
             leaders, search = leader_search[jj]
             radius = _pair_radius_arcsec(plan, pool_errs[kk], [pool_errs[jj]])
-            li, rj, sep = _pairs_within(search, ra, dec, radius)
+            li, rj, sep = _pairs_within(search, ra, dec, radius, lower_pool=True)
             li, _, _ = _kept_pairs(
                 plan.match_method,
                 plan.max_normalized_offset,
@@ -1363,6 +1406,7 @@ def _lower_position_rows(
                 pools[jj],
                 pool_errs[jj],
                 (li, leaders[rj], sep),
+                lower_pool=True,
             )
             lead[li] = False
         masks[kk] = lead
@@ -1522,6 +1566,7 @@ def _block_combos(
     found: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
     rows = np.arange(len(centre_ra) + 1)
     for k in range(n_partner):
+        lower_pool = cat_labels[k] - 1 < centre_cat
         li, rj, pair_sep = _kept_pairs(
             match_method,
             max_normalized_offset,
@@ -1530,7 +1575,8 @@ def _block_combos(
             centre_err,
             pools[k],
             pool_errs[k] if pool_errs is not None else None,
-            _pairs_within(searches[k], centre_ra, centre_dec, radius_arcsec),
+            _pairs_within(searches[k], centre_ra, centre_dec, radius_arcsec, lower_pool=lower_pool),
+            lower_pool=lower_pool,
         )
         found.append((li, rj, pair_sep, np.searchsorted(li, rows)))
 
@@ -1857,18 +1903,24 @@ def _run_chunk(plan: UnionPlan, chunk: ChunkPlan) -> dict[str, Any]:
 
 
 def _atomic_write_parquet(
-    table: pl.DataFrame | pl.LazyFrame, dest: Path, *, metadata: dict[str, str] | None = None
+    table: pl.DataFrame | pl.LazyFrame,
+    dest: Path,
+    *,
+    metadata: dict[str, str] | None = None,
+    units: Mapping[str, str] | None = None,
 ) -> None:
     """Write ``table`` to ``dest`` via a temp file, fsync and rename.
 
-    ``metadata`` lands in the Parquet footer's key-value metadata.
+    ``metadata`` lands in the Parquet footer's key-value metadata, and
+    ``units`` are kept with the columns (:func:`~xmatcher.io_utils.kept_units`).
     """
     tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
+    schema = schema_with_units(table.collect_schema(), units or {})
     try:
         if isinstance(table, pl.LazyFrame):
-            table.sink_parquet(tmp, metadata=metadata)
+            table.sink_parquet(tmp, metadata=metadata, arrow_schema=schema)
         else:
-            table.write_parquet(tmp, metadata=metadata)
+            table.write_parquet(tmp, metadata=metadata, arrow_schema=schema)
         durable_replace(tmp, dest)
     finally:
         tmp.unlink(missing_ok=True)
@@ -1908,8 +1960,9 @@ def _run_rest(plan: UnionPlan, rest: RestPlan) -> dict[str, Any]:
     }
     radius = _pair_radius_arcsec(plan, centre_err, pool_errs)
     keep = np.ones(m, dtype=bool)
-    for pool, p_err in zip(pools, pool_errs, strict=True):
+    for k, pool, p_err in zip(partner_globals, pools, pool_errs, strict=True):
         search = _sky_search(*pool)
+        lower_pool = k < rest.cat
         for b0 in range(0, m, _HUB_BLOCK):
             active = np.flatnonzero(keep[b0 : b0 + _HUB_BLOCK]) + b0
             li, _, _ = _kept_pairs(
@@ -1920,7 +1973,10 @@ def _run_rest(plan: UnionPlan, rest: RestPlan) -> dict[str, Any]:
                 _err_take(centre_err, plan.match_method, active),
                 pool,
                 p_err,
-                _pairs_within(search, ra_full[active], dec_full[active], radius),
+                _pairs_within(
+                    search, ra_full[active], dec_full[active], radius, lower_pool=lower_pool
+                ),
+                lower_pool=lower_pool,
             )
             keep[active[li]] = False
         if not keep.any():

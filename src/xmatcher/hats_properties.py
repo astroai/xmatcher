@@ -6,8 +6,8 @@ Every writer of a new tree (``convert``, the mirror, ``ray-union``,
 :func:`write_hats_metadata`: root ``hats.properties`` (adding the row
 count, depth, ``hats_npix_suffix`` and ``hats_version=v1.0``) and
 ``partition_info.csv``, and ``dataset/_common_metadata`` and
-``dataset/_metadata`` (every footer). ``repair-hats``, which updates an
-existing tree in its own layout, uses the same :func:`partition_info` and
+``dataset/_metadata`` (every footer). ``scripts/canfar/repair_hats.py``, which
+updates an existing tree in its own layout, uses the same :func:`partition_info` and
 :func:`write_dataset_metadata`.
 
 The coordinate epoch is written as ``hats_coordinate_epoch`` (a Julian
@@ -17,6 +17,7 @@ year, ``J2016.0``). :func:`properties_epoch` also reads the older
 
 from __future__ import annotations
 
+import io
 import math
 import os
 import re
@@ -360,6 +361,29 @@ def partition_info(root: Path, pixels: Sequence[tuple[int, int, Path]]) -> pl.Da
     return _info_frame(dataset_dir(root), _read_partitions(pixels))
 
 
+def _footer_without(file: Path, keys: Collection[bytes]) -> pq.FileMetaData:
+    """The footer of ``file`` without its row groups and the key-value metadata ``keys``.
+
+    pyarrow cannot edit a footer: polars, which wrote the file, writes an
+    empty one with the same schema.
+    """
+    import polars as pl  # noqa: PLC0415
+    import pyarrow.parquet as pq  # noqa: PLC0415
+
+    from .io_utils import kept_units, schema_with_units  # noqa: PLC0415
+
+    footer = pq.read_metadata(file)
+    kept = {k: v for k, v in (footer.metadata or {}).items() if k not in {*keys, b"ARROW:schema"}}
+    table = pl.scan_parquet(file, glob=False).head(0).collect()
+    empty = io.BytesIO()
+    table.write_parquet(
+        empty,
+        metadata={k.decode(): v.decode() for k, v in kept.items()},
+        arrow_schema=schema_with_units(table.schema, kept_units(footer.schema.to_arrow_schema())),
+    )
+    return pq.read_metadata(empty)
+
+
 def _write_footer_files(
     base: Path,
     parts: Sequence[_Partition],
@@ -390,11 +414,8 @@ def _write_footer_files(
                 )
             footer.set_file_path(path.relative_to(base).as_posix())
             footers.append(footer)
-    version = "2.6"
     if first is not None:
         schema = first[2]
-        if first[1].format_version in ("1.0", "2.4", "2.6"):
-            version = first[1].format_version
     if schema is None:
         return None
     keys = {k.encode() for k in file_keys}
@@ -403,28 +424,21 @@ def _write_footer_files(
             {k: v for k, v in (schema.metadata or {}).items() if k not in keys}
         )
     tree_schema = schema
-    _replace(
-        base / "_common_metadata", lambda t: pq.write_metadata(tree_schema, t, version=version)
-    )
+    # An older format version would turn nanoseconds into microseconds.
+    _replace(base / "_common_metadata", lambda t: pq.write_metadata(tree_schema, t, version="2.6"))
     if first is None:
         (base / "_metadata").unlink(missing_ok=True)
         return schema
-    if keys & set(first[1].metadata or {}):
-        # A footer's key-value metadata cannot be edited: rebuilt from the
-        # Arrow schema, as xmatcher's own (polars) partitions round-trip.
-        _replace(
-            base / "_metadata",
-            lambda t: pq.write_metadata(
-                tree_schema, t, metadata_collector=footers, version=version
-            ),
-        )
-        return schema
     # The files' own footers, combined: their Parquet schema is kept as
-    # written (a schema converted back from Arrow may not match theirs). The
-    # first footer is read again so the one counted in ``parts`` is untouched.
-    combined = pq.read_metadata(first[0])
-    combined.set_file_path(first[0].relative_to(base).as_posix())
-    for footer in footers[1:]:
+    # written (a schema converted back from Arrow may not match theirs).
+    if keys & set(first[1].metadata or {}):
+        combined = _footer_without(first[0], keys)
+    else:
+        # Read again, so the footer counted in ``parts`` is untouched.
+        combined = pq.read_metadata(first[0])
+        combined.set_file_path(first[0].relative_to(base).as_posix())
+        footers = footers[1:]
+    for footer in footers:
         combined.append_row_groups(footer)
     _replace(base / "_metadata", combined.write_metadata_file)
     return schema

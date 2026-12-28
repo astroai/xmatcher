@@ -734,3 +734,54 @@ def test_partitions_that_differ_from_the_first_are_refused(
     assert not (tmp_path / "out.parquet").exists()
     if "new" in message:  # not asked for, not lost
         convert(tree, tmp_path / "out.parquet", columns=["ra", "mag"])
+
+
+def _fits(path: Path, *columns: tuple) -> Path:
+    from astropy.io import fits
+
+    table = [fits.Column(name=n, format=f, array=a, unit=u, dim=d) for n, f, a, u, d in columns]
+    fits.BinTableHDU.from_columns(table).writeto(path)
+    return path
+
+
+def test_units_are_kept_when_astropy_reads_the_table(tmp_path: Path) -> None:
+    """Without them a match reads errors in mas as arcsec."""
+    from xmatcher.io_utils import fits_units, parquet_units
+
+    bands = np.array([["g", "r"], ["i", "z"]])
+    path = _fits(
+        tmp_path / "t.fits",
+        ("ra", "D", [10.0, 20.0], "deg", None),
+        ("e_ra", "D", [100.0, 100.0], "mas", None),
+        ("bands", "6A", bands, None, "(3,2)"),
+    )
+    convert(path, tmp_path / "t.parquet")
+    assert fits_units(path) == parquet_units(tmp_path / "t.parquet") == {"ra": "deg", "e_ra": "mas"}
+
+
+def test_text_that_is_not_ascii_is_read_from_fits(tmp_path: Path) -> None:
+    names = ["S\u00e9rsic", "M31"]
+    frame = pl.DataFrame({"id": [1, 2], "name": names})
+    frame.write_parquet(tmp_path / "a.parquet")
+    convert(tmp_path / "a.parquet", tmp_path / "a.fits")
+    convert(tmp_path / "a.fits", tmp_path / "b.parquet")
+    assert pl.read_parquet(tmp_path / "b.parquet")["name"].to_list() == names
+    # Latin-1, which no FITS file should hold: the other rows are read.
+    latin = _fits(tmp_path / "l.fits", ("name", "3A", np.array([b"\xe9t\xe9", b"abc"]), None, None))
+    convert(latin, tmp_path / "l.parquet")
+    assert pl.read_parquet(tmp_path / "l.parquet")["name"].to_list() == ["\ufffdt\ufffd", "abc"]
+
+
+def test_a_skycoord_column_of_a_fits_table_is_read_as_its_positions(tmp_path: Path) -> None:
+    from astropy import units as u
+    from astropy.coordinates import SkyCoord
+    from astropy.time import Time
+
+    table = astropy.table.QTable({"id": [1, 2], "pm": [3.0, 4.0] * u.mas / u.yr})
+    table["pos"] = SkyCoord([10.0, 20.0] * u.deg, [1.0, 2.0] * u.deg)
+    table["obs"] = Time([2016.0, 2017.0], format="jyear")
+    table.write(tmp_path / "t.fits")
+    convert(tmp_path / "t.fits", tmp_path / "t.parquet")
+    got = pl.read_parquet(tmp_path / "t.parquet")
+    assert got["pos.ra"].to_list() == [10.0, 20.0] and got["pos.dec"].to_list() == [1.0, 2.0]
+    assert got["pm"].to_list() == [3.0, 4.0] and got["id"].to_list() == [1, 2]

@@ -574,6 +574,7 @@ class CatalogueResolver:
             path=path,
             _frame=lf,
             column_units=units or {},
+            cache_config=self.cache_config(),
             **_source_metadata(overrides),
         )
         if path is not None and io_utils.is_fits(path):
@@ -672,6 +673,10 @@ class CatalogueResolver:
             cache_config=self.cache_config(),
             **metadata,
         )
+        if access_method == "hats" and not is_remote_hats_uri(access_identifier):
+            tree = io_utils.resolve_local_hats_root(Path(str(access_identifier)))
+            src.column_units = io_utils.hats_units(tree)
+            use_units(src, metadata)
         raw_local = cfg.get("local_paths")
         if isinstance(raw_local, str):
             raw_local = [raw_local]
@@ -716,11 +721,16 @@ class CatalogueResolver:
                 ) from exc
             if epoch is not None:
                 declared["epoch"] = epoch
-        return CatalogueSource(
+        given = _source_metadata(overrides)
+        src = CatalogueSource(
             name=path.name,
             is_local=False,
             access_method="hats",
             access_identifier=str(path),
             path=path,
-            **(declared | _source_metadata(overrides)),
+            column_units=io_utils.hats_units(path),
+            cache_config=self.cache_config(),
+            **(declared | given),
         )
+        use_units(src, given)
+        return src

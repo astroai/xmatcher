@@ -1,7 +1,7 @@
 """CSV and TSV catalogues: one reader, and one schema, for every command.
 
 A column's type is the narrowest that holds every value in the file: integer,
-float, boolean, else string.  Types are inferred from the first
+float, boolean, else string; numbers may have a plus sign, or be ``Inf``.  Types are inferred from the first
 :data:`SAMPLE_ROWS` rows and checked against the whole file, which is read
 again to infer them when a later value does not fit or a column is blank
 throughout the sample.  A column of integers written with leading zeros
@@ -16,10 +16,11 @@ import csv
 import functools
 import gzip
 import io
+import re
 import zlib
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import polars as pl
 
@@ -43,11 +44,31 @@ def scan_csv(path: str | Path) -> pl.LazyFrame:
             return _padded(path)
         schema, blank, comment = _schema(str(path), status.st_size, status.st_mtime_ns)
     except (pl.exceptions.PolarsError, OSError) as exc:
-        raise InputError(f"Could not read {path}: {str(exc).strip().splitlines()[0]}") from exc
+        reason = _quote_problem(path) or str(exc).strip().splitlines()[0]
+        raise InputError(f"Could not read {path}: {reason}") from exc
     if comment:
         raise _comment_error(path)
     frame = pl.scan_csv(path, schema=schema, **_options(path))
     return frame.filter(~pl.all_horizontal(pl.all().is_null())) if blank else frame
+
+
+def _quote_problem(path: Path) -> str | None:
+    """What is wrong with the quotation marks of a file that cannot be read, if they are."""
+    mark = re.escape(_separator(path))
+    field = rf'(?:"(?:[^"]|"")*"|[^"{mark}]*)'
+    line_of_fields = re.compile(rf"{field}(?:{mark}{field})*")
+    try:
+        with _open_text(path) as lines:
+            for number, line in enumerate(lines, start=1):
+                text = line.rstrip("\r\n")
+                if '"' in text and not line_of_fields.fullmatch(text):
+                    return (
+                        f"line {number} has a quotation mark inside a field ({text[:60]}). A field "
+                        'that holds one is written in quotes, with the mark doubled: "5"" lens".'
+                    )
+    except (OSError, EOFError, zlib.error):
+        pass  # the file itself is damaged, as the first error says
+    return None
 
 
 def _comment_error(path: Path) -> InputError:
@@ -77,11 +98,15 @@ def _options(path: Path) -> dict[str, Any]:
     }
 
 
+def _open_text(path: Path) -> IO[str]:
+    opener = gzip.open if path.name.lower().endswith(".gz") else open
+    return opener(path, "rt", newline="", encoding="utf-8-sig", errors="replace")
+
+
 def _header(path: Path) -> list[str]:
     """The column names; a header that leaves them ambiguous is refused."""
-    opener = gzip.open if path.name.lower().endswith(".gz") else open
     try:
-        with opener(path, "rt", newline="", encoding="utf-8-sig", errors="replace") as handle:
+        with _open_text(path) as handle:
             names = next(csv.reader(handle, delimiter=_separator(path)), [])
     except (EOFError, zlib.error, gzip.BadGzipFile) as exc:
         raise InputError(f"Could not read {path}: {exc}") from exc
@@ -146,6 +171,7 @@ def _infer(source: Path | bytes, options: dict[str, Any]) -> tuple[pl.Schema, bo
         except pl.exceptions.ComputeError:
             trial = pl.Schema({**schema, column: pl.String()})
         schema = trial
+    schema = pl.Schema({**schema, **_signed(source, schema, options)})
     return pl.Schema({**schema, **_zero_padded(source, schema, options)}), *found
 
 
@@ -169,6 +195,43 @@ def _parse(source: Path | bytes, schema: pl.Schema, options: dict[str, Any]) -> 
     )
     blanks, comments = found.collect(engine="streaming").row(0)
     return bool(blanks), bool(comments)
+
+
+def _signed(
+    source: Path | bytes, schema: pl.Schema, options: dict[str, Any]
+) -> dict[str, pl.DataType]:
+    """The types of the number columns that polars takes for text: ``+2``, ``Inf``."""
+    text = [name for name, dtype in schema.items() if dtype == pl.String]
+    rows = _scan(source, options, schema=schema)
+    types: dict[str, pl.DataType] = {}
+    # The first rows rule out most columns of words, before the whole file is read.
+    for part in (rows.head(SAMPLE_ROWS), rows):
+        if not text:
+            return {}
+        number, marked = r"(?i)^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$", r"(?i)^(\+|[+-]?inf)"
+        columns = pl.col(text).str
+        found = pl.concat(
+            [
+                part.select(query)
+                for query in (
+                    (columns.contains(number) | columns.contains(r"(?i)^[+-]?inf(inity)?$")).all(),
+                    columns.contains(marked).any(),
+                    columns.contains(r"^[+-]?\d+$").all(),
+                )
+            ]
+        ).collect(engine="streaming")
+        types = {
+            name: pl.Int64() if whole else pl.Float64()
+            for name, (numeric, signed, whole) in found.to_dict(as_series=False).items()
+            if numeric and signed
+        }
+        text = list(types)
+    for name, dtype in list(types.items()):
+        try:
+            _parse(source, pl.Schema({**schema, name: dtype}), options)
+        except pl.exceptions.ComputeError:  # integers above the Int64 range stay exact
+            del types[name]
+    return types
 
 
 def _zero_padded(

@@ -6,7 +6,7 @@ automatically:
 | Package | Used for |
 |---|---|
 | [torchsky](https://github.com/astroai/torchsky) (>=0.7.0, with PyTorch) | Candidate search (exact declination-zone index), association statistics, epoch propagation, HEALPix |
-| [torchfits](https://github.com/astroai/torchfits) (>=1.3.3) | FITS table reading and streaming FITS output |
+| [torchfits](https://github.com/astroai/torchfits) (>=1.4.1) | FITS table reading and streaming FITS output |
 | Polars, PyArrow | In-memory and streamed tables, Parquet and HATS I/O |
 | Astropy, PyVO | Coordinate frames and units, TAP queries |
 | NumPy, SciPy, PyYAML | Numerics, spatial indexing and catalogue configuration |

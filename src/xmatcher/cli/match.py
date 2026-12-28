@@ -875,10 +875,16 @@ def run_summary(
     if args.output_file:
         frame = _output_frame(args.output_file)
     stats: dict[str, Any] = {"rows": None, "pairs": None, "matched_fraction": None}
-    if frame is not None:
+    # An id join, FoF bundles and N-way hypotheses have no separation; a column
+    # of that name there comes from the match that made an input.
+    if frame is None:
+        pass
+    elif args.id_join or op in ("fof_match", "nway_match"):
+        stats["rows"] = _output_rows(args.output_file) if args.output_file else result.height
+    else:
         try:
             qa = summarize_match(frame, radius_arcsec=args.radius_arcsec)
-        except InputError:  # no sep_arcsec: an id join, FoF bundles or N-way hypotheses
+        except InputError:  # three or more catalogues have one separation each
             stats["rows"] = _output_rows(args.output_file) if args.output_file else result.height
         else:
             stats.update(qa)
@@ -998,7 +1004,8 @@ def parse_args(
             parser.error(
                 f"--summary-json {args.summary_json} is not a file in a directory that exists"
             )
-        for what, name in (("-o", args.output_file), *(("the input", c) for c in args.catalogues)):
+        output = resolve_output_path(args.output_file)
+        for what, name in (("-o", output), *(("the input", c) for c in args.catalogues)):
             if name and Path(name).expanduser().resolve() == summary:
                 parser.error(f"--summary-json would replace {what} {name}")
     if args.summary_json == "-" and not (args.output_file or args.plan):

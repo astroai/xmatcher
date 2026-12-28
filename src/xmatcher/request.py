@@ -197,6 +197,11 @@ def check_match_params(
             params.get("partition_order", "auto"),
         )
         check_split_rows(params.get("hats_split_rows"), output_file, params.get("engine"))
+        if params.get("lr_magnitude_column_1"):
+            raise OptionError(
+                "lr_magnitude_column_1 has no effect: likelihood ratios weigh the magnitudes of the "
+                "other catalogues. lr_primary_magnitude_column names one of catalogue 1, for colours."
+            )
         return
     known = [
         *MATCH_OPTIONS,
@@ -405,9 +410,23 @@ class MatchRequest:
     ) -> MatchRequest:
         """Build a ``MatchRequest`` from keyword arguments.
 
-        Unknown keywords raise ``TypeError``, as for :meth:`CrossMatch.crossmatch`.
+        Unknown keywords raise ``TypeError``, as for :meth:`CrossMatch.crossmatch`,
+        and options of a run that a request does not hold (``cache_root``) an
+        :class:`~xmatcher.exceptions.OptionError`.
         """
-        check_match_params(params, method="MatchRequest.from_params", n_catalogues=2)
+        check_match_params(
+            params, method="MatchRequest.from_params", n_catalogues=2, output_file=output_file
+        )
+        held = {f.name for f in (*fields(MatchSpec), *fields(cls))}
+        lost = [
+            name
+            for name, (_, default) in MATCH_OPTIONS.items()
+            if name not in held and params.get(name, default) not in (None, default)
+        ]
+        if lost:
+            raise OptionError(
+                f"A MatchRequest does not hold {', '.join(lost)}: give it to CrossMatch.crossmatch."
+            )
         return cls._from_checked_params(cat1, cat2, output_file, **params)
 
     @classmethod

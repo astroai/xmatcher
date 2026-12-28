@@ -21,6 +21,7 @@ from .alignment import _EPOCH_PREFIX, _EPOCH_SIGMA, _validate_sigma, align_to_ep
 from .exceptions import CrossMatchError, InputError, OptionError
 from .matchers import (
     MatchSpec,
+    _require_declared_columns,
     _validate_coordinate_frames,
     match_columns,
     require_error_columns,
@@ -452,6 +453,7 @@ def _prepare_inputs(
 
     names1 = src1.lazy().collect_schema().names()
     names2 = src2.lazy().collect_schema().names()
+    _require_declared_columns(names1, names2, src1, src2, spec)
     lf1 = src1.lazy().select(_required_columns(names1, src1, req.side1, spec, side=0))
     lf2 = src2.lazy().select(_required_columns(names2, src2, req.side2, spec, side=1))
     _validate_coordinates(lf1, src1)

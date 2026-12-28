@@ -85,8 +85,9 @@ def _nway_catalog(catalogs, df: pl.DataFrame, src: CatalogueSource):
         rho = np.zeros(df.height, dtype=float)
     if not (np.isfinite(sigma_e).all() and np.isfinite(sigma_n).all() and np.isfinite(rho).all()):
         raise CrossMatchError(f"N-way catalogue '{src.name}' has non-finite positional errors")
-    # 1 micro-arcsecond keeps exact-position rows' covariances invertible.
-    floor_mas = 1e-3
+    # 1 micro-arcsecond keeps exact-position rows' covariances invertible, and
+    # so does a correlation just short of 1 (a rounded one is often 1).
+    floor_mas, largest_rho = 1e-3, 1.0 - 1e-9
     return catalogs.Catalog(
         lon=_ts_tensor(df[src.ra_column or "ra"].cast(pl.Float64).to_numpy()),
         lat=_ts_tensor(df[src.dec_column or "dec"].cast(pl.Float64).to_numpy()),
@@ -94,7 +95,7 @@ def _nway_catalog(catalogs, df: pl.DataFrame, src: CatalogueSource):
         astrometry=catalogs.Astrometry.from_errors(
             _ts_tensor(np.maximum(sigma_e * 1000.0, floor_mas)),
             _ts_tensor(np.maximum(sigma_n * 1000.0, floor_mas)),
-            _ts_tensor(np.clip(rho, -1.0, 1.0)),
+            _ts_tensor(np.clip(rho, -largest_rho, largest_rho)),
         ),
     )
 

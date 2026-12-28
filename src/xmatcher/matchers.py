@@ -86,9 +86,8 @@ from .results import (
     result_names,
 )
 from .scoring import (
-    _AUF_BACKGROUND_FACTOR,
-    _AUF_BACKGROUND_PAD_ARCSEC,
     _auf_score,
+    _background_radius_arcsec,
     _bayesian_qualify,
     _likelihood_ratio_scoring,
     _macauff_score,
@@ -628,6 +627,12 @@ def _local_basis(ra_deg: np.ndarray, dec_deg: np.ndarray) -> tuple[np.ndarray, n
     return east, north
 
 
+def _over_limit(seps: np.ndarray, limit: np.ndarray) -> np.ndarray:
+    """``seps`` over each pair's error limit: 0 for a coincident pair, also without errors."""
+    beyond = np.where(seps > 0.0, np.inf, 0.0)
+    return np.divide(seps, limit, out=beyond, where=limit > 0.0)
+
+
 def _skyellipse_d2(
     l_ra: np.ndarray,
     l_dec: np.ndarray,
@@ -779,7 +784,7 @@ def _skyerr_pair_filter(
     )
     if matches != "best" or left_idx.size == 0:
         return left_idx, right_idx, seps
-    scores = np.divide(seps, limit, out=np.full_like(seps, np.inf), where=limit > 0.0)
+    scores = _over_limit(seps, limit)
     return _best_per_primary(left_idx, right_idx, seps, scores)
 
 
@@ -1091,7 +1096,7 @@ def _unique_rank(
                 spec.max_normalized_offset * (lsig[left_idx] + rsig[right_idx]),
                 float(spec.radius_arcsec),
             )
-            return np.divide(seps, limit, out=np.full_like(seps, np.inf), where=limit > 0.0)
+            return _over_limit(seps, limit)
     if spec.match_method == "error-ellipse":
         cov_l = _pos_covariance(left, left_src)
         cov_r = _pos_covariance(right, right_src)
@@ -2053,10 +2058,7 @@ def _match_diagnostics(
     is_first[first] = True
     second_sep = np.where(is_first, runner[left_idx], nearest[left_idx])
     radius = float(spec.radius_arcsec)
-    outer = min(
-        max(_AUF_BACKGROUND_FACTOR * radius, radius + _AUF_BACKGROUND_PAD_ARCSEC),
-        _MAX_RADIUS_ARCSEC,
-    )
+    outer = _background_radius_arcsec(radius)
     primaries = np.unique(left_idx)
     l_ra = left[left_src.ra_column].cast(pl.Float64).to_numpy()[primaries]
     l_dec = left[left_src.dec_column].cast(pl.Float64).to_numpy()[primaries]
@@ -2077,6 +2079,11 @@ def _match_diagnostics(
         "shared_right_count": shared.astype(np.int64),
         "chance_match_prob": chance,
     }
+
+
+def _has_values(lf: pl.LazyFrame, column: str) -> bool:
+    query = lf.select(pl.col(column).is_not_null().any())
+    return bool(query.collect(engine="streaming").item())
 
 
 def id_join(
@@ -2110,6 +2117,14 @@ def id_join(
                 source=name,
             )
     left_type, right_type = left_schema[id_left], right_schema[id_right]
+    if left_type != right_type and not (left_type.is_integer() and right_type.is_integer()):
+        # A column without an ID (a table without rows) matches nothing, whatever its type.
+        if not _has_values(right_lf, id_right):
+            right_lf = right_lf.with_columns(pl.lit(None, left_type).alias(id_right))
+            right_type = left_type
+        elif not _has_values(left_lf, id_left):
+            left_lf = left_lf.with_columns(pl.lit(None, right_type).alias(id_left))
+            left_type = right_type
     if left_type != right_type:
         if not (left_type.is_integer() and right_type.is_integer()):
             raise InputError(

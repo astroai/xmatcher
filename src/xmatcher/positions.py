@@ -211,8 +211,8 @@ def _pos_covariance(
             sigma_sq_ra = sigma_sq_ra + drift_sq
             sigma_sq_dec = sigma_sq_dec + drift_sq
         if src.corr_column and src.corr_column in df.columns:
-            rho = df[src.corr_column].cast(pl.Float64).to_numpy(writable=True)
-            rho[missing] = 0.0  # the default error is that of a circle
+            # A new array: ``to_numpy(writable=True)`` can still be the caller's memory.
+            rho = np.where(missing, 0.0, df[src.corr_column].cast(pl.Float64).to_numpy())
             bad = ~np.isfinite(rho) | (np.abs(rho) > 1.0)
             if bad.any():
                 row = int(np.flatnonzero(bad)[0])
@@ -390,6 +390,24 @@ class _SkySearch:
         li, rj, sep = li[order], rj[order], sep[order]
         r_ra, r_dec = self._r_ra.numpy(), self._r_dec.numpy()
         return li, rj, _exact_zeros(sep, l_ra[li], l_dec[li], r_ra[rj], r_dec[rj])
+
+    def within_from_right(
+        self, l_ra: np.ndarray, l_dec: np.ndarray, radius_arcsec: float
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """:meth:`within`, with each separation measured from the right row.
+
+        The last digits of an arc depend on the point it is measured from, so
+        a pair at the radius can be within it from one of its rows only.
+        """
+        li, rj, sep = self.within(l_ra, l_dec, radius_arcsec * (1.0 + 1e-9) + 1e-9)
+        if not li.size:
+            return li, rj, sep
+        rows, left = np.unique(rj), np.unique(li)
+        a, b, sep = _SkySearch(l_ra[left], l_dec[left]).within(
+            self._r_ra.numpy()[rows], self._r_dec.numpy()[rows], radius_arcsec
+        )
+        order = np.lexsort((a, b))
+        return left[b[order]], rows[a[order]], sep[order]
 
     def count(self, l_ra: np.ndarray, l_dec: np.ndarray, radius_arcsec: float) -> np.ndarray:
         """Number of right rows within ``radius_arcsec`` of each left row."""

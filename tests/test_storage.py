@@ -157,6 +157,7 @@ def test_rel_symlink_cannot_escape_local_storage_root(tmp_path: Path) -> None:
     store = LocalStorage(tmp_path / "cache")
     outside = tmp_path / "outside"
     outside.mkdir()
+    store.root.mkdir()
     (store.root / "escape").symlink_to(outside, target_is_directory=True)
     payload = tmp_path / "payload.dat"
     payload.write_bytes(b"must stay inside")
@@ -190,7 +191,7 @@ def test_assert_headroom_uses_binary_gibibytes(tmp_path: Path, monkeypatch) -> N
 def test_rm_unlinks_internal_symlinks_without_removing_their_targets(tmp_path: Path) -> None:
     store = LocalStorage(tmp_path / "cache")
     target = store.root / "target"
-    target.mkdir()
+    target.mkdir(parents=True)
     alias = store.root / "alias"
     alias.symlink_to(target, target_is_directory=True)
     dangling = store.root / "dangling"
@@ -697,3 +698,24 @@ def test_vospace_footer_read_refuses_a_server_that_ignores_the_range(tmp_path: P
     )
     with pytest.raises(OSError, match="ignored the byte range"):
         store.parquet_row_count("f.parquet")
+
+
+def test_opening_a_storage_makes_no_folder(tmp_path: Path) -> None:
+    """A replica on a disk that is not mounted cannot be made, and must not be."""
+    store = open_storage(str(tmp_path / "gone" / "cache"))
+    assert not store.exists("x") and store.list("") == []
+    assert not (tmp_path / "gone").exists()
+    store.write_parquet(pl.DataFrame({"a": [1]}), "x/a.parquet")
+    assert store.exists("x/a.parquet")
+
+
+def test_a_partition_directory_is_read_without_its_hidden_files(tmp_path: Path) -> None:
+    """macOS leaves a ``._name`` beside each file it copies to a foreign disk."""
+    part = tmp_path / "Npix=3"
+    part.mkdir()
+    for i in range(2):
+        pl.DataFrame({"a": [i]}).write_parquet(part / f"{i}.parquet")
+    (part / "._0.parquet").write_bytes(b"resource fork")
+    store = LocalStorage(tmp_path)
+    assert store.read_parquet("Npix=3", columns=["a"])["a"].to_list() == [0, 1]
+    assert store.parquet_schema("Npix=3") == {"a": pl.Int64}

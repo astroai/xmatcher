@@ -58,19 +58,22 @@ flowchart LR
 How values are read, the same in a match and in `xmatcher convert`:
 
 - **CSV and TSV**: a column's type is the narrowest that holds every value of
-  the file. Integers written with leading zeros (`00123`) are identifiers and
+  the file, with or without plus signs. Integers written with leading zeros (`00123`) are identifiers and
   stay strings. In a file written with spaces after its separators, column
   names included (`id, ra, dec`), the spaces around the names and values are
   ignored; under a plain header they are part of the values. Comment lines that
   start with `#` are refused, above the header and below it: remove them first.
 - **FITS**: an undefined logical value is null, not false.
-- **Units**: a FITS table, an astropy table and a Parquet file converted from
-  one declare the units of their columns. Positional errors are read in the
+- **Units**: a FITS table, an astropy table, and a Parquet file or HATS tree
+  converted from one declare the units of their columns (the output of a match
+  declares none: name its `pos_err_units` to match it again). Positional errors are read in the
   declared unit; a different `pos_err_units` wins, with a warning. Positions not
   in degrees, proper motions not in mas/yr, parallaxes not in mas and radial
-  velocities not in km/s are refused.
-- **HATS output**: right ascensions are written in [0, 360), and the
-  `_healpix_29` index is computed from the positions of the tree itself.
+  velocities not in km/s are refused. A unit that astropy does not know (`MAS`)
+  is reported, and the column read in the unit a match expects.
+- **HATS output**: right ascensions are written in [0, 360). A `_healpix_29`
+  index column, which `convert` and a bounded-memory match add, is computed from
+  the positions of the tree itself.
 
 A remote HATS tree (HTTP(S), `vos:`, `s3://`, `hf://`) is matched from its
 local mirror: run `xmatcher sync` first
@@ -212,7 +215,11 @@ silently short table: narrow the region, or mirror the table with
 `xmatcher sync`, which pages through it.
 
 The cones around the local sources reach `radius_arcsec` beyond them, which
-also bounds `scaled-positional-errors` and `error-ellipse` pairs. With
+also bounds `scaled-positional-errors` and `error-ellipse` pairs. A score that
+compares the candidates with the field around them reads more of it: `auf`,
+`macauff` and `--diagnostics` reach the outer edge of the annulus where they
+count background sources, `ml` and `xgb` twice the radius, and scores that use
+magnitudes or a likelihood ratio 7.2′ beyond the radius. With
 `target_epoch` or `pairwise_epochs` they reach further, by how far a row can
 move over the epochs compared: 10.4″/yr (Barnard's star, the largest known
 proper motion) times the span between the target epoch and each catalogue's
@@ -223,7 +230,11 @@ catalogue that dates each row (`epoch_column`) is taken to be at its declared
 `epoch`, and the downloaded rows are checked: rows at other dates are an error,
 since the region may then miss some.
 
-An explicit cone (`cone_ra_deg`, `cone_dec_deg` and `cone_radius_deg`) is
+An explicit cone (`cone_ra_deg`, `cone_dec_deg` and `cone_radius_deg`) replaces
+these regions. When catalogue 1 is remote too, the cone selects its sources, and
+the other remote catalogues are read as far beyond it as the match reaches, so
+that a source at the edge keeps its counterpart; joins that keep the unmatched
+rows of catalogue 2 read every catalogue over the cone itself. A cone is
 required when:
 
 - both inputs are remote and the server-side join does not apply (there is no
@@ -1293,7 +1304,7 @@ catalogues are aggregated over the bundle's members from that catalogue:
 
 - float columns: mean, ignoring NaN;
 - the catalogue's RA/Dec pair: unit-vector mean, so bundles across RA=0/360
-  and near the poles stay where they are;
+  and near the poles stay where they are; a single member keeps its values;
 - every other column (integer IDs such as a Gaia `source_id`, strings,
   booleans): the first member's value, with its original dtype.
 

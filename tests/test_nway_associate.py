@@ -416,3 +416,23 @@ def test_lr_with_three_catalogues_aligns_at_a_target_epoch():
     aligned = cm.crossmatch_multi(frames, target_epoch=2016.0, **common)
     assert plain is not None and aligned is not None
     assert aligned.sort("id").equals(plain.sort("id"))
+
+
+@pytest.mark.parametrize("rho", [1.0, -1.0])
+def test_a_correlation_of_one_is_accepted_as_by_error_ellipse(rho):
+    """A rounded correlation stopped the whole association with an error of torchsky."""
+    first = pl.DataFrame(
+        {"id": [1, 2], "ra": [10.0, 10.01], "dec": 5.0, "err": 0.1, "rho": [rho, 0.2]}
+    )
+    second = first.with_columns(rho=pl.lit(0.1))
+    options = {
+        f"{name}_{i}": column
+        for i in (1, 2)
+        for name, column in (
+            ("ra_err_column", "err"),
+            ("dec_err_column", "err"),
+            ("corr_column", "rho"),
+        )
+    }
+    out = CrossMatch().nway_match([first, second], radius_arcsec=2.0, **options)
+    assert out.sort("id")["id_2"].to_list() == [1, 2]

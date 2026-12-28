@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from .exceptions import InputError, ReadOnlyRootError
-from .storage import default_cache_root
+from .storage import cache_root_path, default_cache_root
 
 logger = logging.getLogger(__name__)
 
@@ -36,10 +36,10 @@ _CACHE_VERSION = 1
 _READABLE_SCHEMES = ("http://", "https://", "vos:", "s3://", "hf://")
 
 
-def cache_file(cache_root: str | Path | None = None) -> Path:
-    """Return the JSON snapshot path for the HATS registry."""
-    root = Path(cache_root or default_cache_root()).expanduser()
-    return root / "registry" / "hats_registry.json"
+def cache_file(cache_root: str | Path | None = None) -> Path | None:
+    """The JSON snapshot path for the HATS registry; a ``vos:`` cache root has none."""
+    root = cache_root_path(cache_root or default_cache_root())
+    return None if root.startswith("vos:") else Path(root) / "registry" / "hats_registry.json"
 
 
 def _valid_record(record: object) -> bool:
@@ -51,13 +51,15 @@ def _valid_record(record: object) -> bool:
     )
 
 
-def _read_cache(path: Path) -> dict[str, Any] | None:
+def _read_cache(path: Path | None) -> dict[str, Any] | None:
     """The snapshot at ``path``, or ``None`` when it is missing or invalid.
 
     An invalid snapshot (a ``fetched_at`` that is not a finite number, or a
     record without a string ``url``) is discarded, as if absent, so it is
     refreshed rather than failing every lookup.
     """
+    if path is None:
+        return None
     try:
         snapshot = json.loads(path.read_text())
     except (OSError, ValueError):
@@ -167,7 +169,8 @@ def hats_catalogues(
             records = cached["records"]
         else:
             try:
-                _write_cache(path, records)
+                if path is not None:
+                    _write_cache(path, records)
             except (OSError, ReadOnlyRootError) as exc:
                 # A read-only cache root (shared /arc mounts, containers, a
                 # community root) must not make name resolution fail: the

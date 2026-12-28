@@ -527,3 +527,30 @@ def test_overwrite_replaces_a_link_and_keeps_the_tree_it_points_to(
 
 def _columns(tree: Path) -> list[str]:
     return list(pl.read_parquet_schema(next(tree.glob("dataset/Norder=*/Dir=*/Npix=*.parquet"))))
+
+
+def test_a_local_tree_is_projected_whatever_the_space_of_the_cache_disk(
+    wide_hats: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """Nothing is written to the cache, and the command has no option for its floor."""
+
+    class Usage:
+        free = 5 * 1024**3
+
+    monkeypatch.delenv("XMATCHER_MIN_FREE_GIB", raising=False)
+    monkeypatch.setattr("xmatcher.storage.shutil.disk_usage", lambda _path: Usage())
+    assert project_hats(wide_hats, tmp_path / "narrow", ["id", "ra", "dec"])["rows"] == 3
+
+
+def test_the_hidden_files_of_a_partition_directory_are_not_data(
+    wide_hats: Path, tmp_path: Path
+) -> None:
+    for file in list((wide_hats / "dataset").glob("Norder=*/*/*.parquet")):
+        content = file.read_bytes()
+        file.unlink()
+        folder = file.with_suffix("")
+        folder.mkdir()
+        (folder / "part0.parquet").write_bytes(content)
+        (folder / "._part0.parquet").write_bytes(b"resource fork")
+    out = project_hats(wide_hats, tmp_path / "narrow", ["id", "ra", "dec"])
+    assert out["rows"] == 3

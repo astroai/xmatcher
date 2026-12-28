@@ -111,6 +111,26 @@ def test_macauff_extreme_magnitude_mismatch_is_penalised():
     assert prob[-2] < 1e-6
 
 
+def test_macauff_reads_magnitudes_in_a_field_without_background_sources():
+    # No unrelated source near any primary: auf_prob was exactly 1, whose
+    # infinite log odds no magnitude difference could lower.
+    left, right = _field(200, 2.0, 0.2, seed=4)
+    right = right.with_columns(
+        pl.when(pl.col("rid") < 5).then(pl.col("mag") + 6.0).otherwise(pl.col("mag"))
+    )
+    out = _match(
+        left,
+        right,
+        radius_arcsec=2.0,
+        match_method="macauff",
+        matches="all",
+        macauff_magnitude_columns=["mag"],
+    ).filter(pl.col("id") == pl.col("rid"))
+    assert out.height == 200
+    assert out.filter(pl.col("rid") < 5)["macauff_prob"].max() < 1e-6
+    assert out.filter(pl.col("rid") >= 5)["macauff_prob"].min() > 0.99
+
+
 def test_phot_log_ratio_is_finite_for_extreme_differences_and_zero_when_missing():
     population = np.random.default_rng(0).uniform(14.0, 22.0, 500)
     left = pl.DataFrame({"mag": np.r_[[15.0, 15.0, np.nan, 15.0], population]})

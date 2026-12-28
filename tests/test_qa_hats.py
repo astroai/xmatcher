@@ -698,11 +698,73 @@ def test_reference_columns_are_not_taken_for_magnitudes():
     from xmatcher.hats_qa import QAConfig, _select_phot_and_err_cols
 
     numeric = ["j_m", "j_m_ext", "Gmag", "Vmag1", "phot_g_mean_mag", "r_Mass"]
-    text = ["r_Mg1", "r_Mn1", "r_Mo1", "h_merge", "Hmag"]
-    schema = pa.schema([(n, pa.float32()) for n in numeric] + [(n, pa.string()) for n in text])
-    phot, _, str_phot = _select_phot_and_err_cols(QAConfig(hats_path=Path("x")), schema)
+    # VizieR's e_ is an error: its values are checked as errors, not as magnitudes.
+    errors = ["e_gmag", "e_Jmag", "rmag_err", "flux_ivar_g"]
+    schema = pa.schema([(n, pa.float32()) for n in (*numeric, *errors, "e_RA_ICRS")])
+    phot, err = _select_phot_and_err_cols(QAConfig(hats_path=Path("x")), schema)
     assert phot == ["j_m", "j_m_ext", "Gmag", "Vmag1", "phot_g_mean_mag"]
-    assert str_phot == ["Hmag"]
+    assert err == errors
+
+
+def test_text_named_after_a_magnitude_is_photometry_only_when_it_holds_decimals(tmp_path: Path):
+    n = 40
+    flags = {"l_Vmag": "<", "q_Vmag": "A", "r_Vmag": "12", "mag_ref": "2003yCat.2246", "f_Vmag": ""}
+    text = {name: [None, *[value] * (n - 1)] for name, value in flags.items()}
+    good = _write_hats_v1(tmp_path / "good", _spread_frame(n, **text), threshold=100)
+    report = qa_hats(good, tmp_path / "qa0")
+    assert report["layers"]["layer1_structure"]["string_phot_columns"] == []
+    assert report["overall_verdict"] == "PASS"
+    stored = {"Hmag": ["", *["18.12"] * (n - 1)], "MAG_AUTO": ["[18.1, 99.0]"] * n}
+    bad = _write_hats_v1(tmp_path / "bad", _spread_frame(n, **text, **stored), threshold=100)
+    layers = qa_hats(bad, tmp_path / "qa1")["layers"]
+    found = [c["column"] for c in layers["layer1_structure"]["string_phot_columns"]]
+    assert found == layers["layer5_photometry"]["string_phot_columns"] == ["Hmag", "MAG_AUTO"]
+
+
+@pytest.mark.parametrize("dtype", [pl.Float32, pl.Float64])
+def test_placeholders_are_found_in_single_precision_too(tmp_path: Path, dtype) -> None:
+    """99.9 and 999.9 are other numbers in a Float32 column, as magnitudes mostly are."""
+    n = 60
+    column = pl.Series([99.9, 999.9, -999.0, *[0.05] * (n - 3)], dtype=dtype)
+    mag = pl.Series([99.9, 999.9, -999.0, *[18.0] * (n - 3)], dtype=dtype)
+    frame = _spread_frame(n, ra_error=column, dec_error=column, gmag=mag)
+    layers = qa_hats(_write_hats_v1(tmp_path / "t", frame), tmp_path / "qa")["layers"]
+    bands = layers["layer5_photometry"]["photometry"]
+    assert bands["gmag"]["sentinels"] == {"99.9": 1, "999.9": 1, "-999": 1}
+    errors = layers["layer4_astrometry"]["positional_errors"]
+    assert {c: e["placeholders"] for c, e in errors.items()} == {"ra_error": 3, "dec_error": 3}
+
+
+@pytest.mark.parametrize("epoch", ["J20160", "57388.0"])
+def test_an_impossible_declared_epoch_fails(tmp_path: Path, epoch) -> None:
+    """A match on such a tree is refused; the check passed it."""
+    tree = _write_hats_v1(tmp_path / "t", _spread_frame(40), epoch=epoch)
+    layer = qa_hats(tree, tmp_path / "qa")["layers"]["layer4_astrometry"]
+    assert layer["verdict"] == "FAIL"
+    assert layer["issues"] == [
+        f"hats_coordinate_epoch is {float(epoch.lstrip('J')):g}, outside [1900, 2100]: it is not used"
+    ]
+
+
+def test_an_epoch_column_without_values_is_reported(tmp_path: Path) -> None:
+    frame = _spread_frame(40, obs=pl.Series([None] * 40, dtype=pl.Float64))
+    report = qa_hats(_write_hats_v1(tmp_path / "t", frame), tmp_path / "qa", epoch_column="obs")
+    assert report["layers"]["layer4_astrometry"]["warnings"] == [
+        "Epoch column 'obs' holds no epoch"
+    ]
+
+
+def test_properties_that_hats_reads_must_fit_the_files(tmp_path: Path) -> None:
+    """The suffix of the partitions and the default columns: hats cannot open them otherwise."""
+    tree = _write_hats_v1(tmp_path / "t", _spread_frame(40))
+    properties = tree / "hats.properties"
+    text = properties.read_text()
+    assert "hats_npix_suffix=.parquet" in text
+    text = text.replace("hats_npix_suffix=.parquet", "hats_npix_suffix=/")
+    properties.write_text(text + "hats_cols_default=ra dec parallax\n")
+    issues = qa_hats(tree, tmp_path / "qa")["layers"]["layer1_structure"]["issues"]
+    assert "hats_cols_default names columns not in the files: parallax" in issues
+    assert any(issue.startswith("hats_npix_suffix='/', but") for issue in issues), issues
 
 
 # --------------------------------------------------------------------------- #

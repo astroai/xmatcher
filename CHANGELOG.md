@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.8.1] — 2026-12-27
+
+The [release note](docs/archive/release-0.8.1.md) lists the results to compute again.
+
 ### Breaking
 
 - An unknown setting in `xmatcher.yaml` is an error that names the file and the closest
@@ -16,12 +20,97 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - So is a value of the wrong kind (`epoch: J2016`, `also_at: gaia_esa` for a list), and
   an unknown `pos_err_units`. They failed much later, or were misread.
 
+### Changed
+
+- `torchfits >= 1.4.1` is required: earlier versions drop the characters of a FITS string
+  that are not ASCII.
+
 ### Added
 
 - [Configuration file](docs/configuration.md): every setting of `xmatcher.yaml`.
 
 ### Fixed
 
+- Scores that measure the background around each source were wrong for a remote catalogue
+  matched to scattered targets: only the match radius around each target was downloaded, so
+  the field looked empty and chance pairs scored as counterparts. This concerns
+  `chance_match_prob`, `auf_prob`, `macauff_prob`, `ml_score`, `xgb_score`, `reliability`,
+  `p_match` with `prior_columns`, and the scores of `nway_match`. The download now covers
+  the field each score reads.
+- A HATS tree lost the units its columns declare: positional errors in mas were read as
+  arcsec and proper motions in arcsec/yr as mas/yr, where the FITS file it was converted
+  from matched correctly or was refused. `export-hats`, `project-hats` and `adopt` keep them
+  too, and `convert` keeps those of the FITS tables that Astropy reads (mask columns, arrays
+  of strings).
+- Two remote catalogues matched over a cone (`cone_radius_deg`) were cut at the same circle:
+  a source at its edge lost a counterpart just outside, and counted as unmatched.
+- A local catalogue with right ascensions from -180 to 180 could not be matched to a remote
+  one (`RA values outside [0, 360]`); between local catalogues it always could.
+- `union_match` with `engine="ray-union"` lost sources, and listed others twice, where a pair
+  lies exactly at the radius, as many do between positions rounded to 0.1 arcsec. The two
+  partitions of such a pair could judge it differently.
+- A column that some partitions of a HATS tree lack was filled from the other catalogue: where
+  a partition of catalogue 1 had no `mag`, its rows got the `mag` of catalogue 2. The Ray
+  engines dropped a column that the first partition lacks, and failed at the end where the
+  number types of the partitions differ.
+- `epoch_candidates` lost most candidates of a RING-ordered tree.
+- HATS inputs ignored the STILTS settings of `CrossMatch`.
+- The Ray engines and `project-hats` refused trees that other matches read: a partition listed
+  with no rows and no file, a stray `Npix=0.parquet.bak`, hidden files.
+- `ray-anchor` failed after the match on decimal and nanosecond columns, and the
+  `_common_metadata` of every tree gave nanosecond times as microseconds.
+- A misspelt `pm_prior_magnitude_column` was ignored in a bounded-memory match.
+- `union_match` set the position correlation of rows without a measured error to 0, in the
+  result and in the caller's own table.
+- `scaled-positional-errors` ranked a counterpart at the same position last when neither source
+  has a positional error (0): the best match was one further away.
+- `match_method="macauff"` ignored the magnitudes where no unrelated source lies near any
+  primary: `auf_prob` was exactly 1, and a pair 6 magnitudes apart kept a probability of 1.
+- `fof_match` cut the mean position of a group to whole degrees where a catalogue holds
+  integer coordinates, and rewrote the right ascension of a single member (-10 as 350).
+- `nway_match` stopped with an error of torchsky on a position correlation of exactly 1 or
+  -1, which `error-ellipse` accepts.
+- `qa-hats` missed the placeholders 99.9 and 999.9 in single-precision columns, as
+  magnitudes mostly are; took VizieR's `e_gmag` for a magnitude, not an error; and passed a
+  `hats_coordinate_epoch` no match accepts (`J20160`), default columns that do not exist, a
+  wrong `hats_npix_suffix`, and an `--epoch-column` without values.
+- `qa-hats` failed good trees with text columns named after a magnitude (VizieR's `l_Vmag`,
+  `q_Vmag`, `r_Vmag`): text counts as photometry when it reads as decimal numbers.
+- `qa-match` gave a wrong `matched_fraction` for `--union` and for `--keep-rows all-sources`
+  written as `.hats`, and exit status 1 with a traceback, not 2, for a file whose rows
+  cannot be read.
+- `construct_association_components` did not expand `~`.
+- `--summary-json` of an ID join, `--fof` or `--nway` reported, and judged, the separations
+  of an earlier match when an input holds a `sep_arcsec` column. With `XMATCHER_OUTPUT_ROOT`
+  set it could replace the output of the match itself.
+- `--plan` refused `--hats-split-rows` for a `.hats` output, and did not name the
+  `_healpix_29` column of a bounded-memory one.
+- Options without an effect are errors: `--lr-magnitude-column-1`, and those that
+  `MatchRequest.from_params` accepted and dropped (`cache_root`, `retries`, ...).
+- A declared unit that astropy does not know (`MAS`, `radians`) is reported. It was ignored.
+- CSV columns with plus signs on whole numbers (`+1.5, +2`) or with `Inf` were read as text.
+- A CSV file with a quotation mark inside a field (`5" lens`) is refused with its line number;
+  the error said only `CSV malformed`.
+- An ID join with a table without rows failed on the type of its empty ID column.
+- A `.hats` output that keeps unmatched rows is refused before the match, not after it, when
+  some have no position.
+- `XMATCHER_COMMUNITY_INDEX_TTL` with a value that is not a number is an error. The default was
+  used.
+- A CSV output whose first column is named `#...` is refused: no reader takes it.
+- `adopt` removed the comments of `xmatcher.yaml`, and replaced a link to it with a copy.
+- `engine="ray"` failed on pandas, astropy and other in-memory tables with a `.hats` output.
+- FITS strings that are not ASCII (`Sérsic`), which `convert` and `match` write, could not be
+  read, or lost those characters. A FITS table with an astropy `SkyCoord` or `Time` column
+  could not be read either.
+- `project-hats`, `sync_catalogue` and `ensure_mirrored` ignored `root` and `community_roots`
+  of the `cache:` block of `xmatcher.yaml`, and a community root written with `~` or a
+  variable was never searched.
+- A replica root that cannot be reached (a disk that is not mounted) stopped the match of
+  any catalogue without a mirror.
+- `project-hats` of a local tree was refused when the cache disk, which it does not use, had
+  less than 10 GiB free, and stopped at a hidden `._*.parquet` file (macOS) in a partition.
+- `sync --output-dir '$DATA/x'` made a folder named `$DATA`, and a `vos:` cache root one
+  named `vos:`.
 - `cache.rate_limit_rps: 0`, no limit, was taken for the default of 1 by a match that
   mirrors catalogues first. `xmatcher sync` was right.
 - The `java_opts` and `tmpdir` of STILTS were ignored unless its command was `java`: with
@@ -218,8 +307,8 @@ Matching:
 - The probabilities of `likelihood-ratio` and of the N-way association are exact
   where sources compete for the same counterparts. They were off by up to 0.4
   in a crowded field of two catalogues, and by more with four.
-- A pair exactly `radius_arcsec` apart is always found. About half of such pairs
-  were lost to rounding.
+- A pair whose computed separation equals `radius_arcsec` is always found. About half of such
+  pairs were lost to rounding.
 - A result matched again, or a chain, kept the separation and scores of an
   earlier step on rows without a new counterpart.
 - STILTS with positional errors lost the unmatched rows of an outer join, and

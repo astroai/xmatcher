@@ -2090,10 +2090,11 @@ def construct_association_components(
             )
 
     isolated = _additional_members(additional_members, manifest.provenance.input_release_ids)
+    release = Path(association_release_directory).expanduser()
 
     def edges() -> Iterator[tuple[str, str]]:
         # one validating pass: the generator raises at EOF on checksum/count errors
-        for record in _validated_release_records(Path(association_release_directory), manifest):
+        for record in _validated_release_records(release, manifest):
             if record.decision in decisions:
                 yield record.source_id, record.candidate_id
 

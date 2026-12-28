@@ -13,6 +13,8 @@ a row's ``_healpix_29`` and its ``Npix`` always agree.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import numpy as np
 from numpy.typing import ArrayLike
 
@@ -45,6 +47,19 @@ def healpix29(ra_deg: ArrayLike, dec_deg: ArrayLike, *, label: str = "coordinate
     return np.asarray(cells, dtype=np.int64)
 
 
+def ring_to_nested(orders: Sequence[int], pixels: Sequence[int]) -> list[int]:
+    """The NESTED numbers of RING ``pixels``, each at its own order."""
+    import cdshealpix  # noqa: PLC0415
+
+    ring = np.asarray(pixels, dtype=np.uint64)
+    at = np.asarray(orders, dtype=np.int64)
+    nested = np.empty(len(ring), dtype=np.int64)
+    for order in np.unique(at):
+        here = at == order
+        nested[here] = cdshealpix.from_ring(ring[here], int(order))
+    return [int(pix) for pix in nested]
+
+
 def wrapped_ra(ra_deg: np.ndarray) -> np.ndarray:
     """Right ascensions in [0, 360), as HATS stores them; those already there are unchanged."""
     outside = (ra_deg < 0.0) | (ra_deg >= 360.0)
@@ -64,4 +79,4 @@ def healpix(
     return healpix29(ra_deg, dec_deg, label=label) >> (2 * (ORDER29 - int(order)))
 
 
-__all__ = ["HEALPIX29", "ORDER29", "healpix", "healpix29", "wrapped_ra"]
+__all__ = ["HEALPIX29", "ORDER29", "healpix", "healpix29", "ring_to_nested", "wrapped_ra"]

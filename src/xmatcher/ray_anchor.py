@@ -294,8 +294,8 @@ def _build_catalogue_plan(
     (the names already taken in the master row) and added to it."""
     root, rel = _catalogue_root(src, cache_root)
     storage = open_storage(root)
-    parts = _list_partitions(rel, storage)
     props = _read_hats_properties(storage, rel)
+    parts, strays = _list_partitions(rel, storage, props)
     if is_anchor and not parts:
         raise CrossMatchError(
             f"catalogue '{src.name}' has no HATS partitions under {root!r}/{rel!r}; the anchor "
@@ -303,8 +303,12 @@ def _build_catalogue_plan(
         )
     # The anchor defines the master's rows: its footers are all read by the
     # planner anyway, so check them against hats_nrows too.  Survey footers
-    # are read lazily, for the partitions a plan selects.
-    _validate_partition_inventory(rel, storage, parts, props, source=src.name, count_rows=is_anchor)
+    # are read lazily, for the partitions a plan selects, unless the survey
+    # does not declare its schema.
+    schema = _tree_schema(storage, rel, parts, declared=not is_anchor)
+    _validate_partition_inventory(
+        rel, storage, parts, props, source=src.name, strays=strays, count_rows=is_anchor
+    )
     ordering = next((v for k, v in props.items() if k.lower() == "hats_ordering"), "")
     if ordering.upper() == "RING":
         _ring_to_nested(parts)
@@ -312,10 +316,9 @@ def _build_catalogue_plan(
     # Row estimates (one footer read each) are made lazily for the partitions a
     # plan actually selects, not for every partition of every input.
 
-    schema_rel, schema = _tree_schema(storage, rel, parts)
     if not schema:
         raise CrossMatchError(
-            f"cannot read the HATS schema of catalogue '{src.name}' ({root!r}/{schema_rel!r})"
+            f"cannot read the HATS schema of catalogue '{src.name}' ({root!r}/{rel!r})"
         )
 
     # Explicit `hats:<url>` sources carry no column metadata.  Infer the
@@ -690,14 +693,12 @@ def _read_frame(
             {name: pl.Series(name, [], dtype=dtype) for name, dtype in cat.dtypes.items()}
         )
     storage = open_storage(cat.root)
+    names = dict(zip(cat.cols, cat.final_cols, strict=True))
+    schema = {orig: cat.dtypes[final] for orig, final in names.items()}
 
     def read_one(index: int) -> tuple[int, pl.DataFrame, int]:
         part = cat.partitions[index]
-        if isinstance(storage, LocalStorage):
-            frame = pl.read_parquet(Path(storage.root) / part.rel, columns=cat.cols, glob=False)
-        else:
-            frame = storage.read_parquet(part.rel, columns=cat.cols)
-        frame = frame.rename(dict(zip(cat.cols, cat.final_cols, strict=True)))
+        frame = storage.read_partition(part.rel, schema).rename(names)
         bad = 0
         if invalid is not None and frame.height:
             ok = _valid_coords(frame, cat.ra, cat.dec)
@@ -722,7 +723,7 @@ def _read_frame(
     # partition index of each concatenated row, run-length encoded
     owners = ([index for index, _, _ in results], [frame.height for frame in frames])
     del results
-    frame = pl.concat(frames, how="diagonal_relaxed")
+    frame = pl.concat(frames)
     del frames
     if stats is not None:
         stats.update(rows=int(frame.height), read_s=round(time.perf_counter() - started, 3))

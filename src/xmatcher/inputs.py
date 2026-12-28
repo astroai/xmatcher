@@ -164,6 +164,21 @@ def _unit(text: str | None) -> Any:
         return None
 
 
+def _declared_unit(src: CatalogueSource, name: str, read_in: str) -> Any:
+    """The unit column ``name`` declares; one that astropy cannot read is reported."""
+    text = src.column_units.get(name)
+    unit = _unit(text)
+    if text and unit is None:
+        logger.warning(
+            "Column %r of '%s' declares the unit %r, which is not a known one: it is read in %s.",
+            name,
+            src.name,
+            text,
+            read_in,
+        )
+    return unit
+
+
 def use_units(src: CatalogueSource, given: Collection[str]) -> None:
     """Read the positional errors of ``src`` in the unit its columns declare.
 
@@ -173,7 +188,9 @@ def use_units(src: CatalogueSource, given: Collection[str]) -> None:
     from .sources import _POSITION_ERROR_UNIT_TO_ARCSEC  # noqa: PLC0415 - it imports this module
 
     names = [name for name in (src.ra_err_column, src.dec_err_column) if name]
-    declared = {name: unit for name in names if (unit := _unit(src.column_units.get(name)))}
+    declared = {
+        name: unit for name in names if (unit := _declared_unit(src, name, src.pos_err_units))
+    }
     if not declared:
         return
     known = {_unit(name): name for name in _POSITION_ERROR_UNIT_TO_ARCSEC}
@@ -209,7 +226,7 @@ def check_units(src: CatalogueSource) -> None:
         ("km / s", (src.radial_velocity_column,)),
     ):
         for name in columns:
-            declared = _unit(src.column_units.get(name)) if name else None
+            declared = _declared_unit(src, name, unit_read) if name else None
             if declared is not None and declared != _unit(unit_read):
                 raise InputError(
                     f"Column {name!r} of '{src.name}' is in {declared}; xmatcher reads it in "

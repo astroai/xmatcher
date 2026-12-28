@@ -874,6 +874,127 @@ def test_sparse_local_targets_download_cones_and_match_once_each(cm, monkeypatch
     assert (out["my_id"] == out["SOURCE_ID"]).all()
 
 
+def _serve(monkeypatch, tables):
+    """Archives ``{name: rows}`` that answer cone queries, and the cones asked for."""
+    import xmatcher.remote_tap as rt
+
+    cones = []
+
+    def fake_download(src, *, ra, dec, radius_deg, **kwargs):
+        cones.append((src.name, ra, dec, radius_deg))
+        rows = tables[src.name]
+        sky = SkyCoord(rows["ra"].to_numpy() * u.deg, rows["dec"].to_numpy() * u.deg)
+        inside = sky.separation(SkyCoord(ra * u.deg, dec * u.deg)).deg <= radius_deg
+        return rows.filter(pl.Series(inside))
+
+    monkeypatch.setattr(rt, "download_from_tap", fake_download)
+    archives = [
+        CatalogueSource(
+            name=name,
+            is_local=False,
+            access_method="tap",
+            tap_url=f"https://{name}.invalid/tap",
+            ra_column="ra",
+            dec_column="dec",
+        )
+        for name in tables
+    ]
+    return archives, cones
+
+
+def _scattered_fields(rng, n=25, per=400):
+    """``n`` targets over the sky, and a catalogue with their counterparts and 24' fields."""
+    ra, dec, mag = np.linspace(5, 350, n), rng.uniform(-40, 40, n), rng.normal(18, 1, n)
+    k = np.repeat(np.arange(n), per)
+    targets = pl.DataFrame({"id": np.arange(n), "ra": ra, "dec": dec, "mag": mag})
+    offset = rng.uniform(-0.2, 0.2, (2, n * per))
+    field = pl.DataFrame(
+        {
+            "ra": np.r_[
+                ra + rng.normal(0, 0.3, n) / 3600, ra[k] + offset[0] / np.cos(np.radians(dec[k]))
+            ],
+            "dec": np.r_[dec + rng.normal(0, 0.3, n) / 3600, dec[k] + offset[1]],
+            "mag": np.r_[mag + rng.normal(0, 0.05, n), rng.normal(20, 1, n * per)],
+        }
+    ).with_row_index("source")
+    return targets, field
+
+
+@pytest.mark.parametrize(
+    ("score", "options"),
+    [
+        ("chance_match_prob", {"diagnostics": True}),
+        ("p_match", {"prior_columns": ["mag"]}),
+        ("auf_prob", {"match_method": "auf"}),
+        ("macauff_prob", {"match_method": "macauff", "macauff_magnitude_columns": ["mag"]}),
+        ("reliability", {"match_method": "likelihood-ratio", "lr_magnitude_column": "mag"}),
+    ],
+)
+def test_scattered_targets_score_against_the_remote_background(cm, monkeypatch, score, options):
+    """The cones around scattered targets held little but their candidates, so the
+    background seemed empty and chance pairs scored as certain counterparts."""
+    local, remote = _scattered_fields(np.random.default_rng(3))
+    (archive,), _ = _serve(monkeypatch, {"archive": remote})
+    downloaded, whole = (
+        cm.crossmatch(
+            local,
+            right,
+            radius_arcsec=20.0,
+            matches="all",
+            default_pos_error_arcsec_1=2.0,
+            default_pos_error_arcsec_2=2.0,
+            **options,
+        ).sort("id", "source")
+        for right in (archive, remote)
+    )
+    assert downloaded["source"].equals(whole["source"])
+    np.testing.assert_allclose(downloaded[score], whole[score], atol=0.1)
+
+
+def test_an_nway_association_scores_against_the_remote_background(cm, monkeypatch):
+    rng = np.random.default_rng(5)
+    local, remote = _scattered_fields(rng)
+    other = remote.with_columns(pl.col("dec") + rng.normal(0, 0.3, remote.height) / 3600)
+    archives, _ = _serve(monkeypatch, {"first": remote, "second": other})
+    errors = {f"default_pos_error_arcsec_{n}": 2.0 for n in (1, 2, 3)}
+    downloaded, whole = (
+        cm.nway_match([local, *others], radius_arcsec=20.0, matches="all", **errors).sort(
+            "id", "source", "source_3", nulls_last=True
+        )
+        for others in (archives, [remote, other])
+    )
+    assert downloaded.height == whole.height > 2 * local.height
+    # The density was 30 times too low: 3.4 in the log of the likelihood ratio.
+    np.testing.assert_allclose(downloaded["log_lr"], whole["log_lr"], atol=0.5)
+
+
+def test_a_source_at_the_edge_of_a_cone_keeps_its_counterpart(cm, monkeypatch):
+    """Both catalogues were cut at the same circle."""
+    edge = 5.0 + 0.1 - 0.2 / 3600
+    left = pl.DataFrame({"source": [1, 2, 3], "ra": 10.0, "dec": [5.0, edge, 5.2]})
+    right = left.with_columns(pl.col("dec") + 0.5 / 3600)
+    archives, cones = _serve(monkeypatch, {"first": left, "second": right})
+    region = {"cone_ra_deg": 10.0, "cone_dec_deg": 5.0, "cone_radius_deg": 0.1}
+    out = cm.crossmatch(*archives, radius_arcsec=1.0, **region)
+    assert out.select("source", "source_2").rows() == [(1, 1), (2, 2)]
+    # A union has no catalogue whose rows the cone selects: the same cone for both.
+    cones.clear()
+    cm.crossmatch(*archives, radius_arcsec=1.0, keep_rows="all-sources", **region)
+    assert [radius for *_, radius in cones] == [0.1, 0.1]
+
+
+def test_local_ra_below_zero_matches_a_remote_catalogue(cm, monkeypatch):
+    stars = pl.DataFrame({"source": [1, 2], "ra": [350.0, 350.1], "dec": [5.0, 5.0]})
+    (archive,), cones = _serve(monkeypatch, {"archive": stars})
+    local = stars.select("source", pl.col("ra") - 360.0, "dec")
+    out = cm.crossmatch(local, archive)
+    assert (out["source"] == out["source_2"]).all() and out.height == 2
+    assert out["ra"].to_list() == local["ra"].to_list()
+    assert cones[0][1:3] == pytest.approx((350.05, 5.0), abs=1e-3)
+    with pytest.raises(CrossMatchError, match="catalogue 'catalogue 1' has 1 row.*first at row 1"):
+        cm.crossmatch(local.with_columns(dec=pl.Series([5.0, -999.0])), archive)
+
+
 def test_unsynced_remote_hats_input_says_how_to_get_a_copy(cm):
     remote = CatalogueSource(
         name="far_hats",

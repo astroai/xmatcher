@@ -26,6 +26,9 @@ import os
 import re
 import secrets
 import shutil
+import tempfile
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -35,7 +38,7 @@ if TYPE_CHECKING:
     import pyarrow.parquet as pq
 
 from .exceptions import ConfigError, ReadOnlyRootError
-from .io_utils import parquet_schema
+from .io_utils import common_schema, parquet_schema, read_tables
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +69,19 @@ class Storage:
     ) -> pl.DataFrame:  # pragma: no cover - protocol
         """Read the Parquet file at ``rel``, decoding only ``columns`` when given."""
         raise NotImplementedError
+
+    def read_partition(self, rel: str, schema: Mapping[str, Any]) -> pl.DataFrame:
+        """The rows of a HATS partition, with the columns and types of ``schema``.
+
+        A column that a file of the partition lacks is null in its rows.
+        """
+        raise NotImplementedError  # pragma: no cover - protocol
+
+    def partition_summary(self, rel: str) -> tuple[pl.Schema, int]:
+        """The columns of all the files of a HATS partition, and its rows, from the footers."""
+        footers = self.parquet_footers(rel)
+        rows = sum(int(footer.num_rows) for footer in footers)
+        return common_schema(_footer_schema(footer) for footer in footers), rows
 
     def parquet_schema(self, rel: str) -> dict[str, object]:  # pragma: no cover - protocol
         """Column name -> polars dtype for the parquet file at ``rel``.
@@ -175,9 +191,6 @@ class LocalStorage(Storage):
         #: The read-only root holding this storage, if any.  Reads work as
         #: usual; every write method refuses (see :func:`assert_writable`).
         self.read_only_root = read_only_root_for(self.root)
-        if not self.root.exists():
-            self._check_writable()
-            self.root.mkdir(parents=True, exist_ok=True)
 
     def _check_writable(self) -> None:
         if getattr(self, "read_only_root", None) is not None:
@@ -214,10 +227,17 @@ class LocalStorage(Storage):
         return sorted(entry.name for entry in p.iterdir())
 
     def read_parquet(self, rel: str, columns: builtins.list[str] | None = None) -> pl.DataFrame:
-        return pl.read_parquet(self._path(rel), columns=columns, glob=False)
+        return pl.read_parquet(_parquet_files(self._path(rel)), columns=columns, glob=False)
+
+    def read_partition(self, rel: str, schema: Mapping[str, Any]) -> pl.DataFrame:
+        return read_tables(_parquet_files(self._path(rel)), schema)
+
+    def partition_summary(self, rel: str) -> tuple[pl.Schema, int]:
+        schemas = [parquet_schema(file) for file in _parquet_files(self._path(rel))]
+        return common_schema(schemas), self.parquet_row_count(rel)
 
     def parquet_schema(self, rel: str) -> dict[str, object]:
-        return dict(parquet_schema(self._path(rel)))
+        return dict(parquet_schema(_parquet_files(self._path(rel))[0]))
 
     def parquet_footers(self, rel: str) -> builtins.list[pq.FileMetaData]:
         import pyarrow.parquet as pq  # noqa: PLC0415
@@ -288,14 +308,14 @@ def _vos_missing(exc: BaseException) -> bool:
 
 
 def _parquet_files(local: Path) -> builtins.list[Path]:
-    """The Parquet file at ``local``, or the files of a staged partition directory."""
+    """The Parquet file at ``local``, or the files of a partition directory."""
     if not local.is_dir():
         return [local]
     from .hats_properties import _pixel_parquet_files  # noqa: PLC0415
 
     files = _pixel_parquet_files(local)
     if not files:
-        raise FileNotFoundError(f"no Parquet files in the staged partition {local}")
+        raise FileNotFoundError(f"no Parquet files in the partition {local}")
     return files
 
 
@@ -470,17 +490,24 @@ class VOSpaceStorage(Storage):
 
         The whole partition is transferred whatever ``columns`` selects.
         """
-        import tempfile
+        with self._staged(rel) as files:
+            return pl.read_parquet(files, columns=columns, glob=False)
 
-        tmpdir = tempfile.mkdtemp(prefix="xmatcher-vos-")
-        local = Path(tmpdir) / "part.parquet"
-        try:
+    def read_partition(self, rel: str, schema: Mapping[str, Any]) -> pl.DataFrame:
+        with self._staged(rel) as files:
+            return read_tables(files, schema)
+
+    @contextmanager
+    def _staged(self, rel: str) -> Iterator[builtins.list[Path]]:
+        """Local copies of the Parquet files at ``rel``, while the context lasts."""
+        with tempfile.TemporaryDirectory(
+            prefix="xmatcher-vos-", ignore_cleanup_errors=True
+        ) as scratch:
+            local = Path(scratch) / "part.parquet"
             self.stage_in(rel, local)
             if not local.exists():
                 raise FileNotFoundError(rel)
-            return pl.read_parquet(_parquet_files(local), columns=columns, glob=False)
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
+            yield _parquet_files(local)
 
     def parquet_schema(self, rel: str) -> dict[str, object]:
         """The schema of the first file's footer (see :meth:`parquet_footers`)."""
@@ -501,7 +528,11 @@ class VOSpaceStorage(Storage):
                 raise FileNotFoundError(uri) from exc
             raise OSError(f"vos isdir failed for {uri}: {exc}") from exc
         if is_dir:
-            files = [f"{rel.rstrip('/')}/{n}" for n in self.list(rel) if n.endswith(".parquet")]
+            files = [
+                f"{rel.rstrip('/')}/{name}"
+                for name in self.list(rel)
+                if name.endswith(".parquet") and not name.startswith(".")
+            ]
             if not files:
                 raise FileNotFoundError(f"no Parquet files in the partition {uri}")
         else:
@@ -663,10 +694,10 @@ def community_roots(cache_cfg: dict | None = None) -> list[str]:
     disables them) wins over ``cache_cfg["community_roots"]``. The default is
     an empty list. An index of sync records is kept under the writable cache.
     """
-    env = os.environ.get("XMATCHER_COMMUNITY_ROOTS")
-    if env is not None:
-        return _split_roots(env)
-    return _split_roots((cache_cfg or {}).get("community_roots"))
+    roots: object = os.environ.get("XMATCHER_COMMUNITY_ROOTS")
+    if roots is None:
+        roots = (cache_cfg or {}).get("community_roots")
+    return [cache_root_path(root) for root in _split_roots(roots)]
 
 
 def register_read_only_roots(roots: object) -> None:
@@ -715,7 +746,7 @@ def read_only_root_for(path: str | Path, cache_cfg: dict | None = None) -> str |
     for root in read_only_roots(cache_cfg):
         if root.startswith("vos:"):
             continue
-        if _inside(text, os.path.expandvars(os.path.expanduser(root))):
+        if _inside(text, cache_root_path(root)):
             return root
     return None
 

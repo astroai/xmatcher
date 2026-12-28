@@ -467,7 +467,7 @@ replica root inside a read-only root is refused.
 | `--cache-root PATH` | as for `match` | Durable cache root for mirrored HATS catalogues. |
 | `-o DIR`, `--output-dir DIR` | none | Mirror one remote HATS catalogue straight into `DIR` as a flat HATS tree, downloading to `.part` files and resuming cleanly. The cache, replica and community roots are not used (`--cache-root` is a usage error), and the free-space check applies to `DIR`. `DIR` may not hold another catalogue's or release's mirror unless `--force` is given, and readers refuse it until a sync has finished (`sync.json` records `fetched_at`). |
 | `--workers INT` | `8` | Parallel download workers. |
-| `--hats-split-rows INT` | `100000` | Subdivide a HEALPix cell above this row count when a TAP table is converted to HATS. |
+| `--hats-split-rows INT` | `100000` | Subdivide a HEALPix cell above this row count when a TAP table is converted to HATS. A table already mirrored keeps its partitions unless `--force` fetches it again. |
 | `--max-rows N` | `1000000` | Refuse a TAP table with more rows than this, before downloading any. A larger limit is remembered for later syncs of the same table. |
 | `--fresh-after DAYS` | always probe | Skip the change-probe for copies fully synced within this many days. |
 | `--min-free-gib FLOAT` | `10.0` | Fail fast when the cache root (or `--output-dir`) has less free space than this many GiB. `XMATCHER_MIN_FREE_GIB`, or `cache.min_free_gib` in the configuration, sets another default; 0 turns the check off. |
@@ -560,7 +560,9 @@ or FAIL, with every finding. `--output-dir` also writes the full report, as
    `file_size` and `file_loc` matching the files. When a tree has more than
    one index, they must agree, and `dataset/_metadata` must list the same
    partitions and rows. Also one schema across all files (with the
-   exact number of files that differ; string-typed photometry is flagged),
+   exact number of files that differ), photometry stored as text (columns
+   named after a magnitude or flux whose text reads as decimal numbers), the
+   columns of `hats_cols_default` and the suffix of `hats_npix_suffix`,
    the row count against `hats_nrows`, and whether polars, xmatcher, `hats`
    and `lsdb` can open the tree. A reader error fails the layer; only a legacy
    tree with no `hats.properties`, which `hats` 0.12 and later cannot open,
@@ -574,7 +576,8 @@ or FAIL, with every finding. `--output-dir` also writes the full report, as
    identifier (`object_id`, ...) is a warning when it repeats. Above 4 million
    rows the check across partitions samples the identifiers, and
    `--sample-parts` leaves partitions out; the layer warns in both cases.
-4. Astrometry and epochs: epochs outside 1900 to 2100 and placeholder values,
+4. Astrometry and epochs: epochs outside 1900 to 2100 (a declared one is then
+   not used), an epoch column without values, and placeholder values,
    positional error quantiles (from RA/Dec error column pairs, or the columns
    given a positional `--column-kind`), positive-definite covariances and,
    with `--gaia-ref`, the sign of high proper motions. The positions are dated

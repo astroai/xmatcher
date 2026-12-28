@@ -35,6 +35,7 @@ from . import capabilities, io_utils
 from .astro_utils import (
     coord_arrays,
     epoch_jyear_expr,
+    require_finite_coordinates,
     sky_extent,
 )
 from .exceptions import CrossMatchError, InputError, OptionError
@@ -65,6 +66,7 @@ from .results import (
     pair_columns,
     result_names,
 )
+from .scoring import background_reach_arcsec, in_whole_cells
 from .sources import CatalogueSource, is_remote_hats_uri
 from .tap import run_queries
 
@@ -116,6 +118,10 @@ def _multi_features(
     return capabilities.request_features(req, columns=columns)
 
 
+def _on_disk(catalogue: Any) -> bool:
+    return isinstance(catalogue, CatalogueSource) and catalogue._frame is None
+
+
 def _ray_union_takes(
     catalogues: list[Any],
     output_file: str | Path | None,
@@ -134,7 +140,7 @@ def _ray_union_takes(
         (union_match or params.get("keep_rows") == "all-sources")
         and output_file is not None
         and (str(output_file).endswith(".hats") or str(output_file).startswith("vos:"))
-        and not any(isinstance(c, (pl.DataFrame, pl.LazyFrame)) for c in catalogues)
+        and all(isinstance(c, (str, Path)) or _on_disk(c) for c in catalogues)
         and capabilities.first_gap(
             "ray-union",
             _multi_features(catalogues, params, matches="best", keep_rows="all-sources"),
@@ -491,6 +497,7 @@ def _merge_cones(
 
 # Joins that keep rows without a catalogue-1 match, whose catalogue-1
 # position is therefore null.
+_JOINS_WITH_LEFT_ONLY_ROWS = frozenset({"all-sources", "all-from-1", "unmatched-1"})
 _JOINS_WITH_RIGHT_ONLY_ROWS = frozenset({"all-sources", "all-from-2", "unmatched-2"})
 
 
@@ -553,6 +560,29 @@ def _is_hats_output(output_file: str | Path) -> bool:
     return Path(str(output_file).rstrip("/")).suffix.lower() == ".hats"
 
 
+def _require_positions_everywhere(sources: Iterable[CatalogueSource]) -> None:
+    """Refuse, before the match, a row without a position that a HATS output would keep."""
+    for src in sources:
+        if not src.is_local or src.access_method == "hats":
+            continue  # every row of a HATS tree has a position
+        names = _position_columns(src)
+        if not {*names} <= {*_source_columns(src)}:
+            continue  # the match names the columns it cannot find
+        coordinates = [pl.col(name) for name in names]
+        missing = pl.any_horizontal(
+            coordinate.is_null() | coordinate.cast(pl.Float64, strict=False).is_nan()
+            for coordinate in coordinates
+        )
+        count = src.lazy().select(missing.sum()).collect(engine="streaming").item()
+        if count:
+            raise InputError(
+                f"{count} row(s) of '{src.name}' have no position, and a HATS catalogue needs one for "
+                "every row: filter them first, keep only the matched rows, or write a .parquet "
+                "file.",
+                source=src.name,
+            )
+
+
 def _source_columns(src: CatalogueSource) -> list[str]:
     """The columns of a local catalogue or HATS tree."""
     if src.is_local:
@@ -585,7 +615,7 @@ def _around(sources: Sequence[CatalogueSource], *, every: bool) -> list[Catalogu
 
 
 def _regions_around(
-    src: CatalogueSource, spec: MatchSpec, around: Iterable[CatalogueSource]
+    src: CatalogueSource, spec: MatchSpec, around: Iterable[CatalogueSource], *, footprint: bool
 ) -> list[tuple[float, float, float]]:
     """The cones of ``src`` a match with the sources ``around`` can reach."""
     regions: list[tuple[float, float, float]] = []
@@ -605,9 +635,13 @@ def _regions_around(
         placed = np.isfinite(ra) & np.isfinite(dec)
         if not placed.any():
             continue
+        require_finite_coordinates(
+            ra[placed], dec[placed], label=f"catalogue '{local.name}'", rows=np.flatnonzero(placed)
+        )
         # radius_arcsec caps every matcher's pair separation (scaled-positional-errors and
-        # error-ellipse included); epoch matching adds how far rows can move.
-        halo = spec.radius_arcsec
+        # error-ellipse included); scores that measure the background read farther, and
+        # epoch matching adds how far rows can move.
+        halo = background_reach_arcsec(spec, footprint=footprint)
         if spec.target_epoch is not None or spec.pairwise_epochs:
             halo += _motion_halo_arcsec(src, local, rows, spec)
         regions += _remote_regions(ra[placed], dec[placed], halo)
@@ -626,14 +660,14 @@ def _angsep_deg(ra1: float, dec1: float, ra2: float, dec2: float) -> float:
     return float(np.degrees(2.0 * np.arcsin(np.sqrt(np.clip(h, 0.0, 1.0)))))
 
 
-def _cone_filter_frame(
-    frame: pl.DataFrame,
+def _cone_filter_frame[Frame: (pl.DataFrame, pl.LazyFrame)](
+    frame: Frame,
     ra_col: str,
     dec_col: str,
     ra_deg: float,
     dec_deg: float,
     radius_deg: float,
-) -> pl.DataFrame:
+) -> Frame:
     """Keep rows within ``radius_deg`` of the cone centre (vectorised polars).
 
     The pixel-level cone test in :func:`_try_mirrored_cone` is deliberately
@@ -679,8 +713,9 @@ def _try_mirrored_cone(
     if str(root).startswith("vos:") or not Path(root).is_dir():
         return None  # vos: roots need staging; the ray-union engine owns those
     try:
-        from .hats_native import _ra_dec_columns, _read_properties, list_hats_pixels
+        from .hats_native import _is_ring, _ra_dec_columns, list_hats_pixels
         from .hats_properties import _pixel_parquet_files
+        from .healpix import ring_to_nested
         from .ray_union import _pixel_center_deg, _pixel_diagonal_deg
 
         hats_dir = Path(root) / rel
@@ -698,13 +733,11 @@ def _try_mirrored_cone(
         ra_col, dec_col = _ra_dec_columns(src, hats_dir)
         if ra_col not in schema or dec_col not in schema:
             return None
-        ring_ordering = _read_properties(hats_dir).get("hats_ordering", "NESTED").upper() == "RING"
         lazy_parts: list[pl.LazyFrame] = []
-        for order, pix, files in partitions:
-            if ring_ordering:
-                from .ray_union import _cdshealpix
-
-                pix = int(_cdshealpix().from_ring(np.asarray([pix], dtype=np.uint64), order)[0])
+        numbers = [pix for _, pix, _ in partitions]
+        if _is_ring(hats_dir):
+            numbers = ring_to_nested([order for order, _, _ in partitions], numbers)
+        for (order, _, files), pix in zip(partitions, numbers, strict=True):
             cen_ra, cen_dec = _pixel_center_deg(order, pix)
             if _angsep_deg(cen_ra, cen_dec, ra, dec) > radius_deg + _pixel_diagonal_deg(order, pix):
                 continue
@@ -712,8 +745,11 @@ def _try_mirrored_cone(
                 lazy_parts.append(pl.scan_parquet(files, glob=False))
         if not lazy_parts:
             return pl.scan_parquet(first_files, glob=False).head(0).collect()
-        frame = pl.concat(lazy_parts, how="vertical").collect()
-        out = _cone_filter_frame(frame, ra_col, dec_col, ra, dec, radius_deg)
+        rows = pl.concat(lazy_parts, how="vertical")
+        rows = _cone_filter_frame(rows, ra_col, dec_col, ra, dec, radius_deg)
+        if columns:
+            rows = rows.select([name for name in rows.collect_schema().names() if name in want])
+        out = rows.collect()
         logger.info(
             "served cone for '%s' from the mirrored HATS cache (%d rows)", src.name, out.height
         )
@@ -1320,7 +1356,8 @@ class CrossMatch:
         # non-float columns take the first contributing row (an averaged or
         # float64-cast int64 ID such as a Gaia source_id would be corrupted);
         # float columns are NaN-ignoring means, and each catalogue's RA/Dec
-        # pair is a unit-vector mean so bundles across RA=0/360 stay put.
+        # pair is a unit-vector mean so bundles across RA=0/360 stay put, or
+        # the position of its only member as it is.
         bundle = "_xmatcher_fof_bundle"
         added = ("bundle_id", "n_cats", "_src_cats")
         names, _ = result_names(frames[0].columns, [], added)
@@ -1367,12 +1404,13 @@ class CrossMatch:
                         (dec_rad.cos() * ra_rad.cos()).mean().alias("_xmatcher_fof_x"),
                         (dec_rad.cos() * ra_rad.sin()).mean().alias("_xmatcher_fof_y"),
                         dec_rad.sin().mean().alias("_xmatcher_fof_z"),
+                        (pl.len() == 1).alias("_xmatcher_fof_single"),
+                        pl.col(ra_name).first().alias("_xmatcher_fof_ra"),
+                        pl.col(dec_name).first().alias("_xmatcher_fof_dec"),
                     )
                 )
             grouped = members.group_by(bundle, maintain_order=True).agg(aggregations)
             if coords:
-                ra_dtype = frames[j].schema[ra_name]
-                dec_dtype = frames[j].schema[dec_name]
                 ra_out = (
                     pl.arctan2(pl.col("_xmatcher_fof_y"), pl.col("_xmatcher_fof_x")).degrees()
                     % 360.0
@@ -1381,10 +1419,17 @@ class CrossMatch:
                     pl.col("_xmatcher_fof_z"),
                     (pl.col("_xmatcher_fof_x") ** 2 + pl.col("_xmatcher_fof_y") ** 2).sqrt(),
                 ).degrees()
-                grouped = grouped.with_columns(
-                    ra_out.cast(ra_dtype).alias(renames[ra_name]),
-                    dec_out.cast(dec_dtype).alias(renames[dec_name]),
-                ).drop("_xmatcher_fof_x", "_xmatcher_fof_y", "_xmatcher_fof_z")
+                single = pl.col("_xmatcher_fof_single")
+                for mean, name, first in (
+                    (ra_out, ra_name, "_xmatcher_fof_ra"),
+                    (dec_out, dec_name, "_xmatcher_fof_dec"),
+                ):
+                    stored = frames[j].schema[name]
+                    dtype = stored if stored.is_float() else pl.Float64()
+                    position = pl.when(single).then(pl.col(first).cast(dtype))
+                    grouped = grouped.with_columns(
+                        position.otherwise(mean.cast(dtype)).alias(renames[name])
+                    )
             grouped = grouped.select(bundle, *(renames[c] for c in frames[j].columns))
             joined = result.join(
                 grouped.with_columns(pl.lit(True).alias("_xmatcher_fof_present")),
@@ -2181,7 +2226,12 @@ class CrossMatch:
             cone_radius_deg=params.get("cone_radius_deg"),
         )
         sources = self._local_sources(
-            sources, req, load_hats=True, progress_cb=progress_cb, purpose="N-way association"
+            sources,
+            req,
+            load_hats=True,
+            footprint=True,
+            progress_cb=progress_cb,
+            purpose="N-way association",
         )
         catalogue_epoch, positions = sources[0].epoch, _position_columns(sources[0])
 
@@ -2275,6 +2325,14 @@ class CrossMatch:
             id_join=req.id_join,
             pairwise_epochs=req.spec.pairwise_epochs,
         )
+
+        if req.output_file and _is_hats_output(req.output_file):
+            kept = []
+            if req.spec.keep_rows in _JOINS_WITH_LEFT_ONLY_ROWS:
+                kept.append(src1)
+            if req.spec.keep_rows in _JOINS_WITH_RIGHT_ONLY_ROWS:
+                kept.append(src2)
+            _require_positions_everywhere(kept)
 
         if req.memory_budget_bytes is not None and src1.is_local and src2.is_local:
             from .out_of_core import match_to_output, spill_required
@@ -2374,6 +2432,7 @@ class CrossMatch:
         columns: list[list[str] | None] | None = None,
         around_all: bool = False,
         load_hats: bool = False,
+        footprint: bool = False,
         purpose: str = "matching",
         progress_cb: Callable[[str], None] | None = None,
     ) -> list[CatalogueSource]:
@@ -2383,10 +2442,18 @@ class CrossMatch:
         or around the local catalogues: catalogue 1 when it is local, and
         every local one with ``around_all`` (a union keeps the sources near
         any of them). HATS trees stay trees, matched pixel by pixel, unless
-        ``load_hats`` or an ID join needs their rows.
+        ``load_hats`` or an ID join needs their rows. ``footprint`` is for an
+        association, which measures the density of whole footprint cells, as
+        ``match_method="likelihood-ratio"`` does.
         """
         columns = columns or [None] * len(sources)
         around = _around(sources, every=around_all)
+        footprint = footprint or req.spec.match_method == "likelihood-ratio"
+        # The rows of these joins are catalogue 1's, which the explicit region selects.
+        widen = (
+            not (around_all or sources[0].is_local or sources[0].access_method == "hats")
+            and req.spec.keep_rows not in _JOINS_WITH_RIGHT_ONLY_ROWS
+        )
         out = []
         for side, (src, names) in enumerate(zip(sources, columns, strict=True), start=1):
             keep: tuple[str, ...] = ()
@@ -2414,7 +2481,14 @@ class CrossMatch:
                     )
             elif src.access_method in ("tap", "cds_xmatch"):
                 downloaded = self._download_remote(
-                    src, req, side=side, columns=names, around=around, progress_cb=progress_cb
+                    src,
+                    req,
+                    side=side,
+                    columns=names,
+                    around=around,
+                    widen=widen and side > 1,
+                    footprint=footprint,
+                    progress_cb=progress_cb,
                 )
                 src = src.with_frame(downloaded.lazy())
             else:
@@ -2501,6 +2575,7 @@ class CrossMatch:
                 local_lf1=src1.lazy() if src1.is_local else None,
                 local_lf2=src2.lazy() if src2.is_local else None,
                 right_suffix=right_suffix,
+                stilts=self._stilts_settings(),
             ).lazy()
         return sky_match(
             src1,
@@ -2521,21 +2596,28 @@ class CrossMatch:
         side: int,
         columns: list[str] | None = None,
         around: Iterable[CatalogueSource] = (),
+        widen: bool = False,
+        footprint: bool = False,
         progress_cb: Callable[[str], None] | None = None,
     ) -> pl.DataFrame:
         """Download what a match against ``src``, catalogue ``side``, needs.
 
         The region is ``req.cone_ra_deg``/``cone_dec_deg``/``cone_radius_deg``, or cones around the
         local catalogues ``around`` plus the match radius
-        (:func:`_remote_regions`), each row kept once.
+        (:func:`_remote_regions`), each row kept once. ``widen`` reads that far
+        beyond an explicit region too: catalogue 1 fills it, and its rows near
+        the edge have counterparts outside.
         """
         explicit = (req.cone_ra_deg, req.cone_dec_deg, req.cone_radius_deg)
         regions: list[tuple[float, float, float]]
         if None not in explicit:
             ra, dec, radius = (float(value) for value in explicit if value is not None)
+            if widen:
+                reach = background_reach_arcsec(req.spec, footprint=footprint)
+                radius = min(180.0, radius + reach / 3600.0)
             regions = [(ra, dec, radius)]
         else:
-            regions = _regions_around(src, req.spec, around)
+            regions = _regions_around(src, req.spec, around, footprint=footprint)
         if src.access_method not in ("tap", "cds_xmatch", "hats"):
             raise CrossMatchError(f"Cannot download from access method '{src.access_method}'.")
 
@@ -2607,4 +2689,9 @@ class CrossMatch:
         downloaded = parts[0] if len(parts) == 1 else _merge_cones(parts, src, regions)
         if None in explicit and _epochs_move_pairs(src, req.spec):
             _check_remote_epochs(downloaded, src)
+        if footprint and (widen or None in explicit):
+            lon, lat = (
+                downloaded[name].cast(pl.Float64).to_numpy() for name in _position_columns(src)
+            )
+            downloaded = downloaded.filter(pl.Series(in_whole_cells(lon, lat, regions)))
         return downloaded
